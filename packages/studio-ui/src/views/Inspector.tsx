@@ -76,7 +76,7 @@ export function forkRoot(id: string): string {
 /**
  * Org derivation from a runId (pure, tested). In the ROOT (unscoped) Studio view, org-scoped runs
  * surface with an `org:<orgId>:` prefix in their runId (journal key `org:acme:order-1:model:0` →
- * runId `org:acme:order-1`, see @gnldev/durable parseJournalKey). There is no separate org field on
+ * runId `org:acme:order-1`, see the run-id grammar of @gnldev/durable). There is no separate org field on
  * RunSummary — it is DERIVED from this prefix here. `displayId` is the prefix-stripped, readable id
  * shown to the user; the FULL `runId` must still be used for every API call (readRun/fork/purge/…).
  * A runId with no `org:` prefix → `{ org: null, displayId: runId }` (unchanged).

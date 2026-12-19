@@ -1,49 +1,74 @@
-// Audit #2 — silent fail-open closed: in production, a providerless makeGate throws at SETUP time;
-// allowOpenAccess: true is deliberate open access; outside production it warns once on the first request.
+// K-8 — every door starts closed: a gate with no provider refuses to be built in EVERY environment (not only under
+// the string `production`); `allowOpenAccess: true` is the one named choice, and it says so once at startup.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { Hono } from 'hono';
-import { makeGate, roleAuth, type AuthProvider } from '../src/index.js';
+import { makeGate, roleAuth, OpenAccessNotChosenError, type AuthProvider } from '../src/index.js';
 
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
-describe('makeGate (fail-open audit)', () => {
-  it('production + no provider → clear error at setup', () => {
-    vi.stubEnv('NODE_ENV', 'production');
-    // Asserted verbatim by packages/studio/test — keep the two in sync.
-    expect(() => makeGate()).toThrowError(/auth is required in production.*allowOpenAccess: true/);
+describe('makeGate (starts closed)', () => {
+  it.each(['production', 'Production', 'prod', 'staging', 'development', 'test', ''])('NODE_ENV=%j + no provider → OpenAccessNotChosenError at setup', (env) => {
+    vi.stubEnv('NODE_ENV', env);
+    expect(() => makeGate()).toThrowError(OpenAccessNotChosenError);
+    expect(() => makeGate()).toThrowError(/allowOpenAccess: true/);
+    expect(() => makeGate()).toThrowError(/`auth`/);
   });
 
-  it('production + allowOpenAccess: true → gate is set up, endpoints are deliberately open', async () => {
-    vi.stubEnv('NODE_ENV', 'production');
+  it('an unset NODE_ENV does not open it either', () => {
+    delete process.env.NODE_ENV;
+    expect(() => makeGate()).toThrowError(OpenAccessNotChosenError);
+  });
+
+  it('only the literal true is an opt-in', () => {
+    for (const bad of [false, undefined, 'true', 1]) expect(() => makeGate(undefined, { allowOpenAccess: bad as never })).toThrowError(OpenAccessNotChosenError);
+  });
+
+  it.each(['production', 'staging', undefined])('NODE_ENV=%s + allowOpenAccess: true → gate is set up, endpoints are deliberately open', async (env) => {
+    if (env === undefined) delete process.env.NODE_ENV; else vi.stubEnv('NODE_ENV', env);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { allow, deny } = makeGate(undefined, { allowOpenAccess: true });
     const app = new Hono();
     app.get('/read', async (c) => ((await allow(c.req.raw, 'read')) ? c.json({ ok: true }) : deny(c.req.raw, 'read')));
     expect((await app.request('/read')).status).toBe(200);
   });
 
-  it('non-production + no provider → endpoints open, console.warn once on the FIRST request', async () => {
+  it('allowOpenAccess: true says so ONCE, when the gate is built — not on a request', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const { allow, deny } = makeGate();
-    const app = new Hono();
-    app.get('/read', async (c) => ((await allow(c.req.raw, 'read')) ? c.json({ ok: true }) : deny(c.req.raw, 'read')));
-    expect((await app.request('/read')).status).toBe(200);
-    expect((await app.request('/read')).status).toBe(200); // second request does NOT repeat the warning
+    const { allow, deny } = makeGate(undefined, { allowOpenAccess: true });
     expect(warn).toHaveBeenCalledTimes(1);
-    expect(String(warn.mock.calls[0][0])).toContain('allowOpenAccess');
-  });
-
-  // The warning above TELLS the reader to set allowOpenAccess. Following that instruction has to
-  // silence it, or the flag reads as inert and the next auth warning gets ignored too.
-  it('non-production + allowOpenAccess: true → open, and does NOT repeat the instruction it followed', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const { allow, deny } = makeGate(undefined, { allowOpenAccess: true });
+    expect(String(warn.mock.calls[0]![0])).toMatch(/open access/i);
     const app = new Hono();
     app.get('/read', async (c) => ((await allow(c.req.raw, 'read')) ? c.json({ ok: true }) : deny(c.req.raw, 'read')));
-    expect((await app.request('/read')).status).toBe(200);
-    expect(warn.mock.calls.filter((c) => String(c[0]).includes('ALL endpoints are open'))).toHaveLength(0);
+    await app.request('/read');
+    await app.request('/read');
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('a provider present: no warning, and the same answers in every NODE_ENV', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    for (const env of ['production', 'staging', '']) {
+      vi.stubEnv('NODE_ENV', env);
+      const { allow, deny } = makeGate(roleAuth({ admin: { token: 'adm' } }));
+      const app = new Hono();
+      app.get('/read', async (c) => ((await allow(c.req.raw, 'read')) ? c.json({ ok: true }) : deny(c.req.raw, 'read')));
+      expect((await app.request('/read')).status).toBe(401);
+      expect((await app.request('/read', { headers: { authorization: 'Bearer adm' } })).status).toBe(200);
+    }
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('a provider that names identities but let a request with no identity through: 401 unless the gate chose open access', async () => {
+    const lenient: AuthProvider = { authenticate: () => null, authorize: () => ({ allow: true }) };
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const closed = makeGate(lenient);
+    const open = makeGate(lenient, { allowOpenAccess: true });
+    const refused = new Request('http://localhost/x');
+    expect(await closed.allow(refused, 'read')).toBe(false);
+    expect(closed.deny(refused, 'read').status).toBe(401);
+    expect(await open.allow(new Request('http://localhost/x'), 'read')).toBe(true);
   });
 });
 
@@ -57,7 +82,7 @@ function rbacFake(grants: string[]): AuthProvider {
     return (gr === '*' || gr === rr) && (ga === '*' || ga === ra);
   };
   return {
-    authenticate: () => ({ roles: ['x'], permissions: grants }),
+    authenticate: () => ({ kind: 'operator', id: 'rbac-fake', roles: ['x'], permissions: grants }),
     authorize: (_p, _c, ctx) => {
       const required = ctx.permission ?? `${ctx.resource ?? 'x'}:${ctx.action}`;
       return grants.some((g) => match(g, required)) ? { allow: true } : { allow: false, status: 403, reason: `denied: ${required}` };

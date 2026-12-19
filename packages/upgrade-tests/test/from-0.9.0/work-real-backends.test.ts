@@ -65,12 +65,15 @@ async function loadPostgres(variant: Variant): Promise<Loaded> {
   await loader.connect();
   await loader.query(readFileSync(join(FIXTURES_090, `postgres-${variant}.sql`), 'utf8'));
   await loader.end();
-  // The step this version refuses a 0.9.0 store without (its run status in four flag columns): what
-  // `gnl upgrade` runs first. Every other step is left to the tests, as before.
+  // What `gnl upgrade` runs (R-C14, as X8 did for SQLite in support.ts): every step due on the 0.9.0 store — `run-status`
+  // (its run status in four flag columns) and `run-tombstones` (a store an earlier release created is not served before it)
+  // among them. The queue's own steps are the tests' (`upgradeQueue`), as before.
   {
     const first = new PostgresStorage({ connectionString: u.toString() });
-    await first.upgrade({ only: ['run-status'] });
+    const report = await first.upgrade();
     await first.close();
+    const due = report.steps.filter((x: { pending?: boolean; ran?: boolean }) => x.pending && !x.ran).map((x: { name: string }) => x.name);
+    if (due.length) throw new Error(`steps still due after the upgrade: ${due.join(', ')}`);
   }
   const opened: Store[] = [];
   const open = async () => {

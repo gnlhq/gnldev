@@ -33,7 +33,8 @@ export interface GnlInterruptData {
 /**
  * Wraps a native `UIMessageChunk` stream with sentinel masking:
  * a `tool-output-available` chunk whose `output` carries `__gnl_suspend` → the chunk's `output` is
- *    Replaced with `{ pending: 'approval', toolName, reason }`, and a `data-gnl-interrupt` chunk
+ *    Replaced with `{ pending: 'approval', toolName, reason }` (`pending: 'outcome'` for an outcome question — see
+ *    maskSentinelOutput), and a `data-gnl-interrupt` chunk
  *    `{ type: 'data-gnl-interrupt', data: { interrupts: [...] } }` is appended right after it (so a
  *    `useChat` client can render an approval UI without inspecting tool internals).
  * `__gnl_limit_exceeded` / `__gnl_blocked` outputs → replaced with `{ blocked: true, code, message }`

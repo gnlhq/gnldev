@@ -1,20 +1,27 @@
 // Studio org scope (v1 read-only audit): x-gnl-org → the read surface is scoped to the org;
 // writes in an org context return 403; an orgless request runs in the shared space (existing behavior).
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, withOrg } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
 
+// ONE copy of durable: the journal this file makes, the helper that seeds it and the code under test that reads it
+// must share one store link (a second copy refuses the first copy's journal by design), so `@gnldev/durable` is the
+// source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
+/** Two runs the store holds: acme's (admitted in its scope) and one in the shared space, each with its answered step. */
 async function seed(journal: InMemoryJournal) {
-  await journal.put('org:acme:r-acme:model:0', { content: [{ type: 'text', text: 'acme' }], finishReason: 'stop' });
-  await journal.put('r-shared:model:0', { content: [{ type: 'text', text: 'shared' }], finishReason: 'stop' });
+  await seedModelStep(withOrg(journal, 'acme'), 'r-acme', { content: [{ type: 'text', text: 'acme' }], finishReason: 'stop' });
+  await seedModelStep(journal, 'r-shared', { content: [{ type: 'text', text: 'shared' }], finishReason: 'stop' });
 }
 
 describe('@gnldev/studio org scope (read-only)', () => {
   it('GET /runs is isolated to the org; an orgless request sees the shared space', async () => {
     const journal = new InMemoryJournal();
     await seed(journal);
-    const app = createStudioApi({ reader: journal, org: {} });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, org: {} });
 
     const acme = await (await call(app, '/runs', { headers: { 'x-gnl-org': 'acme' } })).json();
     expect(acme.map((r: any) => r.runId)).toEqual(['r-acme']);
@@ -32,7 +39,7 @@ describe('@gnldev/studio org scope (read-only)', () => {
     // `.catch()`-on-undefined crash).
     const journal = new InMemoryJournal();
     await seed(journal);
-    const app = createStudioApi({ reader: journal, org: {} });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, org: {} });
 
     const res = await call(app, '/runs?limit=10', { headers: { 'x-gnl-org': 'acme' } });
     expect(res.status).toBe(200);
@@ -44,7 +51,7 @@ describe('@gnldev/studio org scope (read-only)', () => {
   it('a write (POST) in an org context returns 403; orgless write behavior is unchanged', async () => {
     const journal = new InMemoryJournal();
     await seed(journal);
-    const app = createStudioApi({ reader: journal, org: {} });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, org: {} });
 
     const res = await call(app, '/runs/r-acme/fork', {
       method: 'POST',
@@ -65,7 +72,7 @@ describe('@gnldev/studio org scope (read-only)', () => {
   it('header-based org resolution: x-gnl-org', async () => {
     const journal = new InMemoryJournal();
     await seed(journal);
-    const app = createStudioApi({ reader: journal, org: {} });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, org: {} });
 
     const viaOrgHeader = await (await call(app, '/runs', { headers: { 'x-gnl-org': 'acme' } })).json();
     expect(viaOrgHeader.map((r: any) => r.runId)).toEqual(['r-acme']);
@@ -73,10 +80,10 @@ describe('@gnldev/studio org scope (read-only)', () => {
 
   it('capabilities reports the org flag; full backward-compat if org is not given', async () => {
     const journal = new InMemoryJournal();
-    const withT = createStudioApi({ reader: journal, org: {} });
+    const withT = createStudioApi({ allowOpenAccess: true, reader: journal, org: {} });
     expect((await (await call(withT, '/capabilities')).json()).org).toBe(true);
 
-    const without = createStudioApi({ reader: journal });
+    const without = createStudioApi({ allowOpenAccess: true, reader: journal });
     const caps = await (await call(without, '/capabilities')).json();
     expect(caps.org).toBe(false);
     // even if the header is sent, it has no effect while org scoping is off (regression guard)

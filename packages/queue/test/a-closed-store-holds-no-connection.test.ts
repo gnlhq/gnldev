@@ -33,7 +33,8 @@ describe.skipIf(!PG_URL)('a closed Postgres store a worker ran on holds no conne
       await w.runOnce();
       w.stop();
       await storage.close();
-      const n = Number((await admin.query('SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1', [db])).rows[0].n);
+      // Client backends only: the server's own autovacuum worker on a fresh database is not a connection of this process.
+      const n = Number((await admin.query("SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = $1 AND backend_type = 'client backend'", [db])).rows[0].n);
       expect(n, "connections left on the closed store's database").toBe(0);
     } finally {
       await admin.query(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`);

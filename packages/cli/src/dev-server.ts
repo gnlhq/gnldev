@@ -49,7 +49,7 @@ function credFromEnv(role: 'SUPERADMIN' | 'ADMIN' | 'CLIENT' | 'VIEWER'): Cred |
 }
 
 /**
- * Free role-based provider (sync): config.auth → env fallback. undefined if no role is set (opt-in).
+ * Free role-based provider (sync): config.auth → env fallback. undefined if no role is set (the dev app then needs `--allow-open-access`).
  * @internal — also read by `gnl doctor`, which asks the same question `gnl dev` answers at boot.
  */
 export function freeAuth(config: GnlDevConfig, auth: typeof Auth): AuthProvider | undefined {
@@ -102,8 +102,11 @@ export async function resolveAuthProvider(config: GnlDevConfig, auth: typeof Aut
  * If `auth` is not given, a free provider is derived from config/env (for EE: serveDev → resolveAuthProvider).
  * @internal — a step of the `gnl dev` command; its config was checked when gnl.config was loaded.
  */
-export function buildDevApp(config: GnlDevConfig, rt: DevRuntimeModules, auth?: AuthProvider): HonoNs.Hono {
+export function buildDevApp(config: GnlDevConfig, rt: DevRuntimeModules, auth?: AuthProvider, opts: { allowOpenAccess?: boolean } = {}): HonoNs.Hono {
   const provider = auth ?? freeAuth(config, rt.auth);
+  // No provider and no `allowOpenAccess: true` → the hosts below refuse to be built, in every environment
+  // (@gnldev/auth closed-door.ts). `gnl dev --allow-open-access` is the named way to run without auth.
+  const allowOpenAccess = opts.allowOpenAccess === true;
   const app = new rt.hono.Hono();
   // `.mount()` (unlike the old `.route()` with a Hono sub-app) registers one blanket wildcard route per
   // call — a `/` mount would swallow every path, including `/studio/*`, if registered first. So the more
@@ -123,6 +126,7 @@ export function buildDevApp(config: GnlDevConfig, rt: DevRuntimeModules, auth?: 
         gnl: rt.studio.createStudioRunner(gnl, { ...config, journal: storage ? storage.runs : config.journal }, { toJsonSchema: rt.studioAi.aiToolSchema }),
         ...(gnl.memory ? { memory: gnl.memory } : {}),
         auth: provider,
+        allowOpenAccess,
       }),
     );
   }
@@ -132,9 +136,10 @@ export function buildDevApp(config: GnlDevConfig, rt: DevRuntimeModules, auth?: 
   app.mount('/', rt.server.createRestApi(config, {
     title: config.title,
     auth: provider,
+    allowOpenAccess,
     protectionsBanner: false,
-    // The per-run limits the config declares: the REST host's server-side bound (a request may only tighten them).
-    ...(config.limits ? { limits: config.limits } : {}),
+    // The per-run limits the config declares are createGnl's own (every run of the instance, Studio's
+    // playground included); this door counts them as its server-side bound (a request may only tighten them).
     // The formats the project declares (the scaffold's chat surface), and the browser origin its
     // generated src/identity.ts points at — the same two things the project's own server passes.
     ...(config.surfaces?.length ? { surfaces: config.surfaces as never } : {}),
@@ -150,12 +155,11 @@ export function buildDevApp(config: GnlDevConfig, rt: DevRuntimeModules, auth?: 
 export async function serveDev(
   config: GnlDevConfig,
   projectDir: string,
-  bindOpts?: { host?: string; port?: number; allowOpenNetwork?: boolean },
+  bindOpts?: { host?: string; port?: number; allowOpenNetwork?: boolean; allowOpenAccess?: boolean },
 ): Promise<void> {
   const rt = await loadDevRuntime(projectDir, config);
   const { serve } = await loadNodeServer(projectDir);
   const provider = await resolveAuthProvider(config, rt.auth, projectDir);
-  const app = buildDevApp(config, rt, provider);
   // --port / PORT wins over the config, so a busy port is fixable without editing a file.
   const port = bindOpts?.port ?? config.port ?? 3000;
   if (bindOpts?.port !== undefined && !Number.isInteger(port)) {
@@ -176,6 +180,21 @@ export async function serveDev(
     allowOpenNetwork: !!bindOpts?.allowOpenNetwork,
     command: 'gnl dev',
   });
+  // `--allow-open-network` says the network is trusted and the API is open on purpose, so it is also the
+  // named choice to run with no auth; `--allow-open-access` is the same choice on loopback.
+  let app: HonoNs.Hono;
+  try {
+    app = buildDevApp(config, rt, provider, { allowOpenAccess: !!bindOpts?.allowOpenAccess || !!bindOpts?.allowOpenNetwork });
+  } catch (err) {
+    // The door's refusal names `allowOpenAccess: true`, an option `gnl dev` does not take: say what it does take.
+    if (err instanceof Error && err.name === 'OpenAccessNotChosenError') {
+      throw new Error(
+        `${err.message}\n  gnl dev: set GNL_ADMIN_TOKEN (\`gnl init\` writes one into .env), configure \`auth\` in gnl.config, ` +
+          'or run `gnl dev --allow-open-access` to serve with no auth on purpose.',
+      );
+    }
+    throw err;
+  }
   const mode = bind.authModeLabel;
   process.on('uncaughtException', (err: NodeJS.ErrnoException) => {
     // EADDRINUSE arrives asynchronously from the listen call, so it surfaced as an unhandled Node

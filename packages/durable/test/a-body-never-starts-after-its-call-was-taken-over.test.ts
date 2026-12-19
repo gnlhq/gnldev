@@ -18,7 +18,9 @@ import { z } from 'zod';
 import { DetachedRuns, streamDurable } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { bindLiveness, unbindLiveness, sessionSignals } from '../src/process-liveness.js';
-import { execKey } from '../src/exec-record.js';
+import { scopeOf } from '../src/store-scope.js';
+import { hookCalls } from './fixtures/hook-writes.js';
+import { execRowOf } from './fixtures/exec-store.js';
 import { streamingModel } from './detached/models.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -41,6 +43,12 @@ describe('a body after its session was lost past half the grace', () => {
       cleanup.push(() => { signals.close(); unbindLiveness(journal); return storage.close(); });
       let started = 0;
       let lookups = 0;
+      // The call's first claim, as the engine took it (its facts and attempt epoch): another process's takeover is written over it.
+      let firstTake: { call: any; attemptEpoch: number } | undefined;
+      await hookCalls(journal, async (c, next) => {
+        if (c.name === 'toolCalls.takeClaim' && !firstTake) firstTake = { call: c.input!.call, attemptEpoch: c.input!.attemptEpoch as number };
+        return next();
+      }, { scopeOf });
       const effect = tool({
         description: 'x', inputSchema: z.object({ order: z.string() }),
         execute: async () => { started++; return 'done'; },
@@ -55,9 +63,13 @@ describe('a body after its session was lost past half the grace', () => {
           expect(signals.signal().aborted, 'the session signal is aborted').toBe(true);
           if (takenOver) {
             // Another process judged this one dead and claimed the call (its stamp, its process).
-            const key = (await journal.listKeys('r1:tool:'))[0];
-            const mine = await journal.get(key);
-            await journal.put(key, { ...mine, proc: 'p-b', hold: undefined, startedAt: Date.now() });
+            const sc = await scopeOf(journal, 'takeover');
+            const seen = (await sc.store.toolCalls.readCall({ ...sc.at, callId: firstTake!.call.callId } as never))!;
+            const taken = await sc.store.toolCalls.takeClaim({
+              ...sc.at, runId: 'r1', attemptEpoch: firstTake!.attemptEpoch, call: firstTake!.call, claimTtlMs: 30_000,
+              holdId: 'p-b-hold', processId: 'p-b', over: { state: seen.state, claimEpoch: seen.claimEpoch },
+            } as never);
+            if (taken.outcome !== 'taken') throw new Error(`the takeover was not written: ${JSON.stringify(taken)}`);
           }
           signals.proven();
           healthy = true;
@@ -70,7 +82,7 @@ describe('a body after its session was lost past half the grace', () => {
       cleanup.push(() => runs.close?.());
       await runs.start({ runId: 'r1', launch: (s: AbortSignal) => streamDurable({ ...args('r1'), abortSignal: s }) } as any);
 
-      const rec = async () => (await journal.get(execKey(undefined, 'r1'))) as { status?: string } | undefined;
+      const rec = async () => { const r = await execRowOf(journal, 'r1'); return r ? { status: r.execStatus } : undefined; };
       for (let i = 0; i < 200 && (await rec())?.status === 'running'; i++) await sleep(25);
       const states = async () => {
         const evs: any[] = [];
@@ -83,12 +95,13 @@ describe('a body after its session was lost past half the grace', () => {
       expect(first.states).not.toContain('completed');
       expect(first.evs.some((e) => e.kind === 'tool-error'), 'the refusal is not told to the model').toBe(false);
       expect((await rec())?.status, 'the execution is released').toBe('released');
-      const call = await journal.get((await journal.listKeys('r1:tool:'))[0]);
+      const sc = await scopeOf(journal, 'read');
+      const call = (await sc.store.toolCalls.readCall({ ...sc.at, callId: firstTake!.call.callId } as never))!;
       if (takenOver) {
-        expect(call?.proc, 'the other process\'s claim stands').toBe('p-b');
+        expect(call.processId, 'the other process\'s claim stands').toBe('p-b');
         return;
       }
-      expect(call?.status, 'the claim was given back').toBe('released');
+      expect(call.state, 'the claim was given back').toBe('given_back');
       // The next sweep continues the run: the body runs then, once.
       const taken = await runs.sweep();
       expect(taken).toBe(1);

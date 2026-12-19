@@ -4,11 +4,14 @@
 import { describe, it, expect, vi, beforeAll } from 'vitest';
 import { tool } from 'ai';
 import { z } from 'zod';
-import { runDurable, InMemoryJournal, runKeys, readRunMemoryLayout, gnlTool, replayRun } from '@gnldev/durable';
+import { runDurable, InMemoryJournal, readRunMemoryLayout, gnlTool, replayRun } from '@gnldev/durable';
 import { createMockModel, finalTextResult } from '../../durable/test/mock.js';
+import { rewriteMemoryLayout } from '../../durable/test/run-details-tamper.js';
 import { runCapsule, memoryOfRun } from '../src/capsule.js';
 import { studioLab } from '../src/studio.js';
 
+// ONE copy of durable: the journal this file makes, the tamper helper and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 // Diagnostics, printed with GNL_TEST_VERBOSE=1.
 const log = (...a: unknown[]) => void (process.env.GNL_TEST_VERBOSE && process.stdout.write(`AUDIT ${a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ')}\n`));
@@ -42,7 +45,7 @@ async function capsule(memory: any, processors: any[] = [], system?: string, edi
     return { ok: true as const, reading, sentSystem: p.filter((m) => m.role === 'system').map(text), sentRows: p.filter((m) => m.role !== 'system').map(text), notes: res.notes };
   } catch (e) { return { ok: false as const, reading, error: String(e).slice(0, 220) }; }
 }
-const setLayout = (patch: (rec: any) => any) => async (j: InMemoryJournal) => { const rec: any = await j.get(runKeys.memoryContext('r')); await j.put(runKeys.memoryContext('r'), patch(rec)); };
+const setLayout = (patch: (rec: any) => any) => (j: InMemoryJournal) => rewriteMemoryLayout(j, 'r', patch);
 
 describe('round 3 — runCapsule(memory:false) per layout state', () => {
   it('exact: only the turn is sent, WM cut', async () => {
@@ -72,11 +75,13 @@ describe('round 3 — runCapsule(memory:false) per layout state', () => {
     ['unresolved', richMemory({ recent: Array.from({ length: 600 }, (_, i) => `dup ${i % 300}`) }), [proc((m) => m.map((x: any, k: number) => (k === 0 || k === 599 ? { ...x, content: 'MASK' } : x)))], undefined, /too large to align/],
     ['boundary-lost', richMemory({ recent: ['a'] }), [], setLayout((r) => ({ ...r, layout: { ...r.layout, status: 'boundary-lost' } })), /no recoverable copy/],
     ['no-messages', richMemory({ recent: ['a'] }), [], setLayout((r) => ({ ...r, layout: { ...r.layout, status: 'no-messages' } })), /no messages/],
-    ['no-record', richMemory({ recent: ['a'] }), [], async (j: InMemoryJournal) => { (j as any).store.delete(runKeys.memoryContext('r')); }, /no memory record/],
+    // a run recorded with no memory at all has no memory record
+    ['no-record', undefined, [], undefined, /no memory record/],
     ['no-layout', richMemory({ recent: ['a'] }), [], setLayout(({ layout, systemSpans, ...r }) => r), /before layouts existed/],
     ['unknown-version', richMemory({ recent: ['a'] }), [], setLayout((r) => ({ ...r, layout: { ...r.layout, v: 2 } })), /version/],
     ['malformed', richMemory({ recent: ['a'] }), [], setLayout((r) => ({ ...r, layout: { ...r.layout, recent: [5, 1] } })), /not readable/],
-    ['input-mismatch', richMemory({ recent: ['a'] }), [], setLayout((r) => ({ ...r, layout: { ...r.layout, token: 'other' } })), /another input/],
+    // the turn's token is the layout's own now (it cannot differ from the frozen input's); a layout that counts another number of rows than the frozen input holds is the mismatch a reader can still find
+    ['input-mismatch', richMemory({ recent: ['a'] }), [], setLayout((r) => ({ ...r, layout: { ...r.layout, n: r.layout.n + 1 } })), /another input/],
   ] as const) {
     it(`${name}: refused with the reason, nothing sent`, async () => {
       const r = await capsule(mem, procs as any, undefined, edit as any);

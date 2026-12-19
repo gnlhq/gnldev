@@ -1,54 +1,49 @@
-// A poller that reads a trigger 0.16 stored as 'skip' leaves a note for `scheduler/misfire-default`
-// (@gnldev/durable `markUpgradeDue`), so a `storage.upgrade()` on a store where `schedulerUpgrade` is not
-// registered says the step is missing instead of finding nothing to do; `upgradeTriggers` — the step —
-// clears it as its last act. (The queue's notes: packages/queue/test/upgrade-due-notes.test.ts.)
-import { describe, it, expect } from 'vitest';
-import { registerUpgradeSteps, toJournal, InMemoryStorage, argsHash, type Storage } from '@gnldev/durable';
-import { scheduleWorkflow, pollScheduler, schedulerUpgrade, upgradeTriggers } from '../src/index.js';
+// A trigger 0.16 stored as 'skip' is carried as "none named" by the scheduler's upgrade step (`legacy-triggers`, CHANGELOG: "`schedulerUpgrade`
+// the scheduler's (`legacy-triggers`, replacing `scheduler/misfire-default`) ... `upgradeTriggers(journal, { dryRun })` keeps its name, option
+// and result: it runs the upgrade's `legacy-triggers` step, and `migrated` lists the triggers 0.16 stored as `misfire: 'skip'`, carried as
+// "none named""). (The queue's notes: packages/queue/test/upgrade-due-notes.test.ts.)
+//
+// REMOVED with the mechanism (CHANGELOG: "`scheduler/misfire-default`" is replaced by `legacy-triggers`; "The upgrade notes are the store's
+// rows ... the `__upgrade_due__:<step>` journal keys are no longer written or read"): the two cells "a poller that reads a 0.16 'skip'
+// trigger notes `scheduler/misfire-default`" (noted on the poll, reported by an upgrade() with nothing registered, cleared by the step;
+// `upgradeTriggers` on its own clears it too). A poller no longer reads a 0.16 record: a store that is not upgraded refuses it. What they
+// guarded, "`upgradeTriggers`: a dry run changes nothing, the real call carries the 'skip' triggers", is the second cell below and
+// packages/durable/test/store/upgrade/scheduler.test.ts ("EVERY TRIGGER SHAPE": `wouldMigrate.migrated` = `misfireUpgraded`).
+import { describe, it, expect, afterAll } from 'vitest';
+import { toJournal, InMemoryStorage } from '@gnldev/durable';
+import { SqliteStorage } from '@gnldev/durable/sqlite';
+import { scheduleWorkflow, pollScheduler, upgradeTriggers, listTriggers } from '../src/index.js';
+import { scopeOf } from '../../durable/dist/store-scope.js';
+import { write018, objectsOf } from '../../durable/test/store/upgrade/fixture.js';
 
-const notes = async (s: Storage) => (await toJournal(s.runs).listKeys('__upgrade_due__:')).sort();
-const rowOf = (r: { steps: Array<{ name: string; detail?: Record<string, unknown> }> }, name: string) => r.steps.find((x) => x.name === name);
+const closers: Array<() => Promise<void>> = [];
+afterAll(async () => { for (const c of closers.reverse()) await c(); });
+const runner = { async runWorkflow(_n: string, _i: unknown, o?: { runId?: string }) { return { runId: o!.runId! }; } };
 
-describe("scheduler: a poller that reads a 0.16 'skip' trigger notes scheduler/misfire-default", () => {
-  async function legacy(s: Storage, id = 'a') {
-    const j = toJournal(s.runs);
-    await scheduleWorkflow(j, { id, name: 'wf', every: 1000 }, 0);
-    const def = { ...(await j.get<Record<string, unknown>>(`sched:def:${id}`))!, misfire: 'skip' };
-    const state = { ...(await j.get<Record<string, unknown>>(`sched:state:${id}`))!, of: argsHash(def) };
-    await j.put(`sched:def:${id}`, def);
-    await j.put(`sched:state:${id}`, state);
-  }
-  const runner = { async runWorkflow(_n: string, _i: unknown, o?: { runId?: string }) { return { runId: o!.runId! }; } };
-
-  it('noted on the poll, reported by an upgrade() with nothing registered, cleared by the step', async () => {
-    const s = new InMemoryStorage();
-    await legacy(s);
-    expect(await notes(s)).toEqual([]);
-    await pollScheduler(toJournal(s.runs), runner, 5000);
-    await new Promise((r) => setTimeout(r, 10)); // the note is written beside the poll, never in its way
-    expect(await notes(s)).toEqual(['__upgrade_due__:scheduler/misfire-default']);
-    expect(rowOf(await s.upgrade!({ dryRun: true }), 'scheduler/misfire-default')?.detail).toMatchObject({ notRegistered: true, register: 'registerUpgradeSteps(storage, [schedulerUpgrade])' });
-    registerUpgradeSteps(s, [schedulerUpgrade]);
-    await s.upgrade!({ only: ['scheduler/misfire-default'] });
-    expect(await notes(s)).toEqual([]);
+describe("scheduler: a trigger 0.16 stored as 'skip'", () => {
+  it('upgradeTriggers: a dry run lists it and writes nothing; the real call carries it, and it follows the default', async () => {
+    const path = await write018(async (j) => {
+      await j.put('sched:def:a', { name: 'wf', input: undefined, kind: 'every', value: 1000, maxAttempts: 5, misfire: 'skip' });
+      await j.put('sched:state:a', { nextRunAt: Date.now() - 1000, attempts: 0, fireCount: 0, status: 'pending' });
+    });
+    const was = process.env.GNL_HMAC_KEY;
+    process.env.GNL_HMAC_KEY = 'test-key-0123456789abcdef-0123456789';
+    const storage = new SqliteStorage(path);
+    closers.push(async () => { await storage.close(); if (was === undefined) delete process.env.GNL_HMAC_KEY; else process.env.GNL_HMAC_KEY = was; });
+    const objects = objectsOf(path);
+    expect(await upgradeTriggers(toJournal(storage.runs as never), { dryRun: true })).toEqual({ dryRun: true, migrated: ['a'] });
+    expect(objectsOf(path), 'a dry run writes nothing').toEqual(objects);
+    await storage.upgrade();
+    const [t] = await listTriggers(toJournal(storage.runs as never));
+    expect(t).toMatchObject({ id: 'a', status: 'pending', misfire: 'latest' });
   });
 
-  it('upgradeTriggers called on its own clears it too; a dry run does not', async () => {
+  it('a trigger this version stored leaves no upgrade note', async () => {
     const s = new InMemoryStorage();
-    await legacy(s);
-    await pollScheduler(toJournal(s.runs), runner, 5000);
+    await scheduleWorkflow(toJournal(s.runs), { id: 'b', name: 'wf', every: 1000 }, Date.now() - 1000);
+    expect((await pollScheduler(toJournal(s.runs), runner, 0)).fired, 'setup: the poll fired it').toBe(1);
     await new Promise((r) => setTimeout(r, 10));
-    await upgradeTriggers(toJournal(s.runs), { dryRun: true });
-    expect(await notes(s)).toHaveLength(1);
-    await upgradeTriggers(toJournal(s.runs));
-    expect(await notes(s)).toEqual([]);
-  });
-
-  it('a trigger this version stored gets no note', async () => {
-    const s = new InMemoryStorage();
-    await scheduleWorkflow(toJournal(s.runs), { id: 'b', name: 'wf', every: 1000 }, 0);
-    await pollScheduler(toJournal(s.runs), runner, 5000);
-    await new Promise((r) => setTimeout(r, 10));
-    expect(await notes(s)).toEqual([]);
+    const at = await scopeOf(s.runs, 'test');
+    expect(await at.store.reads.readUpgradeNotes({ via: at.at.via })).toEqual([]);
   });
 });

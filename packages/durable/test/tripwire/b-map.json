@@ -1,0 +1,6058 @@
+{
+ "baseLine": "8e314608",
+ "branches": {
+  "durable/src/model.ts#executePlan": [
+   {
+    "branch": "case 'org-marker' (the mark write, model.ts:937)",
+    "package": "B2",
+    "plan": "PL67d"
+   },
+   {
+    "branch": "case 'run' (the run step, with the ownership-trace write)",
+    "package": "B6",
+    "plan": "PL66g"
+   },
+   {
+    "branch": "case 'thread-state' | 'thread-vectors' | 'thread-store' | 'thread-records'",
+    "package": "B12",
+    "plan": "PL66g"
+   },
+   {
+    "branch": "case 'org-partition' | 'org-owned' | 'org-records'",
+    "package": "B14",
+    "plan": "PL66g, PL67f"
+   }
+  ]
+ },
+ "counts": {
+  "functionsListed": 642,
+  "openItems": 257,
+  "openItemsByKind": {
+   "route-sites": 2,
+   "unlisted": 241,
+   "vague": 14
+  },
+  "perPackage": {
+   "B1": 15,
+   "B10": 4,
+   "B11": 15,
+   "B12": 28,
+   "B13": 6,
+   "B14": 17,
+   "B15": 5,
+   "B16": 30,
+   "B17": 8,
+   "B18": 77,
+   "B2": 33,
+   "B3": 46,
+   "B4": 111,
+   "B5": 115,
+   "B6": 32,
+   "B7": 47,
+   "B8": 35,
+   "B9": 18
+  },
+  "selectedByScan": 583
+ },
+ "excludedFromSelection": {
+  "keyBuilderDefinitions": 34,
+  "note": "deleted in B18, in no list (2.12 intro)",
+  "storeClassMethodsNotListed": 71
+ },
+ "functions": {
+  "a2a/src/server.ts#createA2AServer": {
+   "package": "B17",
+   "selectedByScan": false
+  },
+  "a2a/src/server.ts#taskOf": {
+   "builders": [],
+   "package": "B17",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "auth-ee/src/audit.ts#createJournalAuditSink": {
+   "package": "B10",
+   "selectedByScan": false
+  },
+  "auth-ee/src/audit.ts#readRows": {
+   "package": "B10",
+   "selectedByScan": false
+  },
+  "auth-ee/src/postgres-user-store.ts#create": {
+   "builders": [
+    "emailKeyOf"
+   ],
+   "package": "B10",
+   "portMethods": []
+  },
+  "auth-ee/src/user-store.ts#createJournalUserStore": {
+   "package": "B10",
+   "selectedByScan": false
+  },
+  "cache/src/index.ts#createCache": {
+   "package": "B11",
+   "selectedByScan": false
+  },
+  "channels/src/core.ts#approvalRefusalNotice": {
+   "package": "B17",
+   "selectedByScan": false
+  },
+  "channels/src/core.ts#channelRuntime": {
+   "package": "B17",
+   "selectedByScan": false
+  },
+  "chat-adapter/src/messages.ts#readUIMessages": {
+   "builders": [],
+   "package": "B17",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "chat-adapter/src/messages.ts#textFromContent": {
+   "package": "B17",
+   "selectedByScan": false
+  },
+  "cli/src/commands/doctor.ts#doctorGhostRuns": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "listKeys",
+    "listRuns"
+   ]
+  },
+  "cli/src/commands/doctor.ts#doctorStamps": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "listRuns",
+    "readRun"
+   ]
+  },
+  "cli/src/commands/fork.ts#forkRunCore": {
+   "builders": [],
+   "package": "B6",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "cli/src/commands/inspect.ts#inspectRunCore": {
+   "builders": [],
+   "package": "B6",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "cli/src/commands/pending.ts#settlePending": {
+   "builders": [],
+   "package": "B6",
+   "portMethods": [
+    "now"
+   ]
+  },
+  "cli/src/commands/pricing.ts#writeDoc": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "cli/src/commands/rm.ts#rmCommand.run": {
+   "builders": [],
+   "package": "B6",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "cli/src/commands/run.ts#getRunCore": {
+   "builders": [],
+   "package": "B6",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "cli/src/commands/run.ts#runCommand.run": {
+   "builders": [],
+   "package": "B6",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "cli/src/commands/runs.ts#listRunsCore": {
+   "builders": [],
+   "package": "B6",
+   "portMethods": [
+    "listRuns"
+   ]
+  },
+  "cli/src/journal-util.ts#getJournal": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/agent-registry.ts#agentApprovalStatus": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/agent-registry.ts#approveAgent": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/agent-registry.ts#blockAgent": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/agent-registry.ts#listAgentRegistry": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/agent-registry.ts#recordAgent": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/attempt.ts#Attempt.ownValue": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/attempt.ts#Attempt.releaseHeldDup": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/attempt.ts#Attempt.renew": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/attempt.ts#Attempt.succeed": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/attempt.ts#Attempt.takeOverXid": {
+   "builders": [
+    "xidKey"
+   ],
+   "package": "B4",
+   "portMethods": []
+  },
+  "durable/src/attempt.ts#claimDupIn": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/attempt.ts#claimDupMarker": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/attempt.ts#compareAndSet": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "putIfMatch"
+   ]
+  },
+  "durable/src/attempt.ts#get": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/attempt.ts#isUnstartedRelease": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/attempt.ts#markerAsItsCallSays": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/batch.ts#createBatch": {
+   "package": "B7",
+   "selectedByScan": false
+  },
+  "durable/src/batch.ts#preflight": {
+   "builders": [
+    "runKeys.tool"
+   ],
+   "package": "B7",
+   "portMethods": [
+    "get",
+    "now"
+   ]
+  },
+  "durable/src/batch.ts#run": {
+   "builders": [
+    "planKey",
+    "reportKey"
+   ],
+   "package": "B7",
+   "portMethods": [
+    "get",
+    "put"
+   ]
+  },
+  "durable/src/budget.ts#addUsage": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/budget.ts#budgetsEnforceable": {
+   "builders": [],
+   "package": "B2",
+   "portMethods": [
+    "listRuns"
+   ]
+  },
+  "durable/src/budget.ts#createBoundedUsageCache": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/budget.ts#getOrgUsage": {
+   "builders": [],
+   "package": "B5",
+   "portMethods": [
+    "listRuns"
+   ]
+  },
+  "durable/src/budget.ts#openRunsAndCount": {
+   "builders": [],
+   "package": "B5",
+   "portMethods": [
+    "listRunsPaged"
+   ]
+  },
+  "durable/src/budget.ts#readBudget": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/budget.ts#readUsageCounter": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/budget.ts#recordRunUsage": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/call-outcome.ts#callRecordKey": {
+   "builders": [
+    "runKeys.tool"
+   ],
+   "package": "B4",
+   "portMethods": []
+  },
+  "durable/src/call-outcome.ts#keepLateReport": {
+   "builders": [
+    "runKeys.lateOf"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/call-outcome.ts#lateReportsOf": {
+   "builders": [
+    "runKeys.lateOf"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/call-outcome.ts#readCallOutcome": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/call-standing.ts#callRecordOf": {
+   "builders": [
+    "runKeys.tool"
+   ],
+   "package": "B4",
+   "portMethods": []
+  },
+  "durable/src/cancel.ts#agentRunCanceled": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/cancel.ts#cancelAgentRun": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/compensation.ts#compensateRun": {
+   "builders": [
+    "compKey",
+    "runKeys.tool",
+    "runKeys.toolWindowOf",
+    "runRecordPrefix"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "durable/src/compensation.ts#orgPart": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B4",
+   "portMethods": []
+  },
+  "durable/src/compensation.ts#runCompensated": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/cost.ts#getRunCost": {
+   "builders": [],
+   "package": "B5",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "durable/src/deferred.ts#continuationPrompt": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/deferred.ts#takeThreadTurn": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/deferred.ts#taskOutcome": {
+   "builders": [
+    "runKeys.tool"
+   ],
+   "package": "B3",
+   "portMethods": []
+  },
+  "durable/src/detached.ts#DetachedRuns.cancel": {
+   "builders": [
+    "execKey",
+    "wakeKey"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/detached.ts#DetachedRuns.deliverOnce": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/detached.ts#DetachedRuns.emit": {
+   "builders": [
+    "wakeKey"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/detached.ts#DetachedRuns.ensureSubscribed": {
+   "builders": [
+    "wakeKey"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/detached.ts#DetachedRuns.erasedRun": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/detached.ts#DetachedRuns.execute": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/detached.ts#DetachedRuns.executing": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/detached.ts#DetachedRuns.finish": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/detached.ts#DetachedRuns.follow": {
+   "builders": [
+    "execKey"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/detached.ts#DetachedRuns.giveBackRecord": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/detached.ts#DetachedRuns.outcomeMoves": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/detached.ts#DetachedRuns.recordMoves": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/detached.ts#DetachedRuns.start": {
+   "builders": [
+    "execKey"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/detached.ts#DetachedRuns.startOnce": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/detached.ts#DetachedRuns.sweep": {
+   "builders": [
+    "execKey"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/detached.ts#DetachedRuns.waitForMore": {
+   "builders": [
+    "wakeKey"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/detached.ts#DetachedRuns.wakeAll": {
+   "builders": [
+    "wakeKey"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/detached.ts#lastExecutionStart": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/detached.ts#recordedParent": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/detached.ts#runHasPast": {
+   "builders": [],
+   "package": "B5",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "durable/src/durable-log.ts#appendLog": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/durable-log.ts#consumeOnce": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/durable-log.ts#countLog": {
+   "builders": [],
+   "package": "B2",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "durable/src/durable-log.ts#listLog": {
+   "builders": [],
+   "package": "B2",
+   "portMethods": [
+    "get",
+    "listKeys"
+   ]
+  },
+  "durable/src/durable-model.ts#acquireModelClaim": {
+   "builders": [
+    "runKeys.model"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/durable-model.ts#answerOnStore": {
+   "builders": [
+    "runKeys.model"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/durable-model.ts#answerStep": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/durable-model.ts#completeIfTruncated": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/durable-model.ts#flush": {
+   "builders": [
+    "runKeys.model"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/durable-model.ts#journalNow": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/durable-model.ts#middleware.wrapGenerate": {
+   "builders": [
+    "runKeys.model"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/durable-model.ts#middleware.wrapStream": {
+   "builders": [
+    "runKeys.model"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/durable-model.ts#readStep": {
+   "builders": [
+    "runKeys.model"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/durable-model.ts#transform": {
+   "builders": [
+    "runKeys.model"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/durable-model.ts#warnOnModelDivergence": {
+   "builders": [
+    "runKeys.model"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/durable-model.ts#withDurableModel": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#adoptRecord": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#blockedOrThrow": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#callSucceeded": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#claimCrossRunOwner": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#declinedRepeat": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#dupDeclinedKey": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#dupMarkerKey": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#dupSideOf": {
+   "builders": [
+    "dupMarkerKey",
+    "threadDupMarkerKey"
+   ],
+   "package": "B4",
+   "portMethods": []
+  },
+  "durable/src/durable-tool.ts#durableTool": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#executeOnce": {
+   "builders": [
+    "dupMarkerKey",
+    "orgPrefix",
+    "runKeys.tool",
+    "runKeys.toolCrossRun",
+    "runKeys.toolRequest",
+    "runKeys.toolThread",
+    "semTombKey",
+    "threadDupMarkerKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "now",
+    "put"
+   ]
+  },
+  "durable/src/durable-tool.ts#keyOf": {
+   "builders": [
+    "idempotencyKeyOf"
+   ],
+   "package": "B4",
+   "portMethods": []
+  },
+  "durable/src/durable-tool.ts#mirrorUnderRun": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#pointAtWindowClaim": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#readLaterSteps": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "durable/src/durable-tool.ts#readRepeatContext": {
+   "builders": [
+    "threadDupMarkerKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "now"
+   ]
+  },
+  "durable/src/durable-tool.ts#releaseCrossRunOwner": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#releaseSideRecord": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/durable-tool.ts#setBack": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/durable-tool.ts#setBackMarker": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/durable-tool.ts#setBackSideRecord": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/durable-tool.ts#settleWithSideRecords": {
+   "builders": [
+    "xidKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/durable-tool.ts#sideRecordKeysOf": {
+   "builders": [
+    "semKey",
+    "xidKey"
+   ],
+   "package": "B4",
+   "portMethods": []
+  },
+  "durable/src/durable-tool.ts#sideRecordsMissing": {
+   "builders": [
+    "semKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/durable-tool.ts#sideRecordsOfACallThatDidNotRun": {
+   "builders": [
+    "runKeys.proc"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "listKeys"
+   ]
+  },
+  "durable/src/durable-tool.ts#stillTheAttempt": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#trackResolvedToolCallId": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#twinWorks": {
+   "builders": [
+    "semKey",
+    "threadDupMarkerKey",
+    "xidKey"
+   ],
+   "package": "B4",
+   "portMethods": []
+  },
+  "durable/src/durable-tool.ts#winRecordOf": {
+   "builders": [
+    "idempotencyKeyOf"
+   ],
+   "package": "B4",
+   "portMethods": []
+  },
+  "durable/src/durable-tool.ts#writeSideRecords": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/durable-tool.ts#writeToolTerminal": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/durable-tool.ts#xidOrigin": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/erase.ts#eraseSubject": {
+   "builders": [
+    "ownedPrefix",
+    "threadOwnerKey"
+   ],
+   "package": "B14",
+   "portMethods": [
+    "deleteIdPrefix",
+    "deleteWorkingMemory",
+    "get",
+    "listKeys",
+    "listOwnerRecords",
+    "listThreads"
+   ]
+  },
+  "durable/src/erase.ts#findReservedRootThreads": {
+   "package": "B14",
+   "selectedByScan": false
+  },
+  "durable/src/erase.ts#getThreadResource": {
+   "builders": [],
+   "package": "B14",
+   "portMethods": [
+    "getThread"
+   ]
+  },
+  "durable/src/erase.ts#holdsThread": {
+   "builders": [],
+   "package": "B14",
+   "portMethods": [
+    "getMessages",
+    "getThread",
+    "getWorkingMemory"
+   ]
+  },
+  "durable/src/erase.ts#journalHoldsThread": {
+   "builders": [
+    "memKey"
+   ],
+   "package": "B14",
+   "portMethods": [
+    "get",
+    "getThread"
+   ]
+  },
+  "durable/src/erase.ts#listedThreads": {
+   "builders": [],
+   "package": "B14",
+   "portMethods": [
+    "listThreads"
+   ]
+  },
+  "durable/src/erase.ts#memoryHome": {
+   "package": "B14",
+   "selectedByScan": false
+  },
+  "durable/src/erase.ts#ownerAsker": {
+   "package": "B14",
+   "selectedByScan": false
+  },
+  "durable/src/erase.ts#reservedThreadVerdict": {
+   "builders": [
+    "orgPrefix",
+    "threadOwnerKey"
+   ],
+   "package": "B14",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/erase.ts#reservedThreadsIn": {
+   "builders": [],
+   "package": "B14",
+   "portMethods": [
+    "listThreads"
+   ]
+  },
+  "durable/src/erase.ts#subjectRuns": {
+   "package": "B14",
+   "selectedByScan": false
+  },
+  "durable/src/erasure-fence.ts#fenceRun": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/erasure-fence.ts#fenceThroughLineage": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/erasure-fence.ts#runErasedSince": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/erasure-fence.ts#sweepRunFences": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/idem-ledger.ts#append": {
+   "builders": [],
+   "package": "B2",
+   "portMethods": [
+    "now"
+   ]
+  },
+  "durable/src/idem-ledger.ts#readIdemLedger": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/idem-ledger.ts#recordIdemConflict": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/idempotent-tools.ts#releaseFailedClaim": {
+   "builders": [
+    "runKeys.toolCrossRun",
+    "runKeys.toolThread"
+   ],
+   "package": "B4",
+   "portMethods": []
+  },
+  "durable/src/idempotent-tools.ts#withIdempotency": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/in-memory-storage.ts#InMemoryStorage.constructor": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/incidents.ts#readIncidents": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/incidents.ts#recordIncident": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/journal-view.ts#hidingView": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "get",
+    "getCounters",
+    "getMany",
+    "listKeys",
+    "listOwnerRecords",
+    "readRange"
+   ]
+  },
+  "durable/src/journal.ts#InMemoryJournal.constructor": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/journal.ts#InMemoryJournal.getCounters": {
+   "package": "B11",
+   "selectedByScan": false
+  },
+  "durable/src/journal.ts#InMemoryJournal.incrBy": {
+   "package": "B11",
+   "selectedByScan": false
+  },
+  "durable/src/journal.ts#asReaderJournal": {
+   "package": "B15",
+   "selectedByScan": false
+  },
+  "durable/src/journal.ts#assertThreadId": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/journal.ts#claim": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "putIfAbsent"
+   ]
+  },
+  "durable/src/journal.ts#ctxGet": {
+   "builders": [],
+   "package": "B3",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/journal.ts#deferredContinuationRunId": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/journal.ts#executedHere": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/journal.ts#frozenGet": {
+   "builders": [],
+   "package": "B3",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/journal.ts#isRunRecorded": {
+   "package": "B15",
+   "selectedByScan": false
+  },
+  "durable/src/journal.ts#loadReplayCache": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/journal.ts#relationsOfInput": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/journal.ts#runPages": {
+   "builders": [],
+   "package": "B15",
+   "portMethods": [
+    "listRuns",
+    "listRunsPaged"
+   ]
+  },
+  "durable/src/journal.ts#runRecordOf": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/libsql-storage.ts#LibsqlStorage.constructor": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/limits.ts#applyToolOutcomeToChain": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/limits.ts#bumpRequest": {
+   "builders": [
+    "requestKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "incrBy"
+   ]
+  },
+  "durable/src/limits.ts#checkToolGate": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "durable/src/limits.ts#computeModelStepsDelta": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/limits.ts#enforceStepLimits": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "durable/src/limits.ts#ensureSeeded": {
+   "builders": [
+    "chainKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "putIfAbsent",
+    "readRun"
+   ]
+  },
+  "durable/src/limits.ts#incrCounters": {
+   "builders": [
+    "countersKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "incrBy"
+   ]
+  },
+  "durable/src/limits.ts#readChain": {
+   "builders": [
+    "chainKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/limits.ts#readCounters": {
+   "builders": [
+    "countersKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "getCounters"
+   ]
+  },
+  "durable/src/limits.ts#recordToolOutcome": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "put",
+    "readRun"
+   ]
+  },
+  "durable/src/limits.ts#registerSubRun": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "put"
+   ]
+  },
+  "durable/src/limits.ts#releaseConcurrencySlot": {
+   "builders": [
+    "slotsKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "putIfMatch"
+   ]
+  },
+  "durable/src/limits.ts#releaseToolSeat": {
+   "builders": [
+    "requestKey",
+    "seatsKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "incrBy",
+    "putIfMatch"
+   ]
+  },
+  "durable/src/limits.ts#requestTotals": {
+   "builders": [
+    "requestKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "getCounters"
+   ]
+  },
+  "durable/src/limits.ts#seedFromHistory": {
+   "builders": [
+    "runRecordPrefix"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "durable/src/limits.ts#seedLimits": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "readRun"
+   ]
+  },
+  "durable/src/limits.ts#storeEntryKeys": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "durable/src/limits.ts#sumSubRuns": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/limits.ts#takeConcurrencySlot": {
+   "builders": [
+    "slotsKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "putIfAbsent",
+    "putIfMatch"
+   ]
+  },
+  "durable/src/limits.ts#takeToolSeat": {
+   "builders": [
+    "requestKey",
+    "seatsKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "incrBy",
+    "putIfAbsent",
+    "putIfMatch"
+   ]
+  },
+  "durable/src/limits.ts#unenforceableProtections": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/limits.ts#writeChainCas": {
+   "builders": [
+    "chainKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "put",
+    "putIfAbsent",
+    "putIfMatch"
+   ]
+  },
+  "durable/src/memory-layout.ts#readRunMemoryLayout": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/memory.ts#BasicMemory.append": {
+   "builders": [],
+   "package": "B5",
+   "portMethods": [
+    "append"
+   ]
+  },
+  "durable/src/memory.ts#BasicMemory.getMessages": {
+   "builders": [],
+   "package": "B5",
+   "portMethods": [
+    "read"
+   ]
+  },
+  "durable/src/memory.ts#BasicMemory.getWorkingMemory": {
+   "builders": [
+    "memKey"
+   ],
+   "package": "B12",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/memory.ts#BasicMemory.listAllThreads": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/memory.ts#BasicMemory.setWorkingMemory": {
+   "builders": [
+    "memKey"
+   ],
+   "package": "B5",
+   "portMethods": [
+    "put"
+   ]
+  },
+  "durable/src/memory.ts#append": {
+   "builders": [],
+   "package": "B5",
+   "portMethods": [
+    "append"
+   ]
+  },
+  "durable/src/memory.ts#casAppend": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/memory.ts#decodeLog": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/memory.ts#priorParts": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/memory.ts#readJournalLog": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/memory.ts#readJournalLogDated": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/memory.ts#retract": {
+   "builders": [],
+   "package": "B5",
+   "portMethods": [
+    "retractBatch"
+   ]
+  },
+  "durable/src/memory.ts#retractFromJournalLog": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/memory.ts#upgradedUncomparable": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/metrics.ts#backfillMetrics": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/metrics.ts#readCounter": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/metrics.ts#readMetricsSummary": {
+   "package": "B15",
+   "selectedByScan": false
+  },
+  "durable/src/metrics.ts#rebuildMetrics": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/metrics.ts#recordRunMetrics": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/metrics.ts#recordRunScores": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/model-router.ts#withModelFallback": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/model.ts#assertBatchDeleted": {
+   "builders": [],
+   "package": "B6",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "durable/src/model.ts#assertNoRunsInFlight": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/model.ts#deleteOwnKeyed": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/model.ts#hasRunningClaim": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/model.ts#hasTrace": {
+   "builders": [
+    "workflowStatusKey"
+   ],
+   "package": "B6",
+   "portMethods": [
+    "get",
+    "listKeys"
+   ]
+  },
+  "durable/src/model.ts#isOwnLessonRest": {
+   "package": "B11",
+   "selectedByScan": false
+  },
+  "durable/src/model.ts#planRun": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/model.ts#purgeOwnNamespace": {
+   "builders": [],
+   "package": "B6",
+   "portMethods": [
+    "applyBatch",
+    "get",
+    "listKeys"
+   ]
+  },
+  "durable/src/model.ts#purgeThreadNamespace": {
+   "builders": [],
+   "package": "B12",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "durable/src/model.ts#purgeTracesTo": {
+   "builders": [
+    "ownershipTraceKey"
+   ],
+   "package": "B12",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "durable/src/model.ts#requireDelete": {
+   "builders": [],
+   "package": "B6",
+   "portMethods": [
+    "deletePrefix"
+   ]
+  },
+  "durable/src/model.ts#runsOnThread": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/model.ts#settleErasedRun": {
+   "builders": [
+    "producedHalfKey",
+    "userHalfKey"
+   ],
+   "package": "B14",
+   "portMethods": []
+  },
+  "durable/src/model.ts#subtractUsage": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/model.ts#usageToSubtract": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/model.ts#windowClaimPointerKey": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/model.ts#workflowStatusKey": {
+   "package": "B8",
+   "selectedByScan": false
+  },
+  "durable/src/model.ts#writeOwnershipTrace": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/mongo-storage.ts#MoRunJournal.getCounters": {
+   "package": "B11",
+   "selectedByScan": false
+  },
+  "durable/src/mongo-storage.ts#MoRunJournal.incrBy": {
+   "package": "B11",
+   "selectedByScan": false
+  },
+  "durable/src/mongo-storage.ts#MongoStorage.constructor": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/mongo-storage.ts#MongoStorage.ensureReady": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/mongo-storage.ts#MongoStorage.init": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/mysql-storage.ts#MyRunJournal.getCounters": {
+   "package": "B11",
+   "selectedByScan": false
+  },
+  "durable/src/mysql-storage.ts#MyRunJournal.incrBy": {
+   "package": "B11",
+   "selectedByScan": false
+  },
+  "durable/src/mysql-storage.ts#MysqlStorage.constructor": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/mysql-storage.ts#MysqlStorage.ensureReady": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/mysql-storage.ts#MysqlStorage.init": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/network.ts#getNetworkTrace": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/network.ts#runNetworkAdmitted": {
+   "builders": [
+    "netKeys.nestedRunId"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/org-storage.ts#appendMessagesOnce": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "appendMessagesOnce"
+   ]
+  },
+  "durable/src/org-storage.ts#drainOwned": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/org-storage.ts#listRuns": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "listRuns"
+   ]
+  },
+  "durable/src/org-storage.ts#orgVectorDelete": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B18",
+   "portMethods": []
+  },
+  "durable/src/org-storage.ts#readRun": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "durable/src/org-storage.ts#scan": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "recall"
+   ]
+  },
+  "durable/src/org-storage.ts#scopeConfigToOrg": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/org-storage.ts#scoped.ackOnce": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "ackOnce"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.append": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "append"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.appendMany": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "appendMany"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.appendMessages": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "appendMessages"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.appendReady": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "appendReady"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.deferReady": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "deferReady"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.deleteMessagesAfter": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "deleteMessagesAfter"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.deletePrefix": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "deletePrefix"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.deleteThread": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "deleteThread",
+    "deleteWorkingMemory"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.deleteWorkingMemory": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "deleteWorkingMemory"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.dropReady": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "dropReady"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.get": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.getMessages": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "getMessages"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.getObservations": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "getObservations"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.getThread": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "getThread"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.getWorkingMemory": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "getWorkingMemory"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.heldReady": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "heldReady"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.list": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "list"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.listThreads": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "listThreads"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.put": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "put"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.putIfMatch": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "putIfMatch"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.putObservations": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "putObservations"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.read": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "read"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.retractBatch": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "retractBatch"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.setWorkingMemory": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "setWorkingMemory"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.takeReady": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "takeReady"
+   ]
+  },
+  "durable/src/org-storage.ts#scoped.upsertThread": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "upsertThread"
+   ]
+  },
+  "durable/src/org-storage.ts#scopedMemory": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "appendMessagesOnce",
+    "deleteMessagesAfter",
+    "retractBatch"
+   ]
+  },
+  "durable/src/org-storage.ts#scopedMeta": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/org-storage.ts#scopedRuns": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/org-storage.ts#scopedVectors": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/org-storage.ts#scopedWork": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "deletePrefix",
+    "getMany",
+    "listNamespaces",
+    "putIfMatch"
+   ]
+  },
+  "durable/src/org-storage.ts#withOrgStorage": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B18",
+   "portMethods": []
+  },
+  "durable/src/organization.ts#assertOrgRegistered": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/organization.ts#prefixSql": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/organization.ts#prefixUpperBound": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/organization.ts#registeredOrganizations": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/organization.ts#rootScopeParentOf": {
+   "package": "B8",
+   "selectedByScan": false
+  },
+  "durable/src/organization.ts#withOrg": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B18",
+   "portMethods": [
+    "getMany",
+    "listOwnerRecords",
+    "listRuns",
+    "listRunsPaged",
+    "listStaleRuns",
+    "readRange",
+    "readRun"
+   ]
+  },
+  "durable/src/organization.ts#withRootScope": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "listStaleRuns",
+    "readRun"
+   ]
+  },
+  "durable/src/outcome.ts#attemptStart": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/outcome.ts#readRunOutcome": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/outcome.ts#recordRunOutcome": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/pending-work.ts#callModeRowOf": {
+   "builders": [],
+   "package": "B5",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/pending-work.ts#orgSpaceOfRun": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/pending-work.ts#overTheSame": {
+   "builders": [
+    "idempotencyKeyOf"
+   ],
+   "package": "B5",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/pending-work.ts#pendingWork": {
+   "builders": [
+    "runKeys.tool"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/pending-work.ts#placeOf": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/pending-work.ts#recoverEndedRunCall": {
+   "builders": [
+    "runKeys.tool"
+   ],
+   "package": "B5",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "durable/src/pending-work.ts#runStatusIn": {
+   "builders": [],
+   "package": "B5",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "durable/src/pending-work.ts#scopesOf": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/pending-work.ts#toolRecordsOf": {
+   "builders": [
+    "runKeys.tool"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/pending-work.ts#viewOf": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/policy.ts#evaluatePolicy": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/policy.ts#policyGuard": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/postgres-storage.ts#PgRunJournal.getCounters": {
+   "package": "B11",
+   "selectedByScan": false
+  },
+  "durable/src/postgres-storage.ts#PgRunJournal.incrBy": {
+   "package": "B11",
+   "selectedByScan": false
+  },
+  "durable/src/postgres-storage.ts#PostgresStorage.constructor": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/postgres-storage.ts#PostgresStorage.ensureReady": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/postgres-storage.ts#PostgresStorage.init": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/pricing.ts#effectivePricingTable": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/pricing.ts#readPricing": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/process-liveness.ts#heldUnits": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/process-liveness.ts#holdWhile": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/process-liveness.ts#reclaimDeadShadows": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/process-liveness.ts#shadowOf": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/processor.ts#createProcessorCtx": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/processor.ts#durableProcessorStep": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/processor.ts#readProcessorReports": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/registry.ts#agentVisibleToOrg": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/registry.ts#assertWorkflowAdmissible": {
+   "builders": [
+    "runRecordKey"
+   ],
+   "package": "B8",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/registry.ts#callProtectionsOf": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/registry.ts#createGnl": {
+   "builders": [],
+   "package": "B5",
+   "portMethods": [
+    "get",
+    "put"
+   ]
+  },
+  "durable/src/registry.ts#createGnl.cancel": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/registry.ts#createGnl.executor": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/registry.ts#createGnl.startTask": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/registry.ts#enterWorkflowRun": {
+   "package": "B8",
+   "selectedByScan": false
+  },
+  "durable/src/registry.ts#runWorkflowInner": {
+   "builders": [
+    "runRecordKey"
+   ],
+   "package": "B8",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/regression.ts#diffRuns": {
+   "builders": [],
+   "package": "B6",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "durable/src/regression.ts#pickReplayRunId": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/regression.ts#replayRun": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/retention.ts#isRealRun": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/retention.ts#listOrphanThreadState": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/retention.ts#organizationTarget": {
+   "builders": [],
+   "package": "B14",
+   "portMethods": [
+    "deleteIdPrefix",
+    "deletePartition",
+    "deletePrefix"
+   ]
+  },
+  "durable/src/retention.ts#purgeBatch": {
+   "package": "B7",
+   "selectedByScan": false
+  },
+  "durable/src/retention.ts#purgeOrganization": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B14",
+   "portMethods": []
+  },
+  "durable/src/retention.ts#purgePersonFamilies": {
+   "builders": [
+    "personRecordPrefix"
+   ],
+   "package": "B14",
+   "portMethods": [
+    "get",
+    "listKeys"
+   ]
+  },
+  "durable/src/retention.ts#purgeResource": {
+   "builders": [
+    "ownershipTraceKey"
+   ],
+   "package": "B14",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "durable/src/retention.ts#purgeRun": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/retention.ts#purgeSweptRun": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/retention.ts#purgeThread": {
+   "package": "B12",
+   "selectedByScan": false
+  },
+  "durable/src/retention.ts#purgeThreadState": {
+   "package": "B12",
+   "selectedByScan": false
+  },
+  "durable/src/retention.ts#requireListKeys": {
+   "builders": [],
+   "package": "B6",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "durable/src/retention.ts#sweepLeftovers": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/retention.ts#sweepLog": {
+   "builders": [],
+   "package": "B11",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/retention.ts#sweepRuns": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/retention.ts#sweepThreads": {
+   "package": "B12",
+   "selectedByScan": false
+  },
+  "durable/src/retention.ts#threadIdsFromMemory": {
+   "package": "B12",
+   "selectedByScan": false
+  },
+  "durable/src/retention.ts#threadIsTheirs": {
+   "builders": [
+    "ownershipTraceKey"
+   ],
+   "package": "B12",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "durable/src/retention.ts#tombstoneFor": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "durable/src/retention.ts#xidShape": {
+   "package": "B14",
+   "selectedByScan": false
+  },
+  "durable/src/rollover.ts#pickNextRunId": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/rollover.ts#rolloverRun": {
+   "builders": [],
+   "package": "B5",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "durable/src/rollover.ts#seed": {
+   "builders": [
+    "runKeys.input"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/rollover.ts#toModelMessages": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/run-events.ts#appendRunEvent": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/run-events.ts#lastRunEvent": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/run-events.ts#readRunEvents": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/run-id-grammar.ts#admitRunId": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run-id-grammar.ts#isBookkeepingRest": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run-id-grammar.ts#ownKeysOf": {
+   "builders": [],
+   "package": "B3",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "durable/src/run-identity.ts#assertRaw": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run-identity.ts#birthIfMissing": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run-identity.ts#bornOnFirstWrite": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run-identity.ts#claimRunOwner": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run-identity.ts#closeLegacyResourceId": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run-identity.ts#kindOf": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run-identity.ts#refuseSweptRunId": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run-identity.ts#rowsPresent": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run-identity.ts#runOwnerOf": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run-lock.ts#acquireKeyLock": {
+   "builders": [
+    "runRecordKey"
+   ],
+   "package": "B3",
+   "portMethods": []
+  },
+  "durable/src/run-lock.ts#acquireRunLock": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run-lock.ts#lockKey": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run-lock.ts#mkLock": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run-lock.ts#release": {
+   "builders": [],
+   "package": "B3",
+   "portMethods": [
+    "get",
+    "putIfMatch"
+   ]
+  },
+  "durable/src/run-lock.ts#renew": {
+   "builders": [],
+   "package": "B3",
+   "portMethods": [
+    "get",
+    "putIfMatch"
+   ]
+  },
+  "durable/src/run-lock.ts#won": {
+   "builders": [],
+   "package": "B3",
+   "portMethods": [
+    "get",
+    "putIfMatch"
+   ]
+  },
+  "durable/src/run-tombstone.ts#assertStoreServes": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/run-tombstone.ts#markRunsOf": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/run-tombstone.ts#readRunTombstone": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/run-tombstone.ts#retentionScopes": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/run-tombstone.ts#sweepRunTombstones": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#admitAgentEntry": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#adoptFrozenInput": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#answersAQuestionOfThisRun": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#appendBatchOnce": {
+   "builders": [
+    "halfKey"
+   ],
+   "package": "B5",
+   "portMethods": [
+    "append"
+   ]
+  },
+  "durable/src/run.ts#appendCompletion": {
+   "builders": [
+    "producedHalfKey"
+   ],
+   "package": "B5",
+   "portMethods": [
+    "append"
+   ]
+  },
+  "durable/src/run.ts#applyToolProcessors": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#claimMemoryAppend": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#dropEchoedHistory": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#dropIncomingIfAppendedEarlier": {
+   "builders": [
+    "userHalfKey"
+   ],
+   "package": "B5",
+   "portMethods": []
+  },
+  "durable/src/run.ts#hasRunProbe": {
+   "builders": [
+    "runKeys.tool"
+   ],
+   "package": "B3",
+   "portMethods": []
+  },
+  "durable/src/run.ts#makeEchoView": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#markMemoryAppendDone": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#openQuestions": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#persistInput": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#persistMemoryContext": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#resolveApprovals": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#resolveProtections": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#resumeRun": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#runDurableInner": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#runGenerateWithRetryLadder": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#streamDurableHeld": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/run.ts#writeAheadIncoming": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/scoring.ts#finalModelText": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/scoring.ts#memoizeScoring": {
+   "builders": [
+    "runKeys.proc"
+   ],
+   "package": "B5",
+   "portMethods": [
+    "get",
+    "put"
+   ]
+  },
+  "durable/src/scoring.ts#recordRunOutput": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/scoring.ts#runScoreSample": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/semantic-dup.ts#commitSemProvisional": {
+   "builders": [
+    "semKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "putIfMatch"
+   ]
+  },
+  "durable/src/semantic-dup.ts#get": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/semantic-dup.ts#list": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "durable/src/semantic-dup.ts#removeSemProvisional": {
+   "builders": [
+    "semKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/semantic-dup.ts#scanCandidates": {
+   "builders": [
+    "semKey",
+    "semTombKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "list",
+    "listKeys",
+    "now"
+   ]
+  },
+  "durable/src/semantic-dup.ts#writeSemDraft": {
+   "builders": [
+    "semKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "now",
+    "putIfMatch"
+   ]
+  },
+  "durable/src/semantic-dup.ts#writeSemProvisional": {
+   "builders": [
+    "semKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "now",
+    "putIfMatch"
+   ]
+  },
+  "durable/src/semantic-judge.ts#judgeGrayPair": {
+   "builders": [
+    "semJudgeKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "now",
+    "putIfMatch"
+   ]
+  },
+  "durable/src/semantic-judge.ts#takeSlot": {
+   "builders": [
+    "runKeys.proc"
+   ],
+   "package": "B4",
+   "portMethods": []
+  },
+  "durable/src/side-success.ts#successOverSideRecord": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/sqlite-storage.ts#SqliteRunJournal.getCounters": {
+   "package": "B11",
+   "selectedByScan": false
+  },
+  "durable/src/sqlite-storage.ts#SqliteRunJournal.incrBy": {
+   "builders": [],
+   "package": "B11",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/sqlite-storage.ts#SqliteStorage.constructor": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/sqlite-storage.ts#SqliteStorage.init": {
+   "package": "B1",
+   "selectedByScan": false
+  },
+  "durable/src/storage.ts#composite": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/storage.ts#journalOf": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/storage.ts#toJournal": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/subject-view.ts#withSubjectJournal": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "listRuns",
+    "listRunsPaged",
+    "readRun"
+   ]
+  },
+  "durable/src/suggestions.ts#createSuggestions": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/suggestions.ts#eraseSuggestionsOf": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/taint.ts#claimTaint": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/taint.ts#markRunTainted": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/taint.ts#readDirectRunTaint": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/taint.ts#readRunTaint": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/taint.ts#readTaintProvenance": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/taint.ts#readThreadTaint": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/taint.ts#recordTaintProvenance": {
+   "package": "B4",
+   "selectedByScan": false
+  },
+  "durable/src/testing.ts#all": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "listNamespaces"
+   ]
+  },
+  "durable/src/testing.ts#assertRemoved": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/testing.ts#get": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "deletePrefix"
+   ]
+  },
+  "durable/src/testing.ts#journalConformance": {
+   "builders": [
+    "runRecordKey",
+    "threadOwnerKey",
+    "threadSeenKey"
+   ],
+   "package": "B18",
+   "portMethods": [
+    "applyBatch",
+    "deletePrefix",
+    "get",
+    "getCounters",
+    "getMany",
+    "incrBy",
+    "listKeys",
+    "listOwnerRecords",
+    "now",
+    "put",
+    "putIfAbsent",
+    "putIfMatch",
+    "readRun"
+   ]
+  },
+  "durable/src/testing.ts#killable": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/testing.ts#listAll": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "listRunsPaged"
+   ]
+  },
+  "durable/src/testing.ts#put": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "put"
+   ]
+  },
+  "durable/src/testing.ts#requireReader": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "listRunsPaged",
+    "readRun"
+   ]
+  },
+  "durable/src/testing.ts#runsFromRecords": {
+   "builders": [
+    "runRecordKey"
+   ],
+   "package": "B18",
+   "portMethods": [
+    "get",
+    "listKeys"
+   ]
+  },
+  "durable/src/testing.ts#scenario": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "put"
+   ]
+  },
+  "durable/src/testing.ts#scope": {
+   "builders": [
+    "metricsRunKey",
+    "threadOwnerKey",
+    "threadSeenKey"
+   ],
+   "package": "B18",
+   "portMethods": [
+    "put"
+   ]
+  },
+  "durable/src/testing.ts#snapshot": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "get",
+    "listKeys"
+   ]
+  },
+  "durable/src/testing.ts#sorted": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "durable/src/testing.ts#statusesFromRecords": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "get",
+    "listKeys"
+   ]
+  },
+  "durable/src/testing.ts#storageConformance": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "ackOnce",
+    "append",
+    "appendMany",
+    "appendMessages",
+    "appendReady",
+    "deferReady",
+    "deleteIdPrefix",
+    "deletePrefix",
+    "dropReady",
+    "get",
+    "getMany",
+    "getMessages",
+    "heldReady",
+    "list",
+    "listNamespaces",
+    "listThreads",
+    "put",
+    "putIfMatch",
+    "read",
+    "takeReady",
+    "upsertThread"
+   ]
+  },
+  "durable/src/testing.ts#takeAll": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "takeReady"
+   ]
+  },
+  "durable/src/testing.ts#world": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/thread-owner.ts#admitThreadRun": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/thread-owner.ts#allBornUnknown": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/thread-owner.ts#assignThreadOwner": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/thread-owner.ts#copyThreadOwnership": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/thread-owner.ts#recordThreadCreated": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/thread-owner.ts#scopeRuns": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/thread-owner.ts#settle": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/thread-owner.ts#threadOwnerOf": {
+   "builders": [],
+   "package": "B3",
+   "portMethods": [
+    "getMessages"
+   ]
+  },
+  "durable/src/thread-owner.ts#threadRecordsComplete": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/thread-owner.ts#threadSeenKey": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/thread-owner.ts#writeThreadRecords": {
+   "package": "B3",
+   "selectedByScan": false
+  },
+  "durable/src/time-travel.ts#beginFork": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/time-travel.ts#forkRun": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/time-travel.ts#namespaceTaken": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/time-travel.ts#reconstructState": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/time-travel.ts#settleModelContent": {
+   "package": "B5",
+   "selectedByScan": false
+  },
+  "durable/src/upgrade.ts#clearUpgradeDue": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "deletePrefix"
+   ]
+  },
+  "durable/src/upgrade.ts#dueJournal": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/upgrade.ts#dueNotes": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get",
+    "listKeys"
+   ]
+  },
+  "durable/src/upgrade.ts#isPackageStep": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/upgrade.ts#markUpgradeDue": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "putIfAbsent"
+   ]
+  },
+  "durable/src/upgrade.ts#ownerAsker": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/upgrade.ts#registerUpgradeSteps": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/upgrade.ts#run": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "now"
+   ]
+  },
+  "durable/src/upgrade.ts#runStatusPending": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/upgrade.ts#runTombstonesStep": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/upgrade.ts#upgradeScopes": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "durable/src/xid.ts#backOf": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "now"
+   ]
+  },
+  "durable/src/xid.ts#casXid": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "putIfMatch"
+   ]
+  },
+  "durable/src/xid.ts#claimXidIn": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "now"
+   ]
+  },
+  "durable/src/xid.ts#claimXidInFlight": {
+   "builders": [
+    "xidKey"
+   ],
+   "package": "B4",
+   "portMethods": []
+  },
+  "durable/src/xid.ts#completeOwnXid": {
+   "builders": [
+    "xidKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/xid.ts#get": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/xid.ts#readXid": {
+   "builders": [
+    "xidKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/xid.ts#releaseXid": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "durable/src/xid.ts#renewXid": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "now"
+   ]
+  },
+  "durable/src/xid.ts#writeXid": {
+   "builders": [
+    "xidKey"
+   ],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "now"
+   ]
+  },
+  "durable/src/xid.ts#xidAsItsCallSays": {
+   "builders": [],
+   "package": "B4",
+   "portMethods": [
+    "get",
+    "now"
+   ]
+  },
+  "evals/src/datasets-manager.ts#createDatasetsManager": {
+   "package": "B16",
+   "selectedByScan": false
+  },
+  "evals/src/datasets-manager.ts#getDataset": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "evals/src/datasets-manager.ts#getExperiment": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "evals/src/datasets-manager.ts#listExperiments": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "evals/src/datasets-manager.ts#listVersions": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "evals/src/datasets-manager.ts#requireListKeys": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "evals/src/datasets-manager.ts#runExperiment": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "evals/src/datasets-manager.ts#saveDataset": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "get",
+    "put"
+   ]
+  },
+  "evals/src/score-run.ts#scoreRun": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "get",
+    "put",
+    "readRun"
+   ]
+  },
+  "events/src/index.ts#countUpTo": {
+   "package": "B13",
+   "selectedByScan": false
+  },
+  "events/src/index.ts#createConsumer": {
+   "package": "B13",
+   "selectedByScan": false
+  },
+  "events/src/index.ts#emit": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B13",
+   "portMethods": []
+  },
+  "events/src/index.ts#eventEraser": {
+   "package": "B13",
+   "selectedByScan": false
+  },
+  "events/src/index.ts#listDeadEvents": {
+   "package": "B13",
+   "selectedByScan": false
+  },
+  "events/src/index.ts#retryDeadEvent": {
+   "package": "B13",
+   "selectedByScan": false
+  },
+  "experiment/src/journal-of.ts#readerOf": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "get",
+    "listRunsPaged",
+    "readRun"
+   ]
+  },
+  "experiment/src/replay.ts#recordedResults": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "experiment/src/replay.ts#replayCounterfactual": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "lab/src/capsule.ts#runCapsule": {
+   "package": "B16",
+   "selectedByScan": false
+  },
+  "lab/src/journal.ts#usageOfRun": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "lab/src/saved-scenarios.ts#deleteScenario": {
+   "builders": [
+    "scenarioKey"
+   ],
+   "package": "B16",
+   "portMethods": [
+    "deletePrefix"
+   ]
+  },
+  "lab/src/saved-scenarios.ts#listScenarios": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "get",
+    "listKeys"
+   ]
+  },
+  "lab/src/saved-scenarios.ts#saveScenario": {
+   "builders": [
+    "scenarioKey"
+   ],
+   "package": "B16",
+   "portMethods": [
+    "put"
+   ]
+  },
+  "lab/src/saved-scenarios.ts#scenarioOfRun": {
+   "builders": [
+    "threadOwnerKey"
+   ],
+   "package": "B16",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "lab/src/saved-scenarios.ts#updateScenario": {
+   "builders": [
+    "scenarioKey"
+   ],
+   "package": "B16",
+   "portMethods": [
+    "put"
+   ]
+  },
+  "lab/src/studio.ts#studioLab": {
+   "package": "B16",
+   "selectedByScan": false
+  },
+  "lab/src/thread-diagnose.ts#diagnoseTurn": {
+   "package": "B16",
+   "selectedByScan": false
+  },
+  "lab/src/thread-diagnose.ts#loadRun": {
+   "package": "B16",
+   "selectedByScan": false
+  },
+  "lab/src/thread-diagnose.ts#ownTurnOf": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "lab/src/thread-diagnose.ts#threadPlan": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "lab/src/thread-diagnose.ts#threadRuns": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "listRuns",
+    "listRunsPaged"
+   ]
+  },
+  "mcp/src/firewall.ts#matches": {
+   "package": "B11",
+   "selectedByScan": false
+  },
+  "mcp/src/firewall.ts#mcpFirewall": {
+   "builders": [],
+   "package": "B11",
+   "portMethods": [
+    "readRun"
+   ]
+  },
+  "memory/src/agent-memory.ts#AgentMemory.append": {
+   "builders": [],
+   "package": "B12",
+   "portMethods": [
+    "append"
+   ]
+  },
+  "memory/src/agent-memory.ts#AgentMemory.appendOnce": {
+   "builders": [],
+   "package": "B12",
+   "portMethods": [
+    "append"
+   ]
+  },
+  "memory/src/agent-memory.ts#AgentMemory.getThreadById": {
+   "builders": [],
+   "package": "B12",
+   "portMethods": [
+    "getThread"
+   ]
+  },
+  "memory/src/agent-memory.ts#AgentMemory.getWorkingMemory": {
+   "builders": [],
+   "package": "B12",
+   "portMethods": [
+    "getWorkingMemory"
+   ]
+  },
+  "memory/src/agent-memory.ts#AgentMemory.listThreads": {
+   "builders": [],
+   "package": "B12",
+   "portMethods": [
+    "listThreads"
+   ]
+  },
+  "memory/src/agent-memory.ts#AgentMemory.loadContext": {
+   "builders": [],
+   "package": "B12",
+   "portMethods": [
+    "getThread"
+   ]
+  },
+  "memory/src/agent-memory.ts#AgentMemory.observations": {
+   "builders": [],
+   "package": "B12",
+   "portMethods": [
+    "getObservations"
+   ]
+  },
+  "memory/src/agent-memory.ts#AgentMemory.putObservations": {
+   "builders": [],
+   "package": "B12",
+   "portMethods": [
+    "putObservations"
+   ]
+  },
+  "memory/src/agent-memory.ts#AgentMemory.readWM": {
+   "builders": [],
+   "package": "B12",
+   "portMethods": [
+    "getWorkingMemory"
+   ]
+  },
+  "memory/src/agent-memory.ts#AgentMemory.retract": {
+   "builders": [],
+   "package": "B12",
+   "portMethods": [
+    "retractBatch"
+   ]
+  },
+  "memory/src/agent-memory.ts#AgentMemory.setWorkingMemory": {
+   "builders": [],
+   "package": "B12",
+   "portMethods": [
+    "setWorkingMemory"
+   ]
+  },
+  "memory/src/agent-memory.ts#genId": {
+   "package": "B12",
+   "selectedByScan": false
+  },
+  "memory/src/agent-memory.ts#omVectorNamespace": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B12",
+   "portMethods": []
+  },
+  "memory/src/migrate.ts#migrateReservedRootThreads": {
+   "package": "B12",
+   "selectedByScan": false
+  },
+  "memory/src/migrate.ts#migrateWorkingMemoryKeys": {
+   "package": "B12",
+   "selectedByScan": false
+  },
+  "memory/src/migrate.ts#moveThread": {
+   "package": "B12",
+   "selectedByScan": false
+  },
+  "optimizer/src/diagnose.ts#diagnoseAgent": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "listRunsPaged",
+    "readRun"
+   ]
+  },
+  "optimizer/src/history.ts#listExperiments": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "get",
+    "listKeys"
+   ]
+  },
+  "optimizer/src/history.ts#renderReport": {
+   "package": "B16",
+   "selectedByScan": false
+  },
+  "optimizer/src/history.ts#saveExperiment": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "put"
+   ]
+  },
+  "optimizer/src/replay-agent.ts#replayAgent": {
+   "builders": [],
+   "package": "B16",
+   "portMethods": [
+    "listRunsPaged"
+   ]
+  },
+  "queue/src/index.ts#appendJob": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "append",
+    "appendReady"
+   ]
+  },
+  "queue/src/index.ts#attemptsOf": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "queue/src/index.ts#cancelJob": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "ackOnce"
+   ]
+  },
+  "queue/src/index.ts#cleanUpLanes": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "deletePrefix",
+    "get",
+    "list",
+    "put"
+   ]
+  },
+  "queue/src/index.ts#countUpTo": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "list"
+   ]
+  },
+  "queue/src/index.ts#createQueue": {
+   "package": "B7",
+   "selectedByScan": false
+  },
+  "queue/src/index.ts#createWorker": {
+   "package": "B7",
+   "selectedByScan": false
+  },
+  "queue/src/index.ts#depthNs": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B7",
+   "portMethods": []
+  },
+  "queue/src/index.ts#enqueue": {
+   "package": "B7",
+   "selectedByScan": false
+  },
+  "queue/src/index.ts#enqueueMany": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "appendMany"
+   ]
+  },
+  "queue/src/index.ts#eraseOwned": {
+   "builders": [
+    "ownedPrefix"
+   ],
+   "package": "B7",
+   "portMethods": [
+    "deleteIdPrefix",
+    "deletePrefix"
+   ]
+  },
+  "queue/src/index.ts#findJob": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "read"
+   ]
+  },
+  "queue/src/index.ts#followLegacyLog": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "queue/src/index.ts#isTerminal": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "queue/src/index.ts#jobEraser": {
+   "package": "B7",
+   "selectedByScan": false
+  },
+  "queue/src/index.ts#jobOf": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B7",
+   "portMethods": []
+  },
+  "queue/src/index.ts#jobRunsOf": {
+   "package": "B7",
+   "selectedByScan": false
+  },
+  "queue/src/index.ts#laneAfter": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "listNamespaces"
+   ]
+  },
+  "queue/src/index.ts#laneOf": {
+   "builders": [
+    "ownedPrefix"
+   ],
+   "package": "B7",
+   "portMethods": []
+  },
+  "queue/src/index.ts#legacyLogHolds": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "list"
+   ]
+  },
+  "queue/src/index.ts#listAllJobs": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "list",
+    "listNamespaces"
+   ]
+  },
+  "queue/src/index.ts#listJobs": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B7",
+   "portMethods": [
+    "list"
+   ]
+  },
+  "queue/src/index.ts#moveJob": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get",
+    "put"
+   ]
+  },
+  "queue/src/index.ts#moveLanes": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get",
+    "put"
+   ]
+  },
+  "queue/src/index.ts#moveLegacyLog": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get",
+    "list",
+    "put",
+    "read"
+   ]
+  },
+  "queue/src/index.ts#moveOne": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "append",
+    "appendReady"
+   ]
+  },
+  "queue/src/index.ts#noticeIfUnconsumed": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "queue/src/index.ts#now": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "now"
+   ]
+  },
+  "queue/src/index.ts#olderWorkersLive": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "queue/src/index.ts#putJobMarker": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "deletePrefix",
+    "get",
+    "put",
+    "putIfMatch"
+   ]
+  },
+  "queue/src/index.ts#queueDataVersion": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "queue/src/index.ts#recordLateSuccess": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "queue/src/index.ts#retryJob": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "queue/src/index.ts#runOnceHeld": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "deferReady",
+    "dropReady",
+    "read"
+   ]
+  },
+  "queue/src/index.ts#setPresence": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get",
+    "put",
+    "putIfMatch"
+   ]
+  },
+  "queue/src/index.ts#settleFromLateReport": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "queue/src/index.ts#settleReady": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "deferReady",
+    "dropReady"
+   ]
+  },
+  "queue/src/index.ts#statusesOf": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get",
+    "getMany"
+   ]
+  },
+  "queue/src/index.ts#stillOwns": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "putIfMatch"
+   ]
+  },
+  "queue/src/index.ts#tryJob": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "get",
+    "put",
+    "putIfMatch"
+   ]
+  },
+  "queue/src/index.ts#warnIfIdTakenByOtherContent": {
+   "builders": [],
+   "package": "B7",
+   "portMethods": [
+    "read"
+   ]
+  },
+  "rag/src/semantic-memory.ts#SemanticMemory.append": {
+   "builders": [],
+   "package": "B12",
+   "portMethods": [
+    "append"
+   ]
+  },
+  "rag/src/semantic-memory.ts#SemanticMemory.getWorkingMemory": {
+   "builders": [
+    "memKey"
+   ],
+   "package": "B12",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "rag/src/semantic-memory.ts#SemanticMemory.load": {
+   "builders": [],
+   "package": "B12",
+   "portMethods": [
+    "read"
+   ]
+  },
+  "rag/src/semantic-memory.ts#SemanticMemory.setWorkingMemory": {
+   "builders": [
+    "memKey"
+   ],
+   "package": "B12",
+   "portMethods": [
+    "put"
+   ]
+  },
+  "scheduler/src/index.ts#commit": {
+   "builders": [],
+   "package": "B9",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "scheduler/src/index.ts#dispatchDue": {
+   "builders": [],
+   "package": "B9",
+   "portMethods": [
+    "get",
+    "listKeys",
+    "put",
+    "putIfAbsent"
+   ]
+  },
+  "scheduler/src/index.ts#eraseOwned": {
+   "builders": [
+    "ownedPrefix"
+   ],
+   "package": "B9",
+   "portMethods": [
+    "deletePrefix"
+   ]
+  },
+  "scheduler/src/index.ts#failTrigger": {
+   "builders": [],
+   "package": "B9",
+   "portMethods": [
+    "put"
+   ]
+  },
+  "scheduler/src/index.ts#fireCountAfterLoss": {
+   "builders": [],
+   "package": "B9",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "scheduler/src/index.ts#fireCountPastSwept": {
+   "builders": [],
+   "package": "B9",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "scheduler/src/index.ts#fireSlots": {
+   "package": "B9",
+   "selectedByScan": false
+  },
+  "scheduler/src/index.ts#listTriggers": {
+   "builders": [],
+   "package": "B9",
+   "portMethods": [
+    "get",
+    "listKeys"
+   ]
+  },
+  "scheduler/src/index.ts#moveTrigger": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B9",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "scheduler/src/index.ts#runWorkflow": {
+   "package": "B9",
+   "selectedByScan": false
+  },
+  "scheduler/src/index.ts#scheduleWorkflow": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B9",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "scheduler/src/index.ts#scheduledForOf": {
+   "builders": [],
+   "package": "B9",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "scheduler/src/index.ts#schedulerUpgrade": {
+   "package": "B18",
+   "selectedByScan": false
+  },
+  "scheduler/src/index.ts#transitionTrigger": {
+   "builders": [
+    "orgPrefix"
+   ],
+   "package": "B9",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "scheduler/src/index.ts#triggerEraser": {
+   "package": "B9",
+   "selectedByScan": false
+  },
+  "scheduler/src/index.ts#upgradeTriggers": {
+   "builders": [],
+   "package": "B18",
+   "portMethods": [
+    "get",
+    "listKeys",
+    "put"
+   ]
+  },
+  "scheduler/src/index.ts#writeTrigger": {
+   "builders": [],
+   "package": "B9",
+   "portMethods": [
+    "applyBatch",
+    "putIfMatch"
+   ]
+  },
+  "scheduler/src/root-journal.ts#rootJournal": {
+   "package": "B9",
+   "selectedByScan": false
+  },
+  "scheduler/src/workflow-waker.ts#createWorkflowWaker": {
+   "package": "B9",
+   "selectedByScan": false
+  },
+  "scheduler/src/workflow-waker.ts#tick": {
+   "builders": [],
+   "package": "B9",
+   "portMethods": [
+    "get",
+    "put"
+   ]
+  },
+  "server/src/index.ts#priorWork": {
+   "builders": [
+    "runRecordPrefix"
+   ],
+   "package": "B8",
+   "portMethods": [
+    "get",
+    "listKeys"
+   ]
+  },
+  "server/src/index.ts#requireRegistration": {
+   "package": "B2",
+   "selectedByScan": false
+  },
+  "server/src/index.ts#stampRunHeaders": {
+   "package": "B6",
+   "selectedByScan": false
+  },
+  "studio/src/runner.ts#createStudioRunner": {
+   "package": "B17",
+   "selectedByScan": false
+  },
+  "studio/src/runner.ts#runner.runTool": {
+   "builders": [
+    "runRecordKey"
+   ],
+   "package": "B17",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "studio/src/server.ts#perOrg": {
+   "package": "B15",
+   "selectedByScan": false
+  },
+  "workflow/src/workflow.ts#KeyIndex.addStep": {
+   "builders": [
+    "sampleKey",
+    "shownKey"
+   ],
+   "package": "B8",
+   "portMethods": []
+  },
+  "workflow/src/workflow.ts#KeyIndex.assertFree": {
+   "builders": [
+    "shownKey"
+   ],
+   "package": "B8",
+   "portMethods": []
+  },
+  "workflow/src/workflow.ts#Workflow.attempt": {
+   "builders": [
+    "canceledKey",
+    "resumeKey"
+   ],
+   "package": "B8",
+   "portMethods": [
+    "get",
+    "put"
+   ]
+  },
+  "workflow/src/workflow.ts#Workflow.runResumable": {
+   "package": "B8",
+   "selectedByScan": false
+  },
+  "workflow/src/workflow.ts#adoptClaim": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "put",
+    "putIfMatch"
+   ]
+  },
+  "workflow/src/workflow.ts#beginRunOn": {
+   "package": "B8",
+   "selectedByScan": false
+  },
+  "workflow/src/workflow.ts#bumpAttempts": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "getCounters",
+    "incrBy",
+    "put"
+   ]
+  },
+  "workflow/src/workflow.ts#cancelWorkflowRun": {
+   "builders": [
+    "canceledKey",
+    "statusKey"
+   ],
+   "package": "B8",
+   "portMethods": [
+    "put"
+   ]
+  },
+  "workflow/src/workflow.ts#claim": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "get",
+    "put",
+    "putIfAbsent"
+   ]
+  },
+  "workflow/src/workflow.ts#clockOf": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "now"
+   ]
+  },
+  "workflow/src/workflow.ts#copyForkedSteps": {
+   "builders": [
+    "statusKey"
+   ],
+   "package": "B8",
+   "portMethods": [
+    "get",
+    "listKeys",
+    "put"
+   ]
+  },
+  "workflow/src/workflow.ts#ctx2.resumeData": {
+   "builders": [
+    "resumeKey"
+   ],
+   "package": "B8",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "workflow/src/workflow.ts#forkWorkflowRun": {
+   "builders": [
+    "statusKey"
+   ],
+   "package": "B8",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "workflow/src/workflow.ts#getWorkflowRunStatus": {
+   "builders": [
+    "statusKey"
+   ],
+   "package": "B8",
+   "portMethods": []
+  },
+  "workflow/src/workflow.ts#hasStepRecords": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "workflow/src/workflow.ts#isLegacyVoidRecord": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "workflow/src/workflow.ts#listWorkflowRuns": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "listKeys"
+   ]
+  },
+  "workflow/src/workflow.ts#readAttempts": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "get",
+    "getCounters"
+   ]
+  },
+  "workflow/src/workflow.ts#readRunStatus": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "workflow/src/workflow.ts#readStepRecord": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "get"
+   ]
+  },
+  "workflow/src/workflow.ts#recordStepOutput": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "put"
+   ]
+  },
+  "workflow/src/workflow.ts#retried.run": {
+   "builders": [
+    "fallbackMarkerKey"
+   ],
+   "package": "B8",
+   "portMethods": [
+    "put"
+   ]
+  },
+  "workflow/src/workflow.ts#retry": {
+   "package": "B8",
+   "selectedByScan": false
+  },
+  "workflow/src/workflow.ts#runSideEffectStep": {
+   "builders": [],
+   "package": "B8",
+   "portMethods": [
+    "get",
+    "put",
+    "putIfMatch"
+   ]
+  },
+  "workflow/src/workflow.ts#step": {
+   "package": "B8",
+   "selectedByScan": false
+  },
+  "workflow/src/workflow.ts#writeStatus": {
+   "builders": [
+    "statusKey"
+   ],
+   "package": "B8",
+   "portMethods": [
+    "get",
+    "put",
+    "putIfAbsent",
+    "putIfMatch"
+   ]
+  }
+ },
+ "genericKeyHelpers": {
+  "durable/src/model.ts#deleteExactKey": [
+   {
+    "caller": "durable/src/model.ts#executePlan (run step)",
+    "package": "B6"
+   },
+   {
+    "caller": "durable/src/model.ts#deleteOwnKeyed",
+    "package": "B6"
+   },
+   {
+    "caller": "durable/src/model.ts#purgeThreadNamespace",
+    "package": "B12"
+   },
+   {
+    "caller": "durable/src/model.ts#executePlan (thread-records step)",
+    "package": "B12"
+   },
+   {
+    "caller": "durable/src/model.ts#executePlan (org-records step)",
+    "package": "B14"
+   },
+   {
+    "caller": "durable/src/retention.ts#purgePersonFamilies",
+    "package": "B14"
+   }
+  ]
+ },
+ "listedButNotSelectedByScan": [
+  "B1 cli/src/journal-util.ts#getJournal",
+  "B1 durable/src/in-memory-storage.ts#InMemoryStorage.constructor",
+  "B1 durable/src/journal.ts#InMemoryJournal.constructor",
+  "B1 durable/src/libsql-storage.ts#LibsqlStorage.constructor",
+  "B1 durable/src/mongo-storage.ts#MongoStorage.constructor",
+  "B1 durable/src/mongo-storage.ts#MongoStorage.ensureReady",
+  "B1 durable/src/mongo-storage.ts#MongoStorage.init",
+  "B1 durable/src/mysql-storage.ts#MysqlStorage.constructor",
+  "B1 durable/src/mysql-storage.ts#MysqlStorage.ensureReady",
+  "B1 durable/src/mysql-storage.ts#MysqlStorage.init",
+  "B1 durable/src/postgres-storage.ts#PostgresStorage.constructor",
+  "B1 durable/src/postgres-storage.ts#PostgresStorage.ensureReady",
+  "B1 durable/src/postgres-storage.ts#PostgresStorage.init",
+  "B1 durable/src/sqlite-storage.ts#SqliteStorage.constructor",
+  "B1 durable/src/sqlite-storage.ts#SqliteStorage.init",
+  "B10 auth-ee/src/audit.ts#createJournalAuditSink",
+  "B10 auth-ee/src/audit.ts#readRows",
+  "B10 auth-ee/src/user-store.ts#createJournalUserStore",
+  "B11 cache/src/index.ts#createCache",
+  "B11 durable/src/journal.ts#InMemoryJournal.getCounters",
+  "B11 durable/src/journal.ts#InMemoryJournal.incrBy",
+  "B11 durable/src/model.ts#isOwnLessonRest",
+  "B11 durable/src/mongo-storage.ts#MoRunJournal.getCounters",
+  "B11 durable/src/mongo-storage.ts#MoRunJournal.incrBy",
+  "B11 durable/src/mysql-storage.ts#MyRunJournal.getCounters",
+  "B11 durable/src/mysql-storage.ts#MyRunJournal.incrBy",
+  "B11 durable/src/postgres-storage.ts#PgRunJournal.getCounters",
+  "B11 durable/src/postgres-storage.ts#PgRunJournal.incrBy",
+  "B11 durable/src/sqlite-storage.ts#SqliteRunJournal.getCounters",
+  "B11 mcp/src/firewall.ts#matches",
+  "B12 durable/src/retention.ts#purgeThread",
+  "B12 durable/src/retention.ts#purgeThreadState",
+  "B12 durable/src/retention.ts#sweepThreads",
+  "B12 durable/src/retention.ts#threadIdsFromMemory",
+  "B12 memory/src/agent-memory.ts#genId",
+  "B12 memory/src/migrate.ts#migrateReservedRootThreads",
+  "B12 memory/src/migrate.ts#migrateWorkingMemoryKeys",
+  "B12 memory/src/migrate.ts#moveThread",
+  "B13 events/src/index.ts#countUpTo",
+  "B13 events/src/index.ts#createConsumer",
+  "B13 events/src/index.ts#eventEraser",
+  "B13 events/src/index.ts#listDeadEvents",
+  "B13 events/src/index.ts#retryDeadEvent",
+  "B14 durable/src/erase.ts#findReservedRootThreads",
+  "B14 durable/src/erase.ts#memoryHome",
+  "B14 durable/src/erase.ts#ownerAsker",
+  "B14 durable/src/erase.ts#subjectRuns",
+  "B14 durable/src/retention.ts#xidShape",
+  "B15 durable/src/journal.ts#asReaderJournal",
+  "B15 durable/src/journal.ts#isRunRecorded",
+  "B15 durable/src/metrics.ts#readMetricsSummary",
+  "B15 studio/src/server.ts#perOrg",
+  "B16 evals/src/datasets-manager.ts#createDatasetsManager",
+  "B16 lab/src/capsule.ts#runCapsule",
+  "B16 lab/src/studio.ts#studioLab",
+  "B16 lab/src/thread-diagnose.ts#diagnoseTurn",
+  "B16 lab/src/thread-diagnose.ts#loadRun",
+  "B16 optimizer/src/history.ts#renderReport",
+  "B17 a2a/src/server.ts#createA2AServer",
+  "B17 channels/src/core.ts#approvalRefusalNotice",
+  "B17 channels/src/core.ts#channelRuntime",
+  "B17 chat-adapter/src/messages.ts#textFromContent",
+  "B17 studio/src/runner.ts#createStudioRunner",
+  "B18 durable/src/org-storage.ts#drainOwned",
+  "B18 durable/src/org-storage.ts#scopeConfigToOrg",
+  "B18 durable/src/org-storage.ts#scopedMeta",
+  "B18 durable/src/org-storage.ts#scopedRuns",
+  "B18 durable/src/org-storage.ts#scopedVectors",
+  "B18 durable/src/organization.ts#prefixSql",
+  "B18 durable/src/organization.ts#prefixUpperBound",
+  "B18 durable/src/retention.ts#listOrphanThreadState",
+  "B18 durable/src/storage.ts#composite",
+  "B18 durable/src/storage.ts#journalOf",
+  "B18 durable/src/storage.ts#toJournal",
+  "B18 durable/src/testing.ts#assertRemoved",
+  "B18 durable/src/testing.ts#killable",
+  "B18 durable/src/testing.ts#world",
+  "B18 durable/src/upgrade.ts#dueJournal",
+  "B18 durable/src/upgrade.ts#isPackageStep",
+  "B18 durable/src/upgrade.ts#ownerAsker",
+  "B18 durable/src/upgrade.ts#registerUpgradeSteps",
+  "B18 durable/src/upgrade.ts#runStatusPending",
+  "B18 durable/src/upgrade.ts#runTombstonesStep",
+  "B18 durable/src/upgrade.ts#upgradeScopes",
+  "B18 scheduler/src/index.ts#schedulerUpgrade",
+  "B2 cli/src/commands/pricing.ts#writeDoc",
+  "B2 durable/src/agent-registry.ts#agentApprovalStatus",
+  "B2 durable/src/agent-registry.ts#approveAgent",
+  "B2 durable/src/agent-registry.ts#blockAgent",
+  "B2 durable/src/agent-registry.ts#listAgentRegistry",
+  "B2 durable/src/agent-registry.ts#recordAgent",
+  "B2 durable/src/budget.ts#createBoundedUsageCache",
+  "B2 durable/src/budget.ts#readBudget",
+  "B2 durable/src/durable-log.ts#appendLog",
+  "B2 durable/src/durable-log.ts#consumeOnce",
+  "B2 durable/src/erasure-fence.ts#fenceRun",
+  "B2 durable/src/erasure-fence.ts#fenceThroughLineage",
+  "B2 durable/src/erasure-fence.ts#runErasedSince",
+  "B2 durable/src/erasure-fence.ts#sweepRunFences",
+  "B2 durable/src/idem-ledger.ts#readIdemLedger",
+  "B2 durable/src/idem-ledger.ts#recordIdemConflict",
+  "B2 durable/src/organization.ts#assertOrgRegistered",
+  "B2 durable/src/organization.ts#registeredOrganizations",
+  "B2 durable/src/policy.ts#evaluatePolicy",
+  "B2 durable/src/policy.ts#policyGuard",
+  "B2 durable/src/pricing.ts#effectivePricingTable",
+  "B2 durable/src/pricing.ts#readPricing",
+  "B2 durable/src/registry.ts#agentVisibleToOrg",
+  "B2 durable/src/run-tombstone.ts#assertStoreServes",
+  "B2 durable/src/run-tombstone.ts#markRunsOf",
+  "B2 durable/src/run-tombstone.ts#readRunTombstone",
+  "B2 durable/src/run-tombstone.ts#retentionScopes",
+  "B2 durable/src/run-tombstone.ts#sweepRunTombstones",
+  "B2 server/src/index.ts#requireRegistration",
+  "B3 durable/src/deferred.ts#continuationPrompt",
+  "B3 durable/src/deferred.ts#takeThreadTurn",
+  "B3 durable/src/journal.ts#assertThreadId",
+  "B3 durable/src/journal.ts#deferredContinuationRunId",
+  "B3 durable/src/journal.ts#executedHere",
+  "B3 durable/src/journal.ts#relationsOfInput",
+  "B3 durable/src/journal.ts#runRecordOf",
+  "B3 durable/src/model-router.ts#withModelFallback",
+  "B3 durable/src/run-id-grammar.ts#admitRunId",
+  "B3 durable/src/run-id-grammar.ts#isBookkeepingRest",
+  "B3 durable/src/run-identity.ts#assertRaw",
+  "B3 durable/src/run-identity.ts#birthIfMissing",
+  "B3 durable/src/run-identity.ts#bornOnFirstWrite",
+  "B3 durable/src/run-identity.ts#claimRunOwner",
+  "B3 durable/src/run-identity.ts#closeLegacyResourceId",
+  "B3 durable/src/run-identity.ts#kindOf",
+  "B3 durable/src/run-identity.ts#refuseSweptRunId",
+  "B3 durable/src/run-identity.ts#rowsPresent",
+  "B3 durable/src/run-identity.ts#runOwnerOf",
+  "B3 durable/src/run-lock.ts#acquireRunLock",
+  "B3 durable/src/run-lock.ts#lockKey",
+  "B3 durable/src/run-lock.ts#mkLock",
+  "B3 durable/src/run.ts#admitAgentEntry",
+  "B3 durable/src/run.ts#adoptFrozenInput",
+  "B3 durable/src/run.ts#persistInput",
+  "B3 durable/src/run.ts#persistMemoryContext",
+  "B3 durable/src/thread-owner.ts#admitThreadRun",
+  "B3 durable/src/thread-owner.ts#allBornUnknown",
+  "B3 durable/src/thread-owner.ts#assignThreadOwner",
+  "B3 durable/src/thread-owner.ts#copyThreadOwnership",
+  "B3 durable/src/thread-owner.ts#recordThreadCreated",
+  "B3 durable/src/thread-owner.ts#scopeRuns",
+  "B3 durable/src/thread-owner.ts#settle",
+  "B3 durable/src/thread-owner.ts#threadRecordsComplete",
+  "B3 durable/src/thread-owner.ts#threadSeenKey",
+  "B3 durable/src/thread-owner.ts#writeThreadRecords",
+  "B4 durable/src/attempt.ts#claimDupMarker",
+  "B4 durable/src/attempt.ts#isUnstartedRelease",
+  "B4 durable/src/compensation.ts#runCompensated",
+  "B4 durable/src/durable-tool.ts#adoptRecord",
+  "B4 durable/src/durable-tool.ts#blockedOrThrow",
+  "B4 durable/src/durable-tool.ts#callSucceeded",
+  "B4 durable/src/durable-tool.ts#claimCrossRunOwner",
+  "B4 durable/src/durable-tool.ts#declinedRepeat",
+  "B4 durable/src/durable-tool.ts#dupDeclinedKey",
+  "B4 durable/src/durable-tool.ts#dupMarkerKey",
+  "B4 durable/src/durable-tool.ts#durableTool",
+  "B4 durable/src/durable-tool.ts#mirrorUnderRun",
+  "B4 durable/src/durable-tool.ts#pointAtWindowClaim",
+  "B4 durable/src/durable-tool.ts#releaseCrossRunOwner",
+  "B4 durable/src/durable-tool.ts#stillTheAttempt",
+  "B4 durable/src/durable-tool.ts#trackResolvedToolCallId",
+  "B4 durable/src/durable-tool.ts#writeToolTerminal",
+  "B4 durable/src/durable-tool.ts#xidOrigin",
+  "B4 durable/src/idempotent-tools.ts#withIdempotency",
+  "B4 durable/src/incidents.ts#recordIncident",
+  "B4 durable/src/limits.ts#applyToolOutcomeToChain",
+  "B4 durable/src/limits.ts#computeModelStepsDelta",
+  "B4 durable/src/limits.ts#sumSubRuns",
+  "B4 durable/src/limits.ts#unenforceableProtections",
+  "B4 durable/src/registry.ts#createGnl.startTask",
+  "B4 durable/src/run-events.ts#appendRunEvent",
+  "B4 durable/src/run.ts#answersAQuestionOfThisRun",
+  "B4 durable/src/run.ts#applyToolProcessors",
+  "B4 durable/src/run.ts#openQuestions",
+  "B4 durable/src/run.ts#resolveApprovals",
+  "B4 durable/src/run.ts#resolveProtections",
+  "B4 durable/src/side-success.ts#successOverSideRecord",
+  "B4 durable/src/taint.ts#claimTaint",
+  "B4 durable/src/taint.ts#markRunTainted",
+  "B4 durable/src/taint.ts#readDirectRunTaint",
+  "B4 durable/src/taint.ts#readRunTaint",
+  "B4 durable/src/taint.ts#readTaintProvenance",
+  "B4 durable/src/taint.ts#readThreadTaint",
+  "B4 durable/src/taint.ts#recordTaintProvenance",
+  "B5 durable/src/budget.ts#addUsage",
+  "B5 durable/src/budget.ts#readUsageCounter",
+  "B5 durable/src/budget.ts#recordRunUsage",
+  "B5 durable/src/detached.ts#DetachedRuns.deliverOnce",
+  "B5 durable/src/detached.ts#DetachedRuns.erasedRun",
+  "B5 durable/src/detached.ts#DetachedRuns.execute",
+  "B5 durable/src/detached.ts#DetachedRuns.executing",
+  "B5 durable/src/detached.ts#DetachedRuns.finish",
+  "B5 durable/src/detached.ts#DetachedRuns.giveBackRecord",
+  "B5 durable/src/detached.ts#DetachedRuns.outcomeMoves",
+  "B5 durable/src/detached.ts#DetachedRuns.recordMoves",
+  "B5 durable/src/detached.ts#DetachedRuns.startOnce",
+  "B5 durable/src/detached.ts#lastExecutionStart",
+  "B5 durable/src/detached.ts#recordedParent",
+  "B5 durable/src/durable-model.ts#answerStep",
+  "B5 durable/src/durable-model.ts#completeIfTruncated",
+  "B5 durable/src/durable-model.ts#journalNow",
+  "B5 durable/src/durable-model.ts#withDurableModel",
+  "B5 durable/src/incidents.ts#readIncidents",
+  "B5 durable/src/journal.ts#loadReplayCache",
+  "B5 durable/src/memory-layout.ts#readRunMemoryLayout",
+  "B5 durable/src/memory.ts#BasicMemory.listAllThreads",
+  "B5 durable/src/memory.ts#casAppend",
+  "B5 durable/src/memory.ts#decodeLog",
+  "B5 durable/src/memory.ts#priorParts",
+  "B5 durable/src/memory.ts#readJournalLog",
+  "B5 durable/src/memory.ts#readJournalLogDated",
+  "B5 durable/src/memory.ts#retractFromJournalLog",
+  "B5 durable/src/memory.ts#upgradedUncomparable",
+  "B5 durable/src/metrics.ts#backfillMetrics",
+  "B5 durable/src/metrics.ts#readCounter",
+  "B5 durable/src/metrics.ts#rebuildMetrics",
+  "B5 durable/src/metrics.ts#recordRunMetrics",
+  "B5 durable/src/metrics.ts#recordRunScores",
+  "B5 durable/src/model.ts#hasRunningClaim",
+  "B5 durable/src/model.ts#windowClaimPointerKey",
+  "B5 durable/src/network.ts#getNetworkTrace",
+  "B5 durable/src/outcome.ts#attemptStart",
+  "B5 durable/src/outcome.ts#readRunOutcome",
+  "B5 durable/src/outcome.ts#recordRunOutcome",
+  "B5 durable/src/pending-work.ts#scopesOf",
+  "B5 durable/src/pending-work.ts#viewOf",
+  "B5 durable/src/process-liveness.ts#heldUnits",
+  "B5 durable/src/process-liveness.ts#holdWhile",
+  "B5 durable/src/process-liveness.ts#reclaimDeadShadows",
+  "B5 durable/src/process-liveness.ts#shadowOf",
+  "B5 durable/src/processor.ts#createProcessorCtx",
+  "B5 durable/src/processor.ts#durableProcessorStep",
+  "B5 durable/src/processor.ts#readProcessorReports",
+  "B5 durable/src/registry.ts#callProtectionsOf",
+  "B5 durable/src/registry.ts#createGnl.executor",
+  "B5 durable/src/rollover.ts#pickNextRunId",
+  "B5 durable/src/rollover.ts#toModelMessages",
+  "B5 durable/src/run-events.ts#lastRunEvent",
+  "B5 durable/src/run-events.ts#readRunEvents",
+  "B5 durable/src/run.ts#claimMemoryAppend",
+  "B5 durable/src/run.ts#dropEchoedHistory",
+  "B5 durable/src/run.ts#makeEchoView",
+  "B5 durable/src/run.ts#markMemoryAppendDone",
+  "B5 durable/src/run.ts#resumeRun",
+  "B5 durable/src/run.ts#runDurableInner",
+  "B5 durable/src/run.ts#runGenerateWithRetryLadder",
+  "B5 durable/src/run.ts#streamDurableHeld",
+  "B5 durable/src/run.ts#writeAheadIncoming",
+  "B5 durable/src/scoring.ts#finalModelText",
+  "B5 durable/src/scoring.ts#recordRunOutput",
+  "B5 durable/src/scoring.ts#runScoreSample",
+  "B5 durable/src/suggestions.ts#createSuggestions",
+  "B5 durable/src/suggestions.ts#eraseSuggestionsOf",
+  "B5 durable/src/time-travel.ts#beginFork",
+  "B5 durable/src/time-travel.ts#forkRun",
+  "B5 durable/src/time-travel.ts#namespaceTaken",
+  "B5 durable/src/time-travel.ts#reconstructState",
+  "B5 durable/src/time-travel.ts#settleModelContent",
+  "B6 durable/src/cancel.ts#agentRunCanceled",
+  "B6 durable/src/cancel.ts#cancelAgentRun",
+  "B6 durable/src/model.ts#assertNoRunsInFlight",
+  "B6 durable/src/model.ts#deleteOwnKeyed",
+  "B6 durable/src/model.ts#planRun",
+  "B6 durable/src/model.ts#runsOnThread",
+  "B6 durable/src/model.ts#subtractUsage",
+  "B6 durable/src/model.ts#usageToSubtract",
+  "B6 durable/src/model.ts#writeOwnershipTrace",
+  "B6 durable/src/registry.ts#createGnl.cancel",
+  "B6 durable/src/regression.ts#pickReplayRunId",
+  "B6 durable/src/regression.ts#replayRun",
+  "B6 durable/src/retention.ts#isRealRun",
+  "B6 durable/src/retention.ts#purgeRun",
+  "B6 durable/src/retention.ts#purgeSweptRun",
+  "B6 durable/src/retention.ts#sweepLeftovers",
+  "B6 durable/src/retention.ts#sweepRuns",
+  "B6 durable/src/retention.ts#tombstoneFor",
+  "B6 server/src/index.ts#stampRunHeaders",
+  "B7 durable/src/batch.ts#createBatch",
+  "B7 durable/src/retention.ts#purgeBatch",
+  "B7 queue/src/index.ts#createQueue",
+  "B7 queue/src/index.ts#createWorker",
+  "B7 queue/src/index.ts#enqueue",
+  "B7 queue/src/index.ts#jobEraser",
+  "B7 queue/src/index.ts#jobRunsOf",
+  "B8 durable/src/model.ts#workflowStatusKey",
+  "B8 durable/src/organization.ts#rootScopeParentOf",
+  "B8 durable/src/registry.ts#enterWorkflowRun",
+  "B8 workflow/src/workflow.ts#Workflow.runResumable",
+  "B8 workflow/src/workflow.ts#beginRunOn",
+  "B8 workflow/src/workflow.ts#retry",
+  "B8 workflow/src/workflow.ts#step",
+  "B9 scheduler/src/index.ts#fireSlots",
+  "B9 scheduler/src/index.ts#runWorkflow",
+  "B9 scheduler/src/index.ts#triggerEraser",
+  "B9 scheduler/src/root-journal.ts#rootJournal",
+  "B9 scheduler/src/workflow-waker.ts#createWorkflowWaker"
+ ],
+ "newFiles": [
+  "B11: cli/src/commands/mcp.ts",
+  "B14: cli/src/commands/erasures.ts",
+  "B14: cli/src/commands/keys.ts",
+  "B5: cli/src/commands/calls.ts",
+  "B9: cli/src/commands/triggers.ts"
+ ],
+ "noFunctionBySelectionRule": [
+  "B12: memory/src/observational.ts",
+  "B12: memory/src/working-memory.ts",
+  "B16: evals/src/dataset.ts",
+  "B17: a2a/src/index.ts",
+  "B18: durable/src/adoption.ts",
+  "B4: durable/src/approval-authority.ts",
+  "B4: durable/src/question-twins.ts",
+  "B5: durable/src/exec-record.ts",
+  "B5: durable/src/recorded-protections.ts",
+  "B5: durable/src/step-record.ts"
+ ],
+ "note": "Generated by scripts/build-b-map.mjs from the first cut of plan 2.12, b-map.rulings.json and static-scan.json; nobody edits it. Families are not in the static scan: each function carries the key builders and port methods the scan finds in its body.",
+ "openItems": [
+  {
+   "function": "server/src/index.ts#<route container>",
+   "kind": "route-sites",
+   "package": "B1,B15,B2,B6,B8",
+   "why": "12 scan sites inside the route container, the scan names no route; packages listing routes of the file: B1, B15, B2, B6, B8"
+  },
+  {
+   "function": "studio/src/server.ts#<route container>",
+   "kind": "route-sites",
+   "package": "B11,B15,B2,B8",
+   "why": "96 scan sites inside the route container, the scan names no route; packages listing routes of the file: B11, B15, B2, B8"
+  },
+  {
+   "function": "auth-ee/src/store/staff/ops.ts#createUser",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (emailKeyOf), in no list"
+  },
+  {
+   "function": "channels/src/telegram.ts#decide",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (workKeyOf), in no list"
+  },
+  {
+   "function": "channels/src/telegram.ts#handle",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (workKeyOf), in no list"
+  },
+  {
+   "function": "channels/src/telegram.ts#runAndAnswer",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (workKeyOf), in no list"
+  },
+  {
+   "function": "client/src/index.ts#GnlClient.stream",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (replayKey), in no list"
+  },
+  {
+   "function": "durable/src/adoption.ts#<module>",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (execScopePrefix), in no list"
+  },
+  {
+   "function": "durable/src/call-row.ts#readRecordAt",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get), in no list"
+  },
+  {
+   "function": "durable/src/call-standing.ts#sameWork",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (semKey, xidKey), in no list"
+  },
+  {
+   "function": "durable/src/call-standing.ts#willRunAgain",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "durable/src/contract/storage.ts#portOf",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (storePortKey), in no list"
+  },
+  {
+   "function": "durable/src/contract/storage.ts#requireCapability",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (storePortKey), in no list"
+  },
+  {
+   "function": "durable/src/cost.ts#toTraceSpans",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "durable/src/journal.ts#RunRowChanges.noteDelete",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (runRecordKey), in no list"
+  },
+  {
+   "function": "durable/src/journal.ts#listRunsArray",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listRuns), in no list"
+  },
+  {
+   "function": "durable/src/journal.ts#listRunsWhere",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listRunsPaged), in no list"
+  },
+  {
+   "function": "durable/src/journal.ts#runRelationsOf",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (runRecordKey), in no list"
+  },
+  {
+   "function": "durable/src/liveness.ts#journalNow",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (now), in no list"
+  },
+  {
+   "function": "durable/src/memory-layout.ts#align",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (rowKey), in no list"
+  },
+  {
+   "function": "durable/src/model.ts#planJournalRun",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "durable/src/model.ts#planOrganization",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (orgPrefix), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#listRuns",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listRuns), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#orgSpaceSql",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (orgPrefix), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.applyBatch",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (applyBatch), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.deletePrefix",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (deletePrefix), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.get",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.getCounters",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (getCounters), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.getMany",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (getMany), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.incrBy",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (incrBy), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.listKeys",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listKeys), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.listOwnerRecords",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listOwnerRecords), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.listStaleRuns",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listStaleRuns), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.now",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (now), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.put",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (put), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.putIfAbsent",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (putIfAbsent), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.putIfMatch",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (putIfMatch), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.readRange",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRange), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#out.readRun",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "durable/src/organization.ts#walkRunPages",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listRunsPaged), in no list"
+  },
+  {
+   "function": "durable/src/process-liveness.ts#isAlive",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (procLockKey), in no list"
+  },
+  {
+   "function": "durable/src/process-liveness.ts#open",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (procLockKey), in no list"
+  },
+  {
+   "function": "durable/src/ready-hold.ts#reclaimReady",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (deferReady, heldReady), in no list"
+  },
+  {
+   "function": "durable/src/ready-hold.ts#takeReadyHeld",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (takeReady), in no list"
+  },
+  {
+   "function": "durable/src/retention.ts#purgeCrossRunClaims",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (orgPrefix), in no list"
+  },
+  {
+   "function": "durable/src/retention.ts#purgeResourceOnStore",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listThreads), in no list"
+  },
+  {
+   "function": "durable/src/retention.ts#sweepScopesOf",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (orgPrefix), in no list"
+  },
+  {
+   "function": "durable/src/run-tombstone.ts#journalTombstoneKeys",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get, listKeys, readRange), in no list"
+  },
+  {
+   "function": "durable/src/run-tombstone.ts#value",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get), in no list"
+  },
+  {
+   "function": "durable/src/run.ts#completionThread",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (producedHalfKey, userHalfKey), in no list"
+  },
+  {
+   "function": "durable/src/run.ts#inheritThreadTaint",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (getWorkingMemory), in no list"
+  },
+  {
+   "function": "durable/src/run.ts#prepareMemoryContext",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (getMessages, getWorkingMemory), in no list"
+  },
+  {
+   "function": "durable/src/run.ts#recordAnswer",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (runKeys.tool), in no list"
+  },
+  {
+   "function": "durable/src/run.ts#recordOf",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (runKeys.tool), in no list"
+  },
+  {
+   "function": "durable/src/run.ts#writeAheadOnStore",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (userHalfKey), in no list"
+  },
+  {
+   "function": "durable/src/side-rows.ts#list",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (semKey), in no list"
+  },
+  {
+   "function": "durable/src/side-rows.ts#rowXidAsItsCallSays",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (xidKey), in no list"
+  },
+  {
+   "function": "durable/src/side-rows.ts#xidRowCell",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (xidKey), in no list"
+  },
+  {
+   "function": "durable/src/storage.ts#j.applyBatch",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (applyBatch), in no list"
+  },
+  {
+   "function": "durable/src/storage.ts#j.deletePrefix",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (deletePrefix), in no list"
+  },
+  {
+   "function": "durable/src/storage.ts#j.get",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get), in no list"
+  },
+  {
+   "function": "durable/src/storage.ts#j.getCounters",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (getCounters), in no list"
+  },
+  {
+   "function": "durable/src/storage.ts#j.incrBy",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (incrBy), in no list"
+  },
+  {
+   "function": "durable/src/storage.ts#j.listKeys",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listKeys), in no list"
+  },
+  {
+   "function": "durable/src/storage.ts#j.listRuns",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listRuns), in no list"
+  },
+  {
+   "function": "durable/src/storage.ts#j.listRunsPaged",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listRuns), in no list"
+  },
+  {
+   "function": "durable/src/storage.ts#j.now",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (now), in no list"
+  },
+  {
+   "function": "durable/src/storage.ts#j.put",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (put), in no list"
+  },
+  {
+   "function": "durable/src/storage.ts#j.putIfAbsent",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (putIfAbsent), in no list"
+  },
+  {
+   "function": "durable/src/storage.ts#j.putIfMatch",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (putIfMatch), in no list"
+  },
+  {
+   "function": "durable/src/storage.ts#j.readRun",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "durable/src/store-run-view.ts#entries",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "durable/src/store-run-view.ts#journalIdOf",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (orgPrefix), in no list"
+  },
+  {
+   "function": "durable/src/store-run-view.ts#runPageWithStore",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listRuns), in no list"
+  },
+  {
+   "function": "durable/src/store-run-view.ts#runTarget",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (orgPrefix), in no list"
+  },
+  {
+   "function": "durable/src/store-run-view.ts#withStoreEntries",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "durable/src/store/admission/ops.ts#listRuns",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listRuns), in no list"
+  },
+  {
+   "function": "durable/src/store/cancel/paths.ts#cascadeOne",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/cancel/paths.ts#eraseRunsPath",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/cancel/paths.ts#purgePath",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/cancel/paths.ts#remove",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/cancel/paths.ts#removeOne",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/cancel/paths.ts#runTreePath",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/cancel/paths.ts#settledView",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/events/mongo.ts#acknowledge",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (rowKey), in no list"
+  },
+  {
+   "function": "durable/src/store/events/mongo.ts#fail",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (rowKey), in no list"
+  },
+  {
+   "function": "durable/src/store/events/mongo.ts#giveBack",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (rowKey), in no list"
+  },
+  {
+   "function": "durable/src/store/events/mongo.ts#readTaken",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (rowKey), in no list"
+  },
+  {
+   "function": "durable/src/store/events/mongo.ts#renew",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (rowKey), in no list"
+  },
+  {
+   "function": "durable/src/store/events/mongo.ts#take",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (rowKey), in no list"
+  },
+  {
+   "function": "durable/src/store/keys.ts#resolveKeyRing",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/lineage/ops.ts#rolloverRun",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "durable/src/store/memory/mongo-builders.ts#builderAnswer",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (builderLateKey), in no list"
+  },
+  {
+   "function": "durable/src/store/memory/ops.ts#ops.putObservations",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (putObservations), in no list"
+  },
+  {
+   "function": "durable/src/store/memory/sql-builders.ts#builderAnswer",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (builderLateKey), in no list"
+  },
+  {
+   "function": "durable/src/store/messages/ops.ts#append",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (append), in no list"
+  },
+  {
+   "function": "durable/src/store/messages/ops.ts#retractBatch",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (retractBatch), in no list"
+  },
+  {
+   "function": "durable/src/store/metrics/mongo.ts#countScores",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (agentKey), in no list"
+  },
+  {
+   "function": "durable/src/store/metrics/ops.ts#readDailyScores",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (gateKey), in no list"
+  },
+  {
+   "function": "durable/src/store/metrics/ops.ts#readDailyStats",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (gateKey), in no list"
+  },
+  {
+   "function": "durable/src/store/metrics/rules.ts#endingCount",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (agentKey), in no list"
+  },
+  {
+   "function": "durable/src/store/metrics/rules.ts#scoreValues",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (agentKey), in no list"
+  },
+  {
+   "function": "durable/src/store/metrics/sql.ts#countScores",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (agentKey), in no list"
+  },
+  {
+   "function": "durable/src/store/queue/ops.ts#birthBatchItem",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (gateItemKey), in no list"
+  },
+  {
+   "function": "durable/src/store/queue/ops.ts#enqueueJob",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (gateOwnerKey), in no list"
+  },
+  {
+   "function": "durable/src/store/queue/ops.ts#keyOf",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (gateOwnerKey), in no list"
+  },
+  {
+   "function": "durable/src/store/queue/ops.ts#moveJob",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (gateOwnerKey), in no list"
+  },
+  {
+   "function": "durable/src/store/queue/ops.ts#planBatch",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (gateItemKey), in no list"
+  },
+  {
+   "function": "durable/src/store/queue/ops.ts#purgeBatch",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (gateItemKey), in no list"
+  },
+  {
+   "function": "durable/src/store/queue/ops.ts#reportBatch",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (gateItemKey), in no list"
+  },
+  {
+   "function": "durable/src/store/reads/metrics-ops.ts#readMetricsCounter",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (getCounters), in no list"
+  },
+  {
+   "function": "durable/src/store/reads/mongo.ts#executions",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (awaitsKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/reads/mongo.ts#pending",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (awaitsKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/reads/ops.ts#readRun",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "durable/src/store/reads/pending-ops.ts#callOf",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "durable/src/store/reads/records-ops.ts#readRunSeed",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "durable/src/store/reads/sql.ts#executions",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (awaitsKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/reads/sql.ts#pending",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (awaitsKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/records/ops.ts#decided",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/records/ops.ts#networkRecord",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (networkStepKey), in no list"
+  },
+  {
+   "function": "durable/src/store/records/ops.ts#readIncidents",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (list), in no list"
+  },
+  {
+   "function": "durable/src/store/records/ops.ts#readNetworkRecord",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (networkStepKey, read), in no list"
+  },
+  {
+   "function": "durable/src/store/records/ops.ts#readProcessorReports",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (list), in no list"
+  },
+  {
+   "function": "durable/src/store/records/ops.ts#readScoreMemos",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (list), in no list"
+  },
+  {
+   "function": "durable/src/store/records/ops.ts#recordNetworkVeto",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (networkStepKey), in no list"
+  },
+  {
+   "function": "durable/src/store/records/ops.ts#scoreMemo",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/scheduler/ops.ts#eraseOwnerTriggers",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (gateOwnerKey), in no list"
+  },
+  {
+   "function": "durable/src/store/scheduler/ops.ts#listTriggers",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (list), in no list"
+  },
+  {
+   "function": "durable/src/store/scheduler/ops.ts#readTrigger",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/scheduler/ops.ts#refIn",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (gateOwnerKey), in no list"
+  },
+  {
+   "function": "durable/src/store/scheduler/ops.ts#registerTrigger",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (gateOwnerKey, read), in no list"
+  },
+  {
+   "function": "durable/src/store/scheduler/ops.ts#removeTrigger",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/scheduler/paths.ts#birthPath",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "durable/src/store/scheduler/paths.ts#entryPath",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/scheduler/paths.ts#pausePath",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/scheduler/paths.ts#resumePath",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (read), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/mongo.ts#adopt",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/mongo.ts#answer",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/mongo.ts#answerFilter",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/mongo.ts#bareIfAbsent",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/mongo.ts#charge",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/mongo.ts#claim",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/mongo.ts#lateIn",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (modelStepKey), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/mongo.ts#readRun",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (toolEntryKey), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/mongo.ts#readStep",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/mongo.ts#renew",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/mongo.ts#settle",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/mongo.ts#stepIn",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/mongo.ts#stepKeyOf",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (modelStepKey), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/ops.ts#readRun",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/sql.ts#adopt",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (modelStepKey), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/sql.ts#answer",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (modelStepKey), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/sql.ts#charge",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (modelStepKey), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/sql.ts#claim",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (modelStepKey, stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/sql.ts#insertBareStepIn",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/sql.ts#lateIn",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (modelStepKey), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/sql.ts#partial",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (modelStepKey), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/sql.ts#readRun",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (toolEntryKey), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/sql.ts#readStep",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (modelStepKey), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/sql.ts#renew",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (modelStepKey, stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/sql.ts#settle",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (modelStepKey, stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/sql.ts#stepIn",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/steps/sql.ts#stepKeyOf",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (modelStepKey), in no list"
+  },
+  {
+   "function": "durable/src/store/tool-calls/side-ops.ts#commitSemProvisional",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (semKey), in no list"
+  },
+  {
+   "function": "durable/src/store/tool-calls/side-ops.ts#removeSemProvisional",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (semKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/calls.ts#planRunCalls",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (bareKey, scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/events.ts#moveLegacyEvents",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (markerKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/journal-log.ts#readJournalLogDated",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/metrics.ts#carryCounters",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/metrics.ts#carryMarks",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/metrics.ts#carryUsage",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/metrics.ts#runMarks",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (agentKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/pins-ledger.ts#hasLegacyPins",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/pins-ledger.ts#moveLegacyIdemLedger",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/pins-ledger.ts#moveLegacyMcpPins",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/request-totals.ts#moveLegacyRequestTotals",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/runs.ts#insertMongo",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (modelStepKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/runs.ts#insertSql",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (modelStepKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/runs.ts#planRun",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/runs.ts#rootOf",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/settings.ts#moveLegacyAgents",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/settings.ts#singleDocuments",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/threads.ts#placeOfThread",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/threads.ts#scoped",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/triggers.ts#fireAt",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/triggers.ts#moveLegacyTriggers",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/windows.ts#moveLegacyWindows",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/workflow.ts#<module>",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (runRecordPrefix), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/workflow.ts#planWorkflow",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/working-memory.ts#hasCurrent",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/upgrade/working-memory.ts#placeOf",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (scopedKey), in no list"
+  },
+  {
+   "function": "durable/src/store/workflow/ops.ts#listRuns",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (list), in no list"
+  },
+  {
+   "function": "durable/src/store/workflow/ops.ts#markFallback",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/store/workflow/ops.ts#ref",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (stepKeyOf), in no list"
+  },
+  {
+   "function": "durable/src/subject-view.ts#getMessages",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (getMessages), in no list"
+  },
+  {
+   "function": "durable/src/subject-view.ts#own",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listThreads), in no list"
+  },
+  {
+   "function": "durable/src/subject-view.ts#withSubjectMemory",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (getWorkingMemory), in no list"
+  },
+  {
+   "function": "evals/src/trajectory.ts#scoreTrajectory",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "experiment/src/attribution.ts#v",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (coalitionKey), in no list"
+  },
+  {
+   "function": "lab/src/best-form.ts#bestForm",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (coalitionKey), in no list"
+  },
+  {
+   "function": "lab/src/explain-run.ts#explainRun",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (coalitionKey), in no list"
+  },
+  {
+   "function": "lab/src/explain-run.ts#half",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (coalitionKey), in no list"
+  },
+  {
+   "function": "lab/src/word-shares.ts#shapleyVariance",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (coalitionKey), in no list"
+  },
+  {
+   "function": "lab/src/word-shares.ts#wordShares",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (coalitionKey), in no list"
+  },
+  {
+   "function": "memory/src/message-list.ts#MessageList.bySource",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get), in no list"
+  },
+  {
+   "function": "memory/src/message-list.ts#MessageList.toModelMessages",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get), in no list"
+  },
+  {
+   "function": "memory/src/observational.ts#execute",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (recall), in no list"
+  },
+  {
+   "function": "otel/src/index.ts#exportRun",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "rag/src/chroma-vector-store.ts#filterClauses",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (metaKey), in no list"
+  },
+  {
+   "function": "rag/src/chroma-vector-store.ts#toMeta",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (metaKey), in no list"
+  },
+  {
+   "function": "rag/src/ingest.ts#ingestDocuments",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (partitionKey), in no list"
+  },
+  {
+   "function": "rag/src/qdrant-vector-store.ts#QdrantVectorStore.delete",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (metaKey), in no list"
+  },
+  {
+   "function": "rag/src/qdrant-vector-store.ts#QdrantVectorStore.query",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (metaKey), in no list"
+  },
+  {
+   "function": "rag/src/qdrant-vector-store.ts#toPayload",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (metaKey), in no list"
+  },
+  {
+   "function": "rag/src/search-vector-store.ts#filterClauses",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (metaKey), in no list"
+  },
+  {
+   "function": "rag/src/search-vector-store.ts#toDoc",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (metaKey), in no list"
+  },
+  {
+   "function": "rag/src/search-vector-store.ts#valueTerm",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (metaKey), in no list"
+  },
+  {
+   "function": "rag/src/weaviate-vector-store.ts#filterClauses",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (metaKey), in no list"
+  },
+  {
+   "function": "rag/src/weaviate-vector-store.ts#toProps",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (metaKey), in no list"
+  },
+  {
+   "function": "server/src/index.ts#probeReady",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get), in no list"
+  },
+  {
+   "function": "studio-ui/src/views/Lab.tsx#Capsule",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (answerKey), in no list"
+  },
+  {
+   "function": "studio-ui/src/views/Lab.tsx#play",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (answerKey), in no list"
+  },
+  {
+   "function": "studio-ui/src/views/Playground.tsx#doDelete",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (deleteThread), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#delete",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (put), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#deleteOrganization",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (list), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#feed",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listRuns), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#get",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#getMany",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (getMany), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#keepLabExperiment",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (labExperimentPrefix, put), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#list",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get, list, listKeys), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#listOrganizations",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get, getCounters, listRuns), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#listRunsPaged",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listRunsPaged), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#makeAgentStore",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (deletePrefix, get, listKeys, put), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#managedOverrides",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#orgExists",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listRunsPaged, orgPrefix), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#put",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (put), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#readCheapEventsSignal",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listRunsPaged), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#reader.listRuns",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listRuns), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#reader.readRun",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (readRun), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#runManaged",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get, runRecordKey), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#runVisible",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (get), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#set",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (put), in no list"
+  },
+  {
+   "function": "studio/src/server.ts#suspendedRuns",
+   "kind": "unlisted",
+   "package": "",
+   "why": "selected by the static scan (listRuns, listRunsPaged), in no list"
+  },
+  {
+   "function": "auth-ee/src/license.ts#?",
+   "kind": "vague",
+   "package": "B10",
+   "why": "B10: \"the seat count's store reads and writes\" (license.ts), no names"
+  },
+  {
+   "function": "durable/src/contract/storage.ts#?",
+   "kind": "vague",
+   "package": "B11",
+   "why": "B11: \"the MetaStore implementations' calls (:719)\" (contract/storage.ts), no names"
+  },
+  {
+   "function": "durable/src/contract/storage.ts#?",
+   "kind": "vague",
+   "package": "B12",
+   "why": "B12: \"the MemoryStore port's implementations (:196)\" (contract/storage.ts), no names"
+  },
+  {
+   "function": "durable/src/journal.ts#?",
+   "kind": "vague",
+   "package": "B15",
+   "why": "B15: \"the run listings :921-1023\" (journal.ts), no names beyond runPages, isRunRecorded, asReaderJournal"
+  },
+  {
+   "function": "durable/src/model.ts#?",
+   "kind": "vague",
+   "package": "B11",
+   "why": "B11: \"the person record keys' callers (:473-488, IN2)\" (model.ts), no names"
+  },
+  {
+   "function": "durable/src/organization.ts#?",
+   "kind": "vague",
+   "package": "B2",
+   "why": "B2: \"the registration functions of :85-321\" (organization.ts), no names"
+  },
+  {
+   "function": "otel/src/index.ts#?",
+   "kind": "vague",
+   "package": "B15",
+   "why": "B15: \"otel/src: its metrics export\" (otel), no names"
+  },
+  {
+   "function": "server/src/index.ts#?",
+   "kind": "vague",
+   "package": "B11",
+   "why": "B11: \"the audit line (:1461)\" (server/index.ts), no name"
+  },
+  {
+   "function": "studio/src/server.ts#?",
+   "kind": "vague",
+   "package": "B11",
+   "why": "B11: \"the suggestion endpoints\" (studio/server.ts), no names"
+  },
+  {
+   "function": "studio/src/server.ts#?",
+   "kind": "vague",
+   "package": "B14",
+   "why": "B14: \"the lines around a person's deletion\" (studio/server.ts), no names"
+  },
+  {
+   "function": "studio/src/server.ts#?",
+   "kind": "vague",
+   "package": "B15",
+   "why": "B15: \"the live feed\" (studio/server.ts), no name"
+  },
+  {
+   "function": "studio/src/server.ts#?",
+   "kind": "vague",
+   "package": "B16",
+   "why": "B16: \"the lab routes and studioApiApp/.../runs/:id/score\" (studio/server.ts), no names"
+  },
+  {
+   "function": "studio/src/server.ts#?",
+   "kind": "vague",
+   "package": "B2",
+   "why": "B2: \"the budget alert\", \"the workflow store /workflows and the agent store routes\" (studio/server.ts), no names"
+  },
+  {
+   "function": "studio/src/server.ts#?",
+   "kind": "vague",
+   "package": "B9",
+   "why": "B9: \"the scheduler view's routes\" (studio/server.ts), no names"
+  }
+ ],
+ "routes": [
+  {
+   "file": "studio/src/server.ts",
+   "package": "B11",
+   "route": "GET /audit"
+  },
+  {
+   "file": "server/src/index.ts",
+   "package": "B15",
+   "route": "GET /runs"
+  },
+  {
+   "file": "server/src/index.ts",
+   "package": "B15",
+   "route": "GET /threads"
+  },
+  {
+   "file": "server/src/index.ts",
+   "package": "B15",
+   "route": "GET /threads/:id/messages"
+  },
+  {
+   "file": "server/src/index.ts",
+   "package": "B15",
+   "route": "GET /usage"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B15",
+   "route": "GET /approvals"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B15",
+   "route": "GET /events"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B15",
+   "route": "GET /metrics/runs"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B15",
+   "route": "GET /organizations"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B15",
+   "route": "GET /runs"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B15",
+   "route": "GET /threads"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B15",
+   "route": "POST /runs/:id/resume"
+  },
+  {
+   "file": "server/src/index.ts",
+   "package": "B1",
+   "route": "GET /ready"
+  },
+  {
+   "file": "server/src/index.ts",
+   "package": "B2",
+   "route": "GET /agents/registry"
+  },
+  {
+   "file": "server/src/index.ts",
+   "package": "B2",
+   "route": "POST /agents/registry/:name/approve"
+  },
+  {
+   "file": "server/src/index.ts",
+   "package": "B2",
+   "route": "POST /agents/registry/:name/block"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B2",
+   "route": "GET /policy"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B2",
+   "route": "POST /organizations"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B2",
+   "route": "PUT /organizations/:id/budget"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B2",
+   "route": "PUT /policy"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B2",
+   "route": "PUT /pricing"
+  },
+  {
+   "file": "server/src/index.ts",
+   "package": "B6",
+   "route": "GET /runs/:id"
+  },
+  {
+   "file": "server/src/index.ts",
+   "package": "B6",
+   "route": "GET /runs/:id/events"
+  },
+  {
+   "file": "server/src/index.ts",
+   "package": "B6",
+   "route": "POST /agents/:name/resume"
+  },
+  {
+   "file": "server/src/index.ts",
+   "package": "B6",
+   "route": "POST /runs/:id/cancel"
+  },
+  {
+   "file": "server/src/index.ts",
+   "package": "B8",
+   "route": "GET /workflows/runs"
+  },
+  {
+   "file": "server/src/index.ts",
+   "package": "B8",
+   "route": "POST /workflows/runs/:id/cancel"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B8",
+   "route": "GET /workflows/:name/runs"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B8",
+   "route": "GET /workflows/run/:runId"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B8",
+   "route": "GET /workflows/runs"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B8",
+   "route": "POST /workflows/:name/runs/:id/fork"
+  },
+  {
+   "file": "studio/src/server.ts",
+   "package": "B8",
+   "route": "POST /workflows/runs/:id/cancel"
+  }
+ ],
+ "rulingsApplied": []
+}

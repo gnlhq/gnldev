@@ -2,7 +2,9 @@
 // memory put in — the history rows AND the working memory in the system text — keeps a row an input
 // processor added, and refuses, with the reason, a run whose layout does not prove it. Never from counts.
 import { describe, it, expect, vi, beforeAll } from 'vitest';
-import { runDurable, replayRun, InMemoryJournal, runKeys, memoryRowsOf, readRunMemoryLayout, cutWorkingMemory } from '../src/index.js';
+import { runDurable, replayRun, InMemoryJournal, memoryRowsOf, readRunMemoryLayout, cutWorkingMemory } from '../src/index.js';
+import { frozenRequestOf } from '../src/run-identity.js';
+import { rewriteMemoryLayout } from './run-details-tamper.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
@@ -47,12 +49,13 @@ describe('a memory-off replay strips what the layout proves', () => {
   it('refused with the reason where the layout does not prove it: none recorded, or a working memory with no known place', async () => {
     const journal = new InMemoryJournal();
     await runDurable({ runId: 'src3', journal, memory: memory('# Working Memory\nname: Ayse'), threadId: 't3', prompt: 'q', model: createMockModel(async () => finalTextResult('a')) } as any);
-    const rec: any = await journal.get(runKeys.memoryContext('src3'));
+    // The run's memory context is `run_details.memory_layout` (what `:memctx` was); the test corrupts it through the store's engine.
+    const rec: any = (await frozenRequestOf(journal, 'src3'))?.memoryLayout;
     const { model } = probe();
-    await journal.put(runKeys.memoryContext('src3'), { ...rec, systemSpans: { workingMemory: { chars: 10, status: 'lost' } } });
+    await rewriteMemoryLayout(journal, 'src3', (r) => ({ ...r, systemSpans: { workingMemory: { chars: 10, status: 'lost' } } }));
     await expect(replayRun({ journal, runId: 'src3', model, stripMemoryContext: true })).rejects.toThrow(/working memory's place in the system text is not known \('lost'\)/);
     const { layout: _l, systemSpans: _s, ...legacy } = rec;
-    await journal.put(runKeys.memoryContext('src3'), legacy);
+    await rewriteMemoryLayout(journal, 'src3', () => legacy);
     await expect(replayRun({ journal, runId: 'src3', model, stripMemoryContext: true })).rejects.toThrow(/no memory layout/);
   });
 

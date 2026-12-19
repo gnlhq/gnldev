@@ -9,6 +9,7 @@ import { describe, it, expect } from 'vitest';
 import { stepCountIs } from 'ai';
 import { InMemoryJournal, runKeys } from '../src/journal.js';
 import { createGnl } from '../src/registry.js';
+import { scopeOf } from '../src/store-scope.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 function tools(state: { n: Record<string, number> }) {
@@ -141,7 +142,9 @@ describe('intent-override trail + rich payload', () => {
     // knowingly approve → leaves an override trail
     await gnl.run('p', { runId: 'o2', prompt: 'pay', threadId: 't', resourceId: 'u', channel: 'chat', approvals: { [sus.toolCallId]: true } });
     expect(state.n.pay).toBe(2); // the deliberate second job actually ran
-    const ov = await journal.get(runKeys.proc('o2', `override-${sus.toolCallId}`));
+    // A call-mode call's override mark is its row's (`tool_calls.override`).
+    const s = await scopeOf(journal, 'test');
+    const ov = (await s.store.toolCalls.readCallOf({ ...s.at, runId: 'o2', toolCallId: sus.toolCallId }))?.override;
     expect(ov).toBeDefined();
     expect((ov as { channel?: string }).channel).toBe('chat');
   });
@@ -200,8 +203,6 @@ describe('audit findings — v1 package', () => {
     expect(txt).toContain('__gnl_skipped');
     expect(txt).not.toContain('you may retry'); // removed an unbacked promise (K30)
     expect(txt).toContain('approval-capable flow');
-    const rec = await journal.get<{ status: string }>(Object.keys((journal as never as { store: Map<string, unknown> }).store ?? {}).find?.(() => false) ?? 'yok') // placeholder
-      ;
     // terminal status is denied — the reflected chain was not marked
     const { readIncidents } = await import('../src/incidents.js');
     const inc = await readIncidents(journal, 'k2');
@@ -217,8 +218,14 @@ describe('audit findings — v1 package', () => {
     const r1 = await gnl.run('p', { runId: 'n1', prompt: 'x', threadId: 't' }); // no resourceId
     await gnl.run('p', { runId: 'n1', prompt: 'x', threadId: 't', approvals: Object.fromEntries(r1.interrupts.map((i) => [i.toolCallId, true])) });
     expect(state.n.pay).toBe(1);
-    const keys = await journal.listKeys!('xid:');
-    expect(keys).toHaveLength(0); // no ownerless identity was written
+    const { sideRowsSnapshot, xidRowsOnStore } = await import('./store-side-rows.js');
+    const xidKeys = async () => Object.keys(await sideRowsSnapshot(journal)).filter((k) => k.startsWith('xid '));
+    expect(await xidKeys()).toHaveLength(0); // no ownerless identity was written
+    // Control: the same call WITH a person writes its cross-channel row to the store, so "none" above is a real absence.
+    const r2 = await gnl.run('p', { runId: 'n2', prompt: 'x', threadId: 't', resourceId: 'ctl' });
+    await gnl.run('p', { runId: 'n2', prompt: 'x', threadId: 't', resourceId: 'ctl', approvals: Object.fromEntries(r2.interrupts.map((i) => [i.toolCallId, true])) });
+    expect(await xidRowsOnStore(journal, 'ctl')).toBe(1);
+    expect(await xidKeys()).toHaveLength(1);
   });
 
   it('purgeResource: a person\'s whole XID family is swept in one pass; someone else\'s stays', async () => {
@@ -232,23 +239,32 @@ describe('audit findings — v1 package', () => {
     await gnl.run('p', { runId: 'g1', prompt: 'x', threadId: 't1', resourceId: 'silinecek', approvals: Object.fromEntries(a.interrupts.map((i) => [i.toolCallId, true])) });
     const b = await gnl.run('q', { runId: 'g2', prompt: 'x', threadId: 't2', resourceId: 'kalacak' });
     await gnl.run('q', { runId: 'g2', prompt: 'x', threadId: 't2', resourceId: 'kalacak', approvals: Object.fromEntries(b.interrupts.map((i) => [i.toolCallId, true])) });
-    expect((await journal.listKeys!('xid:res:silinecek:')).length).toBe(1);
+    // A call-mode call's cross-channel id lives on the store (B4 S2.2 (c)): its side row of the person's scope.
+    const { xidRowsOnStore } = await import('./store-side-rows.js');
+    expect(await xidRowsOnStore(journal, 'silinecek')).toBe(1);
     const { purgeResource } = await import('../src/retention.js');
     await purgeResource(journal, 'silinecek');
-    expect((await journal.listKeys!('xid:res:silinecek:')).length).toBe(0);
-    expect((await journal.listKeys!('xid:res:kalacak:')).length).toBe(1);
+    expect(await xidRowsOnStore(journal, 'silinecek')).toBe(0);
+    expect(await xidRowsOnStore(journal, 'kalacak')).toBe(1);
   });
 
-  it('purgeResource also sweeps suggstats counters — the key ITSELF names the person (GDPR brief audit)', async () => {
+  it('purgeResource also sweeps suggstats counters — the lesson key ITSELF names the person (GDPR brief audit)', async () => {
     const journal = new InMemoryJournal();
-    // the shape prepareInjection writes: suggstats:<full lesson key>
-    await journal.incrBy!('suggstats:lesson:res:silinecek:s-1', { injected: 3 });
-    await journal.incrBy!('suggstats:lesson:res:kalacak:s-2', { injected: 1 });
-    await journal.put('lesson:res:silinecek:s-1', { v: 1, rule: 'x', mechanism: 'y', at: 1 });
+    const { personalLessonKey } = await import('../src/store/system/rules.js');
+    const { bornRun, counterRows, injectInto, seedPersonal, sysOf } = await import('./store-suggestion-rows.js');
+    // the shape a run's freeze writes: a `suggstats` counter of the full lesson key, beside the lesson row
+    for (const [who, id] of [['silinecek', 's-1'], ['kalacak', 's-2']] as const) {
+      await seedPersonal(journal, id, who, 'approved');
+      await bornRun(journal, `inj-${id}`, who);
+      await injectInto(journal, `inj-${id}`, who, [personalLessonKey(who, id)]);
+    }
+    expect((await counterRows(journal, 'suggstats')).map((r) => r.key).sort()).toEqual([personalLessonKey('kalacak', 's-2'), personalLessonKey('silinecek', 's-1')]);
     const { purgeResource } = await import('../src/retention.js');
     await purgeResource(journal, 'silinecek');
-    expect(await journal.getCounters!('suggstats:lesson:res:silinecek:s-1')).toBeUndefined();
-    expect(await journal.get('lesson:res:silinecek:s-1')).toBeUndefined();
-    expect((await journal.getCounters!('suggstats:lesson:res:kalacak:s-2'))?.injected).toBe(1); // the neighbor stays
+    const { sys, at } = await sysOf(journal);
+    expect(await sys.listPersonRecords({ ...at, namespace: 'lesson' }).then((l) => l.filter((r) => r.subjectId === 'silinecek'))).toEqual([]);
+    const left = await counterRows(journal, 'suggstats');
+    expect(left.map((r) => r.key)).toEqual([personalLessonKey('kalacak', 's-2')]); // the neighbor stays
+    expect(left[0]!.value).toBe(1);
   });
 });

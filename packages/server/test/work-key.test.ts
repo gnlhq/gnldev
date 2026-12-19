@@ -21,9 +21,16 @@
 //   `workKey` the REQUEST sent (never one read back out of storage — that is §10.3's tombstone rule),
 //   and the `error` sentence never does: the sentence is the most casually logged field there is.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, derivedRunId } from '@gnldev/durable';
+import { InMemoryJournal, derivedRunId, runOwnerOf } from '@gnldev/durable';
+import { workflow, step } from '@gnldev/workflow';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
+
+/** A run's frozen record as the store reads it (the owner answer's record); undefined when the run is not there. */
+async function inputOf(journal: InMemoryJournal, runId: string): Promise<Record<string, unknown> | undefined> {
+  const o = await runOwnerOf(journal as never, runId);
+  return o.state === 'owned' ? o.record : undefined;
+}
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const mkStream = (arr: any[]) => new ReadableStream({ start(c) { for (const p of arr) c.enqueue(p); c.close(); } });
@@ -46,7 +53,7 @@ function mkModel(): any {
 
 function mkApi() {
   const journal = new InMemoryJournal();
-  return { journal, api: createRestApi({ journal, agents: { a: { model: mkModel() } } }) };
+  return { journal, api: createRestApi({ journal, agents: { a: { model: mkModel() } } }, { allowOpenAccess: true }) };
 }
 
 const post = (api: any, path: string, body: unknown, headers: Record<string, string> = {}) =>
@@ -65,7 +72,7 @@ describe.each([
     expect(expected.startsWith('run1_')).toBe(true);
     await drain(res);
     // The declaration is FROZEN into the run's own record — that is what makes it queryable later.
-    expect(await journal.get<{ workKey?: string }>(`${expected}:input`)).toMatchObject({ workKey: 'invoice-4471' });
+    expect(await inputOf(journal, expected)).toMatchObject({ workKey: 'invoice-4471' });
   });
 
   it('the same workKey is the same work — the second call replays instead of paying twice', async () => {
@@ -75,13 +82,13 @@ describe.each([
     expect(first.headers.get('X-Gnl-Idempotency-Status')).toBe('new');
     await drain(first);
     const id = derivedRunId('agent:a', 'resource', 'u-ayse', 'invoice-4471');
-    const frozen = await journal.get(`${id}:input`);
+    const frozen = await inputOf(journal, id);
     const second = await post(api, path, body);
     expect(second.status).toBe(200);
     expect(second.headers.get('X-Gnl-Run-Id')).toBe(id);
     expect(second.headers.get('X-Gnl-Idempotency-Status')).toBe('replay');
     await drain(second);
-    expect(await journal.get(`${id}:input`)).toEqual(frozen);
+    expect(await inputOf(journal, id)).toEqual(frozen);
   });
 
   it('the same name from two people is two jobs — the address is part of the name', async () => {
@@ -98,7 +105,7 @@ describe.each([
     const res = await post(api, path, { runId: 'raw-1', workKey: 'invoice-4471', resourceId: 'u-ayse', prompt: 'hi' });
     expect(res.status).toBe(400);
     expect((await res.json()).error).toMatch(/BOTH a runId and a workKey/);
-    expect(await journal.get('raw-1:input')).toBeUndefined();
+    expect(await inputOf(journal, 'raw-1')).toBeUndefined();
   });
 
   it("a 'resource' workKey with nobody named is refused, and says what to send", async () => {
@@ -123,7 +130,7 @@ describe.each([
     expect(res.status).toBe(200);
     expect(res.headers.get('X-Gnl-Run-Id')).toBe('raw-1');
     await drain(res);
-    expect(await journal.get('raw-1:input')).toBeDefined();
+    expect(await inputOf(journal, 'raw-1')).toBeDefined();
   });
 });
 
@@ -189,17 +196,11 @@ describe('conflict bodies carry the caller\'s own workKey', () => {
 });
 
 describe('POST /workflows/:name/run — workKey', () => {
-  // Minimal structural WorkflowLike, same shape as workflows.test.ts's.
-  const wf = {
-    build: () => [{ id: 's1' }],
-    run: async (input: any, ctx: { runId: string; journal: any }) => {
-      await ctx.journal.put(`${ctx.runId}:wf:s1`, { echo: input });
-      return { done: true };
-    },
-  };
+  // A real one-step workflow: the engine records its run on the store.
+  const wf = workflow<any>().then(step('s1', async (input: unknown) => ({ echo: input })));
   function mkWfApi() {
     const journal = new InMemoryJournal();
-    return { journal, api: createRestApi({ journal, agents: { a: { model: mkModel() } }, workflows: { w: wf as any } }) };
+    return { journal, api: createRestApi({ journal, agents: { a: { model: mkModel() } }, workflows: { w: wf as any } }, { allowOpenAccess: true }) };
   }
 
   it('names the work and the engine derives the id', async () => {
@@ -208,7 +209,7 @@ describe('POST /workflows/:name/run — workKey', () => {
     expect(res.status).toBe(200);
     const id = derivedRunId('wf:w', 'resource', 'u-ayse', 'nightly-recon');
     expect(res.headers.get('X-Gnl-Run-Id')).toBe(id);
-    expect(await journal.get<{ workKey?: string }>(`${id}:input`)).toMatchObject({ workKey: 'nightly-recon' });
+    expect(await inputOf(journal, id)).toMatchObject({ workKey: 'nightly-recon' });
   });
 
   it("workScope 'org' runs the installation's job under the deployment sentinel", async () => {
@@ -218,7 +219,7 @@ describe('POST /workflows/:name/run — workKey', () => {
     expect(res.status).toBe(200);
     const id = derivedRunId('wf:w', 'org', '~deployment', 'nightly-recon');
     expect(res.headers.get('X-Gnl-Run-Id')).toBe(id);
-    expect(await journal.get<{ workScope?: unknown }>(`${id}:input`)).toMatchObject({
+    expect(await inputOf(journal, id)).toMatchObject({
       workScope: { kind: 'org', value: '~deployment' },
     });
   });

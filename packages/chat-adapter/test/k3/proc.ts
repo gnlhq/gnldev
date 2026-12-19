@@ -72,6 +72,8 @@ const toolProt: Record<string, unknown> =
   : {};
 
 const storage = await openStorage();
+// A fixture is a store an earlier release wrote: its upgrade is due, as for any such store (a fresh store has nothing to upgrade and this is a no-op).
+await (storage as any).upgrade?.();
 const config: any = {
   storage, preset: 'assistant',
   memoryFactory: (st: any) => new AgentMemory({ storage: st }),
@@ -88,6 +90,7 @@ const config: any = {
   } } } },
 };
 const api = createRestApi(config, {
+  allowOpenAccess: true,
   surfaces: [chatSurface()], protectionsBanner: false,
   ...(prot === 'dup' ? { limits: { sideEffectDuplicates: { action: 'suspend', scope: 'thread' } } } : {}),
 } as any);

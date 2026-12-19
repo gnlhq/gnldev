@@ -8,10 +8,15 @@
 // the owner record but not the person's thread (measured: 1 in ~10 runs of the background-tool D4
 // scenario, where the erasing process had just started). Each case below is one fresh store whose
 // first call is the one named.
+//
+// On today's store the journal's key members (`listKeys`, `readRange`, `listOwnerRecords`, `deletePrefix` over a key range) are gone
+// (CHANGELOG: "`get`, `put`, `putIfAbsent`, `listKeys`, `putIfMatch`, `deletePrefix`, `applyBatch` ... removed"), so their cases are the
+// prefix lookups that remain: a run listing, a count and a change listing by run-id prefix, the work store's id-prefix delete, and an erasure as the first call of a process (which reads the person's runs, threads and owner rows by prefix).
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { eraseSubject } from '../src/erase.js';
-import { threadOwnerKey } from '../src/thread-owner.js';
+import { user } from '../src/contract.js';
+import { seedRun } from './store-seed.js';
 import { createRequire } from 'node:module';
 
 const URL0 = process.env.GNL_PG_URL;
@@ -42,11 +47,9 @@ describe.skipIf(!URL0)('a Postgres store just started: its first call answers as
     const u = new URL(URL0!); u.pathname = `/${NAME}`; url = u.toString();
     writer = new PostgresStorage({ connectionString: url });
     await writer.init();
-    const j = writer.runs as any;
-    for (const id of ['pfx-r1', 'pfx-r2', 'other-r3']) await j.put(`${id}:input`, { _v: 1, prompt: 'p', resourceId: 'alice' });
-    await j.put('pfx-r1:ev:0001', { e: 1 });
-    await j.put('pfx-r1:ev:0002', { e: 2 });
-    await j.put(threadOwnerKey('T1'), { resourceId: 'alice', at: 1 });
+    for (const id of ['pfx-r1', 'pfx-r2', 'other-r3']) await seedRun(writer.runs, id, { caller: user('alice') });
+    // The person's thread, owned by her: created with her as owner, two messages on it.
+    await writer.memory!.upsertThread({ id: 'T1', resourceId: 'alice', createdAt: 1, updatedAt: 1 } as never);
     await writer.memory!.appendMessages('T1', [msg('T1', 1, 'hello'), msg('T1', 2, 'again')]);
     await writer.work!.append('nspfx:a', { x: 1 }, 'jobpfx-1');
     await writer.work!.append('nspfx:b', { x: 2 }, 'jobpfx-2');
@@ -58,20 +61,10 @@ describe.skipIf(!URL0)('a Postgres store just started: its first call answers as
 
   it('the booted writer sees what it wrote (the baseline every case compares with)', async () => {
     const j = writer.runs as any;
-    expect((await j.listKeys('pfx-')).length).toBe(4);
     expect(await j.countRuns({ runIdPrefix: 'pfx-' })).toBe(2);
-  });
-
-  it('listKeys', async () => {
-    expect(await (fresh().runs as any).listKeys('pfx-r1:')).toEqual(await (writer.runs as any).listKeys('pfx-r1:'));
-  });
-
-  it('readRange', async () => {
-    expect((await (fresh().runs as any).readRange('pfx-r1:ev:', { limit: 10 })).length).toBe(2);
-  });
-
-  it('listOwnerRecords', async () => {
-    expect(await (fresh().runs as any).listOwnerRecords('alice', { prefix: 'thread:' })).toEqual([threadOwnerKey('T1')]);
+    expect((await j.listRuns({ runIdPrefix: 'pfx-', limit: 10 })).items.map((r: { runId: string }) => r.runId).sort()).toEqual(['pfx-r1', 'pfx-r2']);
+    expect((await writer.memory!.getThread('T1'))?.resourceId).toBe('alice');
+    expect((await writer.memory!.getMessages('T1')).items.length).toBe(2);
   });
 
   it('countRuns by id prefix', async () => {
@@ -88,19 +81,15 @@ describe.skipIf(!URL0)('a Postgres store just started: its first call answers as
     expect(page.items.map((r: { runId: string }) => r.runId).sort()).toEqual(['pfx-r1', 'pfx-r2']);
   });
 
-  it('the work store: deleteIdPrefix, then deletePrefix', async () => {
+  it('the work store: deleteIdPrefix', async () => {
     expect(await fresh().work!.deleteIdPrefix!('jobpfx-1')).toBe(1);
-    expect(await fresh().work!.deletePrefix!('nspfx:')).toBe(1);
-  });
-
-  it('deletePrefix on the journal, inside a run (a key range, not a run id)', async () => {
-    expect(await (fresh().runs as any).deletePrefix('pfx-r1:ev:')).toBe(2);
-    expect(await (writer.runs as any).get('pfx-r1:ev:0001')).toBeUndefined();
   });
 
   it('eraseSubject as the first thing a process does: the person\'s thread goes', async () => {
+    expect((await writer.memory!.getMessages('T1')).items.length, 'the thread has messages before the erasure').toBe(2);
     await eraseSubject(fresh(), 'alice');
     expect((await writer.memory!.getMessages('T1')).items).toEqual([]);
-    expect(await (writer.runs as any).get(threadOwnerKey('T1'))).toBeUndefined();
+    expect(await writer.memory!.getThread('T1'), 'the person\'s thread (her owner record) is gone').toBeUndefined();
+    expect((await (writer.runs as any).listRuns({ runIdPrefix: 'pfx-', limit: 10 })).items, 'her runs are gone').toEqual([]);
   });
 });

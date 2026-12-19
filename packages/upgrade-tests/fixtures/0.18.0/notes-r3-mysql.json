@@ -1,0 +1,369 @@
+{
+ "writtenBy": "packages/upgrade-tests/generate/0.18.0-r3.mjs",
+ "version": "0.18.0",
+ "clockStart": "2026-11-09T12:00:00.000Z",
+ "notes": {
+  "world": {
+   "notBorn": [],
+   "keys": 146,
+   "sweptKeys": [
+    "F:swept",
+    "L:swept",
+    "S:swept",
+    "a1:m1:swept",
+    "a1:swept",
+    "a:b:c:swept",
+    "a:b:swept",
+    "a:bb:swept",
+    "a:swept",
+    "d1:m1:s1:swept",
+    "d1:m1:swept",
+    "d1:swept",
+    "e:swept",
+    "ev:1:swept",
+    "invoice:outcome:swept",
+    "n:comp:2:swept",
+    "net:p1:s1:swept",
+    "org:acme:a:b:swept",
+    "org:acme:a:swept",
+    "org:acme:x:cfg:1:swept",
+    "org:acme:x:swept",
+    "org:cfg:k:swept",
+    "org:comp:k:swept",
+    "org:lease:k:swept",
+    "org:net:k:swept",
+    "p:output:7:swept",
+    "q:swept",
+    "q:swept:swept",
+    "r:input:swept",
+    "s:lock:swept",
+    "tool:abc:swept",
+    "u:swept",
+    "u:task-spec:1:swept",
+    "v:sugg:1:swept",
+    "v:swept",
+    "w:comp:2:swept",
+    "w:swept",
+    "wf:p1:c1:swept",
+    "x:cfg:1:swept",
+    "x:swept",
+    "y:fire:1:swept",
+    "y:swept",
+    "z:lease:9:swept",
+    "z:swept"
+   ],
+   "answers": {
+    "/a": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/a:b": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/a:b:c": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/a:bb": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/x": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/x:cfg:1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/y": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/y:fire:1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/z": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/z:lease:9": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/w": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/w:comp:2": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/v": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/v:sugg:1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/u": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/u:task-spec:1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/p:output:7": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/q": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/q:swept": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/r:input": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/s:lock": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/ev:1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/tool:abc": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/invoice:outcome": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/L": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/F": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/S": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/e": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "acme/a": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "acme/a:b": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "acme/x": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "acme/x:cfg:1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "comp/k": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "net/k": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/wf:p1:c1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/net:p1:s1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/a1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/a1:m1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/d1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/d1:m1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/d1:m1:s1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/n:comp:2": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "cfg/k": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "lease/k": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/L:m1": {
+     "outcome": "asked",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/F:m1": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/S:cfg:m": {
+     "outcome": "asked",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/live1": {
+     "outcome": "asked",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/live1:m1": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "acme/L": {
+     "outcome": "asked",
+     "effects": 0,
+     "exactKey": false
+    },
+    "acme/L:m1": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/q:swept2": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/q:sweptlog": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/a1:m2": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/n": {
+     "outcome": "RunOwnerMismatchError",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/fresh1": {
+     "outcome": "ran",
+     "effects": 1,
+     "exactKey": false
+    },
+    "/x:cfg": {
+     "outcome": "RunOwnerMismatchError",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/a:b:c:d": {
+     "outcome": "ran",
+     "effects": 1,
+     "exactKey": false
+    },
+    "/q:swept:x": {
+     "outcome": "ran",
+     "effects": 1,
+     "exactKey": false
+    },
+    "/k": {
+     "outcome": "ran",
+     "effects": 1,
+     "exactKey": false
+    },
+    "/wf:p1:c2": {
+     "outcome": "ran",
+     "effects": 1,
+     "exactKey": false
+    },
+    "acme/fresh2": {
+     "outcome": "ran",
+     "effects": 1,
+     "exactKey": false
+    }
+   }
+  }
+ }
+}

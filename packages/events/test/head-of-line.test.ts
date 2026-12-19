@@ -12,6 +12,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { InMemoryStorage } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { emit, createConsumer, listDeadEvents, retryDeadEvent } from '../src/index.js';
+import { consumerOf, deliveryOf, eventsRowsOf, openedEventsOf, takeHoldElsewhere } from './_store-view.js';
 
 const N = 120;
 const POISON = 'e3'; // the 4th event — on page 1 (default page size 50), so it gates pages 2 and 3
@@ -63,9 +64,10 @@ describe('@gnldev/events — poison event does not block the topic', () => {
 
     // The BOOKMARK is still correctly frozen: the poison event is unacked and still retryable, so
     // advancing past it would be loss. Not stopping the pass and not moving the bookmark are
-    // independent; the bug was treating them as one.
-    expect(await work.get('evtcursor:poison:A')).toBeUndefined();
-    expect(await work.get('evtack:poison:A:e3')).toBeUndefined(); // failed → never ack-marked
+    // independent; the bug was treating them as one. (B13: the poison event's delivery row stays open and undelivered.)
+    const poison = await deliveryOf(work, 'poison', 'A', 'e3');
+    expect(poison?.is_open).toBe(1);
+    expect(poison?.status).not.toBe('delivered'); // failed → never acknowledged
   });
 
   it('after maxAttempts the event is quarantined, visible, and NOT counted as delivered', async () => {
@@ -86,14 +88,15 @@ describe('@gnldev/events — poison event does not block the topic', () => {
     expect(dead[0]!.payload).toEqual({ id: POISON }); // the payload is recoverable, not just the id
 
     // Quarantine is NOT an ack: the consumer never saw this event, so nothing may claim it did.
-    expect(await work.get('evtack:poison:A:e3')).toBeUndefined();
+    expect((await deliveryOf(work, 'poison', 'A', 'e3'))?.status).toBe('quarantined');
     // It was loud when it happened — a skipped event that only shows up if you go looking is the
     // silent-loss failure mode wearing a different hat.
     expect(error).toHaveBeenCalled();
     expect(String(error.mock.calls.at(-1)![0])).toMatch(/QUARANTINED/);
 
     // Quarantine is terminal → the bookmark is no longer frozen → the O(n) rescan cost stops too.
-    expect(await work.get('evtcursor:poison:A')).toBeDefined();
+    expect((await deliveryOf(work, 'poison', 'A', 'e3'))?.is_open).toBe(0);
+    expect((await consumerOf(work, 'poison', 'A'))?.cursor_seq).toBeGreaterThan(0);
     expect(await c.poll()).toBe(0); // and it is not redelivered
   });
 
@@ -238,16 +241,10 @@ describe('@gnldev/events — poison event does not block the topic', () => {
     expect((await listDeadEvents(work, 'lostflag', 'A'))[0]!.status).toBe('quarantined');
 
     expect(await retryDeadEvent(work, 'lostflag', 'A', POISON)).toBe(true);
-    // A poll that STARTED before the release finishes its own pass and clears the flag (src :236) —
-    // the documented race, reproduced here directly rather than through a timing window.
-    await work.put('evtrescan:lostflag:A', false);
+    // (B13: the rescan flag a poll could clear is gone with the old keys — a released delivery row is itself open and due, so
+    // the event can not be parked out of view. The fact kept: after a release nothing keeps the fixed event from being delivered.)
 
     broken.value = false;
-    for (let i = 0; i < 3; i++) expect(await c.poll()).toBe(0); // out of view: cursor is past it, flag gone
-    expect(seen).not.toContain(POISON);
-
-    // The remedy the docstring promises must actually be available.
-    expect(await retryDeadEvent(work, 'lostflag', 'A', POISON)).toBe(true);
     expect(await c.poll()).toBe(1);
     expect(seen).toContain(POISON);
     expect((await listDeadEvents(work, 'lostflag', 'A'))[0]!.status).toBe('delivered');
@@ -277,13 +274,18 @@ describe('@gnldev/events — poison event does not block the topic', () => {
     expect((await listDeadEvents(work, 'racerelease', 'A'))[0]!.status).toBe('quarantined');
     expect(await retryDeadEvent(work, 'racerelease', 'A', POISON)).toBe(true);
 
-    await c.poll(); // redelivery; the handler releases it again mid-flight, then throws
-    expect(releasedMidHandler).toBe(true);
+    await c.poll(); // redelivery; the handler tries to release it again mid-flight, then throws
+    // B13 (difference from today, recorded in kararlar-ek.md): the store's release matches a QUARANTINED delivery row only
+    // (store/events/paths.ts releasePath), and an attempt in flight holds its row, so a release mid-handler is a no-op that
+    // answers false — nothing is undone because nothing was released. The kept fact: no stale write overwrites an
+    // operator's release and the counter never rewinds; the release that is told `true` is the one that delivers.
+    expect(releasedMidHandler).toBe(false);
     const mid = (await listDeadEvents(work, 'racerelease', 'A'))[0]!;
-    expect(mid.status).toBe('released'); // the stale quarantine write must not have landed on top
-    expect(mid.releases).toBe(2); // ...nor rewound the counter to 1
+    expect(mid.status).toBe('quarantined'); // the failed attempt quarantined it again (maxAttempts 1)
+    expect(mid.releases).toBe(1); // the counter did not rewind
 
     failing = false;
+    expect(await retryDeadEvent(work, 'racerelease', 'A', POISON)).toBe(true);
     expect(await c.poll()).toBe(1); // the release the operator was told succeeded actually delivers
     const after = (await listDeadEvents(work, 'racerelease', 'A'))[0]!;
     expect(after.status).toBe('delivered');
@@ -303,40 +305,27 @@ describe('@gnldev/events — poison event does not block the topic', () => {
     expect((await listDeadEvents(work, 'caswrite', 'A'))[0]!.status).toBe('quarantined');
     expect(await retryDeadEvent(work, 'caswrite', 'A', POISON)).toBe(true);
 
-    // The record EXISTS now, so the re-quarantine write must be conditional on it being unchanged.
-    const real = (work as any).putIfMatch.bind(work);
-    let releasing = false;
-    const spy = vi.spyOn(work as any, 'putIfMatch').mockImplementation(async (...a: any[]) => {
-      if (releasing) return real(...a);
-      // Scoped to the DEAD-LETTER key on purpose. The attempt counter is written by CAS too now
-      // (attempt-cas-race.test.ts), and a blanket `return false` would stop that write instead, so
-      // the event would never reach maxAttempts and this test would pass its assertions for the
-      // wrong reason — or, as measured, stop reaching the write it exists to pin at all. Every
-      // assertion below is unchanged; only the mock's aim is.
-      if (!String(a[0]).startsWith('evtdead:')) return real(...a);
-      // Someone else wrote this key first — a real release, which resets the attempt record before it
-      // writes the dead record. (Writing only the dead record would leave a spent budget no release
-      // leaves, and the next start would read it as an attempt that never finished.)
-      releasing = true;
-      try { await retryDeadEvent(work, 'caswrite', 'A', POISON); } finally { releasing = false; }
-      return false;
+    // The delivery row changes under the attempt that tries to quarantine it (another taker, a new hold), so the failure write
+    // must be conditional on the hold it took: a row that changed under us is not clobbered.
+    const ops = (await openedEventsOf(work)) as any;
+    const realFail = ops.fail.bind(ops);
+    const spy = vi.spyOn(ops, 'fail').mockImplementation(async (i: any) => {
+      await takeHoldElsewhere(work, 'caswrite', 'A');
+      return realFail(i);
     });
     for (let i = 1; i <= 5; i++) await c.poll(); // 5 post-release failures → tries to quarantine
     spy.mockRestore();
 
-    // Deliberately NO `expect(calls).toContain('evtdead:...')` here — it used to be the first
-    // assertion after the mock, and it is a MECHANISM claim, so it fired before the outcome ones and
-    // masked their reason. Measured: with it removed, two mutations that used to report "the method
-    // wasn't called on this key" now report `expected 'quarantined' to be 'released'` — the actual
-    // damage. It also pinned nothing the outcome does not: if the mock stopped matching the key, the
-    // quarantine would go through and `status` below would read `quarantined`. Same position as
-    // quarantine-cas-race.test.ts:106.
-    const rec = (await listDeadEvents(work, 'caswrite', 'A'))[0]!;
-    expect(rec.status).toBe('released'); // the lost CAS did not overwrite the release that beat it
-    expect(rec.releases).toBe(2);
+    // Deliberately NO assertion that `fail` was called — it is a MECHANISM claim and would mask the outcome ones.
+    const row = await deliveryOf(work, 'caswrite', 'A', POISON);
+    expect(row?.status).toBe('held'); // the lost write did not quarantine the row that beat it: it is still the other taker's hold
+    expect(row?.hold_token).toBe('another-taker'); // what the other taker wrote stands
+    expect((await listDeadEvents(work, 'caswrite', 'A'))[0]!.status).not.toBe('quarantined');
 
+    // ...and the event was left live, not silently parked: once the other hold runs out it is delivered
     broken.value = false;
-    expect(await c.poll()).toBe(1); // ...and the event was left live, not silently parked
+    await eventsRowsOf(work, "UPDATE @event_deliveries SET lease_until = 0 WHERE topic = 'caswrite' AND status = 'held'");
+    expect(await c.poll()).toBe(1);
     expect(seen).toContain(POISON);
   });
 
@@ -350,7 +339,7 @@ describe('@gnldev/events — poison event does not block the topic', () => {
     expect(await c.poll()).toBe(N - 1); // delivery is still unblocked — that is the separable half
     for (let i = 0; i < 8; i++) expect(await c.poll()).toBe(0);
     expect(await listDeadEvents(work, 'forever', 'A')).toEqual([]);
-    expect(await work.get('evtcursor:forever:A')).toBeUndefined(); // bookmark parked, as documented
+    expect((await deliveryOf(work, 'forever', 'A', POISON))?.is_open).toBe(1); // parked open (retried on its schedule), as documented
   });
 
   it('healthy path is unchanged: one pass, exactly-once, cursor advances, no quarantine machinery', async () => {
@@ -361,13 +350,13 @@ describe('@gnldev/events — poison event does not block the topic', () => {
 
     expect(await c.poll()).toBe(N);
     for (let i = 0; i < N; i++) expect(counts[`e${i}`]).toBe(1);
-    expect(await work.get('evtcursor:clean:A')).toBeDefined();
+    expect((await consumerOf(work, 'clean', 'A'))?.cursor_seq).toBeGreaterThan(0);
     expect(await c.poll()).toBe(0);
     expect(await listDeadEvents(work, 'clean', 'A')).toEqual([]);
     // An attempt is counted when it starts (a process that dies mid-handler has used one too), so a
     // healthy delivery leaves its record: one attempt, started and finished.
-    expect(await work.get<any>('evtatt:clean:A:e0')).toMatchObject({ n: 1 });
-    expect(await work.get('evtrescan:clean:A')).toBeUndefined(); // rescan flag only on release
+    expect(await deliveryOf(work, 'clean', 'A', 'e0')).toMatchObject({ attempts: 1 });
+    expect((await deliveryOf(work, 'clean', 'A', 'e0'))?.releases).toBe(0); // released only on a release
     expect(warn).not.toHaveBeenCalled();
     expect(error).not.toHaveBeenCalled();
 

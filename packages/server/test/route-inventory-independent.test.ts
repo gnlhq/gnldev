@@ -28,7 +28,7 @@ const model: any = {
 const wf = { build: () => [{ id: 's1' }], run: async () => ({ ok: true }) };
 
 const base = () => ({ journal: new InMemoryJournal(), agents: { a: { model } } });
-const mk = (cfg?: object, opts?: object) => createRestApi({ ...base(), ...cfg } as never, opts as never);
+const mk = (cfg?: object, opts?: object) => createRestApi({ ...base(), ...cfg } as never, { allowOpenAccess: true, ...opts } as never);
 const sig = (h: { routeTable: readonly { method: string; path: string }[] }) => h.routeTable.map((r) => `${r.method} ${r.path}`);
 
 /** A concrete URL for a pattern: `/agents/:name/run` → `/agents/X/run`. */

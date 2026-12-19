@@ -9,7 +9,8 @@ export type JournalSource = RunJournal | Storage | (Journal & JournalReader);
  */
 export function readerOf(source: JournalSource): Journal & JournalReader {
   const s = source as Partial<Journal & JournalReader>;
-  return typeof s.listRunsPaged === 'function' && typeof s.readRun === 'function' && typeof s.get === 'function'
+  // A journal (or a view of one) reads runs by page; a store's `runs` (a RunJournal) and the store itself do not.
+  return typeof s.listRunsPaged === 'function' && typeof s.readRun === 'function'
     ? (source as Journal & JournalReader)
     : toJournal(source as RunJournal | Storage);
 }

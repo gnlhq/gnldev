@@ -30,6 +30,30 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./contract": {
+      "types": "./dist/contract.d.ts",
+      "default": "./dist/contract.js"
+    },
+    "./system-store": {
+      "types": "./dist/system-store.d.ts",
+      "default": "./dist/system-store.js"
+    },
+    "./events-store": {
+      "types": "./dist/events-store.d.ts",
+      "default": "./dist/events-store.js"
+    },
+    "./queue-store": {
+      "types": "./dist/queue-store.d.ts",
+      "default": "./dist/queue-store.js"
+    },
+    "./records-store": {
+      "types": "./dist/records-store.d.ts",
+      "default": "./dist/records-store.js"
+    },
+    "./scheduler-store": {
+      "types": "./dist/scheduler-store.d.ts",
+      "default": "./dist/scheduler-store.js"
+    },
     "./sqlite": {
       "types": "./dist/sqlite-storage.d.ts",
       "default": "./dist/sqlite-storage.js"
@@ -65,7 +89,7 @@
     "examples"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node -e \"require('node:fs').cpSync('src/store/ddl','dist/store/ddl',{recursive:true,filter:(p)=>!p.endsWith('.py')})\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },

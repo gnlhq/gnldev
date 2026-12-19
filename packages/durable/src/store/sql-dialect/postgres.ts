@@ -1,0 +1,187 @@
+// The Postgres dialect and connection of the store layer (driver `pg`, loaded as today's PostgresStorage
+// loads it: an optional peer, by Node at run time).
+//
+// Every session runs with TimeZone UTC, so a timestamptz read as `::text` is the same text in every process
+// (THE EXACT TIME: `col::text` reads it, `$n::timestamptz` binds it back, exact to the microsecond).
+import { requireOptionalPeer } from '../../optional-peer.js';
+import { LockLog, type LockRecorder } from '../lock-record.js';
+import { exactRaw, exactTime, type ExactTime } from '../time.js';
+import { runTransaction, type RetryReason, type TxOptions } from '../transaction.js';
+import { money, type Money } from '../values.js';
+import { bigIntOf, bufferOf, intOf, shortName, type QueryResult, type SqlDialect, type SqlEngine, type SqlQuery, type SqlTx } from './dialect.js';
+
+const code = (e: unknown): string | undefined => (e as { code?: unknown } | null)?.code as string | undefined;
+
+export const postgresDialect: SqlDialect = {
+  name: 'postgres',
+  family: 'postgres',
+  id: (n) => `"${n.replace(/"/g, '""')}"`,
+  table: (s) => `"gnl_${s}"`,
+  storeNow: 'clock_timestamp()',
+  plusMs: (t, ms) => `(${t} + (${ms}) * INTERVAL '1 millisecond')`,
+  exactTimeRead: (c) => `(${c})::text`,
+  exactTimeBind: (p) => `${p}::timestamptz`,
+  moneyBind: (p) => `${p}::numeric`,
+  lockSuffix: (m) => (m === 'exclusive' ? ' FOR UPDATE' : ' FOR SHARE'),
+  firstWins: 'on-conflict',
+  classify(e): RetryReason | undefined {
+    switch (code(e)) {
+      case '40P01': return 'deadlock';
+      case '40001': return 'serialization';
+      case '23505': return 'duplicate';
+      default: return undefined;
+    }
+  },
+  isDuplicateKey: (e) => code(e) === '23505',
+  jsonRead: (c, q) => `${q ? `${q}.` : ''}"${c}"::text AS "${c}"`,
+  boolParam: (p) => `${p}::boolean`,
+  bindBool: (b) => b,
+  bindInt: (n) => (typeof n === 'bigint' ? n.toString() : n),
+  bindBytes: (b) => bufferOf(b),
+  bindMoney: (m) => m,
+  bindTime: (t) => exactRaw(t, 'postgres'),
+  readText: (v) => (v === null || v === undefined ? null : String(v)),
+  readBytes: bufferOf,
+  readInt: intOf,
+  readBigInt: bigIntOf,
+  readBool: (v) => (v === null || v === undefined ? null : v === true),
+  readMoney: (v) => (v === null || v === undefined ? null : money('money', String(v))),
+  readTime(v): ExactTime | null {
+    if (v === null || v === undefined) return null;
+    if (typeof v !== 'string') throw new TypeError('@gnldev/durable: a Postgres time is read with exactTimeRead (its ::text), never as a Date');
+    return exactTime('postgres', v);
+  },
+};
+
+interface PgClient { query(sql: string, params?: readonly unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount: number | null }>; release(err?: unknown): void }
+interface PgPool {
+  connect(): Promise<PgClient>;
+  query(sql: string, params?: readonly unknown[]): Promise<{ rows: Record<string, unknown>[]; rowCount: number | null }>;
+  on(event: string, fn: (...a: any[]) => void): unknown;
+  end(): Promise<void>;
+}
+
+const result = (r: { rows: Record<string, unknown>[]; rowCount: number | null }): QueryResult => ({ rows: r.rows ?? [], rowCount: r.rowCount ?? r.rows?.length ?? 0 });
+
+/** The advisory lock key the schema's creators take, one at a time per database. */
+import { explainRefusal, warnThinBudget, type ConnectionBudget } from './budget.js';
+
+const SCHEMA_LOCK = 'SELECT pg_advisory_xact_lock(hashtext(\'gnl_store_schema\'))';
+
+export async function openPostgres(opts: { connectionString?: string; pool?: unknown; poolSize?: number; warn?: (m: string) => void }): Promise<SqlEngine> {
+  // THE HANDED POOL (lead ruling): a pool the class was given is the store's connection — no second pool, and it is
+  // the class's to end. Otherwise the store opens its own pool on the connection string.
+  const handed = opts.pool as PgPool | undefined;
+  if (!handed && !opts.connectionString) throw new Error('@gnldev/durable: a Postgres store needs a pool or a connection string');
+  const pool: PgPool = handed ?? new (requireOptionalPeer<{ Pool: new (c: Record<string, unknown>) => PgPool }>('pg').Pool)({ connectionString: opts.connectionString, max: opts.poolSize ?? 10 });
+  const endOwn = (): Promise<void> => (handed ? Promise.resolve() : pool.end());
+  if (!handed) pool.on('error', () => undefined); // an idle client's error: the next checkout reconnects
+  const log = new LockLog();
+  // THE CONNECTION BUDGET (budget.ts): read once at open; a refused connection afterwards names the arithmetic.
+  let budget: ConnectionBudget | undefined;
+  const explain = (e: unknown): never => { throw explainRefusal('postgres', budget, e); };
+  // ONE STATEMENT AT A TIME PER CONNECTION: a client is checked out, and its session settings are sent and ANSWERED
+  // before its first statement. They used to be sent from the pool's 'connect' event without waiting, so the first
+  // statement was handed to a client still executing them — what `pg` deprecates (and will refuse in pg@9).
+  const prepared = new WeakSet<PgClient>();
+  // While a client is lent out its 'error' (a dropped connection) is heard here — the statement it carries fails
+  // with it — rather than thrown as an unhandled event; the pool hears it again once the client is back.
+  const ignore = (): void => undefined;
+  const lent = (c: PgClient, on: boolean): void => { const e = c as unknown as { on?: (n: string, f: () => void) => void; removeListener?: (n: string, f: () => void) => void }; if (on) e.on?.('error', ignore); else e.removeListener?.('error', ignore); };
+  const checkout = async (): Promise<PgClient> => {
+    const c = await pool.connect().catch(explain);
+    lent(c, true);
+    if (handed || prepared.has(c)) return c;
+    try {
+      // UTC, and READ COMMITTED for every statement of the session: the store's statements are written for it (design §1,
+      // as MySQL's sessions), never for whatever `default_transaction_isolation` the database or its role was given.
+      await c.query(`SET TIME ZONE 'UTC'; SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED`);
+    } catch (e) { lent(c, false); c.release(e); return explain(e); }
+    prepared.add(c);
+    return c;
+  };
+  const query: SqlQuery = async (sql, params) => {
+    const c = await checkout();
+    let broken: unknown;
+    // As `pool.query` did: a statement that failed gives its client back as broken (the pool drops it).
+    try { return result(await c.query(sql, params as unknown[])); } catch (e) { broken = e; return explain(e); } finally { lent(c, false); c.release(broken); }
+  };
+  // The budget is read FIRST, by the pool's own one-statement call (no session setting is needed to read it), so a
+  // refusal of the store's first checkout -- its first statement or its schema at `init()` -- already names the
+  // arithmetic. A server that cannot answer it is left alone: this is advice, not a gate.
+  try {
+    const serverMax = Number((await pool.query('SHOW max_connections')).rows[0]?.max_connections);
+    if (Number.isFinite(serverMax)) {
+      // A handed pool is the store's connection whatever size a caller asked for (the 0.18 probe opens it with 1):
+      // the connections it reserves are its own `max`.
+      const handedMax = Number((handed as { options?: { max?: unknown } } | undefined)?.options?.max);
+      budget = { poolMax: Number.isInteger(handedMax) && handedMax > 0 ? handedMax : opts.poolSize ?? 10, serverMax };
+      warnThinBudget('postgres', budget, opts.warn);
+    }
+  } catch { /* left alone, as said */ }
+  let serverVersion: string;
+  try {
+    serverVersion = String((await query('SHOW server_version')).rows[0]?.server_version ?? '');
+  } catch (e) { await endOwn().catch(() => undefined); throw e; }
+  // PG-MEM (its version says so) cannot hold the store: the schema's generated columns (`runs.status`), its catalog
+  // (`pg_tables`) and its advisory locks are not implemented there. Said at open, by name — not as the first DDL
+  // statement it rejects, and not by falling back to a store in this process's memory.
+  if (/\(pg-mem\)/.test(serverVersion)) {
+    await endOwn().catch(() => undefined);
+    throw new Error('@gnldev/durable: this Postgres pool is pg-mem, which cannot hold the store (it implements no generated column, no `pg_tables` catalog and no advisory lock) — for a store in this process use InMemoryStorage; for Postgres pass a real server.');
+  }
+  // ADVISORY LOCKS ARE REQUIRED (B18): the schema's creators, the process liveness and the run holds take them. A
+  // Postgres server without them (a proxy or a fork that drops them) is refused here, at open, with a message, rather
+  // than failing later in the middle of a run.
+  try {
+    await query(`SELECT pg_try_advisory_xact_lock(7140951082473365311::bigint) AS ok`);
+  } catch (e) {
+    await endOwn().catch(() => undefined);
+    throw new Error(`@gnldev/durable: this Postgres server does not provide advisory locks (pg_try_advisory_xact_lock: ${(e as Error)?.message ?? String(e)}), which the store needs for its schema, its run holds and its process liveness — use a Postgres server (or a compatible one) that provides them.`);
+  }
+
+  const runner = {
+    classify: postgresDialect.classify,
+    async attempt<T>(fn: (tx: SqlTx) => Promise<T>, locks: LockRecorder, attempt: number): Promise<T> {
+      const c = await checkout();
+      let broken: unknown;
+      // A transaction's statements go to its one client in turn: two started together (a `Promise.all` in `fn`)
+      // are chained here, in the order they were made, rather than handed to a client still executing the first.
+      let turn: Promise<unknown> = Promise.resolve();
+      const inTurn = (sql: string, p?: readonly unknown[]) => { const r = turn.then(() => c.query(sql, p as unknown[])); turn = r.catch(() => undefined); return r; };
+      try {
+        // The level is named on every transaction, a handed pool's too (whose sessions the store does not set): a database
+        // whose default is REPEATABLE READ or SERIALIZABLE would roll back two writers of one counter row (40001) where
+        // READ COMMITTED waits for the first and reads its commit.
+        await c.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+        const tx: SqlTx = { dialect: postgresDialect, locks, attempt, query: async (sql, p) => result(await inTurn(sql, p)) };
+        const out = await fn(tx);
+        await inTurn('COMMIT');
+        return out;
+      } catch (e) {
+        // In turn too: a statement `fn` started and did not wait for (a `Promise.all` that rejected early) ends first.
+        await inTurn('ROLLBACK').catch((r) => { broken = r; });
+        throw e;
+      } finally { lent(c, false); c.release(broken); }
+    },
+  };
+  const engine: SqlEngine = {
+    family: 'sql',
+    dialect: postgresDialect,
+    log,
+    serverVersion,
+    transaction: (fn, o?: TxOptions) => runTransaction(runner, log, fn, o),
+    query,
+    schemaSession: (fn) => runTransaction(runner, log, async (tx) => { await tx.query(SCHEMA_LOCK); return fn(tx.query); }, { label: 'schema' }),
+    async catalog(q) {
+      const t = await q(`SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename LIKE 'gnl\\_%'`);
+      const i = await q(`SELECT tablename, indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename LIKE 'gnl\\_%'`);
+      return {
+        tables: new Set(t.rows.map((r) => shortName(String(r.tablename)))),
+        indexes: new Set(i.rows.map((r) => `${shortName(String(r.tablename))}/${String(r.indexname)}`)),
+      };
+    },
+    close: endOwn,
+  };
+  return engine;
+}

@@ -4,7 +4,7 @@
 // StudioAgentRunner's JSDoc). These tests seed records directly (mirroring what @gnldev/server's boot would
 // have written) and drive the review/approve/block surface + its platform-admin gating + audit trail.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, recordAgent, fingerprintAgent, listLog } from '@gnldev/durable';
+import { InMemoryJournal, recordAgent, fingerprintAgent, readAuditPage } from '@gnldev/durable';
 import { roleAuth } from '@gnldev/auth';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
@@ -16,7 +16,7 @@ describe('@gnldev/studio agent approval registry', () => {
     const journal = new InMemoryJournal();
     await recordAgent(journal, 'a', fingerprintAgent('a', { model: 'openai/gpt-4o' } as any));
     await recordAgent(journal, 'b', fingerprintAgent('b', { model: 'openai/gpt-4o' } as any));
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await call(app, '/agents/registry');
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -27,7 +27,7 @@ describe('@gnldev/studio agent approval registry', () => {
   it('POST .../approve and .../block flip status and are recorded in __audit__ (ROOT journal)', async () => {
     const journal = new InMemoryJournal();
     await recordAgent(journal, 'a', fingerprintAgent('a', { model: 'openai/gpt-4o' } as any));
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     const approve = await call(app, '/agents/registry/a/approve', {
       method: 'POST', headers: JH(), body: JSON.stringify({ note: 'reviewed' }),
@@ -43,13 +43,13 @@ describe('@gnldev/studio agent approval registry', () => {
     expect(block.status).toBe(200);
     expect((await block.json()).record.status).toBe('blocked');
 
-    const auditItems = await listLog(journal, '__audit__');
-    const actions = auditItems.map((it: any) => it.payload.action);
+    const auditItems = (await readAuditPage(journal, { limit: 50 })).items;
+    const actions = auditItems.map((it) => it.action);
     expect(actions).toContain('agent.approve');
     expect(actions).toContain('agent.block');
-    const blockEntry = auditItems.find((it: any) => it.payload.action === 'agent.block');
-    expect(blockEntry.payload.target).toBe('a');
-    expect(blockEntry.payload.detail).toEqual({ note: 'incident' });
+    const blockEntry = auditItems.find((it) => it.action === 'agent.block')!;
+    expect(blockEntry.target).toBe('a');
+    expect(blockEntry.detail).toEqual({ note: 'incident' });
   });
 
   it('a viewer (read-only) is denied write access to approve/block', async () => {
@@ -67,7 +67,7 @@ describe('@gnldev/studio agent approval registry', () => {
 
   it('capabilities.agentRegistry reflects a writable + listKeys-capable journal', async () => {
     const journal = new InMemoryJournal();
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const caps = await (await call(app, '/capabilities')).json();
     expect(caps.agentRegistry).toBe(true);
   });

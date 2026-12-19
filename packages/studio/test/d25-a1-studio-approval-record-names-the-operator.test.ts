@@ -13,6 +13,7 @@
 import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { InMemoryJournal, createBatch, STAFF } from '@gnldev/durable';
 import { roleAuth } from '@gnldev/auth';
+import { answerOf } from './answers-of.js';
 import { createStudioApi } from '../src/server.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
@@ -45,7 +46,7 @@ describe('Studio batch approve: the record names the operator', () => {
       body: JSON.stringify({ approvals: { 'item:F-1': true } }),
     }));
     expect(res.status, await res.clone().text()).toBe(200);
-    const rec = await journal.get<Record<string, unknown>>(`${runId}:approval:item:F-1`);
+    const rec = await answerOf(journal, runId, 'item:F-1');
     expect(rec?.decision).toBe(true);
     expect(rec?.answeredBy, 'Studio\'s approval must name the operator who clicked').toBe('operator:veli');
     expect(rec?.answeredAs).toBe('staff');

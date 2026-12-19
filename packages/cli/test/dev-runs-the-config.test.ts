@@ -35,7 +35,7 @@ describe('the Playground and the deployed host see the same memory', () => {
   ] as const) {
     it(label, async () => {
       const storage = new InMemoryStorage();
-      const app = buildDevApp({ storage, agents: { a: { model: counting } }, ...extra } as any, rt);
+      const app = buildDevApp({ storage, agents: { a: { model: counting } }, ...extra } as any, rt, undefined, { allowOpenAccess: true });
       const playground = await twoTurns(app, '/studio/api/agents/a/run', 'tp');
       const deployed = await twoTurns(app, '/agents/a/run', 'td');
       expect(playground).toBe(deployed);

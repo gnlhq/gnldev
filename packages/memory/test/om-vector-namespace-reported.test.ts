@@ -8,16 +8,17 @@
 import { describe, it, expect, vi } from 'vitest';
 import { InMemoryStorage, withOrgStorage, VECTOR_PARTITION, VECTOR_ALL_PARTITIONS, type Observation } from '@gnldev/durable';
 import { AgentMemory } from '../src/index.js';
+import { seedObsOnStore } from './store-rows.js';
 
 const DIMS = ['password', 'weather', 'car'];
 const embed = async (text: string): Promise<number[]> => DIMS.map((k) => text.toLowerCase().split(k).length - 1 + 0.01);
 const omEmbed = async (texts: string[]) => Promise.all(texts.map(embed));
-const obs: Observation = { id: 'obs-0', text: 'the user owns a car', createdAt: 1, sourceIds: ['0'], level: 0, threadId: 't-1', fromSeq: 0, toSeq: 0 };
+const obs: Observation = { id: 'obs-0', text: 'the user owns a car', createdAt: 1, sourceIds: ['0'], level: 0, threadId: 't-1', fromSeq: 1, toSeq: 1 };
 
 async function setup(reportsNamespace: boolean) {
   const storage = new InMemoryStorage();
   const acmeStorage = withOrgStorage(storage, 'acme');
-  await acmeStorage.memory!.putObservations('t-1', [obs]);
+  await seedObsOnStore(acmeStorage, 't-1', [obs]); // the observation is acme's row on the store
   const root = storage.vectors!;
   // A custom store over the root table: honours the namespace narrowing, but may not report it back.
   const store = {
@@ -55,7 +56,7 @@ describe("an organization's memory over the root vector store (bundled)", () => 
   it('indexes and recalls its own observation vectors; a root call naming them is refused', async () => {
     const storage = new InMemoryStorage();
     const acmeStorage = withOrgStorage(storage, 'acme');
-    await acmeStorage.memory!.putObservations('t-1', [obs]);
+    await seedObsOnStore(acmeStorage, 't-1', [obs]); // the observation is acme's row on the store
     const mem = new AgentMemory({ storage: acmeStorage, observationalMemory: { enabled: true, observerModel: {} as never, omVectors: { store: storage.vectors!, embed: omEmbed } } });
     await (mem as any).indexObservationVector('t-1', 0, 0, obs);
     expect((await mem.recallObservationsSemantic('t-1', 'car')).map((o) => o.id)).toEqual(['obs-0']);

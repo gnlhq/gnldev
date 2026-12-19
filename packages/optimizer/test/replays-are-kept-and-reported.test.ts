@@ -3,7 +3,7 @@
 import { describe, it, expect } from 'vitest';
 import { tool } from 'ai';
 import { z } from 'zod';
-import { runDurable, gnlTool, InMemoryJournal, withOrg } from '@gnldev/durable';
+import { runDurable, gnlTool, InMemoryJournal, withOrg, recordsOf } from '@gnldev/durable';
 import { PLATFORM_ADMIN_ROLE } from '@gnldev/auth';
 import { createStudioApi } from '@gnldev/studio';
 import { createMockModel } from '../../durable/test/mock.js';
@@ -60,9 +60,13 @@ describe('replays are kept, per organization, and reported', () => {
     expect(mine[0]).toMatchObject({ agent: 'support', model: 'small/model', limit: 5, runs: [{ runId: 'r1', missed: 0, reordered: false }] });
     expect(mine[0]!.summary).toMatchObject({ replayed: 1, diverged: 0 });
     expect((await (await globex('/optimizer/history?agent=support')).json()).items).toEqual([]);
-    const keys = await journal.listKeys!('org:acme:__optimizer__:exp:');
-    expect(keys).toHaveLength(1);
-    expect(JSON.stringify(await journal.get(keys[0]!))).not.toContain('4242');
+    // Kept as the store's `optimizer:exp` records of acme's organization; the root and globex hold none.
+    const kept = (view: unknown) => recordsOf(view, 'test').listRecords<ExperimentRecord>('optimizer:exp', '');
+    const rows = await kept(withOrg(journal, 'acme'));
+    expect(rows).toHaveLength(1);
+    expect(JSON.stringify(rows[0]!.value)).not.toContain('4242');
+    expect(await kept(withOrg(journal, 'globex'))).toEqual([]);
+    expect(await kept(journal)).toEqual([]);
     const report = (await (await acme('/optimizer/report?agent=support')).json()).markdown as string;
     expect(report).toMatch(/^# Cost report — support/);
     expect(report).toContain('| small/model | 1 | 0 (0%) | 0 | 10% |');

@@ -90,7 +90,7 @@ async function readAguiSSE(res: Response): Promise<any[]> {
 
 describe('@gnldev/agui createAguiRoute + pipeAguiStream', () => {
   it('POST /agents/:name/run → RUN_STARTED ... TEXT_MESSAGE_* ... RUN_FINISHED', async () => {
-    const app = createAguiRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } });
+    const app = createAguiRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } }, { allowOpenAccess: true });
     const res = await call(app, '/agents/chat/run', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -109,7 +109,7 @@ describe('@gnldev/agui createAguiRoute + pipeAguiStream', () => {
   });
 
   it('threadId is passed from the body (if not given, runId is used)', async () => {
-    const app = createAguiRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } });
+    const app = createAguiRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } }, { allowOpenAccess: true });
     const res = await call(app, '/agents/chat/run', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -132,7 +132,7 @@ describe('@gnldev/agui createAguiRoute + pipeAguiStream', () => {
         },
       }),
     };
-    const app = createAguiRoute({ journal: new InMemoryJournal(), agents: { echoAgent: { model: agentMock(), tools, maxSteps: 6 } } });
+    const app = createAguiRoute({ journal: new InMemoryJournal(), agents: { echoAgent: { model: agentMock(), tools, maxSteps: 6 } } }, { allowOpenAccess: true });
     const res = await call(app, '/agents/echoAgent/run', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -180,7 +180,7 @@ describe('@gnldev/agui createAguiRoute + pipeAguiStream', () => {
         }),
       };
     }
-    const app = createAguiRoute({ journal: new InMemoryJournal(), agents: { pay: { model: payMock(), tools, guard, maxSteps: 6 } } });
+    const app = createAguiRoute({ journal: new InMemoryJournal(), agents: { pay: { model: payMock(), tools, guard, maxSteps: 6 } } }, { allowOpenAccess: true });
     const res = await call(app, '/agents/pay/run', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -196,7 +196,7 @@ describe('@gnldev/agui createAguiRoute + pipeAguiStream', () => {
   });
 
   it('400 when runId is missing', async () => {
-    const app = createAguiRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock() } } });
+    const app = createAguiRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock() } } }, { allowOpenAccess: true });
     const bad = await call(app, '/agents/chat/run', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -224,7 +224,7 @@ describe('a refusal raised before the stream starts', () => {
 
   it('a runId re-used on another thread → 409 + code + the detail naming both threads', async () => {
     const journal = new InMemoryJournal();
-    const app = createAguiRoute({ journal, agents: { chat: { model: textMock() } } });
+    const app = createAguiRoute({ journal, agents: { chat: { model: textMock() } } }, { allowOpenAccess: true });
 
     // PRECONDITION: the runId is established for thread A. Without it the second call is a first call.
     const first = await post(app, { runId: 'rx', threadId: 'A', prompt: 'first' });

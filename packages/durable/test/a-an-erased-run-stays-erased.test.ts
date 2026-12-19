@@ -14,13 +14,17 @@
 // run's own key.
 //
 // Postgres runs when GNL_PG_URL is set.
+import { scopeOf } from '../src/store-scope.js';
+import { hookCalls } from './fixtures/hook-writes.js';
+import { windowRowsHolding, windowScopesOnStore } from './store-window-rows.js';
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { stepCountIs } from 'ai';
 import { InMemoryStorage, cancelAgentRun, eraseSubject, subjectRuns, toJournal, purgeThread, purgeOrganization, withOrg, sweepRuns, BasicMemory, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { runDurable, streamDurable } from '../src/run.js';
-import { runFenceKey } from '../src/erasure-fence.js';
+import { storeRunErased } from '../src/store-run-view.js';
+import { readRunTombstone } from '../src/run-tombstone.js';
 import type { Journal } from '../src/journal.js';
 import { mintCallId } from '../src/call-identity.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
@@ -44,31 +48,53 @@ if (PG_URL) {
 const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 const gate = () => { let open!: () => void; const p = new Promise<void>((r) => { open = r; }); return { p, open }; };
 
-/** The journal, with one read held open after it returned — the moment a worker has read the record. */
-function holdingJournal(inner: Journal) {
-  let armed: ((k: string) => boolean) | undefined;
+/**
+ * The window's record read held open after it returned — the moment a worker has read it — and a worker that dies at its
+ * next model step once released (what it writes in between is exactly the answered call's own writes). The window's
+ * record is the store's row now: the hold is on `readWindow` of the scope, hooked in place on the journal's store.
+ */
+async function holdingWindow(inner: Journal, scope: { scopeKind: 'thread' | 'request'; scopeId: string }) {
+  let armed = false;
+  let released = false;
   const reached = gate();
   const release = gate();
-  const journal = new Proxy(inner, {
-    get(t, p) {
-      const v = (t as any)[p];
-      if (p === 'get') {
-        return async (k: string) => {
-          const out = await (t as any).get(k);
-          if (armed && armed(k)) { armed = undefined; reached.open(); await release.p; }
-          return out;
-        };
-      }
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  });
-  return { journal, arm: (m: (k: string) => boolean) => { armed = m; }, reached: reached.p, release: release.open };
+  const died = gate();
+  await hookCalls(inner, async (c, next) => {
+    if (released && /^steps\.(claim|answer)ModelStep$/.test(c.name)) { died.open(); return new Promise(() => {}); } // the process is gone
+    const key = (c.input as { key?: { scopeKind?: string; scopeId?: string; toolName?: string } } | undefined)?.key;
+    const out = await next();
+    if (armed && c.name === 'toolCalls.readWindow' && key?.scopeKind === scope.scopeKind && key.scopeId === scope.scopeId) { armed = false; reached.open(); await release.p; released = true; }
+    return out;
+  }, { scopeOf });
+  return { journal: inner, arm: () => { armed = true; }, reached: reached.p, release: release.open, died: died.p };
+}
+
+/**
+ * The runs the store lists under `runIdPrefix` and the entries each holds, as keys (`<run>`, then `<run>:<kind>:…`): what a
+ * journal key listing under that prefix showed of the runs. `[]` is a store holding no row and no entry of them.
+ */
+async function keysUnder(journal: Journal, runIdPrefix: string): Promise<string[]> {
+  const j = journal as any;
+  const page = (await j.listRuns({ ...(runIdPrefix ? { runIdPrefix } : {}), limit: 1000 })) as Array<{ runId: string }> | { items: Array<{ runId: string }> };
+  const out: string[] = [];
+  for (const r of Array.isArray(page) ? page : page.items) {
+    out.push(r.runId);
+    for (const e of (await j.readRun(r.runId)) as Array<{ key: string }>) out.push(e.key);
+  }
+  return out.sort();
 }
 
 /** Every key whose key or value names the secret. */
 async function holding(journal: Journal, secret: string, prefix = ''): Promise<string[]> {
   const out: string[] = [];
-  for (const k of await journal.listKeys!(prefix)) if (k.includes(secret) || JSON.stringify(await journal.get(k) ?? null).includes(secret)) out.push(k);
+  const j = journal as any;
+  const page = (await j.listRuns({ ...(prefix ? { runIdPrefix: prefix } : {}), limit: 1000 })) as Array<{ runId: string }> | { items: Array<{ runId: string }> };
+  for (const r of Array.isArray(page) ? page : page.items) {
+    for (const e of (await j.readRun(r.runId)) as Array<{ key: string; value: unknown }>) {
+      if (e.key.includes(secret) || JSON.stringify(e.value ?? null).includes(secret)) out.push(e.key);
+    }
+  }
+  if (prefix === '') out.push(...(await windowRowsHolding(journal, secret)).map((w) => `window ${w}`));
   return out.sort();
 }
 
@@ -119,10 +145,8 @@ describe.each(STORES)('an erased run stays erased — %s', (_name, make) => {
       if (window === 'thread') await run(`r1-${id}`, scoped, 'a');
       const before = executions;
 
-      const h = holdingJournal(scoped);
-      const recordKey = (k: string) => k.startsWith(window === 'thread' ? `xthr:${thread}:args-` : `xreq:r2-${id}:args-`)
-        && !k.includes(':dup') && !k.includes(':sem') && !k.includes(':owner');
-      if (window === 'thread') h.arm(recordKey); else onRepeat = () => { onRepeat = undefined; h.arm(recordKey); };
+      const h = await holdingWindow(scoped, window === 'thread' ? { scopeKind: 'thread', scopeId: thread } : { scopeKind: 'request', scopeId: `r2-${id}` });
+      if (window === 'thread') h.arm(); else onRepeat = () => { onRepeat = undefined; h.arm(); };
       const r2 = run(`r2-${id}`, h.journal, 'b').then((v) => ({ ok: v }), (e: unknown) => ({ err: e }));
       await h.reached;
 
@@ -150,13 +174,13 @@ describe.each(STORES)('an erased run stays erased — %s', (_name, make) => {
       // …the run did not finish as if nothing had happened…
       expect('err' in out).toBe(true);
       // …and nothing of it, or of her, came back.
-      expect(await scoped.listKeys!(`r2-${id}:`)).toEqual([]);
-      expect(await scoped.listKeys!(window === 'thread' ? `xthr:${thread}:` : `xreq:r2-${id}:`)).toEqual([]);
+      expect(await keysUnder(scoped, `r2-${id}`)).toEqual([]);
+      expect(await windowScopesOnStore(scoped, window === 'thread' ? { scopeKind: 'thread', scopeId: thread } : { scopeKind: 'request', scopeId: `r2-${id}` })).toEqual([]);
       expect(await holding(root, secret)).toEqual([]);
       if (deletion === 'purgeOrganization') {
         // Nothing under the organization's prefix but what carries no data of anyone.
-        const left = await root.listKeys!(`org:${org}:`);
-        expect(left.filter((k) => !k.includes('__run_erased__:'))).toEqual([]);
+        const left = await keysUnder(scoped, '');
+        expect(left).toEqual([]);
       }
     });
   }
@@ -176,20 +200,28 @@ describe.each(STORES)('an erased run stays erased — %s', (_name, make) => {
     };
     const model = createMockModel(async ({ prompt }: any) =>
       countToolResults(prompt) < 1 ? toolCallResult('pay', 'c-0', { iban: secret }) : finalTextResult('done'));
-    // Held where the call reads its record — after the model step, before its claim: it holds nothing.
-    const h = holdingJournal(root);
-    h.arm((k) => k === `r-${id}:tool:${mintCallId('c-0', `r-${id}`, 0, 0)}`);
-    const r = runDurable({ runId: `r-${id}`, journal: h.journal, model, tools, prompt: `pay ${secret}`, threadId: `T-${id}`, resourceId: who, stopWhen: stepCountIs(3) } as any)
+    // Held where the call reads its record — after the model step, before its claim: it holds nothing. The call's
+    // record is the store's row now: the hold is on `readCallOf` of this run's call, hooked in place on the journal's store.
+    const reached = gate();
+    const release = gate();
+    let armed = true;
+    await hookCalls(root, async (c, next) => {
+      const input = c.input as { runId?: string; toolCallId?: string } | undefined;
+      const out = await next();
+      if (armed && c.name === 'toolCalls.readCallOf' && input?.runId === `r-${id}` && input.toolCallId === mintCallId('c-0', `r-${id}`, 0, 0)) { armed = false; reached.open(); await release.p; }
+      return out;
+    }, { scopeOf });
+    const r = runDurable({ runId: `r-${id}`, journal: root, model, tools, prompt: `pay ${secret}`, threadId: `T-${id}`, resourceId: who, stopWhen: stepCountIs(3) } as any)
       .then((v) => ({ ok: v }), (e: unknown) => ({ err: e }));
-    await h.reached;
+    await reached.p;
     await cancelAgentRun(root, `r-${id}`);
     expect((await subjectRuns(storage, who)).filter((x) => x.inFlight)).toEqual([]);
     await eraseSubject(storage, who);
-    h.release();
+    release.open();
     const out = await r;
     expect(executions).toBe(0);
     expect(await holding(root, secret)).toEqual([]);
-    expect(await root.listKeys!(`r-${id}:`)).toEqual([]);
+    expect(await keysUnder(root, `r-${id}`)).toEqual([]);
     expect('err' in out).toBe(true);
   });
 
@@ -211,9 +243,9 @@ describe.each(STORES)('an erased run stays erased — %s', (_name, make) => {
     expect(await holding(root, secret)).toEqual([]);
     answer.open();
     const out = await r;
-    expect(await root.listKeys!(`mem:${thread}:`)).toEqual([]);
+    expect((await storage.memory!.getMessages(thread)).items).toEqual([]);
     expect(await holding(root, secret)).toEqual([]);
-    expect(await root.listKeys!(`r-${id}:`)).toEqual([]);
+    expect(await keysUnder(root, `r-${id}`)).toEqual([]);
     expect('err' in out && (out.err as Error).name).toBe('RunErasedError');
   });
 
@@ -249,9 +281,9 @@ describe.each(STORES)('an erased run stays erased — %s', (_name, make) => {
     answer.open();
     await r;
     await new Promise((res) => setTimeout(res, 50));
-    expect(await root.listKeys!(`mem:${thread}:`)).toEqual([]);
+    expect((await storage.memory!.getMessages(thread)).items).toEqual([]);
     expect(await holding(root, secret)).toEqual([]);
-    expect(await root.listKeys!(`r-${id}:`)).toEqual([]);
+    expect(await keysUnder(root, `r-${id}`)).toEqual([]);
   });
 
   it('streamDurable: a canceled worker answered by a thread-window record writes nothing after the erasure, and pays nothing again', async () => {
@@ -291,8 +323,8 @@ describe.each(STORES)('an erased run stays erased — %s', (_name, make) => {
     };
     await run(`r1-${id}`, root, 'a');
     expect(executions).toBe(1);
-    const h = holdingJournal(root);
-    h.arm((k) => k.startsWith(`xthr:${thread}:args-`) && !k.includes(':dup') && !k.includes(':sem') && !k.includes(':owner'));
+    const h = await holdingWindow(root, { scopeKind: 'thread', scopeId: thread });
+    h.arm();
     const r2 = run(`r2-${id}`, h.journal, 'b').then(() => undefined, () => undefined);
     await h.reached;
     await cancelAgentRun(root, `r2-${id}`);
@@ -304,12 +336,12 @@ describe.each(STORES)('an erased run stays erased — %s', (_name, make) => {
     // The stream's own callbacks settle after the stream ends: give them a moment, then look.
     await new Promise((r) => setTimeout(r, 50));
     expect(executions).toBe(1);
-    expect(await root.listKeys!(`r2-${id}:`)).toEqual([]);
-    expect(await root.listKeys!(`xthr:${thread}:`)).toEqual([]);
+    expect(await keysUnder(root, `r2-${id}`)).toEqual([]);
+    expect(await windowScopesOnStore(root, { scopeKind: 'thread', scopeId: thread })).toEqual([]);
     expect(await holding(root, secret)).toEqual([]);
   });
 
-  it('a deleted run id is refused, and its fence is swept with the retention horizon', async () => {
+  it('a deleted run id is refused, and its fence is swept with the retention horizon — leaving a tombstone, so the id stays refused', async () => {
     const storage = await make();
     const root = toJournal(storage.runs);
     const id = unique();
@@ -317,20 +349,21 @@ describe.each(STORES)('an erased run stays erased — %s', (_name, make) => {
     await runDurable({ runId: `r-${id}`, journal: root, model, prompt: 'hi' } as any);
     const { purgeRun } = await import('../src/index.js');
     await purgeRun(root, `r-${id}`);
-    // The fence names no one: a hash, `{ erased, at }`.
-    const fences = await root.listKeys!('__run_erased__:');
-    expect(fences.some((k) => k.includes(`r-${id}`))).toBe(false);
+    // The fence is the store's `erased` tombstone, written with the deletion; the journal holds none and names no one.
+    expect((await keysUnder(root, '')).some((k) => k.includes(`r-${id}`))).toBe(false);
     await expect(runDurable({ runId: `r-${id}`, journal: root, model, prompt: 'hi' } as any)).rejects.toMatchObject({ name: 'RunErasedError' });
-    expect(await root.listKeys!(`r-${id}:`)).toEqual([]);
-    // Within the horizon it stays; past it, retention takes it, and the id is free again.
-    const fence = runFenceKey(`r-${id}`);
-    expect(await root.get(fence)).toMatchObject({ erased: true });
+    expect(await keysUnder(root, `r-${id}`)).toEqual([]);
+    // Within the horizon it stays; past it, retention takes it — and leaves the run's tombstone in the same write
+    // (K-7a: an erased id does not become free the day its fence ages out). The fence answers first while it lives.
+    expect(await storeRunErased(root, `r-${id}`)).toBe(true);
     await sweepRuns(root as any, { olderThanMs: 60_000 });
-    expect(await root.get(fence)).toBeDefined();
+    expect(await storeRunErased(root, `r-${id}`)).toBe(true);
+    expect(await readRunTombstone(root, `r-${id}`)).toBeUndefined();
     const swept = await sweepRuns(root as any, { olderThanMs: 60_000, now: Date.now() + 120_000 });
     expect(swept.fencesSwept).toBeGreaterThan(0);
-    expect(await root.get(fence)).toBeUndefined();
-    await expect(runDurable({ runId: `r-${id}`, journal: root, model, prompt: 'hi' } as any)).resolves.toBeDefined();
+    expect(await storeRunErased(root, `r-${id}`)).toBe(false);
+    expect(await readRunTombstone(root, `r-${id}`)).toBeDefined();
+    await expect(runDurable({ runId: `r-${id}`, journal: root, model, prompt: 'hi' } as any)).rejects.toMatchObject({ name: 'RunSweptError' });
   });
 
   // `subjectRuns`' contract: "a model step or tool call of it is claimed `running` right now".

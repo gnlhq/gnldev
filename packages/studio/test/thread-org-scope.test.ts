@@ -56,7 +56,7 @@ describe('threads when the host passes `memory` directly', () => {
     ['/threads/globex-thread/working-memory', 'GET'],
   ])('refuses %s to an organization-scoped identity', async (path) => {
     const { memory } = hostMemory();
-    const app = createStudioApi({ reader: new InMemoryJournal(), memory, org: {} } as never);
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory, org: {} } as never);
 
     const res = await asOrg(app, path);
     // d25/26a+26c: was 403 with `memoryFactory` in the body; now a typed 500 with a generic body.
@@ -68,7 +68,7 @@ describe('threads when the host passes `memory` directly', () => {
 
   it('still serves the unscoped operator — they run the platform', async () => {
     const { memory } = hostMemory();
-    const app = createStudioApi({ reader: new InMemoryJournal(), memory, org: {} } as never);
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory, org: {} } as never);
 
     const res = await call(app as never, '/threads');
     expect(res.status).toBe(200);
@@ -121,7 +121,7 @@ describe('threads when the host passes `memory` directly', () => {
   it('warns at boot rather than only at the first refusal', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { memory } = hostMemory();
-    createStudioApi({ reader: new InMemoryJournal(), memory, org: {} } as never);
+    createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory, org: {} } as never);
 
     const said = warn.mock.calls.map((c) => String(c[0])).join('\n');
     expect(said, 'a deployment could ship this without ever being told').toContain('memoryFactory');
@@ -134,7 +134,7 @@ describe('threads when memory comes from memoryFactory', () => {
     // a working setup.
     const { memory } = hostMemory();
     const storage = new InMemoryStorage();
-    const app = createStudioApi({ reader: storage.runs, memoryFactory: () => memory, org: {} } as never);
+    const app = createStudioApi({ allowOpenAccess: true, reader: storage.runs, memoryFactory: () => memory, org: {} } as never);
 
     expect((await asOrg(app, '/threads')).status).toBe(200);
     expect((await asOrg(app, '/threads/globex-thread/messages')).status).toBe(200);
@@ -144,7 +144,7 @@ describe('threads when memory comes from memoryFactory', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { memory } = hostMemory();
     const storage = new InMemoryStorage();
-    createStudioApi({ reader: storage.runs, memoryFactory: () => memory, org: {} } as never);
+    createStudioApi({ allowOpenAccess: true, reader: storage.runs, memoryFactory: () => memory, org: {} } as never);
 
     expect(warn.mock.calls.map((c) => String(c[0])).join('\n')).not.toContain('memoryFactory');
   });
@@ -155,7 +155,7 @@ describe('a single-organization deployment', () => {
     // The guard keys off an org actually being in scope, not off which option was used, so the
     // ordinary single-tenant setup in the README keeps working exactly as before.
     const { memory } = hostMemory();
-    const app = createStudioApi({ reader: new InMemoryJournal(), memory } as never);
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory } as never);
 
     const res = await call(app as never, '/threads');
     expect(res.status).toBe(200);
@@ -165,7 +165,7 @@ describe('a single-organization deployment', () => {
   it('is not warned about either', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { memory } = hostMemory();
-    createStudioApi({ reader: new InMemoryJournal(), memory } as never);
+    createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory } as never);
     expect(warn.mock.calls.map((c) => String(c[0])).join('\n')).not.toContain('memoryFactory');
   });
 });

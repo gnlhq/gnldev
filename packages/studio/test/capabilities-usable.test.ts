@@ -11,10 +11,17 @@
 //
 // Driven through the HTTP surface with two real identities on one deployment, so the answer comes from
 // the routes themselves rather than from re-reading the conditions that produced the booleans.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, withOrg } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
 import { PLATFORM_ADMIN_ROLE } from '@gnldev/auth';
 import { createStudioApi } from '../src/server.js';
+
+// ONE copy of durable: the journal, the seed helper and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+vi.mock('@gnldev/durable/contract', async () => await import('../../durable/src/contract.js'));
+vi.mock('@gnldev/durable/scheduler-store', async () => await import('../../durable/src/scheduler-store.js'));
+vi.mock('@gnldev/scheduler', async () => await import('../../scheduler/src/index.js'));
 
 const authProvider = {
   authenticate: (req: Request) => {
@@ -65,8 +72,8 @@ const GATED: Record<string, [method: string, path: string]> = {
 /** Everything wired, so a capability being false is never merely "the fixture forgot it". */
 async function fullyConfigured() {
   const j = new InMemoryJournal();
-  await j.put('org:acme:r1:model:0', { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
-  await j.put('r1:model:0', { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
+  await seedModelStep(withOrg(j, 'acme'), 'r1', { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
+  await seedModelStep(j, 'r1', { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
   return createStudioApi({
     reader: j, auth: authProvider, org: {},
     resume: async () => ({}), compensate: async () => ({ ok: true }), chat: { send: async () => ({ text: 'x' }) },

@@ -58,10 +58,12 @@ describe('a job whose attempts never reported', () => {
       await sleep(150);
       void createWorker(storage, handlers, { ttlMs: 60, heartbeat: false, maxAttempts: 3 }).runOnce();
       await sleep(20);
-      // The first handler finishes while the second worker holds the job: the second settles its own.
+      // The first handler finishes while the second worker holds the job: that the handler returned is a fact (the
+      // queue's `reportDone`: written even when another worker holds the job now), so the job is `done` at once.
+      expect((await listJobs(storage.work!)).find((j) => j.id === 'early')?.status, 'the second worker holds it').toBe('running');
       finish[0]!();
       await sleep(20);
-      expect((await listJobs(storage.work!)).find((j) => j.id === 'early')?.status).toBe('pending');
+      expect((await listJobs(storage.work!)).find((j) => j.id === 'early')?.status).toBe('done');
       for (let i = 0; i < 3; i++) {
         void createWorker(storage, handlers, { ttlMs: 60, heartbeat: false, maxAttempts: 3 }).runOnce();
         await sleep(150);

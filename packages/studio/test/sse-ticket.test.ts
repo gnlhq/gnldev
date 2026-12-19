@@ -71,7 +71,7 @@ describe('@gnldev/studio SSE ticket', () => {
   });
 
   it('if auth is off (no provider), a ticket can be freely issued and used', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const issued = await call(app, '/auth/sse-ticket', { method: 'POST' });
     expect(issued.status).toBe(200);
     const { ticket } = await issued.json();

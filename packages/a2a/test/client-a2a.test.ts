@@ -20,7 +20,7 @@ function gnlAgents(calls: { n: number }) {
         guard: async () => ({ action: 'require-approval' as const, reason: 'big amount' }),
       },
     },
-  } as never);
+  } as never, { allowOpenAccess: true });
 }
 
 describe("createA2ATool({ protocol: 'a2a' })", () => {

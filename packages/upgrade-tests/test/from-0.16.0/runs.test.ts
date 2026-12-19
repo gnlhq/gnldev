@@ -21,7 +21,7 @@
 //      body runs once, and a second continuation runs nothing;
 //   R5 a tool with no recover() is not run again either: the continuation is refused (the same refusal
 //      each time) and the call stays in doubt until a person decides — declares it done (the record
-//      `gnl pending` writes), or says it did not happen (`approvals`), and then the body runs once;
+//      `gnl pending` writes), or says it did not happen (`declareInDoubtNotDone`), and then the body runs once; an approval alone answers neither;
 //   R6 the run awaiting an approval stays suspended without one, runs its tool once with it, and not again
 //      when it is approved twice;
 //   R7 after all of it, no record 0.16.0 wrote is gone;
@@ -61,15 +61,17 @@ afterEach(async () => {
 interface Backend {
   name: string;
   /** The 0.16.0 store, loaded fresh from the fixture: a new storage object on it each call. */
-  old(): Promise<{ open(): durable.Storage }>;
+  old(due?: 'due'): Promise<{ open(): durable.Storage }>;
 }
 
 const sqlite: Backend = {
   name: 'Sqlite',
-  async old() {
+  async old(due) {
     const dir = mkdtempSync(join(tmpdir(), 'gnl-upgrade-0160-'));
     const file = join(dir, 'runs.db');
     copyFileSync(join(FIXTURES, 'runs.db'), file);
+    // The store as a process that has run `gnl upgrade --only run-tombstones` sees it (R1 asks for it as 0.16.0 left it: `'due'`).
+    if (due !== 'due') { const s = new SqliteStorage(file); await s.upgrade({ only: ['run-tombstones'] }); await s.close(); }
     const opened: durable.Storage[] = [];
     cleanups.push(async () => { for (const s of opened) await s.close?.(); rmSync(dir, { recursive: true, force: true }); });
     return { open() { const s = new SqliteStorage(file); opened.push(s); return s; } };
@@ -78,7 +80,7 @@ const sqlite: Backend = {
 
 const postgres: Backend = {
   name: 'Postgres',
-  async old() {
+  async old(due) {
     const pg = require('pg');
     const admin = new pg.Client({ connectionString: PG_URL });
     await admin.connect();
@@ -90,6 +92,7 @@ const postgres: Backend = {
     await client.connect();
     await client.query(readFileSync(join(FIXTURES, 'postgres-runs.sql'), 'utf8'));
     await client.end();
+    if (due !== 'due') { const s = new PostgresStorage({ connectionString: u.toString() }); await s.upgrade({ only: ['run-tombstones'] }); await s.close(); }
     const opened: durable.Storage[] = [];
     cleanups.push(async () => {
       for (const s of opened) await s.close?.();
@@ -118,13 +121,14 @@ async function records(j: durable.Journal): Promise<Record<string, unknown>> {
 for (const b of [sqlite, ...(RUN_PG ? [postgres] : [])]) {
   describe(`upgrade from 0.16.0 — runs, ${b.name}`, () => {
     it('R1: opening it, a dry-run upgrade, pendingWork, listing and reading change no record', async () => {
-      const old = await b.old();
+      const old = await b.old('due');
       const s = old.open();
       const p = process_(s);
       const before = await records(p.journal);
       expect(Object.keys(before).length).toBeGreaterThan(40);
       const dry = await s.upgrade!({ dryRun: true });
-      expect(dry.steps.filter((x) => x.pending).map((x) => x.name)).toEqual([]);
+      // The one step a store an earlier release created is due for: its `run-tombstones` marker (a dry run writes nothing).
+      expect(dry.steps.filter((x) => x.pending).map((x) => x.name)).toEqual(['run-tombstones']);
       await durable.pendingWork(p.journal);
       const listed = (await s.runs.listRuns({ limit: 50 })).items;
       expect(listed.map((r) => r.runId).sort()).toEqual([...ALL].sort());
@@ -190,8 +194,8 @@ for (const b of [sqlite, ...(RUN_PG ? [postgres] : [])]) {
     it('R5: a tool with no recover() is not run again: refused each time, and in doubt until a person decides', async () => {
       const s = (await b.old()).open();
       const p = process_(s);
-      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('error:SideEffectRetryBlockedError');
-      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('error:SideEffectRetryBlockedError');
+      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('error:OutcomeUnknownError');
+      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('error:OutcomeUnknownError');
       expect(p.env.effects).toEqual([]);
       const [call] = await inDoubt(p.journal, RUNS.midHuman);
       expect(call).toMatchObject({ toolName: 'wire', idempotencyKey: `${RUNS.midHuman}:call_wire` });
@@ -202,13 +206,19 @@ for (const b of [sqlite, ...(RUN_PG ? [postgres] : [])]) {
       expect(p.env.effects).toEqual([]);
     });
 
-    it('R5: ... and when the person says it did not happen (`approvals`), the body runs once and the run finishes', async () => {
+    it('R5: ... an approval alone does not run the body; when the person says it did not happen (`declareInDoubtNotDone`), the body runs once and the run finishes', async () => {
       const s = (await b.old()).open();
       const p = process_(s);
-      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('error:SideEffectRetryBlockedError');
-      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1', { approvals: { call_wire: true }, caller: durable.STAFF })).toBe('ok:ok');
+      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('error:OutcomeUnknownError');
+      // An approval answers "may this call run?", never "did it already run?": the call is still refused.
+      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1', { approvals: { call_wire: true }, caller: durable.STAFF })).toBe('error:OutcomeUnknownError');
+      expect(p.env.effects).toEqual([]);
+      const [call] = await inDoubt(p.journal, RUNS.midHuman);
+      expect(call).toMatchObject({ toolName: 'wire', idempotencyKey: `${RUNS.midHuman}:call_wire` });
+      expect(await durable.declareInDoubtNotDone(p.journal, call!, { by: 'ops' })).toBe(true);
+      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('ok:ok');
       expect(p.env.effects).toEqual(['wire:{"to":"acme"}']);
-      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1', { approvals: { call_wire: true }, caller: durable.STAFF })).toBe('ok:ok');
+      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('ok:ok');
       expect(p.env.effects).toEqual(['wire:{"to":"acme"}']);
       expect(await inDoubt(p.journal, RUNS.midHuman)).toEqual([]);
     });

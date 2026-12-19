@@ -1,10 +1,11 @@
 // A SOURCE guard, not a behaviour test, and deliberately so.
 //
-// `PostgresStorage` holds two ways to run a statement. `this.q` goes through the POOL — any free
-// connection. `this.tx(async (q) => …)` checks out ONE client, issues BEGIN on it, and hands that
-// client's query function in as `q`. The two are interchangeable to the type checker and to every
-// test in this suite, and they are not interchangeable at all: a statement issued through `this.q`
-// inside a `tx` body runs on a DIFFERENT connection, outside the transaction. It is not rolled back
+// The store's SQL code holds two ways to run a statement. `engine.query` goes through the POOL — any free
+// connection. `engine.transaction(async (tx) => …)` checks out ONE client, issues BEGIN on it, and hands that
+// client's query function in as `tx.query`. (Before the store, the same guard read `PostgresStorage`'s `this.q` /
+// `this.tx`; those helpers are gone, the mistake it pins is not.) The two are interchangeable to the type checker and to every
+// test in this suite, and they are not interchangeable at all: a statement issued through `engine.query`
+// inside a transaction body runs on a DIFFERENT connection, outside the transaction. It is not rolled back
 // when the transaction aborts, and it does not see or respect the transaction's row locks.
 //
 // That is not hypothetical. A mechanical `q(` → `this.q(` rename (commit bd393b29) converted twelve
@@ -28,79 +29,72 @@
 //      ignores the parameter to call `this.q` anyway. `lockRunRow`, `touchRunDelta` and `recountRun`
 //      all did this, and the first of the three is what made the row lock a no-op.
 import { describe, it, expect } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 
-const SRC = fileURLToPath(new URL('../src/postgres-storage.ts', import.meta.url));
-const source = readFileSync(SRC, 'utf8');
-
-/** The `{ … }` block opened by `marker`, matched by brace depth. */
-function blockAfter(text: string, from: number, marker: string): { body: string; end: number } | null {
-  const start = text.indexOf(marker, from);
-  if (start === -1) return null;
-  let i = start + marker.length - 1; // the '{' the marker ends on
-  let depth = 0;
-  for (; i < text.length; i++) {
-    if (text[i] === '{') depth++;
-    else if (text[i] === '}' && --depth === 0) break;
+const ROOT = fileURLToPath(new URL('../src/store/', import.meta.url));
+const files: string[] = [];
+(function walk(dir: string) {
+  for (const n of readdirSync(dir)) {
+    const f = join(dir, n);
+    if (statSync(f).isDirectory()) walk(f);
+    else if (f.endsWith('.ts') && !/mongo/i.test(n)) files.push(f);
   }
-  return { body: text.slice(start, i + 1), end: i + 1 };
+})(ROOT);
+
+/** The text from `open` (an index just past a `(` or `{`) to its matching close, by depth. */
+function balanced(text: string, open: number, o: string, c: string): string {
+  let depth = 1;
+  let i = open;
+  for (; i < text.length && depth > 0; i++) {
+    if (text[i] === o) depth++;
+    else if (text[i] === c) depth--;
+  }
+  return text.slice(open, i);
 }
 
-/** The line number a source offset falls on, so a failure names a place rather than a pattern. */
-const lineOf = (offset: number) => source.slice(0, offset).split('\n').length;
+const POOL = /\b(?:engine|e)\.query\(/g;
+const where = (text: string, file: string, at: number) => `${file.slice(ROOT.length)}:${text.slice(0, at).split('\n').length}`;
 
-describe('PostgresStorage: a transaction body must not reach for the pool', () => {
-  it('no `this.q(` inside a `this.tx(async (q) => …)` body — those statements would escape the transaction', () => {
-    const MARKER = 'this.tx(async (q) => {';
+describe('the store\'s SQL: a transaction body must not reach for the pool', () => {
+  it('no `engine.query(` inside an `engine.transaction(…)` body — those statements would escape the transaction', () => {
     const offenders: string[] = [];
-    let at = 0;
     let blocks = 0;
-    for (;;) {
-      const found = blockAfter(source, at, MARKER);
-      if (!found) break;
-      blocks++;
-      const base = source.indexOf(MARKER, at);
-      let k = found.body.indexOf('this.q(');
-      while (k !== -1) {
-        offenders.push(`line ${lineOf(base + k)}`);
-        k = found.body.indexOf('this.q(', k + 1);
+    for (const f of files) {
+      const text = readFileSync(f, 'utf8');
+      for (const m of text.matchAll(/\b(?:engine|e)\.(?:transaction|schemaSession)\(/g)) {
+        blocks++;
+        const start = m.index! + m[0].length;
+        const body = balanced(text, start, '(', ')');
+        for (const q of body.matchAll(POOL)) offenders.push(where(text, f, start + q.index!));
       }
-      at = found.end;
     }
     // The guard is worthless if it scans nothing — a renamed helper would silently make this vacuous.
-    expect(blocks, 'no `this.tx(async (q) => {` blocks found — this guard is scanning nothing, so fix the marker')
-      .toBeGreaterThan(0);
+    expect(blocks, 'no `engine.transaction(` blocks found — this guard is scanning nothing, so fix the marker').toBeGreaterThan(20);
     expect(offenders,
-      'a statement inside a transaction body is going through the POOL (`this.q`) instead of the '
-      + 'transaction client (`q`). It runs on another connection: not rolled back on abort, and blind '
-      + 'to the transaction\'s row locks. Use the `q` the callback is handed.')
+      'a statement inside a transaction body is going through the POOL (`engine.query`) instead of the '
+      + 'transaction client (`tx.query`). It runs on another connection: not rolled back on abort, and blind '
+      + 'to the transaction\'s row locks. Use the `tx` the callback is handed.')
       .toEqual([]);
   });
 
-  it('no helper that takes `q: Q` calls `this.q(` instead — an ignored transaction client is the same bug', () => {
-    const sigs = [...source.matchAll(/^\s*(?:private\s+)?async\s+(\w+)\s*\(q: Q[,)]/gm)];
+  it('no helper that takes `tx: SqlTx` calls `engine.query(` instead — an ignored transaction client is the same bug', () => {
     const offenders: string[] = [];
-    for (const m of sigs) {
-      const start = m.index!;
-      let depth = 0;
-      let i = source.indexOf('{', start);
-      const open = i;
-      for (; i < source.length; i++) {
-        if (source[i] === '{') depth++;
-        else if (source[i] === '}' && --depth === 0) break;
-      }
-      const body = source.slice(open, i + 1);
-      let k = body.indexOf('this.q(');
-      while (k !== -1) {
-        offenders.push(`${m[1]}() at line ${lineOf(open + k)}`);
-        k = body.indexOf('this.q(', k + 1);
+    let sigs = 0;
+    for (const f of files) {
+      const text = readFileSync(f, 'utf8');
+      for (const m of text.matchAll(/\bfunction\s+(\w+)\s*\(\s*(?:tx|q): (?:SqlTx|Pick<SqlTx)[^)]*\)[^{]*\{/g)) {
+        sigs++;
+        const open = m.index! + m[0].length;
+        const body = balanced(text, open, '{', '}');
+        for (const q of body.matchAll(POOL)) offenders.push(`${m[1]}() at ${where(text, f, open + q.index!)}`);
       }
     }
-    expect(sigs.length, 'no `(q: Q` helpers found — this guard is scanning nothing').toBeGreaterThan(0);
+    expect(sigs, 'no `(tx: SqlTx` helpers found — this guard is scanning nothing').toBeGreaterThan(20);
     expect(offenders,
       'this helper is HANDED a transaction client and ignores it, going through the pool instead. '
-      + '`lockRunRow` did exactly this, which is what turned the run-row lock into a no-op.')
+      + 'That is what turns a row lock into a no-op.')
       .toEqual([]);
   });
 });

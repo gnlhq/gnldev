@@ -10,7 +10,10 @@ import { InMemoryStorage, DetachedRuns, streamDurable, inMemoryLiveness, type St
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { lastRunEvent } from '../src/run-events.js';
-import { execKey } from '../src/exec-record.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { execRowOf } from './fixtures/exec-store.js';
+import { hookCalls } from './fixtures/hook-writes.js';
+import { scopeOf } from '../src/store-scope.js';
 import { streamingModel } from './detached/models.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
@@ -32,26 +35,26 @@ if (PG_URL) {
 const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** What runs inside is process B: only its reads are slowed (A and B share one store object, so the hook tells them apart by this context). */
+const asProcessB = new AsyncLocalStorage<boolean>();
+const followAsB = async (fn: () => Promise<void>): Promise<void> => asProcessB.run(true, fn);
+
 /**
  * Process B's view of the store: its first event read is answered from the moment it was asked and arrives
- * once nobody executes the run (`settledWhen`) — what a slow round trip does.
+ * once nobody executes the run (`settledWhen`) — what a slow round trip does. Hooked in place (the store keeps its port).
  */
-function slowFirstRead(journal: Journal, settledWhen: () => Promise<boolean>): Journal {
+async function slowFirstRead(journal: Journal, settledWhen: () => Promise<boolean>): Promise<Journal> {
   let delayed = true;
-  return new Proxy(journal, {
-    get(t, p) {
-      const v = Reflect.get(t, p, t);
-      if (p === 'readRange' && delayed) {
-        return async (...args: any[]) => {
-          const snapshot = await (v as any).apply(t, args);
-          delayed = false;
-          while (!(await settledWhen())) await sleep(5);
-          return snapshot;
-        };
-      }
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  }) as Journal;
+  await hookCalls(journal, async (call, next) => {
+    if (delayed && asProcessB.getStore() && call.source === 'store' && call.op === 'readRunEvents') {
+      const snapshot = await next();
+      delayed = false;
+      while (!(await settledWhen())) await sleep(5);
+      return snapshot;
+    }
+    return next();
+  }, { scopeOf: async (g, w) => scopeOf(g, w) });
+  return journal;
 }
 
 const pair = (journal: Journal, slow: Journal) => ({
@@ -65,12 +68,12 @@ describe.each(STORES)('a follow ends on the log\'s last word — %s', (_name, ma
     const storage = await make();
     const journal = storage.runs as unknown as Journal;
     const runId = `r-end-${unique()}`;
-    const { a, b } = pair(journal, slowFirstRead(journal, async () => (await journal.get(execKey(undefined, runId))) === undefined));
+    const { a, b } = pair(journal, await slowFirstRead(journal, async () => (await execRowOf(journal, runId)) === undefined));
     await a.start({ runId, launch: (s) => streamDurable({ journal, runId, model: streamingModel({ words: Array.from({ length: 20 }, (_, i) => `w${i} `), gapMs: 10 }), prompt: 'p', resourceId: 'u', abortSignal: s } as any) });
     // The log's first event, waited for: a fixed 60 ms was too short on a loaded runner (CI, Postgres C).
     const from = (await vi.waitFor(async () => { const e = await lastRunEvent(journal, runId); expect(e).toBeDefined(); return e!; }, { timeout: 5_000 })).seq;
     const got: any[] = [];
-    for await (const ev of b.follow({ runId, after: from })) got.push(ev);
+    await followAsB(async () => { for await (const ev of b.follow({ runId, after: from })) got.push(ev); });
     expect(statesOf(got)).toContain('completed');
     await a.close(); await b.close();
   });
@@ -79,7 +82,7 @@ describe.each(STORES)('a follow ends on the log\'s last word — %s', (_name, ma
     const storage = await make();
     const journal = storage.runs as unknown as Journal;
     const runId = `r-pause-${unique()}`;
-    const { a, b } = pair(journal, slowFirstRead(journal, async () => (await journal.get<any>(execKey(undefined, runId)))?.status === 'parked'));
+    const { a, b } = pair(journal, await slowFirstRead(journal, async () => (await execRowOf(journal, runId))?.execStatus === 'parked'));
     const pay = tool({ description: 'pay', inputSchema: z.object({ amount: z.number() }), execute: async () => ({ ok: true }) });
     await a.start({ runId, launch: (s) => streamDurable({
       journal, runId, prompt: 'p', resourceId: 'u', abortSignal: s, tools: { pay },
@@ -89,7 +92,7 @@ describe.each(STORES)('a follow ends on the log\'s last word — %s', (_name, ma
     await vi.waitFor(async () => { if (!(await lastRunEvent(journal, runId))) throw new Error('nothing yet'); });
     const from = (await lastRunEvent(journal, runId))!.seq;
     const got: any[] = [];
-    for await (const ev of b.follow({ runId, after: from, untilPause: true })) got.push(ev);
+    await followAsB(async () => { for await (const ev of b.follow({ runId, after: from, untilPause: true })) got.push(ev); });
     expect(statesOf(got)).toContain('waiting-approval');
     await a.close(); await b.close();
   });
@@ -98,7 +101,7 @@ describe.each(STORES)('a follow ends on the log\'s last word — %s', (_name, ma
     const storage = await make();
     const journal = storage.runs as unknown as Journal;
     const runId = `r-fail-${unique()}`;
-    const { a, b } = pair(journal, slowFirstRead(journal, async () => (await journal.get(execKey(undefined, runId))) === undefined));
+    const { a, b } = pair(journal, await slowFirstRead(journal, async () => (await execRowOf(journal, runId)) === undefined));
     const failing: any = {
       specificationVersion: 'v3', provider: 's', modelId: 's', supportedUrls: {}, doGenerate: async () => { throw new Error('x'); },
       doStream: async () => ({ stream: new ReadableStream({ async start(c) {
@@ -111,7 +114,7 @@ describe.each(STORES)('a follow ends on the log\'s last word — %s', (_name, ma
     await vi.waitFor(async () => { if (!(await lastRunEvent(journal, runId))) throw new Error('nothing yet'); });
     const from = (await lastRunEvent(journal, runId))!.seq;
     const got: any[] = [];
-    for await (const ev of b.follow({ runId, after: from })) got.push(ev);
+    await followAsB(async () => { for await (const ev of b.follow({ runId, after: from })) got.push(ev); });
     expect(statesOf(got)).toContain('failed');
     await a.close(); await b.close();
   });

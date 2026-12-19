@@ -20,8 +20,15 @@
 //                      it must not become an error message)
 //   either way       → the same message ids produce the same key, which is the retry contract
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, derivedRunId } from '@gnldev/durable';
+import { InMemoryJournal, derivedRunId, runOwnerOf, withOrg } from '@gnldev/durable';
 import { createChatRoute } from '../src/index.js';
+
+/** The run's frozen request as the store reads it (what `:input` used to hold); undefined when the run has no row. */
+async function inputOf(journal: unknown, runId: string, orgId?: string): Promise<any> {
+  const view = orgId === undefined ? journal : withOrg(journal as never, orgId);
+  const o = await runOwnerOf(view as never, runId);
+  return o.state === 'owned' ? o.record : undefined;
+}
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const mkStream = (arr: any[]) => new ReadableStream({ start(c) { for (const p of arr) c.enqueue(p); c.close(); } });
@@ -44,7 +51,7 @@ function textMock(): any {
 
 function mkRoute(opts: Parameters<typeof createChatRoute>[1] = {}) {
   const journal = new InMemoryJournal();
-  const app = createChatRoute({ journal, agents: { pay: { model: textMock() } } }, opts);
+  const app = createChatRoute({ journal, agents: { pay: { model: textMock() } } }, { allowOpenAccess: true, ...opts });
   const post = (body: unknown, headers: Record<string, string> = {}) =>
     app.request('/agents/pay/chat', {
       method: 'POST',
@@ -67,9 +74,9 @@ describe('chat route — a named subject promotes the turn key to a workKey', ()
     const id = derivedRunId('agent:pay', 'resource', 'u-ayse', 'c1:m1');
     expect(res.headers.get('X-Gnl-Run-Id')).toBe(id);
     await res.text();
-    expect(await journal.get<{ workKey?: string }>(`${id}:input`)).toMatchObject({ workKey: 'c1:m1' });
+    expect(await inputOf(journal, id)).toMatchObject({ workKey: 'c1:m1' });
     // The client-controlled string is no longer a key prefix — bug class 2 closed at the source.
-    expect(await journal.get('c1:m1:input')).toBeUndefined();
+    expect(await inputOf(journal, 'c1:m1')).toBeUndefined();
   });
 
   it('the same turn retried replays; a new turn is new work', async () => {
@@ -100,7 +107,7 @@ describe('chat route — a named subject promotes the turn key to a workKey', ()
     const res = await post({ ...turn('c1', 'm1'), runId: 'mine-1' });
     expect(res.headers.get('X-Gnl-Run-Id')).toBe('mine-1');
     await res.text();
-    expect(await journal.get('mine-1:input')).toBeDefined();
+    expect(await inputOf(journal, 'mine-1')).toBeDefined();
   });
 
   it('resolveRunId is still a runId resolver — it names an id, not a job', async () => {
@@ -111,7 +118,7 @@ describe('chat route — a named subject promotes the turn key to a workKey', ()
     const res = await post(turn('c1', 'm1'));
     expect(res.headers.get('X-Gnl-Run-Id')).toBe('host-chosen');
     await res.text();
-    expect(await journal.get('host-chosen:input')).toBeDefined();
+    expect(await inputOf(journal, 'host-chosen')).toBeDefined();
   });
 
   it('an Idempotency-Key header names the work when there is somebody to name it for', async () => {
@@ -120,7 +127,7 @@ describe('chat route — a named subject promotes the turn key to a workKey', ()
     const id = derivedRunId('agent:pay', 'resource', 'u-ayse', 'gateway-key');
     expect(res.headers.get('X-Gnl-Run-Id')).toBe(id);
     await res.text();
-    expect(await journal.get<{ workKey?: string }>(`${id}:input`)).toMatchObject({ workKey: 'gateway-key' });
+    expect(await inputOf(journal, id)).toMatchObject({ workKey: 'gateway-key' });
   });
 });
 
@@ -134,7 +141,7 @@ describe('chat route — with nobody named, the derivation stays exactly what it
     expect(res.status).toBe(200);
     expect(res.headers.get('X-Gnl-Run-Id')).toBe('c1:m1');
     await res.text();
-    expect(await journal.get('c1:m1:input')).toBeDefined();
+    expect(await inputOf(journal, 'c1:m1')).toBeDefined();
   });
 
   it('anonymous retry of the same turn still replays — the contract holds in both regimes', async () => {
@@ -152,7 +159,7 @@ describe('chat route — with nobody named, the derivation stays exactly what it
     expect(res.status).toBe(200);
     expect(res.headers.get('X-Gnl-Run-Id')).toBe('gateway-key');
     await res.text();
-    expect(await journal.get('gateway-key:input')).toBeDefined();
+    expect(await inputOf(journal, 'gateway-key')).toBeDefined();
   });
 });
 
@@ -191,7 +198,7 @@ describe('chat route — the org in the seal reaches the derivation (REST parity
     const journal = new InMemoryJournal();
     const app = createChatRoute(
       { journal, agents: { mutabakat: { model: textMock(), workScope: 'org' } } } as never,
-      opts,
+      { allowOpenAccess: true, ...opts },
     );
     const post = (body: unknown, headers: Record<string, string> = {}) =>
       app.request('/agents/mutabakat/chat', {
@@ -210,7 +217,7 @@ describe('chat route — the org in the seal reaches the derivation (REST parity
     const rest = derivedRunId('agent:mutabakat', 'org', 'org-akme', 'c1:m1');
     expect(res.headers.get('X-Gnl-Run-Id')).toBe(rest);
     await res.text();
-    expect(await journal.get<{ workScope?: unknown }>(`org:org-akme:${rest}:input` /* the org partition, as REST writes it */))
+    expect(await inputOf(journal, rest, 'org-akme'))
       .toMatchObject({ workKey: 'c1:m1', workScope: { kind: 'org', value: 'org-akme' } });
   });
 

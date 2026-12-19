@@ -5,12 +5,19 @@
 // schema).
 import { describe, it, expect, afterEach, afterAll } from 'vitest';
 import pg from 'pg';
+import { createRequire } from 'node:module';
 import {
-  InMemoryStorage, toJournal, registerUpgradeSteps, markUpgradeDue, clearUpgradeDue, UpgradeFailedError,
+  InMemoryStorage, registerUpgradeSteps, markUpgradeDue, clearUpgradeDue, UpgradeFailedError,
   type Storage, type UpgradeStep, type UpgradeStepFactory,
 } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
+import { write018 } from './store/upgrade/fixture.js';
+import { TEST_KEY } from './store/harness.js';
+import { freshPostgresDatabase } from './real-backends.js';
+import { write018Postgres } from './legacy-018-pg.js';
+
+const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
 
 const PG_URL = process.env.GNL_PG_URL;
 const SCHEMA = `upg_reg_${process.pid}`;
@@ -38,17 +45,33 @@ function fake(name: string, o: { requires?: string[]; afterOlderGone?: true; sto
 }
 const factoryOf = (...fs: Fake[]): UpgradeStepFactory => () => fs.map((f) => f.step);
 
-/** Threads as an earlier version left them: a run with a thread and no owner record, so `thread-records` is pending. */
-async function oldThread(s: Storage) {
-  const j = toJournal(s.runs);
+/** A run with a thread, as the published 0.18 wrote it: the store's `legacy-*` steps are pending until `upgrade()`. */
+async function write018Run(j: { put(k: string, v: unknown): Promise<unknown> }): Promise<void> {
   await j.put('r1:input', { _v: 1, threadId: 't1', resourceId: 'ayse' });
   await j.put('r1:model:0', { text: 'x' });
 }
 
-type Make = { make: () => Promise<Storage>; real: boolean };
+/** A store of an earlier format (0.18) with store steps pending, and every row of it as text (the "writes nothing" check). */
+interface Old { storage: Storage; rows: () => Promise<string> }
+type Make = { make: () => Promise<Storage>; real: boolean; makeOld?: () => Promise<Old> };
+process.env.GNL_HMAC_KEY ??= TEST_KEY;
 const stores: Array<[string, Make]> = [
   ['memory', { make: async () => new InMemoryStorage(), real: false }],
-  ['sqlite', { make: async () => new SqliteStorage(), real: false }],
+  ['sqlite', {
+    real: false,
+    make: async () => new SqliteStorage(),
+    makeOld: async () => {
+      const path = await write018(async (j) => { await write018Run(j); });
+      const dump = () => {
+        const db = new DatabaseSync(path);
+        try {
+          const names = (db.prepare(`SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`).all() as Array<{ name: string }>).map((t) => t.name);
+          return JSON.stringify(names.map((n) => [n, (db.prepare(`SELECT * FROM "${n}"`).all() as unknown[]).map((r) => JSON.stringify(r, (_k, v) => (typeof v === 'bigint' ? String(v) : v instanceof Uint8Array ? Buffer.from(v).toString('hex') : v))).sort()]));
+        } finally { db.close(); }
+      };
+      return { storage: new SqliteStorage(path), rows: async () => dump() };
+    },
+  }],
 ];
 if (PG_URL) {
   // One schema per test, all named upg_reg_*: the suite touches nothing else in the database. A store's
@@ -70,12 +93,29 @@ if (PG_URL) {
       await s.init!();
       return s;
     },
+    makeOld: async () => {
+      const url = await freshPostgresDatabase(PG_URL);
+      await write018Postgres(url, { write: async (storage, old) => { await write018Run(old.toJournal(storage.runs) as never); } });
+      const storage = new PostgresStorage({ connectionString: url });
+      const rows = async () => {
+        const c = new pg.Client({ connectionString: url });
+        await c.connect();
+        try {
+          const names = (await c.query(`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1`)).rows.map((r) => r.table_name as string);
+          const out: unknown[] = [];
+          for (const n of names) out.push([n, (await c.query(`SELECT row_to_json(t)::text AS j FROM "${n}" t`)).rows.map((r) => r.j as string).sort()]);
+          return JSON.stringify(out);
+        } finally { await c.end(); }
+      };
+      return { storage, rows };
+    },
   }]);
 }
 
 const open: Storage[] = [];
 afterEach(async () => { for (const s of open.splice(0)) await s.close?.().catch(() => {}); });
 const made = async (m: Make) => { const s = await m.make(); open.push(s); return s; };
+const madeOld = async (m: Make): Promise<Old> => { const o = await m.makeOld!(); open.push(o.storage); return o; };
 
 for (const [name, m] of stores) {
   describe(`registered upgrade steps — ${name}`, () => {
@@ -86,7 +126,7 @@ for (const [name, m] of stores) {
       const dry = await s.upgrade!({ dryRun: true });
       const names = dry.steps.map((x) => x.name);
       expect(names.slice(-2)).toEqual(['fakeA/step1', 'fakeB/step1']);
-      expect(names.indexOf('thread-records')).toBeLessThan(names.indexOf('fakeA/step1'));
+      expect(names.indexOf('legacy-drop')).toBeLessThan(names.indexOf('fakeA/step1'));
       expect(dry.steps.find((x) => x.name === 'fakeA/step1')).toMatchObject({ pending: true, ran: false, detail: { would: 'fakeA/step1' } });
       expect(a.state.runs + b.state.runs).toBe(0);
     });
@@ -101,15 +141,18 @@ for (const [name, m] of stores) {
       await expect(s.upgrade!({ only: ['fakeC/step1'] })).rejects.toThrow(/'fakeC\/step1' is not a step of this store\..*fakeA\/step1, fakeB\/step1/);
     });
 
-    it('R3 a registered step that needs a pending store step is refused with the command that runs', async () => {
-      const s = await made(m);
-      await oldThread(s);
-      const a = fake('fakeA/step1', { requires: ['thread-records'] });
+    // A store with no store step pending (a store made in today's format) has none to require: a store of an earlier format is
+    // the pending prerequisite, where this backend can make one (a 0.18 world: Sqlite, Postgres). The memory store has none.
+    it.skipIf(!m.makeOld)('R3 a registered step that needs a pending store step is refused with the command that runs', async () => {
+      const { storage: s } = await madeOld(m);
+      const need = (await s.upgrade!({ dryRun: true })).steps.find((x) => x.pending && !x.name.includes('/'))!.name;
+      expect(need, 'the 0.18 world has a store step pending').toMatch(/^legacy-/);
+      const a = fake('fakeA/step1', { requires: [need] });
       registerUpgradeSteps(s, [factoryOf(a)]);
-      await expect(s.upgrade!({ only: ['fakeA/step1'] })).rejects.toThrow(/'fakeA\/step1' needs 'thread-records' first.*only: \['thread-records', 'fakeA\/step1'\]/);
+      await expect(s.upgrade!({ only: ['fakeA/step1'] })).rejects.toThrow(new RegExp(`'fakeA/step1' needs '${need}' first.*only: \\['${need}', 'fakeA/step1'\\]`));
       expect(a.state.runs).toBe(0);
-      const r = await s.upgrade!({ only: ['thread-records', 'fakeA/step1'] });
-      expect(r.steps.filter((x) => x.ran).map((x) => x.name)).toEqual(['thread-records', 'fakeA/step1']);
+      const r = await s.upgrade!({ only: [need, 'fakeA/step1'] });
+      expect(r.steps.filter((x) => x.ran).map((x) => x.name)).toEqual([need, 'fakeA/step1']);
     });
 
     it('R4 the first failure stops the run; the report survives in the error; running again finishes the rest', async () => {
@@ -134,17 +177,16 @@ for (const [name, m] of stores) {
       expect(a.state.runs).toBe(1);
     });
 
-    it('R5 a dry run asks pending and plan only, and writes nothing', async () => {
-      const s = await made(m);
-      await oldThread(s);
+    it.skipIf(!m.makeOld)('R5 a dry run asks pending and plan only, and writes nothing', async () => {
+      const { storage: s, rows } = await madeOld(m);
       const a = fake('fakeA/step1');
       registerUpgradeSteps(s, [factoryOf(a)]);
-      const j = toJournal(s.runs);
-      const before = (await j.listKeys('')).sort();
+      const before = await rows();
+      expect(before.length, 'the 0.18 world has rows').toBeGreaterThan(2);
       await s.upgrade!({ dryRun: true });
       expect(a.state).toMatchObject({ runs: 0, done: false });
       expect(a.state.plans).toBe(1);
-      expect((await j.listKeys('')).sort()).toEqual(before);
+      expect(await rows()).toEqual(before);
     });
 
     it('R6 run twice: the second finds nothing pending and runs nothing', async () => {
@@ -192,7 +234,7 @@ for (const [name, m] of stores) {
       const register = 'registerUpgradeSteps(storage, [fakeAUpgrade])';
       await markUpgradeDue(s, 'fakeA/step1', { by: '@gnldev/fakeA', register, dataVersion: 1, packageVersion: 2 });
       const dry = await s.upgrade!({ dryRun: true });
-      expect(dry.steps.find((x) => x.name === 'fakeA/step1')).toMatchObject({ pending: true, ran: false, detail: { notRegistered: true, register, dataVersion: 1, packageVersion: 2 } });
+      expect(dry.steps.find((x) => x.name === 'fakeA/step1')).toMatchObject({ pending: true, ran: false, detail: { notRegistered: true, register, dataVersion: '1', packageVersion: '2' } }); // the store keeps a version as text
       const err = await s.upgrade!().then(() => undefined, (e: unknown) => e);
       expect(err).toBeInstanceOf(UpgradeFailedError);
       expect((err as Error).message).toContain(register);
@@ -235,7 +277,7 @@ describe('R8 registration is checked where it is made', () => {
   it('refuses a name that is not <package>/<step>, a taken name, a forward requires, and a step with no plan; registers nothing', async () => {
     const s = none();
     expect(attempt(s, step('lanes'))).toThrow(TypeError);
-    expect(attempt(s, step('queue/lanes/extra'))).toThrow(/is not named '<package>\/<step>'/);
+    expect(attempt(s, step('queue/lanes/extra'))).toThrow(/nor named '<package>\/<step>'/);
     expect(attempt(s, step('fakeA/b', { requires: ['fakeA/a'] }), step('fakeA/a'))).toThrow(/requires 'fakeA\/a', which is not a step of this store or one registered before it/);
     expect(attempt(s, { ...step('fakeA/a'), plan: undefined })).toThrow(/has no plan\(\)/);
     expect(attempt(s, step('fakeA/a'), step('fakeA/a'))).toThrow(/already registered/);
@@ -254,7 +296,7 @@ describe('R8 registration is checked where it is made', () => {
 
   it('a step may require a store step; the same factory twice registers once', async () => {
     const s = none();
-    const f: UpgradeStepFactory = () => step('fakeA/a', { requires: ['thread-records'] });
+    const f: UpgradeStepFactory = () => step('fakeA/a', { requires: ['legacy-threads'] });
     registerUpgradeSteps(s, [f]);
     registerUpgradeSteps(s, [f, f]);
     expect((await s.upgrade!({ dryRun: true })).steps.filter((x) => x.name === 'fakeA/a')).toHaveLength(1);

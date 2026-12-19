@@ -22,7 +22,7 @@ const reasoningModel = (): any => ({
 });
 const post = (api: any, p: string, b: any) => call(api, p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) });
 const api = (extra: Record<string, unknown> = {}, journal = new InMemoryJournal()) =>
-  createRestApi({ journal, agents: { a: { model: reasoningModel() } }, ...extra } as any, { protectionsBanner: false } as any);
+  createRestApi({ journal, agents: { a: { model: reasoningModel() } }, ...extra } as any, { allowOpenAccess: true, protectionsBanner: false } as any);
 beforeEach(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 
 describe('15: reasoning is opt-in on REST /stream', () => {

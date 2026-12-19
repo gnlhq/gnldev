@@ -1,0 +1,66 @@
+{
+ "writtenBy": "packages/upgrade-tests/generate/0.18.0-r4.mjs",
+ "version": "0.18.0",
+ "clockStart": "2026-11-09T12:00:00.000Z",
+ "values": {
+  "ms:swept:swept": {
+   "at": 1794229201423
+  },
+  "org:acme:p3:swept": {
+   "at": 1794229201423
+  },
+  "org:z9:__metrics__done:a:swept": {
+   "at": 1794225601073
+  },
+  "org:z9:__metrics__done:k:swept": {
+   "at": 1794225601385
+  },
+  "org:z9:__metrics__run:a:swept": {
+   "runId": "a:swept",
+   "status": "completed",
+   "costUsd": 0,
+   "totalTokens": 30,
+   "modelSteps": 2,
+   "toolCalls": 1,
+   "startTs": 1794225600989,
+   "durationMs": 59,
+   "finalizedAt": 1794225601072
+  },
+  "org:z9:__metrics__run:k:swept": {
+   "runId": "k:swept",
+   "status": "completed",
+   "costUsd": 0,
+   "totalTokens": 30,
+   "modelSteps": 2,
+   "toolCalls": 1,
+   "startTs": 1794225601301,
+   "durationMs": 59,
+   "finalizedAt": 1794225601384
+  },
+  "org:z9:a:swept:swept": {
+   "at": 1794229201423
+  },
+  "org:z9:k:swept": {
+   "at": 1794229201423
+  },
+  "org:z9:k:swept:swept": {
+   "at": 1794229201423
+  },
+  "p1:swept": {
+   "at": 1794229201423
+  },
+  "p2:cfg:swept": {
+   "at": 1794229201423
+  },
+  "wk-org:swept": {
+   "at": 1794229201423,
+   "workKeyHash": "77d28099fa65386d",
+   "workScope": "org"
+  },
+  "wk-resource:swept": {
+   "at": 1794229201423,
+   "workKeyHash": "6bf9b3e584de22d3",
+   "workScope": "resource"
+  }
+ }
+}

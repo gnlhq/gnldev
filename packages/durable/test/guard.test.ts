@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { durableTool } from '../src/durable-tool.js';
+import { scopeOf } from '../src/store-scope.js';
+import { readToolEntry, seedRun } from './store-seed.js';
 
 describe('guard (general policy) — allow/deny', () => {
   it('deny → execute is not called, denial output is returned', async () => {
@@ -68,17 +70,23 @@ describe('guard — the denial names the tool it refused', () => {
     );
     await dt.execute!({}, { toolCallId: 'c1' });
 
-    const rec = await journal.get<{ status: string; toolName?: string }>('r1:tool:c1');
+    const rec = await readToolEntry(journal, 'r1', 'r1:tool:c1');
     expect(rec?.status).toBe('denied');
     expect(rec?.toolName).toBe('dangerous');
   });
 
-  it('a record written before the field existed still replays', async () => {
-    // Backward compatibility, asserted rather than assumed: `toolName` is optional, so a journal
-    // written by an older version has denied records without it. Replay must serve the SAME output
-    // from that record and must NOT re-run the tool — the field's absence is not a cache miss.
+  it('a denied call settled on the store replays the same denial, whatever name it was settled under — and never re-runs the tool', async () => {
+    // Backward compatibility, asserted rather than assumed: replay must serve the SAME output from a denied call row and must
+    // NOT re-run the tool. (The field's absence cannot happen on the store: the call row's `tool_name` is a required column, a
+    // carried 0.18 record names its tool by its row too; so the case is a row settled under another name than the replaying tool's.)
     const journal = new InMemoryJournal();
-    await journal.put('r-old:tool:c1', { status: 'denied', output: { __denied: true, reason: 'eski' } });
+    const epoch = await seedRun(journal, 'r-old');
+    const s = await scopeOf(journal, 'guard');
+    const call = { callId: 'c-r-old-c1', toolCallId: 'c1', toolName: 'an-older-name', callAddress: 'r-old:tool:c1', argsHash: '0000000000000007', sideEffect: false };
+    const taken: any = await s.store.toolCalls.takeClaim({ ...s.at, runId: 'r-old', attemptEpoch: epoch, call, claimTtlMs: 60_000, holdId: 'h-old' } as never);
+    expect(taken.outcome, 'setup: the claim was taken').toBe('taken');
+    await s.store.toolCalls.endCall({ ...s.at, runId: 'r-old', holder: taken.holder, ending: { state: 'denied', result: { __denied: true, reason: 'eski' } } } as never);
+    expect((await readToolEntry(journal, 'r-old', 'r-old:tool:c1'))?.status, 'setup: the denial is on the store').toBe('denied');
 
     let calls = 0;
     const dt = durableTool(

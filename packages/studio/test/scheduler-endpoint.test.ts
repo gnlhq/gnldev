@@ -15,7 +15,7 @@ describe('GET /scheduler/triggers', () => {
     await scheduleWorkflow(j, { id: 'daily', name: 'wf-report', cron: '0 9 * * *', maxAttempts: 3 }, Date.UTC(2026, 0, 1, 0, 0));
     await scheduleWorkflow(j, { id: 'poll', name: 'wf-sync', every: 60_000, misfire: 'catchup' }, 0);
 
-    const app = createStudioApi({ reader: j });
+    const app = createStudioApi({ allowOpenAccess: true, reader: j });
     const res = await call(app, '/scheduler/triggers');
     expect(res.status).toBe(200);
     const list = await res.json();
@@ -29,7 +29,7 @@ describe('GET /scheduler/triggers', () => {
   });
 
   it('an empty list if there are no triggers (not 500)', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const res = await call(app, '/scheduler/triggers');
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual([]);
@@ -37,7 +37,7 @@ describe('GET /scheduler/triggers', () => {
 
   it('returns an empty list if the journal is not writable/listKeys (same pattern as queue/jobs)', async () => {
     const bareReader = { listRuns: async () => [], readRun: async () => undefined };
-    const app = createStudioApi({ reader: bareReader as any });
+    const app = createStudioApi({ allowOpenAccess: true, reader: bareReader as any });
     const res = await call(app, '/scheduler/triggers');
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual([]);
@@ -48,7 +48,7 @@ describe('GET /scheduler/triggers', () => {
     await scheduleWorkflow(j, { id: 'f1', name: 'wf-fail', at: 0, maxAttempts: 1 }, 0);
     await pollScheduler(j, { runWorkflow: async () => { throw new Error('connection dropped'); } }, 0);
 
-    const app = createStudioApi({ reader: j });
+    const app = createStudioApi({ allowOpenAccess: true, reader: j });
     const list = await (await call(app, '/scheduler/triggers')).json();
     expect(list[0]).toMatchObject({ id: 'f1', status: 'failed', attempts: 1 });
     expect(list[0].lastError).toMatch(/connection dropped/);
@@ -154,7 +154,7 @@ describe('GET /scheduler/triggers', () => {
     });
 
     it('the free tier is untouched — no provider means no permission model to fail', async () => {
-      const app = createStudioApi({ reader: await failedWithInput() });
+      const app = createStudioApi({ allowOpenAccess: true, reader: await failedWithInput() });
       const row = (await (await call(app, '/scheduler/triggers')).json())[0];
       expect(row.lastError).toMatch(/ValidationError/);
       expect(row.input).toBeTruthy();
@@ -162,12 +162,12 @@ describe('GET /scheduler/triggers', () => {
   });
 
   it('capabilities.scheduler: true for a writable + listKeys journal, false for a bare reader', async () => {
-    const withJournal = createStudioApi({ reader: new InMemoryJournal() });
+    const withJournal = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const capsWith = await (await call(withJournal, '/capabilities')).json();
     expect(capsWith.scheduler).toBe(true);
 
     const bareReader = { listRuns: async () => [], readRun: async () => undefined };
-    const withoutJournal = createStudioApi({ reader: bareReader as any });
+    const withoutJournal = createStudioApi({ allowOpenAccess: true, reader: bareReader as any });
     const capsWithout = await (await call(withoutJournal, '/capabilities')).json();
     expect(capsWithout.scheduler).toBe(false);
   });

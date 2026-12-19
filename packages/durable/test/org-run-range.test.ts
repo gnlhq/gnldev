@@ -13,7 +13,9 @@ import pg from 'pg';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { mysqlStores, mongoStores } from './real-backends.js';
-import { InMemoryStorage, toJournal, withOrg, ORG_RECORD_PRE, stampFormat, type Storage } from '../src/index.js';
+import { InMemoryStorage, toJournal, withOrg, user, type Storage } from '../src/index.js';
+import { registerOrganizationOnStore } from '../src/index.js';
+import { seedRun } from './store-seed.js';
 
 const PG_URL = process.env.GNL_PG_URL;
 const ends: Array<() => Promise<unknown> | unknown> = [];
@@ -46,8 +48,11 @@ describe.each(STORES)('an organization\'s run list on a large store — %s', (na
   it('reads a bounded number of the store\'s pages, and answers exactly', async () => {
     const s = await make();
     const j = toJournal(s.runs);
-    for (let i = 0; i < 5000; i++) await j.put(`root-${String(i).padStart(5, '0')}:input`, stampFormat({ at: i, resourceId: 'u' }));
-    await j.put(ORG_RECORD_PRE + 'beta', { label: 'beta' });
+    // 5000 root runs, admitted in bounded parallel batches (each admission is the store's own transaction; one at a time
+    // the seed alone took 107-170 s on a server, the reads under test 4-10 ms).
+    const rootIds = Array.from({ length: 5000 }, (_, i) => `root-${String(i).padStart(5, '0')}`);
+    for (let i = 0; i < rootIds.length; i += 25) await Promise.all(rootIds.slice(i, i + 25).map((id) => seedRun(j, id, { caller: user('u') })));
+    await registerOrganizationOnStore(j, 'beta');
     const beta = withOrg(j, 'beta') as ReturnType<typeof withOrg> & { listRunsPaged: NonNullable<ReturnType<typeof withOrg>['listRunsPaged']> };
     let reads = 0;
     const inner = s.runs as unknown as { listRuns: (q: unknown) => Promise<unknown> };
@@ -56,7 +61,7 @@ describe.each(STORES)('an organization\'s run list on a large store — %s', (na
 
     expect((await beta.listRunsPaged({ limit: 1 })).items).toEqual([]);
     const emptyReads = reads;
-    await beta.put('b1:input', stampFormat({ at: 1, resourceId: 'x' }));
+    await seedRun(beta, 'b1', { caller: user('x') });
     reads = 0;
     expect((await beta.listRunsPaged({ limit: 5 })).items.map((r) => r.runId)).toEqual(['b1']);
     const oneReads = reads;
@@ -67,5 +72,6 @@ describe.each(STORES)('an organization\'s run list on a large store — %s', (na
     // The root sees no organization run; the organization sees none of the root's.
     reads = 0;
     expect((await beta.listRunsPaged({ limit: 50, resourceId: 'u' })).items).toEqual([]);
+    expect((await j.listRunsPaged!({ limit: 1, resourceId: 'u' })).items.length, 'the root holds its own runs').toBe(1);
   }, 120_000);
 });

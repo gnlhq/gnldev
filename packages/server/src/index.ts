@@ -1,10 +1,10 @@
 // @gnldev/server — serves the createGnl registry over HTTP (auto-REST + OpenAPI). Every endpoint
 // descends into runDurable → exactly-once/durability inherited for free. (The durable counterpart of the common auto-REST pattern.)
-import { runRecordKey, runRecordPrefix } from '@gnldev/durable';
+import { listWorkflowStepRows, runRecordKey, runRecordPrefix, readRunInput, readRunTombstone, sweptRunRefusal, isDerivedRunId, RUN_ID_NAMED_BY } from '@gnldev/durable';
 import { Hono, type Context } from 'hono';
 import { toFetchHandler, type FetchHandler } from './handler.js';
 import { verifyA2ARequest } from '@gnldev/a2a';
-import { createGnl, agentVisibleToOrg, withOrg, withOrgStorage, scopeConfigToOrg, assertMemorySplitsByOrganization, withSubjectJournal, withSubjectMemory, threadOwnerOf, type ThreadOwnership, ORG_RECORD_PRE, checkBudget, getOrgUsage, budgetsEnforceable, toJournal, asReaderJournal, appendLog, endAnswerOf, withRunHandle, type RunEndAnswer, effectsRanIn, requestRefusal, assertRootThreadId, orgPrefix, withRootScope, sealRequestContext, sealFieldsOf, fingerprintAgent, recordAgent, approveAgent, blockAgent, isAgentServable, listAgentRegistry, describeProtections, formatProtections, teachingError, resolveWorkIdentity, runOwnerOf, decideRunAccess, decideDoorRunAccess, runNotFound, userIdOf, type Caller, type RunDecision, type RunOwner, type RawJournal, type RequestContext, readJsonObject, isRunCursor, pageRunsFromArray, isRunRecorded } from '@gnldev/durable';
+import { createGnl, agentVisibleToOrg, withOrg, withOrgStorage, scopeConfigToOrg, assertMemorySplitsByOrganization, withSubjectJournal, withSubjectMemory, threadOwnerOf, type ThreadOwnership, isOrganizationRegistered, checkBudget, getOrgUsage, budgetsEnforceable, toJournal, asReaderJournal, appendAuditLine, endAnswerOf, withRunHandle, type RunEndAnswer, effectsRanIn, requestRefusal, limitValueProblem, REQUEST_ERROR_CODES, assertRootThreadId, orgPrefix, withRootScope, sealRequestContext, sealFieldsOf, fingerprintAgent, recordAgent, approveAgent, blockAgent, isAgentServable, listAgentRegistry, describeProtections, formatProtections, teachingError, resolveWorkIdentity, runOwnerOf, decideRunAccess, decideDoorRunAccess, runNotFound, userIdOf, type Caller, type RunDecision, type RunOwner, type RawJournal, type RequestContext, readJsonObject, isRunCursor, pageRunsFromArray, isRunRecorded } from '@gnldev/durable';
 import type { CreateGnlConfig, Journal, JournalReader, BudgetLimit, UsageCostCache, RunLimits, ResolvedWorkIdentity, WorkScopeKind, StreamSurface as DurableStreamSurface, StreamSurfaceInput } from '@gnldev/durable';
 import { makeGate, normalizeAuth, bindsIdentity, principalOf, isPlatformAdmin, callerKind, subjectIdProblem, actorIdOf, engineCallerOf, answererOf, markRefusal, settleDecision, decisionNotRecorded, type AuthProvider, type ReadWriteAuth, type Principal, type PrincipalKind, type RefusalReason, refuseMisplacedOptions, doorOptionKeys, printProtections } from '@gnldev/auth';
 // P0.4 @gnldev/workflow is zero-dependency (see its package.json) — depending on it
@@ -121,8 +121,8 @@ const NO_IDENTITY = 'runId or workKey required (see docs: one names an id, the o
  * test/prior-work-is-not-an-owner-record.test.ts).
  *
  *   - a record holding a frozen input (prompt/messages): prior work — the engine's own test;
- *   - a workflow record: prior work once a step left a trace (`<runId>:wf:*`), or its registry row
- *     exists (`wfrun:<runId>`: suspended, completed, canceled);
+ *   - a workflow record: prior work once its run has a workflow status on the store (suspended,
+ *     completed, canceled, forked), or a step left a trace;
  *   - rows present with no record (legacy, or a record lost): prior work — something ran;
  *   - an owner record alone, a missing run, an unreadable one: no.
  *
@@ -136,8 +136,11 @@ async function priorWork(journal: RawJournal, runId: string, known?: RunOwner): 
   if (rec.prompt !== undefined || rec.messages !== undefined) return true;
   if (o.kind !== 'workflow') return false;
   try {
-    if ((await journal.get(`wfrun:${runId}`)) !== undefined) return true;
-    return (await journal.listKeys(runRecordPrefix(runId, 'wf'), { limit: 1 })).length > 0;
+    // The run's workflow status on the store (B8): suspended, completed, canceled or forked.
+    if ((await getWorkflowRunStatus(journal, runId)) !== undefined) return true;
+    // A step that left an output with no status after it (a run that died mid-flight before its first suspend): its
+    // recorded step rows on the store.
+    return (await listWorkflowStepRows(journal, runId)).length > 0;
   } catch {
     return false; // a reader that cannot answer is not evidence of prior work: the gate stays on
   }
@@ -199,11 +202,11 @@ export interface OrgOptions {
   required?: boolean;
   /**
    * HARDENING (opt-in): reject any request whose resolved organization is NOT explicitly REGISTERED
-   * (an `__org__:<id>` record written by studio's `POST /organizations`; a DELETED org is a `null`
-   * tombstone → also rejected → its ghost tokens stop working). Default false = the legacy IMPLICIT-org
+   * (its store `organizations` row registered by studio's `POST /organizations`; a DELETED org's registration is
+   * cleared by its purge → also rejected → its ghost tokens stop working). Default false = the legacy IMPLICIT-org
    * behavior (an org springs into existence on first activity, no registration needed) — byte-for-byte
    * unchanged. Turn ON for strict provisioning: only orgs you deliberately created may run. NOTE: requires
-   * a registration PATH in the deployment (studio's org management, or a direct `__org__:<id>` write);
+   * a registration PATH in the deployment (studio's org management, or `registerOrganizationOnStore`);
    * with it on and no such path, every org-scoped request is rejected. */
   requireRegistration?: boolean;
   /**
@@ -241,16 +244,17 @@ export interface RestApiOptions {
   /** OpenAPI title. */
   title?: string;
   /**
-   * Optional auth (opt-in). If not given, all endpoints are OPEN (existing behavior). Accepts an
-   * AuthProvider (@gnldev/auth or the paid @gnldev/auth-ee) or a backward-compatible {read,write} predicate pair.
-   * GET → read, POST → write.
+   * Who may call the API. Accepts an AuthProvider (@gnldev/auth or the paid @gnldev/auth-ee) or a
+   * backward-compatible {read,write} predicate pair. GET → read, POST → write. Without it the API refuses
+   * to be built (`OpenAccessNotChosenError`) unless `allowOpenAccess: true`, in every environment.
    */
   auth?: AuthProvider | ReadWriteAuth;
   /**
-   * DELIBERATE permission for a provider-less API in production. Auth remains opt-in; but in
-   * NODE_ENV=production, calling createRestApi without `auth` throws a setup ERROR — silent fail-open is
-   * disabled (audit #2). Set this flag to true if open access is genuinely intended. Outside production:
-   * only a single console.warn on the first request.
+   * The ONE named choice to serve callers with no identity. Without `auth`, `createRestApi` refuses to be
+   * built (`OpenAccessNotChosenError`) unless this is the literal `true` — in every environment; `NODE_ENV`
+   * plays no part. With it the API is built and prints one startup warning. Beside an `auth` that binds
+   * identities it also serves a request that carries none (otherwise that request is answered 401),
+   * under the host rule and the cross-site check.
    */
   allowOpenAccess?: boolean;
   /**
@@ -280,7 +284,7 @@ export interface RestApiOptions {
   org?: OrgOptions;
   /**
    * Budget/quota FALLBACK limits (ENFORCED on the write path): an organization's effective limit is
-   * journal's `__budget__:<id>`/`__budget__:default` (managed from Studio) > `perOrg[id]` > `default`.
+   * the store's budget settings (the organization's own, else the platform default; managed from Studio) > `perOrg[id]` > `default`.
    * A new run/stream/workflow request from an organization that is over budget gets 402 (resume remains
    * free — suspended work can finish). Even without this option, budgets written to the journal are
    * enforced (no limit → cost-free early exit).
@@ -488,7 +492,7 @@ function resolveResourceId(
  * What each of a run's limits does when the server and the request both give one. TOTAL over RunLimits:
  * a limit added to the type does not compile until someone decides here. The hand-written copy this
  * replaces carried the four numbers only, so every other limit the server set (taintedSideEffects,
- * sideEffectDuplicates, approvalScope, strict, loopDetection.onRepeat) was dropped without a word —
+ * sideEffectDuplicates, strict, loopDetection.onRepeat) was dropped without a word —
  * measured: five server limits in, `{"maxToolCalls":5}` frozen on the run.
  *
  * 'stricter': the smaller of the two applies — a request may tighten it, never loosen it.
@@ -496,7 +500,7 @@ function resolveResourceId(
  */
 const LIMIT_MERGE = {
   maxCostUsd: 'stricter', maxTokens: 'stricter', maxToolCalls: 'stricter', maxConcurrency: 'stricter', loopDetection: 'stricter',
-  sideEffectDuplicates: 'server', approvalScope: 'server', taintedSideEffects: 'server', taintScope: 'server',
+  sideEffectDuplicates: 'server', taintedSideEffects: 'server', taintScope: 'server',
   taintLifetime: 'server', strict: 'server',
 } as const satisfies Record<keyof RunLimits, 'stricter' | 'server'>;
 const REQUEST_LIMITS = Object.keys(LIMIT_MERGE).filter((k) => LIMIT_MERGE[k as keyof RunLimits] === 'stricter');
@@ -520,7 +524,7 @@ const warnedBodyFields = new Set<string>();
  * (`{ reasoning }`, see @gnldev/durable `StreamFeed`), plus the warning for a field nobody reads.
  */
 function requestBody(route: keyof typeof BODY_FIELDS, body: Record<string, unknown>, server: RunLimits | undefined):
-  { value: RunLimits | undefined; strictInput?: boolean; stream?: { reasoning?: boolean } } | { error: string } {
+  { value: RunLimits | undefined; strictInput?: boolean; stream?: { reasoning?: boolean } } | { error: string; code?: string } {
   const known: readonly string[] = BODY_FIELDS[route];
   for (const k of Object.keys(body)) {
     const id = `${route}:${k}`;
@@ -536,16 +540,27 @@ function requestBody(route: keyof typeof BODY_FIELDS, body: Record<string, unkno
 }
 
 /** The limits a run gets: the server's, tightened by the request's. A request naming anything else is refused. */
-function requestLimits(server: RunLimits | undefined, client: unknown): { value: RunLimits | undefined } | { error: string } {
+function requestLimits(server: RunLimits | undefined, client: unknown): { value: RunLimits | undefined } | { error: string; code?: string } {
   if (client != null) {
-    if (typeof client !== 'object' || Array.isArray(client)) return { error: '`limits` must be an object' };
+    if (typeof client !== 'object' || Array.isArray(client)) return { error: '`limits` must be an object', code: REQUEST_ERROR_CODES.invalidLimits };
     for (const k of Object.keys(client)) {
       if (!REQUEST_LIMITS.includes(k)) {
-        return { error: k in LIMIT_MERGE
+        // A key that only `Object.prototype` knows (`JSON.parse` makes an own `__proto__` of that key; `constructor`) is
+        // not a limit, and `k in LIMIT_MERGE` is true for it: it would be called "the server's to set" (K2-28).
+        if (k in LIMIT_MERGE && !Object.hasOwn(LIMIT_MERGE, k)) {
+          return { error: `\`limits.${k}\` is not a limit; a request may tighten ${REQUEST_LIMITS.join(', ')}`, code: REQUEST_ERROR_CODES.invalidLimits };
+        }
+        return { error: k === 'approvalScope'
+          ? '`limits.approvalScope` was removed: an approval no longer reaches a call whose process died or whose side-effecting body threw — such a call is asked about (did its effect happen?). Remove it.'
+          : k in LIMIT_MERGE
           ? `\`limits.${k}\` is the server's to set; a request may only tighten ${REQUEST_LIMITS.join(', ')}`
           : `\`limits.${k}\` is not a limit; a request may tighten ${REQUEST_LIMITS.join(', ')}` };
       }
     }
+    // A value that is not a limit is refused here, before the merge: `Math.min(5, "9")` is 5 and would hide it, and
+    // `Math.min(120, "x")` is NaN, which no check ever trips on (K2-12).
+    const problem = limitValueProblem(client);
+    if (problem) return { error: problem, code: REQUEST_ERROR_CODES.invalidLimits };
     const loop = (client as RunLimits).loopDetection;
     if (loop != null && (typeof loop !== 'object' || Object.keys(loop).some((k) => k !== 'maxRepeats'))) {
       return { error: '`limits.loopDetection` in a request may only tighten `maxRepeats`' };
@@ -603,7 +618,7 @@ function listAgentMeta(config: CreateGnlConfig, callerOrgId?: string): AgentMeta
  * GET  /agents                 agent metadata
  * POST /workflows/:name/run    {runId?, input, resume?}  (suspend/resume/cancel safe)
  * GET  /workflows              workflow metadata (name + steps)
- * GET  /workflows/runs         P0.4: wfrun: registry query (?status=suspended|completed|canceled)
+ * GET  /workflows/runs         P0.4: workflow-run status query (?status=suspended|completed|canceled)
  * POST /workflows/runs/:id/cancel  P0.4: durable cross-process workflow cancel
  * GET  /runs/:id               journal timeline
  * GET  /runs                   run summaries
@@ -639,6 +654,11 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
   // so GET /runs?limit= died on `all.filter is not a function` and the bare GET /runs returned a page
   // Object where its documented contract promises an array. asReaderJournal presents one shape for both.
   const baseJournal = (config.storage ? toJournal(config.storage.runs) : asReaderJournal(config.journal as object)) as Journal & JournalReader;
+  // B2: the agent approval registry is a row family of the store behind the host's own journal (the root scope). The
+  // store's port is read from the journal the host handed over (`asReaderJournal` may have wrapped it in a Proxy,
+  // which is not a made object and carries no port). The budget reads take it too: the budget settings (`readBudget`),
+  // and a run's cost, priced by the store's pricing document (`registry:pricing`) read through the same port.
+  const registryJournal = (config.storage ? baseJournal : config.journal) as Journal & JournalReader;
   // A conversation store handed over as an OBJECT is split per organization, or refused, by ONE rule in
   // @gnldev/durable (`scopeConfigToOrg` → `memoryForOrganization`): an AgentMemory is rebuilt over each
   // organization's partition; an object that cannot be split is a `MemoryNotSplittableError`. With `org`
@@ -646,6 +666,10 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
   // organization's request. An organization learnt only from a credential (`roleAuth` `orgId`) cannot
   // be known here: that request gets the same error, rendered as a 500 by `app.onError` below.
   if (opts.org) assertMemorySplitsByOrganization(config);
+  // The server's bound a request may only tighten: the engine's own `createGnl({ limits })` — the default of
+  // every run the instance begins — with this door's `limits` over it, field by field. Counting only the door's,
+  // a request could loosen what the config set (the engine lets a per-call value win).
+  const serverLimits: RunLimits | undefined = config.limits || opts.limits ? { ...config.limits, ...opts.limits } : undefined;
   // The ROOT scope reads through `withRootScope`: every organization's runs are hidden from it (ADR-0001),
   // as its memory store already hides their threads. Platform-level records keep `baseJournal`, raw.
   const defaultInstance = { gnl: createGnl(config), journal: withRootScope(baseJournal), orgId: undefined as string | undefined };
@@ -680,15 +704,15 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
    */
   const agentRegistryBoot: Promise<void> = (async () => {
     for (const [agentName, cfg] of Object.entries(config.agents ?? {})) {
-      await recordAgent(baseJournal, agentName, fingerprintAgent(agentName, cfg));
+      await recordAgent(registryJournal, agentName, fingerprintAgent(agentName, cfg));
     }
   })().catch((e) => {
     console.warn('@gnldev/server: agent registry boot recording failed (approval state may be stale):', e);
   });
-  // Opt-in auth gate: endpoints are open without a provider; in production this is only possible with
-  // allowOpenAccess: true (otherwise makeGate throws at setup), outside production a single warning is issued on the first request.
+  // The auth gate: without a provider the API refuses to be built unless `allowOpenAccess: true`
+  // (`makeGate` → closed-door.ts, the one rule every door asks), in every environment.
   const authProvider = normalizeAuth(opts.auth);
-  const { allow, allowP, deny } = makeGate(authProvider, { allowOpenAccess: opts.allowOpenAccess, ...(opts.allowedHosts !== undefined ? { allowedHosts: opts.allowedHosts } : {}), ...(opts.allowCrossSite !== undefined ? { allowCrossSite: opts.allowCrossSite } : {}) });
+  const { allow, allowP, deny } = makeGate(authProvider, { door: 'createRestApi', allowOpenAccess: opts.allowOpenAccess, ...(opts.allowedHosts !== undefined ? { allowedHosts: opts.allowedHosts } : {}), ...(opts.allowCrossSite !== undefined ? { allowCrossSite: opts.allowCrossSite } : {}) });
   /**
    * Record why this request is refused, and answer it — the response may hide the reason (a foreign
    * run reads as a 404); the record must not. `withDecisions` reports it once the request is answered.
@@ -797,9 +821,6 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
   const orgIsolationActive = !!authProvider && (strictMultiOrg || !!opts.org);
   // HARDENING: one-time warn when a multi-org deployment serves an org-less request in the shared scope (see scope()).
   let warnedSharedOrgFallback = false;
-  // Org registration record prefix: ORG_RECORD_PRE, imported from @gnldev/durable. It was a local
-  // literal here and another in @gnldev/studio, and `adoptIntoOrg` needs the same one — three copies
-  // of a key that decides whether an organization resolves is three chances to change two of them.
 
 
   // Multi-organization: lazy registry per organization (same agent config, journal scoped to the
@@ -1089,8 +1110,13 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
    * so there is nothing for this answer to hide from them, and the 403 tells them the user they named is
    * the wrong one. An absent composed id is not a run, so staff get the 404 for it too.
    */
-  const runRefused = (c: Context, runId: string, owner: RunOwner): Response =>
-    kindOf(c) === 'operator' && owner.state === 'owned' ? foreignRun(c) : runNotFoundResponse(c);
+  const runRefused = (c: Context, runId: string, owner: RunOwner): Response => {
+    // A store that cannot be read because it is due an upgrade answers so (503 `upgrade_required`, as 0.18 did): the
+    // same answer for every run id, so it says nothing about which runs exist.
+    const due = owner.state === 'unreadable' ? requestRefusal(owner.error) : undefined;
+    if (due && due.status === 503 && due.body.code === 'upgrade_required') return c.json(due.body, 503);
+    return kindOf(c) === 'operator' && owner.state === 'owned' ? foreignRun(c) : runNotFoundResponse(c);
+  };
 
   /**
    * The question the ENGINE would have asked, asked here because on `/resume` the engine cannot.
@@ -1134,7 +1160,8 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     try {
       // The raw instance, as `ownershipDenied` reads it: the caller's view hides a stranger's input,
       // and a gate that saw "no stamp" there would wave the stranger's run through.
-      stamped = (await rawOf(s).journal.get<{ actor?: string }>(runRecordKey(runId, 'input')))?.actor;
+      const actor = (await readRunInput(rawOf(s).journal, runId))?.actor;
+      stamped = typeof actor === 'string' ? actor : undefined;
     } catch {
       return undefined; // a reader that cannot serve the entry is not evidence of a mismatch
     }
@@ -1240,12 +1267,11 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     // HARDENING (opt-in): the resolved org must be EXPLICITLY REGISTERED. Without this, an org-bound
     // identity (or an x-gnl-org header) runs under `org:<id>:` whether or not that org was ever created
     // a deleted org's still-valid tokens keep working, and a typo'd header silently forks a new
-    // namespace. The `__org__:<id>` record (studio POST /organizations) is the registration; a `null`
-    // value is a deletion tombstone → also rejected. Root-level read (records live on baseJournal, not
-    // org-prefixed). Default off → legacy implicit-org behavior unchanged.
+    // namespace. The store's `organizations` row (studio POST /organizations) is the registration; a deleted
+    // organization's purge clears it → also rejected. Read through the root's port (baseJournal, not
+    // org-scoped). Default off → legacy implicit-org behavior unchanged.
     if (opts.org?.requireRegistration) {
-      const reg = await baseJournal.get(ORG_RECORD_PRE + id);
-      if (reg == null) return { error: `organization '${id}' is not registered`, status: 403 };
+      if (!(await isOrganizationRegistered(baseJournal, id))) return { error: `organization '${id}' is not registered`, status: 403 };
     }
     try {
       return orgInstance(id);
@@ -1312,7 +1338,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
   async function agentApprovalGate(c: Context, name: string): Promise<Response | undefined> {
     if (!opts.requireAgentApproval) return undefined;
     await agentRegistryBoot;
-    if (await isAgentServable(baseJournal, name)) return undefined;
+    if (await isAgentServable(registryJournal, name)) return undefined;
     return refused(c, 'policy', c.json({ error: 'agent not approved to serve', code: EDGE_ERROR_CODES.agentNotApproved }, 403));
   }
 
@@ -1338,7 +1364,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
   //    spans the total across all organizations; the per-org `default` limit does not apply to it
   //    (otherwise it would produce a false 402).
   // org OFF → a single global scope can use the `default` limit (a legitimate global cap).
-  // Effective limit: journal `__budget__:*` (managed from Studio) > opts.budgets fallback. Completed run
+  // Effective limit: the store's budget settings (managed from Studio) > opts.budgets fallback. Completed run
   // costs are memoized in costCache → a full deep journal read isn't repeated on every write.
   const usageCostCache: UsageCostCache = new Map();
   const budgetsConfigured = !!(opts.budgets?.default || opts.budgets?.perOrg);
@@ -1350,7 +1376,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
   async function budgetGate(c: Context, s: Instance): Promise<Response | undefined> {
     // If not an organization (org on + root scope), per-org budget doesn't apply.
     if (!s.orgId && opts.org) return undefined;
-    const check = await checkBudget(baseJournal, s.orgId, effectiveFallback(s.orgId), usageCostCache);
+    const check = await checkBudget(registryJournal, s.orgId, effectiveFallback(s.orgId), usageCostCache);
     return check.exceeded
       ? c.json({ error: 'budget/quota exceeded — new run rejected', code: EDGE_ERROR_CODES.budgetExceeded, usage: check.usage, limit: check.limit }, 402)
       : undefined;
@@ -1405,10 +1431,9 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
    * P0.3: minimal governance log for this package's own mutating endpoints — mirrors @gnldev/studio's
    * `audit()` helper (packages/studio/src/server.ts) but scoped down: @gnldev/server has no broader
    * governance surface (org/user CRUD, agent versioning, …) to log — `run.cancel`/`workflow.cancel` plus
-   * the agent-registry `agent.approve`/`agent.block` actions. Writes to the SAME `__audit__` journal
-   * namespace studio uses (via the shared `appendLog` primitive) so a consumer reading either surface's
-   * journal sees one merged trail. Best-effort: a journal write failure never breaks the request that
-   * triggered it.
+   * the agent-registry `agent.approve`/`agent.block` actions. Writes to the SAME audit trail studio
+   * writes (the store's `audit_log` rows) so a consumer reading either surface sees one merged trail.
+   * Best-effort: a write failure never breaks the request that triggered it.
    */
   async function audit(c: Context, orgId: string | undefined, action: 'run.cancel' | 'workflow.cancel' | 'agent.approve' | 'agent.block', target: string, detail?: unknown): Promise<void> {
     try {
@@ -1438,13 +1463,13 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
        */
       const actingAs = !p?.orgId && orgId ? orgId : undefined;
       const reason = c.req.header('x-gnl-reason')?.slice(0, 300);
-      // ALWAYS the ROOT journal (baseJournal), NEVER an org-scoped view — the `__audit__` contract
-      // (see @gnldev/studio server.ts's /audit reader) is a SINGLE root-level trail with the organization
-      // carried as a PAYLOAD FIELD for filtering. An org-prefixed write (`org:<id>:__audit__:…`) would
-      // be invisible to studio's audit view (it deliberately reads the root journal for exactly this reason).
-      await appendLog(baseJournal, '__audit__', {
-        actor, action, target,
-        ...(org ? { org } : {}),
+      // The store's audit trail (B11, §7d `audit_log`): the line is filed under the organization it is about
+      // (`org`, the root `''` when none), written through the ROOT journal's port so an organization's view
+      // never decides where it lands. Studio's `GET /audit` reads the same rows (its operator view merges every
+      // organization's lines; an organization's view reads its own).
+      await appendAuditLine(baseJournal, {
+        orgId: org ?? '',
+        actor, action, targetKind: action === 'agent.approve' || action === 'agent.block' ? 'agent' : 'run', targetId: target,
         ...(actingAs ? { actingAs } : {}),
         ...(reason ? { reason } : {}),
         ...(detail !== undefined ? { detail } : {}),
@@ -1463,8 +1488,8 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     const body = parsed.body as any;
     adoptIdempotencyKey(c, body);
     if (!body.runId && !body.workKey) return c.json({ error: NO_IDENTITY }, 400);
-    const limits = requestBody('run', body, opts.limits);
-    if ('error' in limits) return c.json({ error: limits.error }, 400);
+    const limits = requestBody('run', body, serverLimits);
+    if ('error' in limits) return c.json({ error: limits.error, ...(limits.code ? { code: limits.code } : {}) }, 400);
     const s = await scope(c);
     if ('error' in s) return c.json({ error: s.error }, s.status);
     const gated = agentGate(c, name, s.orgId);
@@ -1580,8 +1605,8 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     if ('denied' in parsed) return parsed.denied;
     const body = parsed.body as any;
     if (!body.runId) return c.json({ error: 'runId required' }, 400);
-    const limits = requestBody('resume', body, opts.limits);
-    if ('error' in limits) return c.json({ error: limits.error }, 400);
+    const limits = requestBody('resume', body, serverLimits);
+    if ('error' in limits) return c.json({ error: limits.error, ...(limits.code ? { code: limits.code } : {}) }, 400);
     const s = await scope(c);
     if ('error' in s) return c.json({ error: s.error }, s.status);
     const gated = agentGate(c, name, s.orgId);
@@ -1604,7 +1629,13 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     // one that is someone else's (`asMissing`), so the two cannot be told apart.
     const missingRun = () => runNotFoundResponse(c);
     const access = await runAccess(c, s, String(body.runId), body.resourceId);
-    if (access.decision === 'missing') return missingRun();
+    // A run retention SWEPT is not an unknown id: its tombstone says it existed, and the engine says so as
+    // `run_swept` (409) — the same answer `/run` and `/stream` give — instead of a 404.
+    if (access.decision === 'missing') {
+      const tomb = await readRunTombstone(rawOf(s).journal as Journal, String(body.runId));
+      if (tomb === undefined) return missingRun();
+      return await endResponse(c, sweptRunRefusal(String(body.runId), tomb, isDerivedRunId(String(body.runId))).error, undefined, { runId: String(body.runId), journal: rawOf(s).journal as Journal }) ?? missingRun();
+    }
     if (access.decision === 'deny') return runRefused(c, String(body.runId), access.owner);
     const owner = access.owner;
     if (owner.state !== 'owned') return missingRun(); // `allow` is only ever given for a run that exists
@@ -1723,9 +1754,16 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     if (readyCache && Date.now() - readyCache.at < readyCacheMs) return Promise.resolve(readyCache.ok);
     if (readyInFlight) return readyInFlight;
     const probe = (async () => {
-      // A read is enough to prove the connection is usable, and cannot disturb any run's state. The
-      // key is deliberately one that never exists.
-      await baseJournal.get('__gnl_readiness_probe__');
+      // B1 (IN6, D:7533; CHANGELOG A12): the store answers `ping`. The port is found through THE STRUCTURAL
+      // LINK, read as the packages that do not reach durable's internals read it (store/link.ts
+      // `structuralPortOf`). A journal with no port (a hand-made one, a wrapper) has no store to ask: not ready.
+      let port: { store?: { ping?: () => Promise<void> } } | undefined;
+      try {
+        const link = (baseJournal as unknown as Record<symbol, ((g: unknown) => unknown) | undefined>)[Symbol.for('@gnldev/durable.storeLink')];
+        port = link?.(baseJournal) as typeof port;
+      } catch { port = undefined; }
+      if (typeof port?.store?.ping !== 'function') return false;
+      await port.store.ping();
       return true;
     })();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1774,7 +1812,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     { const denied = requirePlatformAdmin(c, 'an org-bound identity cannot view the agent registry (operator required)'); if (denied) return denied; }
     await agentRegistryBoot;
     try {
-      return c.json(await listAgentRegistry(baseJournal));
+      return c.json(await listAgentRegistry(registryJournal));
     } catch (e: any) {
       return c.json({ error: String(e?.message ?? e) }, 501);
     }
@@ -1787,7 +1825,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     const name = decodeURIComponent(c.req.param('name'));
     const parsedBody = await jsonBody(c); if (!parsedBody.ok) return parsedBody.response;
     const body = parsedBody.value as { note?: string };
-    const rec = await approveAgent(baseJournal, name, actorOf(c), body.note);
+    const rec = await approveAgent(registryJournal, name, actorOf(c), body.note);
     await audit(c, undefined, 'agent.approve', name, body.note !== undefined ? { note: body.note } : undefined);
     return c.json({ ok: true, record: rec });
   });
@@ -1799,7 +1837,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     const name = decodeURIComponent(c.req.param('name'));
     const parsedBody = await jsonBody(c); if (!parsedBody.ok) return parsedBody.response;
     const body = parsedBody.value as { note?: string };
-    const rec = await blockAgent(baseJournal, name, actorOf(c), body.note);
+    const rec = await blockAgent(registryJournal, name, actorOf(c), body.note);
     await audit(c, undefined, 'agent.block', name, body.note !== undefined ? { note: body.note } : undefined);
     return c.json({ ok: true, record: rec });
   });
@@ -1875,8 +1913,8 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
   ): Promise<Response> {
     adoptIdempotencyKey(c, body);
     if (!body.runId && !body.workKey && !body.turnKey) return c.json({ error: NO_IDENTITY }, 400);
-    const limits = requestBody('stream', body, opts.limits);
-    if ('error' in limits) return c.json({ error: limits.error }, 400);
+    const limits = requestBody('stream', body, serverLimits);
+    if ('error' in limits) return c.json({ error: limits.error, ...(limits.code ? { code: limits.code } : {}) }, 400);
     const s = await scope(c);
     if ('error' in s) return c.json({ error: s.error }, s.status);
     const gated = agentGate(c, name, s.orgId);
@@ -1898,9 +1936,11 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     // A surface's turn key: a NAME when there is a subject to address it under, the raw id it has
     // always been otherwise (the standalone chat/agui regime, kept so an operator's playground turn
     // without a subject still runs).
+    // The surface says what its turn name is made of (run.ts RUN_ID_NAMED_BY) — kept only where it becomes the raw id.
+    let namedBy: unknown;
     if (!body.runId && !body.workKey && body.turnKey) {
       if (subject.resourceId) body.workKey = body.turnKey;
-      else body.runId = body.turnKey;
+      else { body.runId = body.turnKey; namedBy = body[RUN_ID_NAMED_BY]; }
     }
     // WHICH RUN — the same resolution `/agents/:name/run` makes, and deliberately not a variation of
     // it: a rule that held on one of these two doors is a rule missing from the other.
@@ -1937,6 +1977,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
       result = await s.gnl.stream(name, {
         // The name when one was declared, the raw id otherwise — see the same line in /run.
         ...(declared !== undefined ? { workKey: declared } : { runId }),
+        ...(namedBy !== undefined ? { [RUN_ID_NAMED_BY]: namedBy } : {}),
         prompt: body.prompt,
         messages: body.messages,
         threadId: body.threadId,
@@ -2105,11 +2146,9 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
   });
 
   /**
-   * P0.4 the suspended/completed/canceled workflow-run REGISTRY query — every run
-   * in ONE `wfrun:` prefix scan (see @gnldev/workflow's listWorkflowRuns). Org-scoped via `scope(c)`/
-   * `s.journal`: `wfrun:<runId>` keys are NOT runId-prefixed but `withOrg` still prefixes them
-   * unconditionally (prefixes EVERY key), so organization isolation holds automatically — see the
-   * `statusKey` JSDoc in workflow.ts.
+   * P0.4 the suspended/completed/canceled workflow-run query — every workflow run's status on the store (see
+   * @gnldev/workflow's listWorkflowRuns), in the runs' birth order, newest first. Org-scoped via `scope(c)`/
+   * `s.journal`: the store reads through that journal's port, bound to the organization.
    */
   app.get('/workflows/runs', async (c) => {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
@@ -2138,7 +2177,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
       if (!resourceId) return c.json(runs); // operatör: org boyunca çalışır, kimseyi adlandırmaz
       // WHOSE ROW: the gates' own answer, row by row — `runOwnerOf` (the one reading: the `_v` rule,
       // a record lost while rows remain) and `decideRunAccess` (the one rule), for the caller the list
-      // is for. The `wfrun:` record carries no subject; the owner lives in `<runId>:input`.
+      // is for. The status carries no subject; the owner is the run's (`runOwnerOf`).
       // This route used to read `resourceId` off that record by hand (M5): an unstamped record naming
       // Ayşe — staff's to every gate — was listed as hers, and a mutation letting ownerless rows in
       // failed no test. A row the gates would refuse this user is not in this user's list: ownerless,
@@ -2158,9 +2197,8 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
 
   /**
    * P0.4: durably cancels a workflow run — reaches it on OTHER workers at its next step boundary (the
-   * `_canceled` flag is checked before EVERY step by runResumable), terminal (a canceled run refuses to
-   * resume forever). Visibility: EITHER the `wfrun:` registry record exists OR the `_suspend` marker does
-   * (a run mid-flight whose advisory registry write failed still leaves this trace) — neither existing
+   * run's cancel flag is checked before EVERY step by runResumable), terminal (a canceled run refuses to
+   * resume forever). Visibility: the run has a workflow status on the store — none
    * means the run doesn't exist IN THIS SCOPE (cross-org 404, same no-existence-leak pattern as
    * agentGate/`/runs/:id/cancel`). ALSO aborts any in-flight controller registered for this workflow run
    * (the `wf:`-namespaced bucket registered by POST /workflows/:name/run above) — best-effort, same
@@ -2179,9 +2217,10 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     // Existence from the raw instance, as on `/runs/:id/cancel`: a stranger's run is the ownership 403
     // below, like every write — the view would turn it into a 404.
     const raw = rawOf(s).journal;
+    // VISIBLE when the run has a workflow status in this scope (B8: a suspend writes its status and its wait in one
+    // transaction, so a suspended run always has one).
     const status = await getWorkflowRunStatus(raw, runId);
-    const visible = status !== undefined || (await raw.get(runRecordKey(runId, 'wf', '_suspend'))) !== undefined;
-    if (!visible) return runNotFoundResponse(c);
+    if (status === undefined) return runNotFoundResponse(c);
     // Same expectation-check as the agent-run cancel next door — a workflow run carries an owner for
     // the same reason and stopping one is the same act.
     {
@@ -2343,9 +2382,9 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     // In root scope (org on), the per-org limit doesn't apply → only usage is reported, limit is null.
     const rootUnderOrg = !s.orgId && !!opts.org;
     const check = rootUnderOrg
-      ? { exceeded: false, usage: await getOrgUsage(baseJournal, s.orgId, usageCostCache), limit: undefined }
-      : await checkBudget(baseJournal, s.orgId, effectiveFallback(s.orgId), usageCostCache);
-    const usage = check.limit ? check.usage : await getOrgUsage(baseJournal, s.orgId, usageCostCache);
+      ? { exceeded: false, usage: await getOrgUsage(registryJournal, s.orgId, usageCostCache), limit: undefined }
+      : await checkBudget(registryJournal, s.orgId, effectiveFallback(s.orgId), usageCostCache);
+    const usage = check.limit ? check.usage : await getOrgUsage(registryJournal, s.orgId, usageCostCache);
     return c.json({ org: s.orgId ?? null, usage, limit: check.limit ?? null, exceeded: check.exceeded });
   });
   /**
@@ -2530,8 +2569,12 @@ export const REST_API_OPTION_KEYS = doorOptionKeys<RestApiOptions>()([
  * Not `auth`: whoever passes a config carrying `auth` passes the provider in the options too (gnl dev
  * and the scaffold do, and the both-places rule accepts that); a config with `auth` and options
  * without it is an API served open, which is the case this refusal exists for.
+ * `limits` is the engine's own too (`createGnl({ limits })`): given in the config, it is this door's
+ * server-side bound as well (a request may only tighten it), and the options' `limits` win field by field.
  */
-const SHARED_WITH_DEV_CONFIG: ReadonlySet<string> = new Set(['title', 'surfaces']);
+const SHARED_WITH_DEV_CONFIG: ReadonlySet<string> = new Set(['title', 'surfaces', 'limits']);
+/** Door options that are also the engine's: kept in the config createGnl is handed. */
+const ENGINE_NAMES_TOO: ReadonlySet<string> = new Set(['limits']);
 
 const ORG_OPTION_NAMES = optionNames<OrgOptions>()(['resolve', 'required', 'requireRegistration', 'maxInstances']);
 const BUDGETS_NAMES = optionNames<NonNullable<RestApiOptions['budgets']>>()(['default', 'perOrg']);
@@ -2554,7 +2597,7 @@ function refuseRestOptionNames(opts: RestApiOptions): void {
  * refuses a name it does not take, is handed only its own.
  */
 function engineConfigOf<C extends object>(config: C): C {
-  const names = new Set<string>(REST_API_OPTION_KEYS);
+  const names = new Set<string>(REST_API_OPTION_KEYS.filter((k) => !ENGINE_NAMES_TOO.has(k)));
   if (!Object.keys(config).some((k) => names.has(k))) return config;
   return Object.fromEntries(Object.entries(config).filter(([k]) => !names.has(k))) as C;
 }

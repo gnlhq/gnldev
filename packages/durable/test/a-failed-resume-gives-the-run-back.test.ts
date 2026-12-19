@@ -5,10 +5,10 @@
 // are the rule's siblings: a run that never began, a run waiting on a call's outcome, and the audit's case on
 // Sqlite and Postgres. Postgres runs when GNL_PG_URL is set.
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
-import { InMemoryStorage, DetachedRuns, inMemoryLiveness, type Storage, type Journal } from '../src/index.js';
+import { InMemoryStorage, DetachedRuns, inMemoryLiveness, readRunOutcome, type Storage, type Journal } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
-import { execKey } from '../src/exec-record.js';
+import { seedExec, execRowOf } from './fixtures/exec-store.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 const ends: Array<() => Promise<unknown>> = [];
@@ -43,12 +43,11 @@ describe.each(STORES)('a failed resume gives the run back — %s', (_name, make)
     const storage = await make();
     const journal = storage.runs as unknown as Journal;
     const runId = `r-past-${unique()}`;
-    await journal.put(execKey(undefined, runId), { v: 1, runId, owner: 'a-process-that-died', status: 'running', at: Date.now() - 60_000, from: 0, meta: { agent: 'support' } });
-    await journal.put(`${runId}:outcome`, { status: 'running', at: Date.now() - 60_000 });
+    await seedExec(journal, runId, { agent: 'support', past: true }); // a run with a past (a model step is recorded)
     const b = executorOn(journal, `B-${unique()}`);
     await b.sweep();
-    const rec = await journal.get<any>(execKey(undefined, runId));
-    expect({ status: rec?.status, reason: rec?.reason }).toEqual({ status: 'parked', reason: "could not be continued: no agent 'support' here" });
+    const rec = await execRowOf(journal, runId);
+    expect({ status: rec?.execStatus, reason: rec?.parkedReason }).toEqual({ status: 'parked', reason: "could not be continued: no agent 'support' here" });
     expect((await b.pending()).map((p) => p.runId)).toContain(runId);
     await b.close();
   });
@@ -57,8 +56,7 @@ describe.each(STORES)('a failed resume gives the run back — %s', (_name, make)
     const storage = await make();
     const journal = storage.runs as unknown as Journal;
     const runId = `r-told-${unique()}`;
-    await journal.put(execKey(undefined, runId), { v: 1, runId, owner: 'a-process-that-died', status: 'running', at: Date.now() - 60_000, from: 0, meta: { agent: 'support' } });
-    await journal.put(`${runId}:outcome`, { status: 'running', at: Date.now() - 60_000 });
+    await seedExec(journal, runId, { agent: 'support', past: true }); // a run with a past (a model step is recorded)
     const b = executorOn(journal, `B-${unique()}`);
     await b.sweep();
     // The client sending the same request again: the run is parked, so it reads the run's log from the start.
@@ -69,12 +67,13 @@ describe.each(STORES)('a failed resume gives the run back — %s', (_name, make)
     expect(seen.at(-1)).toMatchObject({ kind: 'status', data: { state: 'failed', error: { code: 'run_not_continued' } } });
     expect(seen.at(-1)!.data.error.message).toMatch(/could not be continued — nothing was run again/);
     // Nothing of it was written: the run did not fail, an operator may still continue it.
-    expect(await journal.get<any>(`${runId}:outcome`)).toMatchObject({ status: 'running' });
+    // (a run that has not ended reads as still running: the admission's write-ahead `running`, never completed or failed)
+    expect(await readRunOutcome(journal, runId), 'the run did not end or fail').toMatchObject({ status: 'running' });
     // …and the operator's list says why it waits, not "waiting on a human (approval)".
     expect((await b.pending()).find((p) => p.runId === runId)?.reason).toBe("could not be continued: no agent 'support' here");
     // A run parked on a human's answer still ends its follow quietly (the question is in its log).
     const asked = `r-asked-${unique()}`;
-    await journal.put(execKey(undefined, asked), { v: 1, runId: asked, owner: 'gone', status: 'parked', at: Date.now(), from: 0, meta: { agent: 'support' } });
+    await seedExec(journal, asked, { owner: 'gone', status: 'parked', agent: 'support' });
     const quiet: unknown[] = [];
     for await (const ev of b.follow({ runId: asked, after: 0, untilPause: true })) quiet.push(ev);
     expect(quiet).toEqual([]);
@@ -85,10 +84,10 @@ describe.each(STORES)('a failed resume gives the run back — %s', (_name, make)
     const storage = await make();
     const journal = storage.runs as unknown as Journal;
     const runId = `r-none-${unique()}`;
-    await journal.put(execKey(undefined, runId), { v: 1, runId, owner: 'a-process-that-died', status: 'running', at: Date.now() - 60_000, from: 0, meta: { agent: 'support' } });
+    await seedExec(journal, runId, { agent: 'support' });
     const b = executorOn(journal, `B-${unique()}`);
     await b.sweep();
-    expect(await journal.get(execKey(undefined, runId))).toBeUndefined();
+    expect(await execRowOf(journal, runId)).toBeUndefined();
     // Held "running" by B, this caller was attached to an execution that did not exist.
     const started = await b.start({ runId, launch: async () => ({ fullStream: (async function* () { /* nothing */ })() }) });
     expect(started.state).toBe('started');
@@ -100,15 +99,16 @@ describe.each(STORES)('a failed resume gives the run back — %s', (_name, make)
     const journal = storage.runs as unknown as Journal;
     const runId = `r-awaits-${unique()}`;
     const key = `${runId}:tool:call-1`;
-    await journal.put(execKey(undefined, runId), { v: 1, runId, owner: 'a-process-that-died', status: 'parked', at: Date.now() - 60_000, from: 0, meta: { agent: 'support' }, reason: "waiting for a call's outcome", awaits: { key, asks: 0, nextAt: Date.now() - 1 } });
-    await journal.put(`${runId}:outcome`, { status: 'running', at: Date.now() - 60_000 });
+    await seedExec(journal, runId, { status: 'parked', agent: 'support', past: true, awaits: { callId: 'call-1', askMs: 1 } });
+    expect(await execRowOf(journal, runId), 'setup: parked on the call, not yet asked').toMatchObject({ execStatus: 'parked', awaitsKey: key });
+    await new Promise((r) => setTimeout(r, 10)); // its first ask is due
     const b = executorOn(journal, `B-${unique()}`);
     await b.sweep();
-    const rec = await journal.get<any>(execKey(undefined, runId));
-    expect(rec?.status).toBe('parked');
-    expect(rec?.awaits?.key).toBe(key);
-    expect(rec?.awaits?.asks).toBe(1);
-    expect(rec?.awaits?.nextAt).toBeGreaterThan(Date.now());
+    const rec = await execRowOf(journal, runId);
+    expect(rec?.execStatus).toBe('parked');
+    expect(rec?.awaitsKey).toBe(key);
+    expect(rec?.awaitsAsks).toBe(1);
+    expect(rec?.awaitsNextAtMs).toBeGreaterThan(Date.now());
     await b.close();
   });
 });

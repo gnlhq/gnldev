@@ -37,51 +37,14 @@ import { mkdirSync, rmSync, existsSync, realpathSync, statSync, openSync, closeS
 import { join, resolve as resolvePath, dirname, basename } from 'node:path';
 import { refuseUnknownNames } from '@gnldev/options';
 import { POSTGRES_LIVENESS_NAMES } from './option-names.js';
+import { isProcessLocal } from './contract/liveness.js';
+import type { ProcessLiveness } from './contract/liveness.js';
+import { scopeOf, type StoreScope } from './store-scope.js';
+import { isStoreUpgradeRefusal } from './own-store-format.js';
+import { displayMillis } from './store/time.js';
+export { PROCESS_LOCAL, isProcessLocal } from './contract/liveness.js';
+export type { ProcessLiveness } from './contract/liveness.js';
 
-export interface ProcessLiveness {
-  /**
-   * This process's id: written into every holder stamp it writes (`proc`). It names ONE process lifetime
-   * and does not change while the process lives: a session that was cut comes back under the same id
-   * (see `reconnectGraceMs`). A stamp is this process's own while it names this id.
-   */
-  readonly id: string;
-  /**
-   * How long another process must find this store's lock of a holder gone — at two looks at least this
-   * far apart — before it reads that holder as dead (`judgeAlive`). A live process whose session was cut
-   * (a terminated backend, a restart, a failover) takes its lock back under the same id within it, so
-   * nothing it holds is taken over beside it. Unset or 0: gone is dead at once — for a lock no live
-   * process can lose (a Sqlite file lock, held by the kernel for the life of the process).
-   */
-  readonly reconnectGraceMs?: number;
-  /**
-   * Aborted when this process has gone half its `reconnectGraceMs` without proving its session — counted
-   * from the last proof, so a loss the process never heard of counts too: from a whole grace after that
-   * proof another process may read it as dead and take over what it holds, so a tool body it started is
-   * told to stop first (durable-tool passes it to `execute` as part of `abortSignal`). Aborted while the
-   * session stays unproven; a fresh signal once it is proven again. Absent: the lock cannot be lost while
-   * the process lives.
-   */
-  sessionSignal?(): AbortSignal;
-  /**
-   * True for the in-memory liveness: it knows only this process's own ids, so it is never installed for the
-   * process — a claim's stamp is then judged as before (by its age), not as "mine, so alive".
-   */
-  readonly processOnly?: boolean;
-  /**
-   * Whether the process with `id` is alive: `true`/`false` when the store can tell, `undefined` when
-   * it cannot (an id from another kind of store) — the caller then falls back to the stamp's age.
-   * Throws `LivenessUnavailableError` while this process cannot ask (its own session is gone).
-   */
-  isAlive(id: string): Promise<boolean | undefined>;
-  /**
-   * Proves this process still holds its own lock. Cheap when it was proven within `maxAgeMs` on this
-   * process's monotonic clock; otherwise asks the store. False: the session is gone (a partition, a
-   * terminated backend) and another process may already have judged this one dead — start nothing.
-   */
-  confirm(maxAgeMs?: number): Promise<boolean>;
-  /** Releases the lock (a graceful exit). Everything this process held reads as dead afterwards. */
-  close(): Promise<void>;
-}
 
 let installed: ProcessLiveness | undefined;
 let draining = false;
@@ -158,9 +121,19 @@ export class StoreLivenessSlot<R extends ProcessLiveness | Promise<ProcessLivene
     if (this.own) return this.own;
     const made = this.make();
     this.own = made;
+    // Which slot made it, and when (`askWithStoreLiveness` closes only one made for its question).
+    const seq = ++ownMade;
+    if (made instanceof Promise) made.then((l) => { madeBySlot.set(l, { slot: this, seq }); }, () => {});
+    else madeBySlot.set(made as ProcessLiveness, { slot: this, seq });
     // A session that could not be made is not kept: the next call says it again.
     if (made instanceof Promise) made.catch(() => { if (this.own === made) this.own = undefined; });
     return made;
+  }
+  /** Ends the store's own liveness if it is still `l` (the one made for a question that is over). */
+  async closeOwn(l: ProcessLiveness): Promise<void> {
+    const own = this.own;
+    if (own === undefined || (await Promise.resolve(own).catch(() => undefined)) !== l || this.own !== own) return;
+    await this.close();
   }
   /** What the store has already — the given one, or its own once made — without making one. */
   current(): R | undefined { return this.given ?? this.own; }
@@ -172,11 +145,20 @@ export class StoreLivenessSlot<R extends ProcessLiveness | Promise<ProcessLivene
   }
 }
 
+/** Every store liveness a `StoreLivenessSlot` made, with its slot and the order it was made in. */
+const madeBySlot = new WeakMap<object, { slot: { closeOwn(l: ProcessLiveness): Promise<void> }; seq: number }>();
+let ownMade = 0;
+
 /**
  * Makes `l` the liveness of `journal`'s store in this process (the executor's, the queue worker's). Once:
  * a different one offered later is refused (`LivenessConflictError`), never bound over the first.
  */
 export function bindLiveness(journal: unknown, l: ProcessLiveness): void {
+  const done = bindStarted(journal);
+  try { bindOne(journal, l); } finally { done(); }
+}
+
+function bindOne(journal: unknown, l: ProcessLiveness): void {
   const store = storeOf(journal);
   if (!store || l.processOnly) return;
   const had = bound.get(store);
@@ -290,6 +272,14 @@ export async function storeLiveness(
   journal: unknown,
   opts: { given?: ProcessLiveness; own?: () => ProcessLiveness | undefined | Promise<ProcessLiveness | undefined> } = {},
 ): Promise<ProcessLiveness | undefined> {
+  const done = bindStarted(journal);
+  try { return await settleStoreLiveness(journal, opts); } finally { done(); }
+}
+
+async function settleStoreLiveness(
+  journal: unknown,
+  opts: { given?: ProcessLiveness; own?: () => ProcessLiveness | undefined | Promise<ProcessLiveness | undefined> },
+): Promise<ProcessLiveness | undefined> {
   const store = storeOf(journal);
   // A store that answers for its own liveness (a SqliteStorage, a PostgresStorage) is the one place it is
   // chosen: a component handed another one beside it was how a process came to hold two sessions on one
@@ -298,7 +288,7 @@ export async function storeLiveness(
     throw new LivenessConflictError('the store\'s own', opts.given.id);
   }
   const l = opts.given ?? (store && bound.get(store)) ?? (opts.own ? await opts.own() : undefined) ?? installed;
-  if (l) bindLiveness(journal, l);
+  if (l) bindOne(journal, l);
   return l;
 }
 
@@ -314,25 +304,30 @@ export async function storeLiveness(
  * with the store), else the installed one. A store only this process can reach needs none.
  */
 export async function bindOwnLiveness(journal: unknown): Promise<void> {
+  const done = bindStarted(journal);
+  try { await bindStoreOwn(journal); } finally { done(); }
+}
+
+async function bindStoreOwn(journal: unknown): Promise<void> {
   if (isProcessLocal(journal)) return;
   const store = storeOf(journal);
   if (!store || bound.has(store) || unbindable.has(store)) return;
   const refused = poolerRefused.get(store);
   if (refused) {
-    if (installed) { bindLiveness(journal, installed); return; }
+    if (installed) { bindOne(journal, installed); return; }
     throw refused;
   }
   const own = (store as { processLiveness?: () => ProcessLiveness | Promise<ProcessLiveness> }).processLiveness;
   if (typeof own !== 'function' && !installed) return;
   try {
-    await storeLiveness(journal, typeof own === 'function' ? { own: () => own.call(store) } : {});
+    await settleStoreLiveness(journal, typeof own === 'function' ? { own: () => own.call(store) } : {});
   } catch (err) {
     // A store reached through a transaction-mode pooler is NOT one that merely lacks a liveness: judging its
     // claims by their age would run a frozen holder's effect beside it — measured, through PgBouncer in
     // transaction mode: the body ran twice. A liveness this process installed for the database answers
     // instead; without one the call is refused before its body, every time, naming the fix.
     if (err instanceof TransactionPoolerError) {
-      if (installed) { bindLiveness(journal, installed); return; }
+      if (installed) { bindOne(journal, installed); return; }
       poolerRefused.set(store, err);
       throw err;
     }
@@ -346,6 +341,83 @@ export async function bindOwnLiveness(journal: unknown): Promise<void> {
 
 /** Stores whose own liveness could not be made, asked once (see `bindOwnLiveness`). */
 const unbindable = new WeakSet<object>();
+
+/**
+ * Every bind of a store's liveness by anyone but `askWithStoreLiveness` — an executor, a worker, a primitive called
+ * directly (`bindOwnLiveness`), `gnl pending` — counted per store, while it runs and when it ends, so a binding made
+ * for one question knows whether anybody else came to use it (and then leaves it bound, as it was before).
+ */
+const bindActivity = new WeakMap<object, { epoch: number; inFlight: number }>();
+function activityOf(store: object): { epoch: number; inFlight: number } {
+  let a = bindActivity.get(store);
+  if (!a) bindActivity.set(store, (a = { epoch: 0, inFlight: 0 }));
+  return a;
+}
+function bindStarted(journal: unknown): () => void {
+  const store = storeOf(journal);
+  if (!store) return () => {};
+  const a = activityOf(store);
+  a.epoch++; a.inFlight++;
+  return () => { a.epoch++; a.inFlight--; };
+}
+
+/** A store's liveness bound for the questions being asked now (`askWithStoreLiveness`). */
+interface OneQuestion { users: number; epoch: number; made: number; ready: Promise<void> }
+const forOneQuestion = new WeakMap<object, OneQuestion>();
+
+/**
+ * ASKS `ask` WITH THE STORE'S PROCESS LIVENESS BOUND, AND LEAVES THE STORE AS IT FOUND IT (AJ1, AO2, AO3) — the
+ * settlers' way to the question "is this claim's holder alive?" (pending-work.ts `heldByALiveProcess`).
+ *
+ * Whoever calls a settler, the store's liveness answers (AJ1): bound by the rule every primitive follows
+ * (`bindOwnLiveness`). But a settler is a question, not work this process does on the store: when it had to bind the
+ * liveness itself — nothing in this process had — it gives back what it bound before it returns (AO2): the binding,
+ * and the store's own session if it was opened for this question (a Postgres connection that kept a script which
+ * never closes its store open for good: measured). Kept, as before this round, when anything else in this process
+ * bound or used the store's liveness meanwhile (an executor, a worker, `runDurable` or a tool called directly — their
+ * claims name it) or when it was already bound. Questions asked at once share one binding; the last one ends it.
+ *
+ * A store that cannot offer a liveness — reached through a transaction-mode pooler (`TransactionPoolerError`), or one
+ * with none — is asked nothing: `ask` runs with no liveness bound and the holder is judged as without one (AO3, the
+ * documented "no liveness" case). The pooler's refusal stands for the work done through such a store
+ * (`bindOwnLiveness`); a question is not refused for it.
+ */
+export async function askWithStoreLiveness<T>(journal: unknown, ask: () => Promise<T>): Promise<T> {
+  const store = isProcessLocal(journal) ? undefined : storeOf(journal);
+  if (!store) return ask();
+  let q = forOneQuestion.get(store);
+  if (!q) {
+    if (bound.has(store) || unbindable.has(store)) return ask();
+    const startedAt = activityOf(store).epoch;
+    const madeBefore = ownMade;
+    q = {
+      users: 0, epoch: startedAt, made: madeBefore,
+      ready: bindStoreOwn(journal).catch((err) => { if (!(err instanceof TransactionPoolerError)) throw err; }),
+    };
+    forOneQuestion.set(store, q);
+  }
+  q.users++;
+  try {
+    await q.ready;
+    return await ask();
+  } finally {
+    if (--q.users === 0) {
+      if (forOneQuestion.get(store) === q) forOneQuestion.delete(store);
+      await releaseOneQuestion(store, q);
+    }
+  }
+}
+
+async function releaseOneQuestion(store: object, q: OneQuestion): Promise<void> {
+  const a = activityOf(store);
+  // Somebody else bound or used the store's liveness meanwhile: it stays bound, as it was before this round.
+  if (a.epoch !== q.epoch || a.inFlight > 0) return;
+  const l = bound.get(store);
+  if (!l) return;
+  bound.delete(store);
+  const made = madeBySlot.get(l);
+  if (made && made.seq > q.made) await made.slot.closeOwn(l).catch(() => {});
+}
 /** Stores reached through a transaction-mode pooler, with the refusal every direct call on them gets. */
 const poolerRefused = new WeakMap<object, TransactionPoolerError>();
 
@@ -497,15 +569,15 @@ export async function sessionBack(l: ProcessLiveness): Promise<boolean> {
 //     a run reported a clean drain and exited with its tool body cut off (audit C3);
 //   · from any process: `pendingWork` lists it (`gnl pending`, `gnl upgrade`). A unit that names what it
 //     holds (`face`) is listed from here when the reader is this process, and — on a store other
-//     processes share, under this process's liveness — from a SHADOW in the store: `__hand__:<scope>/
-//     <name>#<proc>#` in the platform journal, written when the unit is taken, deleted when it settles,
-//     and judged like every holder stamp: by its process's liveness, never by its age. Before, a run in
-//     its model step and a job a worker held read "nothing blocks", and `gnl upgrade` went ahead (audit
-//     C6/C7).
+//     processes share, under this process's liveness — from a SHADOW in the store: the store's `host` hold
+//     (`run_holds`, kind `host`: the organization, the run the unit names, the process; its `owner` is what
+//     the unit is doing), taken when the unit is taken, released when it settles, and judged like every
+//     holder stamp: by its process's liveness, never by its age. Before, a run in its model step and a job a
+//     worker held read "nothing blocks", and `gnl upgrade` went ahead (audit C6/C7).
 //
-// A shadow names a run (a job's run, a fire's run), never its content; the erasure model deletes it with
-// the run it names (model.ts RUN_DEPENDENTS), an organization's purge with its scope, a person's job
-// erasure with the jobs. One left by a process that died is read as dead, and the first process to hold
+// A shadow names a run (a job's run, a fire's run), never its content; the store's purge of the run deletes
+// it with the run's other holds, an organization's purge with its rows, a person's job erasure with the jobs
+// (`releaseHostHolds`). One left by a process that died is read as dead, and the first process to hold
 // work in that store afterwards reclaims it — by the rule that judged it dead (`judgeAlive`: its lock gone
 // for the reconnect grace; a liveness id names one process lifetime, so no LATER process can come back
 // under it). STATED LIMIT: a live process kept off its database for longer than the grace is read as dead,
@@ -523,17 +595,11 @@ export interface HandFace {
   /** The organization the run belongs to, when `journal` is not that organization's view. */
   scope?: string;
 }
-
-/** The family every shadow lives under. */
-export const HAND_PREFIX = '__hand__:';
-/** Every shadow whose name starts with `namePrefix` in `scope` (a run's shadows, or an owner's jobs'). @internal — the erasers'. */
-export const handNamePrefix = (scope: string | undefined, namePrefix: string): string =>
-  `${HAND_PREFIX}${encodeURIComponent(scope ?? '')}/${encodeURIComponent(namePrefix)}`;
-/** Every shadow of exactly `name` in `scope`, whichever process wrote it. */
-export const handRunPrefix = (scope: string | undefined, name: string): string => `${handNamePrefix(scope, name)}#`;
-/** Every shadow of one organization (its purge deletes them). */
-export const handScopePrefix = (orgId: string): string => `${HAND_PREFIX}${encodeURIComponent(orgId)}/`;
-const handKey = (scope: string | undefined, name: string, proc: string): string => `${handRunPrefix(scope, name)}${encodeURIComponent(proc)}#`;
+/**
+ * A `host` row's life on the store. A host row is judged by its process's liveness, never by its age (see above):
+ * the life only keeps the store's columns filled. Only its own process writes its row (`holder_slot` is the process).
+ */
+const HOST_HOLD_LIFE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** One unit a reader lists. */
 export interface HeldUnit {
@@ -546,29 +612,18 @@ export interface HeldUnit {
   since?: number;
 }
 
-function parseHandKey(key: string): { scope?: string; name: string; proc: string } | undefined {
-  const m = /^__hand__:([^/#]*)\/([^#]*)#([^#]+)#$/.exec(key);
-  if (!m) return undefined;
-  try {
-    const scope = decodeURIComponent(m[1]!);
-    return { ...(scope !== '' ? { scope } : {}), name: decodeURIComponent(m[2]!), proc: decodeURIComponent(m[3]!) };
-  } catch {
-    return undefined;
-  }
-}
-
-type PlatformJournal = { put(k: string, v: unknown): Promise<void>; get(k: string): Promise<unknown>; deletePrefix?(p: string): Promise<number>; listKeys?(p: string): Promise<string[]> };
-
-/** The journal under every organization view: where platform records (shadows) live. */
-function platformOf(journal: unknown): PlatformJournal {
+/** The journal under every organization view: its port reads the `host` rows of every organization. */
+function platformOf(journal: unknown): unknown {
   let cur = journal as Record<symbol, unknown>;
   for (let i = 0; i < 8; i++) {
     const parent = cur?.[Symbol.for('@gnldev/durable.orgParent')] as Record<symbol, unknown> | undefined;
     if (!parent) break;
     cur = parent;
   }
-  return cur as unknown as PlatformJournal;
+  return cur;
 }
+/** The store under every organization view (its root port), or `undefined` for a journal with no store port. */
+const rootScopeOf = (journal: unknown): Promise<StoreScope | undefined> => scopeOf(platformOf(journal), 'pendingWork').catch(() => undefined);
 const scopeOfView = (journal: unknown): string | undefined => {
   const v = (journal as Record<symbol, unknown> | null | undefined)?.[Symbol.for('@gnldev/durable.orgScope')];
   return typeof v === 'string' ? v : undefined;
@@ -582,36 +637,84 @@ const inHand = new Map<Promise<unknown>, HeldEntry>();
  * the run its handler starts share one): written by the first, deleted after the last. Each slot's store
  * writes run in order (`chain`), so a delete never lands after the put of a later hold.
  */
-interface Slot { count: number; chain: Promise<void> }
+interface Slot { count: number; chain: Promise<void>; token?: string; refused?: unknown }
 const slots = new Map<string, Slot>();
 const storeIds = new WeakMap<object, number>();
 let nextStoreId = 1;
 /** Stores whose dead processes' shadows this process has reclaimed (once per store per process). */
 const reclaimed = new WeakSet<object>();
 
-function shadowOf(face: HandFace, store: object): { slot: string; key: string; root: PlatformJournal } | undefined {
+/** Where a unit's shadow is: its slot in this process, and its `host` row (organization, run, process). */
+interface Shadow { slot: string; scope?: string; name: string; proc: string }
+
+function shadowOf(face: HandFace, store: object): Shadow | undefined {
   if (isProcessLocal(face.journal)) return undefined; // only this process reads it: the set answers
   const proc = procStampFor(face.journal).proc;
   // No liveness answers for this store here: no other process could judge a shadow, so none is written.
   if (proc === undefined) return undefined;
-  const root = platformOf(face.journal);
-  if (typeof root?.put !== 'function' || typeof root.deletePrefix !== 'function' || typeof root.listKeys !== 'function') return undefined;
   let id = storeIds.get(store);
   if (id === undefined) storeIds.set(store, (id = nextStoreId++));
   const scope = face.scope ?? scopeOfView(face.journal);
-  return { slot: `${id}\u0000${scope ?? ''}\u0000${face.name}`, key: handKey(scope, face.name, proc), root };
+  return { slot: `${id}\u0000${scope ?? ''}\u0000${face.name}`, ...(scope !== undefined ? { scope } : {}), name: face.name, proc };
 }
 
-/** Deletes the shadows of processes this store's liveness reads as dead (the same rule that judged them). */
-async function reclaimDeadShadows(root: PlatformJournal, journal: unknown): Promise<void> {
+/**
+ * The `host` row's address through `journal`'s port: a view of the unit's organization names it itself; the root
+ * names the unit's organization (`''`: the root scope). `undefined`: the journal has no store port (a hand-made one).
+ */
+async function hostAt(journal: unknown, sh: Shadow): Promise<{ store: StoreScope['store']; at: { via: unknown; orgId?: string } } | undefined> {
+  // A store that refuses to open until `gnl upgrade` says so (holdWhile stops the unit on it); any other failure only
+  // loses the listing.
+  const s = await scopeOf(journal, 'holdWhile').catch((e: unknown) => { if (isStoreUpgradeRefusal(e)) throw e; return undefined; });
+  if (!s) return undefined;
+  return { store: s.store, at: s.at.orgId !== undefined ? { via: s.at.via, orgId: sh.scope ?? '' } : { via: s.at.via } };
+}
+
+/** Takes the unit's `host` row; its token, or `undefined` when it could not be written (only its listing is lost). */
+async function takeShadow(journal: unknown, sh: Shadow, what: string): Promise<string | undefined> {
+  const h = await hostAt(journal, sh);
+  if (!h) return undefined;
+  const key = { ...h.at, runId: sh.name, kind: 'host' as const, processId: sh.proc };
+  const token = randomUUID();
+  if ((await h.store.admission.takeHold({ ...key, owner: what, token, ttlMs: HOST_HOLD_LIFE_MS })) !== 'held') return token;
+  // The row is this process's own (one row per process): one a release of an earlier unit did not reach. Kept as it is.
+  return (await h.store.admission.readHold(key))?.token;
+}
+
+/** Releases the unit's `host` row by its token. */
+async function releaseShadow(journal: unknown, sh: Shadow, token: string | undefined): Promise<void> {
+  if (token === undefined) return;
+  const h = await hostAt(journal, sh);
+  if (h) await h.store.admission.releaseHold({ ...h.at, runId: sh.name, kind: 'host', token, processId: sh.proc });
+}
+
+/** Releases the `host` rows of processes this store's liveness reads as dead (the same rule that judged them). */
+async function reclaimDeadShadows(journal: unknown): Promise<void> {
+  const root = await rootScopeOf(journal);
+  if (!root) return;
   const dead = new Map<string, Promise<boolean | undefined>>();
-  for (const k of await root.listKeys!(HAND_PREFIX)) {
-    const p = parseHandKey(k);
-    if (!p) continue;
-    let alive = dead.get(p.proc);
-    if (!alive) dead.set(p.proc, (alive = holderAlive(p.proc, journal).catch(() => undefined)));
-    if ((await alive) === false) await root.deletePrefix!(k);
+  for (const row of await root.store.admission.listHostHolds({ via: root.at.via })) {
+    let alive = dead.get(row.processId);
+    if (!alive) dead.set(row.processId, (alive = holderAlive(row.processId, journal).catch(() => undefined)));
+    if ((await alive) !== false) continue;
+    await root.store.admission.releaseHold({ via: root.at.via, ...(root.at.orgId !== undefined ? { orgId: row.orgId } : {}), runId: row.runId, kind: 'host', token: row.token, processId: row.processId });
   }
+}
+
+/**
+ * Releases every `host` row in `scope` whose run id starts with `runIdPrefix`, whichever process holds it: a person's
+ * job erasure (its jobs' runs are named after their owner). Returns how many were released.
+ * @internal — the erasers'.
+ */
+export async function releaseHostHolds(journal: unknown, scope: string | undefined, runIdPrefix: string): Promise<number> {
+  const root = await rootScopeOf(journal);
+  if (!root) return 0;
+  let n = 0;
+  for (const row of await root.store.admission.listHostHolds({ via: root.at.via })) {
+    if (row.orgId !== (scope ?? '') || !row.runId.startsWith(runIdPrefix)) continue;
+    if (await root.store.admission.releaseHold({ via: root.at.via, ...(root.at.orgId !== undefined ? { orgId: row.orgId } : {}), runId: row.runId, kind: 'host', token: row.token, processId: row.processId })) n++;
+  }
+  return n;
 }
 
 // ── Whose wait is it: the units the CALLER runs inside ───────────────────────────────────────────────
@@ -696,16 +799,20 @@ export function holdWhile<T>(work: () => Promise<T>, face?: HandFace): Promise<T
     if (++s.count === 1) {
       const first = !reclaimed.has(store!);
       if (first) reclaimed.add(store!);
+      s.refused = undefined;
       s.chain = s.chain
-        .then(() => sh.root.put(sh.key, { what: face!.what, at: Date.now() }))
-        .catch(() => undefined)
+        .then(async () => { s.token = await takeShadow(face!.journal, sh, face!.what); })
+        // THE STORE REFUSED TO OPEN (its format is not this version's, or it holds 0.18's tables): the unit's work would
+        // meet the same refusal at its first touch of the store, after opening it again. It is not started: the unit
+        // ends with this refusal, and no dead process's shadow is reclaimed (a later unit does, once the store serves).
+        .catch((e: unknown) => { if (isStoreUpgradeRefusal(e)) { s.refused = e; if (first) reclaimed.delete(store!); } })
         // Once per store per process, in the same chain (so it never outlives the unit that started it).
-        .then(() => (first ? reclaimDeadShadows(sh.root, face!.journal).catch(() => undefined) : undefined));
+        .then(() => (first && s.refused === undefined ? reclaimDeadShadows(face!.journal).catch(() => undefined) : undefined));
     }
-    ready = s.chain;
+    ready = s.chain.then(() => { if (s.refused !== undefined) throw s.refused; });
     const settle = (): Promise<void> => {
       if (--s.count === 0) {
-        s.chain = s.chain.then(() => sh.root.deletePrefix!(sh.key)).then(() => undefined, () => undefined);
+        s.chain = s.chain.then(() => releaseShadow(face!.journal, sh, s.token)).then(() => { s.token = undefined; }, () => undefined);
         const mine = s.chain;
         void mine.then(() => { if (s.count === 0 && s.chain === mine) slots.delete(sh.slot); });
       }
@@ -743,22 +850,20 @@ export async function heldUnits(journal: unknown): Promise<HeldUnit[]> {
   for (const e of inHand.values()) {
     if (e.unit && e.store === store) out.set(id(e.unit), { ...e.unit, ...(own !== undefined ? { holder: own } : {}), ...(e.since !== undefined ? { since: e.since } : {}) });
   }
-  const root = platformOf(journal);
-  if (!isProcessLocal(journal) && typeof root?.listKeys === 'function') {
+  const root = isProcessLocal(journal) ? undefined : await rootScopeOf(journal);
+  if (root) {
     // This process's own units were read from the set above, which is exact; its shadows lag it.
+    // Every process's `host` rows, of every organization (owner ruling 2: `gnl pending` lists what EVERY process holds).
     const mine = livenessFor(journal)?.id;
     const alive = new Map<string, Promise<boolean | undefined>>();
-    for (const k of await root.listKeys(HAND_PREFIX)) {
-      const p = parseHandKey(k);
-      if (!p || p.proc === mine) continue;
-      const unit: HeldUnit = { ...(p.scope !== undefined ? { scope: p.scope } : {}), name: p.name, what: '' };
+    for (const row of await root.store.admission.listHostHolds({ via: root.at.via })) {
+      if (row.processId === mine) continue;
+      const unit: HeldUnit = { ...(row.orgId !== '' ? { scope: row.orgId } : {}), name: row.runId, what: row.owner || 'held by a live process' };
       if (out.has(id(unit))) continue;
-      let a = alive.get(p.proc);
-      if (!a) alive.set(p.proc, (a = holderAlive(p.proc, journal)));
+      let a = alive.get(row.processId);
+      if (!a) alive.set(row.processId, (a = holderAlive(row.processId, journal)));
       if ((await a) === false) continue;
-      const rec = (await root.get(k)) as { what?: unknown; at?: unknown } | undefined;
-      if (!rec) continue; // settled meanwhile
-      out.set(id(unit), { ...unit, what: typeof rec.what === 'string' ? rec.what : 'held by a live process', holder: p.proc, ...(typeof rec.at === 'number' ? { since: rec.at } : {}) });
+      out.set(id(unit), { ...unit, holder: row.processId, since: displayMillis(row.acquiredAt) });
     }
   }
   return [...out.values()];
@@ -812,23 +917,6 @@ export class LivenessUnavailableError extends Error {
 // ── In memory ──────────────────────────────────────────────────────────────────────────────────────
 
 const localIds = new Set<string>();
-
-/** A single process by nature: an id is alive while its liveness is open in this process. */
-/**
- * Marks a journal whose data lives in this process only (the in-memory journal): no other process can
- * reach it, so "every id that is not mine is dead" is the truth there — and only there.
- */
-export const PROCESS_LOCAL = Symbol.for('@gnldev/durable.processLocal');
-
-/** True when `journal` (or the root an organization view wraps) is process-local. */
-export function isProcessLocal(journal: unknown): boolean {
-  let cur = journal as Record<symbol, unknown> | null | undefined;
-  for (let i = 0; i < 8 && cur; i++) {
-    if (cur[PROCESS_LOCAL] === true) return true;
-    cur = cur[Symbol.for('@gnldev/durable.orgParent')] as Record<symbol, unknown> | undefined;
-  }
-  return false;
-}
 
 /**
  * THE ID OF ONE PROCESS LIFETIME. A holder stamp names the process that wrote it, and a reader judges it
@@ -1102,9 +1190,10 @@ export async function postgresLiveness(opts: PostgresLivenessOptions): Promise<P
   const config = { ...fields, ...(opts.connectionString ? { connectionString: opts.connectionString } : {}), keepAlive: true, keepAliveInitialDelayMillis: 5_000 };
   let statements = 0;
   const listeners = new Map<string, Array<(payload: string) => void>>();
-  let session: { client: any; key: string } | undefined;
+  /** `turn`: the session's statements go to its one client in turn (`q`), never to a client still executing one. */
+  let session: { client: any; key: string; turn: Promise<unknown> } | undefined;
   /** One session holding the lock for `sid`, or a refusal naming why. */
-  const open = async (sid: string): Promise<{ client: any; key: string }> => {
+  const open = async (sid: string): Promise<{ client: any; key: string; turn: Promise<unknown> }> => {
     const c = new Client(config);
     c.on('error', () => { if (session?.client === c) lost(); });
     c.on('end', () => { if (session?.client === c) lost(); });
@@ -1126,7 +1215,7 @@ export async function postgresLiveness(opts: PostgresLivenessOptions): Promise<P
       await refuseSharedBackend(c, config, key, got.rows[0].pid);
       statements += 2;
       for (const ch of listeners.keys()) { await c.query(`LISTEN ${c.escapeIdentifier(ch)}`); statements++; }
-      return { client: c, key };
+      return { client: c, key, turn: Promise.resolve() };
     } catch (e) {
       await c.end().catch(() => undefined);
       throw e;
@@ -1183,8 +1272,12 @@ export async function postgresLiveness(opts: PostgresLivenessOptions): Promise<P
     const cur = session;
     if (!healthy || !cur) throw new LivenessUnavailableError();
     statements++;
+    // The heartbeat, a judgment of another process, a NOTIFY and a LISTEN come from different paths at any moment;
+    // on one client they are chained here, in the order they were asked, as `pg` requires.
+    const r = cur.turn.then(() => cur.client.query(sql, p));
+    cur.turn = r.catch(() => undefined);
     try {
-      return await cur.client.query(sql, p);
+      return await r;
     } catch (e) {
       if (session === cur) lost();
       throw new LivenessUnavailableError();

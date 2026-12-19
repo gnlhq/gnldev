@@ -19,7 +19,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { stepCountIs } from 'ai';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { acquireRunLock } from '../src/run-lock.js';
-import { runRecordKey } from '../src/run-id-grammar.js';
+import { scopeOf } from '../src/store-scope.js';
 import { purgeResource } from '../src/retention.js';
 import { toJournal } from '../src/index.js';
 import { runDurable } from '../src/run.js';
@@ -135,9 +135,13 @@ describe.skipIf(!RUN)('REAL Postgres — multi-pool CAS + run-lock + exactly-onc
     // process — and a live process's lock is never taken over, expired or not (unbinding first no
     // longer helps: the next acquisition binds again). What is raced is unchanged: two pools CAS one
     // expired record.
+    // The lock is the store's `run_holds` row now: the expired holder's row is written through the store's own
+    // take (no process named, a 1 ms life on the store's clock), then left to expire.
+    const s = await scopeOf(a.runs, 'test');
     for (let round = 0; round < 10; round++) {
       const runId = `${SEED}:takeover:${round}`;
-      await a.runs.put(runRecordKey(runId, 'lock'), { owner: 'old', expires: Date.now() - 60_000, token: `dead-${round}` });
+      expect(await s.store.admission.takeHold({ ...s.at, runId, kind: 'lock', owner: 'old', token: `dead-${round}`, ttlMs: 1 })).toBe('taken');
+      await sleep(30);
       const [lB, lC] = await Promise.all([
         acquireRunLock(a.runs, runId, 'B', 60_000),
         acquireRunLock(b.runs, runId, 'C', 60_000),

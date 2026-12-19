@@ -1,11 +1,12 @@
-// Memory-context provenance (':memctx', runKeys.memoryContext): the frozen ':input' says WHAT the
+// Memory-context provenance (stored with the run's frozen input, read by readRunMemoryContext): the frozen input says WHAT the
 // model saw; this record says WHERE each part came from. Assembled by prepareMemoryContext
 // (recall/recent/WM/OM breakdown from the memory implementation + the run-side incoming/echo-trim
 // counts) and frozen ONCE next to ':input' (first attempt wins). These tests pin the record's shape
 // on the paths a studio user actually hits: legacy BasicMemory, a rich loadContext memory, the
 // echo-trimming client, and the once-only freeze semantics.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
+import { readRunMemoryContext } from '../src/store-run-view.js';
 import { BasicMemory } from '../src/memory.js';
 import type { Memory } from '../src/memory.js';
 import type { MemoryContextRecord } from '../src/run.js';
@@ -17,14 +18,14 @@ const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const replyModel = () =>
   createMockModel(async () => ({ content: [{ type: 'text', text: 'reply' }], finishReason: 'stop', usage, warnings: [] }));
 
-describe('memory-context provenance (:memctx)', () => {
+describe('memory-context provenance (the run\'s frozen memory context)', () => {
   it('legacy BasicMemory: recentCount/incomingCount recorded; no recall refs', async () => {
     const journal = new InMemoryJournal();
     const memory = new BasicMemory(journal);
     await runDurable({ runId: 'mc1-a', journal, memory, threadId: 'tmc1', model: replyModel(), prompt: 'u1' });
     await runDurable({ runId: 'mc1-b', journal, memory, threadId: 'tmc1', model: replyModel(), prompt: 'u2' });
 
-    const rec = await journal.get<MemoryContextRecord>(runKeys.memoryContext('mc1-b'));
+    const rec = (await readRunMemoryContext(journal, 'mc1-b') as MemoryContextRecord | undefined);
     expect(rec).toMatchObject({ v: 1, threadId: 'tmc1', recalled: [], recentCount: 2, incomingCount: 1, echoTrimmed: 0 });
     // The window ITSELF rides along as refs — role + preview per injected message (legacy path).
     expect(rec?.recent?.map((r) => [r.role, r.preview])).toEqual([
@@ -58,7 +59,7 @@ describe('memory-context provenance (:memctx)', () => {
     };
     await runDurable({ runId: 'mc2', journal, memory: rich, threadId: 'tmc2', model: replyModel(), prompt: 'new q' });
 
-    const rec = await journal.get<MemoryContextRecord>(runKeys.memoryContext('mc2'));
+    const rec = (await readRunMemoryContext(journal, 'mc2') as MemoryContextRecord | undefined);
     expect(rec?.recalled).toEqual([{ threadId: 'tmc2', seq: 4, role: 'user', preview: 'old related q', score: 0.87 }]);
     expect(rec?.workingMemoryChars).toBe(31);
     expect(rec?.recentCount).toBe(1);
@@ -78,7 +79,7 @@ describe('memory-context provenance (:memctx)', () => {
       ],
     });
 
-    const rec = await journal.get<MemoryContextRecord>(runKeys.memoryContext('mc3-b'));
+    const rec = (await readRunMemoryContext(journal, 'mc3-b') as MemoryContextRecord | undefined);
     expect(rec?.echoTrimmed).toBe(2); // the echoed user+assistant pair
     expect(rec?.incomingCount).toBe(1); // only the genuinely new message
   });
@@ -87,12 +88,12 @@ describe('memory-context provenance (:memctx)', () => {
     const journal = new InMemoryJournal();
     const memory = new BasicMemory(journal);
     await runDurable({ runId: 'mc4', journal, memory, threadId: 'tmc4', model: replyModel(), prompt: 'q' });
-    const first = await journal.get<MemoryContextRecord>(runKeys.memoryContext('mc4'));
+    const first = (await readRunMemoryContext(journal, 'mc4') as MemoryContextRecord | undefined);
     expect(first?.recentCount).toBe(0); // fresh thread on attempt 1
 
     // Same runId re-entry: the thread now has attempt 1's turn, but the frozen record must not move.
     await runDurable({ runId: 'mc4', journal, memory, threadId: 'tmc4', model: replyModel(), prompt: 'q' });
-    const second = await journal.get<MemoryContextRecord>(runKeys.memoryContext('mc4'));
+    const second = (await readRunMemoryContext(journal, 'mc4') as MemoryContextRecord | undefined);
     expect(second).toEqual(first);
   });
 
@@ -135,10 +136,10 @@ describe('memory-context provenance (:memctx)', () => {
     ];
     const r = await streamDurable({ runId: 'mc5', journal, memory, threadId: 'tmc5', model: createMockStreamModel(parts), prompt: 'q' });
     await r.text;
-    expect(await journal.get(runKeys.memoryContext('mc5'))).toMatchObject({ v: 1, threadId: 'tmc5' });
+    expect(await readRunMemoryContext(journal, 'mc5')).toMatchObject({ v: 1, threadId: 'tmc5' });
 
     // A memory-less run journals nothing under :memctx.
     await runDurable({ runId: 'mc6', journal, model: replyModel(), prompt: 'q' });
-    expect(await journal.get(runKeys.memoryContext('mc6'))).toBeUndefined();
+    expect(await readRunMemoryContext(journal, 'mc6')).toBeUndefined();
   });
 });

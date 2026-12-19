@@ -3,18 +3,28 @@
 // The stamp logic is a pure function of (journal, durable), so it is driven against a real in-memory
 // storage rather than a mock: the thing being tested is whether the ordering contracts hold (runs
 // ascending, entries ascending) and a mock would just restate the assumption.
-import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, toJournal, recordIncident } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryStorage, toJournal, recordIncident, runDurable } from '@gnldev/durable';
 import type * as Durable from '@gnldev/durable';
-import { doctorStamps, doctorGhostRuns, humanDuration, shareBlock } from '../src/commands/doctor.js';
+import { mkModel, finalText } from './helpers.js';
+import { doctorStamps, humanDuration, shareBlock } from '../src/commands/doctor.js';
+import { createMockModel, countToolResults, toolCallResult, finalTextResult } from '../../durable/test/mock.js';
+import { dropThreadRow, threadRowsOnStore, threadStateOnStore } from '../../durable/test/store-side-rows.js';
+
+// ONE copy of durable: the store this file makes, the helpers that read it and the code under test share one store link
+// (a second copy refuses the first copy's journal by design), so `@gnldev/durable` is the source copy for the whole graph.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 function freshJournal(): Durable.Journal & Durable.JournalReader {
   return toJournal(new InMemoryStorage().runs) as Durable.Journal & Durable.JournalReader;
 }
 
-/** A run with one model record, so `listRuns` sees it and `readRun` has something to timestamp. */
+/**
+ * A real run (one model step), so `listRuns` sees it and `readRun` has records to timestamp. The run is the store's
+ * (its `runs` row): its incidents are the store's records of a run it holds.
+ */
 async function seedRun(journal: Durable.Journal, runId: string): Promise<void> {
-  await journal.put(`${runId}:model:0`, { text: 'ok' });
+  await runDurable({ runId, journal, prompt: 'p', model: mkModel(async () => finalText('ok')) } as never);
 }
 
 const incident = (over: Partial<Durable.RunIncident> = {}): Durable.RunIncident => ({
@@ -163,90 +173,58 @@ describe('--share', () => {
 // a journal, and none of that is what this line is about. What IS pinned is the property that makes
 // it safe to call from a diagnostic at all — it reports without deleting. `sweepThreads` answers the
 // same question and purges on the way, so a doctor that called IT would erase data to print a number.
+//
+// The thread state is the store's own (a call-mode tool's duplicate marker and semantic record, kept under the
+// thread's scope): a run with a `threadId` births the thread's row, and an orphan is state no row names (the row
+// is dropped here, as `thread-state-retention.test.ts` does). A `mem:`/`xthr:` journal key is not read any more.
+const fakeEmbed = async (texts: string[]): Promise<number[][]> =>
+  texts.map((t) => {
+    let h = 0;
+    for (let i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) >>> 0;
+    const v = new Array(32).fill(0); v[h % 32] = 1; v[(h >> 5) % 32] += 0.5; return v;
+  });
+const dupLimits = { sideEffectDuplicates: { action: 'suspend' as const, scope: 'thread' as const, semantic: { embed: fakeEmbed, embedModelId: 'ret' } } };
+const tools = { createRecord: { sideEffect: true, semanticIdentity: { keys: ['sku'] }, execute: async () => ({ ok: 1 }) } };
+const sideModel = (sku: string) =>
+  createMockModel(async ({ prompt }: any) => (countToolResults(prompt) === 0 ? toolCallResult('createRecord', 'c1', { sku }) : finalTextResult('ok')));
+const runOnThread = (journal: any, runId: string, threadId: string, sku: string) =>
+  runDurable({ runId, journal, prompt: 'x', threadId, limits: dupLimits, tools, model: sideModel(sku) } as never);
+
 describe('listOrphanThreadState — the read-only half of the orphan report', () => {
-  it('reports thread state no erasure request can reach, and leaves the journal untouched', async () => {
+  it('reports thread state no erasure request can reach, and leaves the store untouched', async () => {
     const d = await import('@gnldev/durable');
     const journal = freshJournal();
-    // Thread state with no `mem:` owner — what a run with no resourceId leaves behind.
-    await journal.put('xthr:th-orphan:sem-pay-h1', { v: 1, canonical: 'pay: iban-tr55' });
-    // …and a thread the memory port DOES know, which must not be reported.
-    await journal.put('mem:th-known:messages', [{ role: 'user', content: 'x', ts: 1 }]);
-    await journal.put('xthr:th-known:sem-pay-h2', { v: 1, canonical: 'pay: other' });
+    // A thread whose row is gone but whose state stands — what a run with no resourceId can leave behind.
+    await runOnThread(journal, 'r-orphan', 'th-orphan', 'PAY-1');
+    await dropThreadRow(journal, 'th-orphan');
+    // …and a thread the store DOES know (its row stands), which must not be reported.
+    await runOnThread(journal, 'r-known', 'th-known', 'PAY-2');
+    expect(await threadRowsOnStore(journal), 'precondition: only the known thread has a row').toEqual([':th-known']);
 
-    const before = await journal.listKeys!('');
+    const rowsBefore = await threadRowsOnStore(journal);
+    const orphanState = await threadStateOnStore(journal, 'th-orphan');
+    const knownState = await threadStateOnStore(journal, 'th-known');
+    expect(orphanState.rows, 'precondition: the orphan holds state').toBeGreaterThan(0);
     const orphans = await d.listOrphanThreadState(journal);
-    const after = await journal.listKeys!('');
 
     expect(orphans.threadIds).toEqual(['th-orphan']);
-    expect(after, 'a diagnostic read deleted keys').toEqual(before);
+    expect(await threadRowsOnStore(journal), 'a diagnostic read changed the thread rows').toEqual(rowsBefore);
+    expect(await threadStateOnStore(journal, 'th-orphan'), 'a diagnostic read deleted the orphan\'s state').toEqual(orphanState);
+    expect(await threadStateOnStore(journal, 'th-known')).toEqual(knownState);
   });
 
   it('says nothing when every thread has an owner', async () => {
     const d = await import('@gnldev/durable');
     const journal = freshJournal();
-    await journal.put('mem:th-known:messages', [{ role: 'user', content: 'x', ts: 1 }]);
-    await journal.put('xthr:th-known:sem-pay-h1', { v: 1, canonical: 'pay: x' });
+    await runOnThread(journal, 'r-known', 'th-known', 'PAY-3');
+    expect((await threadStateOnStore(journal, 'th-known')).rows, 'precondition: the thread holds state').toBeGreaterThan(0);
     // A count that is always non-zero is a banner, not a signal — doctor prints the block only when
     // this is non-empty, so the empty case is the one that keeps the report readable.
     expect((await d.listOrphanThreadState(journal)).threadIds).toEqual([]);
   });
 });
 
-describe('doctorGhostRuns', () => {
-  // A run row that no run ever wrote. `parseJournalKey` claims any key with a `:model:`/`:tool:`
-  // SEGMENT, whatever namespace it started in, and every adapter derives its run index from that on
-  // WRITE — so a thread named 'model' mints a row called 'mem', and the next sweep purges that
-  // "run" by prefix. Measured elsewhere in this repo: two unrelated users, one sweep, nothing left.
-  //
-  // The poison is already in the index by the time anyone looks, which is why this reports instead
-  // of repairing: the operator has to see whose data sits under the prefix first.
-  const j = () => toJournal(new InMemoryStorage().runs) as any;
-
-  it('names the phantom, and shows what a sweep would take with it', async () => {
-    const journal = j();
-    await journal.put('mem:alice:messages', [{ role: 'user', content: 'hi' }]);
-    await journal.put('mem:bob:messages', [{ role: 'user', content: 'hi' }]);
-    await journal.put('mem:model:working', 'the poison');
-
-    const r = await doctorGhostRuns(journal);
-    expect(r.ghosts.map((g) => g.runId)).toEqual(['mem']);
-    // The list is the point: "mem is a ghost" tells an operator nothing they can act on, while
-    // "these two users' threads are what disappears" does.
-    expect(r.ghosts[0]!.wouldDelete).toContain('mem:alice:messages');
-    expect(r.ghosts[0]!.wouldDelete).toContain('mem:bob:messages');
-  });
-
-  it('a run that died before its first model step is NOT a ghost', async () => {
-    // THE FALSE POSITIVE THIS EXISTS TO AVOID. An upstream 401, a guard rejection, a limit tripped
-    // at step 0 — the run wrote `:input` and nothing else, and it is a real run whose prompt is real
-    // data. Reporting it would invite an operator to delete one.
-    //
-    // `:input` is the rule rather than a heuristic because run.ts writes it unconditionally before
-    // the first model call, which is the same property runIdOfKey leans on.
-    const journal = j();
-    await journal.put('r-early:input', { _v: 2, prompt: 'never got a reply' });
-
-    const r = await doctorGhostRuns(journal);
-    expect(r.ghosts, 'an early-death run is a run').toEqual([]);
-    expect(r.runsScanned).toBe(1);
-  });
-
-  it('CONTROL: a healthy journal reports nothing at all', async () => {
-    // A detector that always finds something is a detector nobody reads.
-    const journal = j();
-    await journal.put('r1:input', { _v: 2, prompt: 'x' });
-    await journal.put('r1:model:0', { _v: 2, text: 'hi' });
-
-    const r = await doctorGhostRuns(journal);
-    expect(r.ghosts).toEqual([]);
-    expect(r.truncated).toBe(false);
-  });
-
-  it('stops at the cap and SAYS so — "we did not look further" is not "there is nothing"', async () => {
-    const journal = j();
-    for (let i = 0; i < 4; i++) await journal.put(`ns${i}:model:x`, { v: 1 });
-    const r = await doctorGhostRuns(journal, 2);
-    expect(r.runsScanned).toBe(2);
-    expect(r.truncated).toBe(true);
-  });
-});
+// `doctorGhostRuns` is removed (CHANGELOG: "`gnl doctor` no longer reports "ghost runs" (a run derived from a key that no
+// run wrote): no such run can exist on the new tables. `gnl upgrade` reports the old keys it could not place."), so its four
+// cases are gone with it: a run is a row on the store, a journal key mints none, and a run that died before its first model
+// step is listed as the run it is (`gnl rm` and the run list read the same row).

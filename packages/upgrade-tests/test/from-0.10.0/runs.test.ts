@@ -161,7 +161,7 @@ for (const b of [sqlite, ...(RUN_PG ? [postgres] : [])]) {
       await expect(s.memory!.getThread('t-alice-1')).rejects.toThrow(refused);
       await expect(s.work!.get('k')).rejects.toThrow(refused);
       const dry = await s.upgrade!({ dryRun: true });
-      expect(steps(dry, 'pending')).toEqual(['run-status', 'schema', 'thread-records', 'relations']);
+      expect(steps(dry, 'pending')).toEqual(['run-status', 'schema', 'thread-records', 'run-tombstones', 'relations']);
       await expect(s.upgrade!({ only: ['schema'] })).rejects.toThrow(/'schema' needs 'run-status' first[\s\S]*--only run-status,schema\b/);
       await expect(s.upgrade!({ only: ['thread-records'] })).rejects.toThrow(/needs 'run-status' and 'schema' first[\s\S]*--only run-status,schema,thread-records/);
       expect(await old.snapshot()).toEqual(before);
@@ -170,7 +170,7 @@ for (const b of [sqlite, ...(RUN_PG ? [postgres] : [])]) {
     it('U2: after `gnl upgrade` every answer is the answer of a store this version wrote with the same history; a second upgrade finds nothing', async () => {
       const old = await b.old();
       const ran = await old.open().upgrade!();
-      expect(steps(ran, 'ran')).toEqual(['run-status', 'schema', 'thread-records', 'relations']);
+      expect(steps(ran, 'ran')).toEqual(['run-status', 'schema', 'thread-records', 'run-tombstones', 'relations']);
       const fresh = await freshWith(b);
       const upgraded = old.open();
       expect(providerIds(await probeRuns(m, upgraded))).toEqual(providerIds(await probeRuns(m, fresh)));

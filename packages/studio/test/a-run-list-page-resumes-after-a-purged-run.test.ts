@@ -4,18 +4,25 @@
 // cursor's run, the next one and one already shown skipped survivors, and new runs arriving made a run
 // repeat. It now pages by the key the tables do, `(createdAt, runId)`, so either branch resumes right
 // after the last run it showed — and a cursor from one branch is read by the other.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, purgeRun } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryStorage, toJournal, purgeRun } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
 
+// ONE copy of durable: the journal this file makes (and the helper that seeds it) and the code under test that reads it
+// must share one store link, so `@gnldev/durable` is the source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
 const IDS = ['d0', 'd1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7', 'd8', 'd9'];
 
-async function seed(journal: InMemoryJournal, ids: string[]) {
-  for (const id of ids) {
-    await journal.put(`${id}:input`, { _v: 1, prompt: 'x', agent: 'a' });
-    await journal.put(`${id}:model:0`, { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
-  }
+type Journal = ReturnType<typeof toJournal>;
+
+/** A store-made journal: its runs are admitted, answered and completed through the store, under the agent `a`. */
+const newJournal = (): Journal => toJournal(new InMemoryStorage());
+
+async function seed(journal: Journal, ids: string[]) {
+  for (const id of ids) await seedModelStep(journal, id, { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' }, { entityName: 'a' });
 }
 
 const ids = (page: { items: Array<{ runId: string }> }) => page.items.map((r) => r.runId);
@@ -30,28 +37,27 @@ async function walk(app: ReturnType<typeof createStudioApi>, query: string, curs
   return out;
 }
 
-/** A reader whose status count answers only `counts` times, then not — as an organization's view does. */
-function countingFor(journal: InMemoryJournal, counts: number): InMemoryJournal {
+/**
+ * The same store-made journal whose status count answers only `counts` times, then not — as an organization's view does.
+ * The count is shadowed as an own property over the method, so the store link stays.
+ */
+function countingFor(journal: Journal, counts: number): Journal {
   let left = counts;
-  return new Proxy(journal, {
-    get(t, prop) {
-      if (prop === 'countRunsByStatus') return async () => (left-- > 0 ? t.countRunsByStatus() : undefined);
-      const v = Reflect.get(t, prop, t);
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  });
+  const real = (journal as any).countRunsByStatus.bind(journal);
+  Object.defineProperty(journal, 'countRunsByStatus', { value: async () => (left-- > 0 ? real() : undefined), configurable: true, writable: true });
+  return journal;
 }
 
 describe('GET /runs from listRuns(): the next page starts right after the last run shown', () => {
   for (const [label, query, reader] of [
-    ['a `q` filter', 'limit=4&q=d', (j: InMemoryJournal) => j],
-    ['an `agent` filter', 'limit=4&agent=a', (j: InMemoryJournal) => j],
-    ['a reader with no status count', 'limit=4', (j: InMemoryJournal) => countingFor(j, 0)],
+    ['a `q` filter', 'limit=4&q=d', (j: Journal) => j],
+    ['an `agent` filter', 'limit=4&agent=a', (j: Journal) => j],
+    ['a reader with no status count', 'limit=4', (j: Journal) => countingFor(j, 0)],
   ] as const) {
     it(`${label}: the cursor's run, the next one and one already shown are purged — no survivor is skipped`, async () => {
-      const journal = new InMemoryJournal();
+      const journal = newJournal();
       await seed(journal, IDS);
-      const app = createStudioApi({ reader: reader(journal) });
+      const app = createStudioApi({ allowOpenAccess: true, reader: reader(journal) });
       const p1 = await (await call(app, `/runs?${query}`)).json();
       expect(ids(p1)).toEqual(['d9', 'd8', 'd7', 'd6']);
       for (const id of ['d6', 'd5', 'd9']) await purgeRun(journal, id);
@@ -59,9 +65,9 @@ describe('GET /runs from listRuns(): the next page starts right after the last r
     });
 
     it(`${label}: the cursor's run and the next one are purged while new runs arrive — no run repeats`, async () => {
-      const journal = new InMemoryJournal();
+      const journal = newJournal();
       await seed(journal, IDS);
-      const app = createStudioApi({ reader: reader(journal) });
+      const app = createStudioApi({ allowOpenAccess: true, reader: reader(journal) });
       const p1 = await (await call(app, `/runs?${query}`)).json();
       for (const id of ['d6', 'd5']) await purgeRun(journal, id);
       await seed(journal, ['n1', 'n2']);
@@ -71,10 +77,10 @@ describe('GET /runs from listRuns(): the next page starts right after the last r
   }
 
   it('a list that starts pushed down and continues from listRuns() resumes after the same run', async () => {
-    const journal = new InMemoryJournal();
+    const journal = newJournal();
     await seed(journal, IDS);
     // Page one is pushed down (the count answers); every later page is built from listRuns() (it does not).
-    const app = createStudioApi({ reader: countingFor(journal, 1) });
+    const app = createStudioApi({ allowOpenAccess: true, reader: countingFor(journal, 1) });
     const p1 = await (await call(app, '/runs?limit=4')).json();
     expect(ids(p1)).toEqual(['d9', 'd8', 'd7', 'd6']);
     for (const id of ['d6', 'd5', 'd9']) await purgeRun(journal, id);

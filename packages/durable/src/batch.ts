@@ -28,12 +28,16 @@
 // sessiz-VE-görünmez yok (her item raporda + incident/zarf izleri); onDuplicate kararı OKUYAN
 // politikadan gelir (kayıtlar veri taşır).
 import { argsHash } from './hash.js';
-import { runKeys, claim } from './journal.js';
+import { runKeys } from './journal.js';
+import { readRecordAt } from './call-row.js';
+import { scopeOf } from './store-scope.js';
+import { BatchPurgedError } from './store/errors.js';
 import { admitRun, callerFromResourceId, callerOf, runIdentity, userIdOf, type Caller } from './run-identity.js';
 import type { Journal, DurableCtx } from './journal.js';
 import { durableTool } from './durable-tool.js';
 import { resolveApprovals, hasRunProbe } from './run.js';
-import { readXid, xidPlanOf, xidWhen, amountsDifferOf } from './xid.js';
+import { xidPlanOf, xidWhen, amountsDifferOf } from './xid.js';
+import { readXidAnywhere } from './side-rows.js';
 import { identityUnusableReason } from './semantic-dup.js';
 import { BatchPlanMismatchError } from './errors.js';
 import { batchItemRunId, composerMark } from './run-id-grammar.js';
@@ -105,8 +109,6 @@ function assertSafeId(kind: string, v: string): void {
 
 const itemRunId = batchItemRunId;
 const itemToolCallId = (key: string) => `item:${key}`;
-const planKey = (batchId: string) => `batch:${batchId}:plan`;
-const reportKey = (batchId: string) => `batch:${batchId}:report`;
 
 /** Kanonik parmak izi: itemKey'e göre SIRALI (liste sırası plan kimliğini değiştirmez). */
 function tokenOf(cfg: BatchConfig, items: unknown[]): { token: string; keyed: Array<{ key: string; item: unknown }> } {
@@ -173,7 +175,7 @@ export function createBatch(journal: Journal, cfg: BatchConfig) {
     }
     for (const { key, item } of keyed) {
       // okuma 1: kendi soyundaki terminal kayıt
-      const rec = await journal.get<{ status?: string; output?: unknown }>(runKeys.tool(itemRunId(batchId, key), itemToolCallId(key)));
+      const rec = (await readRecordAt(journal, runKeys.tool(itemRunId(batchId, key), itemToolCallId(key)))).rec as { status?: string } | undefined;
       if (rec?.status === 'succeeded') { plan.exactRepeats.push({ itemKey: key, detail: 'already completed in a previous run of this batch' }); continue; }
       if (rec?.status === 'suspended') { plan.suspended.push({ itemKey: key, detail: 'awaiting a human decision (reminder due)' }); continue; }
       // okuma 2: kanallar-arası kimlik (yalnız beyan + resourceId varsa)
@@ -189,7 +191,7 @@ export function createBatch(journal: Journal, cfg: BatchConfig) {
       // hiç bakılmadı"yı aynı çıktıya indirirdi.
       if (idUnusable) (plan.xidIdentityUnusable ??= []).push({ itemKey: key, detail: idUnusable });
       if (cfg.resourceId && cfg.tool.semanticIdentity && !idUnusable) {
-        const x = await readXid(journal, xidPlanOf(cfg.tool.semanticIdentity, cfg.toolName, item, cfg.resourceId, `batch:${batchId}`));
+        const x = await readXidAnywhere(journal, xidPlanOf(cfg.tool.semanticIdentity, cfg.toolName, item, cfg.resourceId, `batch:${batchId}`));
         // self-filter BATCH-SCOPED (hakem tuzak 3): aynı batch'in BAŞKA item'ının yazdığı XID
         // "başka kanal" diye çift raporlanmasın.
         //
@@ -204,7 +206,8 @@ export function createBatch(journal: Journal, cfg: BatchConfig) {
           let now = Date.now(); try { if (journal.now) now = await journal.now(); } catch { /* görüntü saati — fail-open */ }
           const diff = amountsDifferOf(x, item);
           // Started and not finished (claimed in flight before its effect): it may have run — a hit, said as such.
-          if (x.inFlight) plan.xidHits.push({ itemKey: key, detail: `same identity started ${xidWhen(x, now)} and not finished — it may have run (first: ${x.first.toolCallId})` });
+          // A success recorded beside that holder (K12-43): said too — the work was completed.
+          if (x.inFlight) plan.xidHits.push({ itemKey: key, detail: `same identity started ${xidWhen(x, now)} and not finished — it may have run (first: ${x.first.toolCallId})${x.completedBy ? `; another call completed it (${x.completedBy.toolCallId})` : ''}` });
           else if (diff.length) plan.amountMismatches.push({ itemKey: key, detail: `same identity completed ${xidWhen(x, now)}, but ${diff.join(', ')} differ` });
           else plan.xidHits.push({ itemKey: key, detail: `same identity completed ${xidWhen(x, now)} (first: ${x.first.toolCallId})` });
           continue;
@@ -227,17 +230,16 @@ export function createBatch(journal: Journal, cfg: BatchConfig) {
     // Every item's id is composed — and held to the spelling rule (`batchItemRunId`) — before the plan
     // that names them is written. Each item is then born through the one birth (`admitRun` below).
     for (const { key } of keyed) itemRunId(batchId, key);
-    // Plan first-wins; claim KAYBI ≠ 409 (hakem tuzak 2): token eşitse bu, raporun meşru replay'idir.
-    const won = await claim(journal, planKey(batchId), { v: 1, token, at: Date.now(), itemKeys: keyed.map((k) => k.key) });
-    if (!won) {
-      const frozen = await journal.get<{ token?: string }>(planKey(batchId));
-      if (frozen?.token !== undefined && frozen.token !== token) {
-        throw new BatchPlanMismatchError(
-          `@gnldev/durable: batch '${batchId}' was already started with a DIFFERENT plan (${frozen.token} != ${token}) — one batchId carries one plan; use a fresh batchId for a changed list.`,
-          { batchId, expectedToken: frozen.token, actualToken: token },
-        );
-      }
-    }
+    // THE PLAN (the store's "a batch's plan"): first wins on the batch's row; a second plan with the same token is a
+    // legitimate re-run (the report is derived again), another token is refused (BatchPlanMismatchError), and a batch
+    // id that `purgeBatch` retired is refused (BatchPurgedError). The item rows name their runs.
+    const s = await scopeOf(journal, 'createBatch');
+    const subjectId = batchCaller.kind === 'user' ? batchCaller.id : undefined;
+    await s.store.queue.planBatch({
+      ...s.at, batchId, token, ownerKind: batchCaller.kind,
+      ...(subjectId !== undefined ? { subjectId } : {}),
+      items: keyed.map((k) => ({ itemKey: k.key, runId: itemRunId(batchId, k.key), ...(subjectId !== undefined ? { subjectId } : {}) })),
+    });
     const report: BatchReport = {
       batchId, token,
       summary: { done: 0, replayed: 0, skipped: 0, denied: 0, suspended: 0, failed: 0, 'not-run': 0 },
@@ -279,6 +281,9 @@ export function createBatch(journal: Journal, cfg: BatchConfig) {
       // The same entry as every run kind (run-identity.ts admitRun): an item run that is someone
       // else's is refused, a re-entry runs as the recorded owner.
       // The batch composed this id, so the batch begins it (run-id-grammar.ts `begin: 'composer'`).
+      // THE ITEM'S BIRTH (the store's): the item run's row, held by its batch, born as the batch's caller. A batch
+      // purged while it runs leaves its item rows gone: nothing is born for it.
+      if ((await s.store.queue.birthBatchItem({ ...s.at, batchId, itemKey: key, caller: batchCaller })) === 'gone') throw new BatchPurgedError(batchId);
       const { acting } = await admitRun(journal, runId, batchCaller, { batch: batchId, itemKey: key, ...composerMark(runId) });
       const ctx: DurableCtx = {
         journal, runId, approvals: resolved,
@@ -302,9 +307,11 @@ export function createBatch(journal: Journal, cfg: BatchConfig) {
         report.items.push({ itemKey: key, runId, outcome: 'failed', detail: (e as Error).message?.slice(0, 300) });
       }
     }
-    // Ucuz okuma yüzeyi — düz put (rapor her koşumda yeniden türetilir, bu kopya bayatlayabilir ve
-    // bayatlaması zararsızdır; kaynak her zaman run() dönüşüdür).
-    try { await journal.put(reportKey(batchId), report); } catch { /* best-effort */ }
+    // Ucuz okuma yüzeyi — the store's "report" on the item rows (derived again on every run; the source is always
+    // run()'s return). A batch purged meanwhile takes no report (the store writes nothing).
+    try {
+      await s.store.queue.reportBatch({ ...s.at, batchId, items: report.items.map((i) => ({ itemKey: i.itemKey, outcome: i.outcome, ...(i.detail !== undefined ? { detail: i.detail } : {}) })) });
+    } catch { /* best-effort */ }
     return report;
   }
 

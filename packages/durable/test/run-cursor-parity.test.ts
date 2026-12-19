@@ -11,6 +11,9 @@ import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { mysqlStores, mongoStores } from './real-backends.js';
 import type { RunSummary } from '../src/journal.js';
+import { createHash } from 'node:crypto';
+import { user } from '../src/run-identity.js';
+import { seedModelStep } from './store-seed.js';
 
 // The real-backend CI job sets GNL_PG_URL; a database is created and dropped per store under it.
 const PG_ADMIN = process.env.GNL_PG_ADMIN_URL ?? process.env.GNL_PG_URL; // e.g. postgres://postgres:t@127.0.0.1:41260/postgres
@@ -38,23 +41,21 @@ const stores: [string, () => Promise<any>][] = [
   ...[...mysqlStores(' (real)'), ...mongoStores(' (real)')].map(([name, make]): [string, () => Promise<any>] => [`MysqlStorage ${name}`, make]),
 ];
 
-/** 23 runs covering every status, every filter field, a child run, an input-only and an outcome-only run. */
+/** 20 runs covering every status, every filter field and a child run, admitted and ended through the store, plus one with a model step only. */
 async function seed(runs: any) {
+  const j = toJournal(runs);
   for (let i = 0; i < 20; i++) {
     const id = `r${String(i).padStart(2, '0')}`;
-    await runs.put(`${id}:input`, {
-      _v: 1, prompt: 'x', agent: i % 3 ? 'a' : 'b', resourceId: i % 2 ? 'u1' : 'u2',
-      ...(i % 5 === 0 ? { workKey: 'job-5' } : {}), ...(i % 7 === 3 ? { parentRunId: 'r00' } : {}),
+    const outcome = i === 11 ? 'canceled' : i % 9 === 4 ? 'running' : i % 6 === 2 ? 'failed' : i % 4 === 1 ? 'suspended' : 'completed';
+    await seedModelStep(j, id, { text: 'x' }, {
+      end: outcome === 'suspended' ? 'suspended' : outcome === 'running' ? 'open' : 'completed',
+      ...(outcome === 'failed' || outcome === 'canceled' ? { outcome } : {}),
+      caller: user(i % 2 ? 'u1' : 'u2'), entityName: i % 3 ? 'a' : 'b',
+      ...(i % 7 === 3 ? { parentRunId: 'r00' } : {}),
+      ...(i % 5 === 0 ? { details: { workKey: 'job-5', workKeyHash: createHash('sha256').update('job-5').digest('hex') } } : {}),
     });
-    await runs.put(`${id}:model:0`, { text: 'x' });
-    if (i % 4 === 1) await runs.put(`${id}:tool:c1`, { status: 'suspended' });
-    if (i % 6 === 2) await runs.put(`${id}:outcome`, { status: 'failed', _v: 1 });
-    if (i % 9 === 4) await runs.put(`${id}:outcome`, { status: 'running', _v: 1 });
-    if (i === 11) await runs.put(`${id}:outcome`, { status: 'canceled', _v: 1 });
   }
-  await runs.put('only-input:input', { _v: 1, prompt: 'x', agent: 'a' });
-  await runs.put('only-outcome:outcome', { status: 'failed', _v: 1 });
-  await runs.put('r20:model:0', { text: 'x' });
+  await seedModelStep(j, 'r20', { text: 'x' });
 }
 
 async function walk(runs: any, q: Record<string, unknown>, limit: number): Promise<RunSummary[]> {
@@ -101,7 +102,7 @@ for (const [name, make] of stores) {
       const j = toJournal(s.runs);
       await purgeRun(j, shown[1]!);
       await purgeRun(j, shown[2]!);
-      for (const id of ['z1', 'z2', 'z3']) await s.runs.put(`${id}:model:0`, { text: 'x' });
+      for (const id of ['z1', 'z2', 'z3']) await seedModelStep(j, id, { text: 'x' });
       const rest: string[] = [];
       let cursor: string | undefined = p1.nextCursor;
       while (cursor) {
@@ -136,9 +137,9 @@ for (const [name, make] of stores) {
       // acme's runs interleaved with the root's and another organization's, in creation order.
       for (let i = 0; i < 18; i++) {
         const id = `a${String(i).padStart(2, '0')}`;
-        await acme.put(`${id}:model:0`, { text: 'x' });
-        await root.put(`root-${i}:model:0`, { text: 'x' });
-        if (i % 2) await (withOrg(root, 'globex') as any).put(`g${i}:model:0`, { text: 'x' });
+        await seedModelStep(acme, id, { text: 'x' });
+        await seedModelStep(root, `root-${i}`, { text: 'x' });
+        if (i % 2) await seedModelStep(withOrg(root, 'globex') as any, `g${i}`, { text: 'x' });
       }
       const full = (await acme.listRunsPaged({ limit: 1_000_000 })).items.map((r: RunSummary) => r.runId);
       expect(full).toHaveLength(18);
