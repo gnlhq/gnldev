@@ -4,6 +4,7 @@ import { describe, it, expect } from 'vitest';
 import { InMemoryStorage, runDurable, streamDurable, purgeThread } from '@gnldev/durable';
 import { piiRedactor } from '../../processors/src/index.js';
 import { AgentMemory } from '../src/index.js';
+import { dumpStoreTables, messagesOnStore, threadOnStore } from './store-rows.js';
 
 const PHONE = '0532 123 45 67';
 const EMAIL = 'ali.veli@example.com';
@@ -21,16 +22,8 @@ const model: any = {
   },
 };
 
-async function dump(storage: InMemoryStorage): Promise<Array<[string, string]>> {
-  const out: Array<[string, string]> = [];
-  for (const k of await storage.runs.listKeys('')) out.push([`journal:${k}`, String(JSON.stringify(await storage.runs.get(k)))]);
-  const m: any = storage.memory;
-  for (const t of [await m.getThread('t')].filter(Boolean)) {
-    out.push([`thread:${t.id}`, String(JSON.stringify(t))]);
-    out.push([`msgs:${t.id}`, String(JSON.stringify(await m.getMessages(t.id)))]);
-  }
-  return out;
-}
+/** Everything the store holds, table by table: the run's rows (its journal records are rows now), the thread's row, its messages. */
+const dump = (storage: InMemoryStorage): Promise<Array<[string, string]>> => dumpStoreTables(storage);
 const leaks = (rows: Array<[string, string]>) =>
   rows.filter(([, v]) => v.includes('123 45 67') || v.includes(EMAIL)).map(([k]) => k);
 
@@ -45,8 +38,10 @@ for (const [name, withTitleGen, stream] of [
       if (stream) { const r: any = await streamDurable(args); await r.text; } else await runDurable(args);
       await new Promise((r) => setTimeout(r, 50));
       const rows = await dump(storage);
-      const th = rows.find(([k]) => k === 'thread:t');
-      expect(th?.[1], 'thread title').not.toMatch(/123 45 67|ali\.veli/);
+      const th = await threadOnStore(storage, 't');
+      expect(th, 'the run wrote its thread row').toBeDefined();
+      expect(JSON.stringify(th), 'thread title').not.toMatch(/123 45 67|ali\.veli/);
+      expect((await messagesOnStore(storage, 't')).length, 'the turn is stored (so the scan has something to find)').toBeGreaterThan(0);
       expect(leaks(rows), 'raw PII found in: ' + leaks(rows).join(', ')).toEqual([]);
     });
   });
@@ -57,8 +52,10 @@ describe('purgeThread', () => {
     const storage = new InMemoryStorage();
     const mem = new AgentMemory({ storage });
     await runDurable({ runId: 'r1', journal: storage.runs, model, memory: mem, prompt: TEXT, threadId: 't', resourceId: 'u' } as any);
+    expect(await threadOnStore(storage, 't')).toBeDefined();
     await purgeThread(storage.runs as any, 't', { memory: storage.memory as any });
-    expect(await (storage.memory as any).getThread('t')).toBeUndefined();
+    expect(await threadOnStore(storage, 't')).toBeUndefined();
+    expect(await messagesOnStore(storage, 't')).toEqual([]);
   });
 });
 

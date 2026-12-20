@@ -1,63 +1,65 @@
-// AUDIT (Finding A): `recordToolOutcome` used to do get→(mutate)→put on a SINGLE '__gnl_limits_state'
-// key. Since the AI SDK runs a model step's tools in PARALLEL via `Promise.all`, two concurrent
-// `recordToolOutcome` calls would read the SAME stale state and BOTH write the ENTIRE struct back —
-// the second `put` SILENTLY clobbered the first's increment (succeededToolCalls was PERMANENTLY
-// undercounted → maxToolCalls/loopDetection were silently UNDER-enforced, a limit-BYPASS direction).
-//
-// FIX: succeededToolCalls is now written via `journal.incrBy` (H8a, engine-internal ATOMIC) — since
-// it's commutative, no concurrent increment is lost. This test proves, on InMemoryJournal (which
-// supports putIfAbsent/putIfMatch/incrBy), that ALL 10 concurrent `recordToolOutcome('succeeded')`
-// calls are counted — through the EXPORTED API only (`recordToolOutcome` + `checkToolGate`), without
-// touching the internal key schema (black-box verification).
+// AUDIT (Finding A): the count of succeeded tool calls must not lose updates under concurrency. The AI SDK runs a model
+// step's tools in PARALLEL via `Promise.all`, so several calls end at once; a read-then-write count would let the second
+// write clobber the first's increment (succeededToolCalls undercounted → maxToolCalls silently UNDER-enforced, a
+// limit-BYPASS direction). The count is the store's `request_totals`, written in each call's own ending transaction
+// (`endCall`); this test proves that ALL concurrent succeeded endings are counted — through the store's ending and the
+// EXPORTED `checkToolGate`, without touching its rows (black-box verification).
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '../src/journal.js';
-import { checkToolGate, recordToolOutcome } from '../src/limits.js';
-import { claimRunOwner, STAFF } from '../src/run-identity.js';
+import { InMemoryStorage } from '../src/index.js';
+import { checkToolGate } from '../src/limits.js';
+import { scopeOf } from '../src/store-scope.js';
+import { argsHash } from '../src/hash.js';
+import { seedRun } from './store-seed.js';
 
-describe('AUDIT Finding A — recordToolOutcome does NOT lose updates under concurrency', () => {
-  it('10 parallel recordToolOutcome (succeeded) → succeededToolCalls EXACTLY 10 (no lost update)', async () => {
-    const journal = new InMemoryJournal();
+// A call's argument digest as the engine computes it (`argsHash`, 16 lower-case hex).
+const h = (s: string): string => argsHash({ s });
+
+/** `n` calls of the run, each claimed through the store; returns a way to END each one (the store's own counting write). */
+async function claimed(journal: object, runId: string, n: number) {
+  const s = await scopeOf(journal, 'limits-concurrency');
+  const epoch = await seedRun(journal, runId);
+  const holders: Array<{ call: Record<string, unknown>; holder: unknown }> = [];
+  for (let i = 0; i < n; i++) {
+    const call = { callId: `c-${runId}-call-${i}`, toolCallId: `call-${i}`, toolName: 'noop', callAddress: `${runId}:tool:call-${i}`, argsHash: h(String(i)), sideEffect: false };
+    const taken: any = await s.store.toolCalls.takeClaim({ ...s.at, runId, attemptEpoch: epoch, call, claimTtlMs: 60_000, holdId: `h-${call.callId}` } as never);
+    if (taken.outcome !== 'taken') throw new Error(`the claim was not taken: ${JSON.stringify(taken)}`);
+    holders.push({ call, holder: taken.holder });
+  }
+  const end = (i: number, ending: unknown) => s.store.toolCalls.endCall({ ...s.at, runId, holder: holders[i]!.holder, ending } as never) as Promise<any>;
+  return { end };
+}
+
+describe('AUDIT Finding A — a call counted at its ending does NOT lose updates under concurrency', () => {
+  it('10 parallel succeeded endings → succeededToolCalls EXACTLY 10 (no lost update)', async () => {
+    const journal = new InMemoryStorage().runs;
     const runId = 'concurrent-run';
-    await claimRunOwner(journal, runId, STAFF); // the limits state is the run's record: the run exists
+    const c = await claimed(journal, runId, 10);
 
-    // Seed: create the state FIRST with a SEPARATE (NOT succeeded) call — so that all 10 parallel
-    // calls below fall into the "state already exists" (steady-state) path; this is the ACTUAL
-    // scenario Finding A describes (the first-encounter seeding race is a separate, narrow boundary —
-    // see the FIX note at the top of limits.ts).
-    await recordToolOutcome(journal, runId, 'seed', 'noop', 'h-seed', 'denied');
+    // The endings of 10 tool calls land concurrently — the SAME load pattern as the real AI SDK executing
+    // parallel tools of the same model step via Promise.all.
+    const answers = await Promise.all(Array.from({ length: 10 }, (_, i) => c.end(i, { state: 'succeeded', result: i })));
+    expect(answers.map((a) => a.outcome), 'setup: every ending was written').toEqual(Array(10).fill('written'));
 
-    // The RESULT of 10 tool calls (succeeded) is journaled concurrently — the SAME load pattern as
-    // the real AI SDK executing parallel tools of the same model step via Promise.all.
-    await Promise.all(
-      Array.from({ length: 10 }, (_, i) =>
-        recordToolOutcome(journal, runId, `call-${i}`, 'noop', `h-${i}`, 'succeeded'),
-      ),
-    );
-
-    // Verify succeededToolCalls only through the EXPORTED `checkToolGate` (maxToolCalls) API —
-    // black-box verification, without touching the internal `__gnl_limits_counters` key.
-    const atExactly10 = await checkToolGate(journal, runId, 'noop', 'h-next', { maxToolCalls: 10 });
+    // Verify the count only through the EXPORTED `checkToolGate` (maxToolCalls) API — black-box verification.
+    const atExactly10 = await checkToolGate(journal, runId, 'noop', h('next'), { maxToolCalls: 10 });
     expect(atExactly10).toBeDefined(); // if all 10 tools were REALLY counted, it REACHED 10 → the NEXT call must be blocked
     expect(atExactly10?.kind).toBe('maxToolCalls');
     expect(atExactly10?.detail).toMatchObject({ value: 10, limit: 10 });
 
-    const under11 = await checkToolGate(journal, runId, 'noop', 'h-next', { maxToolCalls: 11 });
-    expect(under11).toBeUndefined(); // 10 < 11 → should not be blocked yet (if there were a lost update it would be < 10 AND this would also pass — the assertion above is the real proof)
+    const under11 = await checkToolGate(journal, runId, 'noop', h('next'), { maxToolCalls: 11 });
+    expect(under11).toBeUndefined(); // 10 < 11 → should not be blocked yet (a lost update would be < 10; the assertion above is the real proof)
   });
 
   it('20 concurrent calls mixing succeeded + failed → only succeeded ones are counted, none is lost', async () => {
-    const journal = new InMemoryJournal();
+    const journal = new InMemoryStorage().runs;
     const runId = 'concurrent-run-2';
-    await claimRunOwner(journal, runId, STAFF); // the limits state is the run's record: the run exists
-    await recordToolOutcome(journal, runId, 'seed', 'noop', 'h-seed', 'denied');
+    const c = await claimed(journal, runId, 20);
 
-    const calls = Array.from({ length: 20 }, (_, i) =>
-      recordToolOutcome(journal, runId, `call-${i}`, 'noop', `h-${i}`, i % 2 === 0 ? 'succeeded' : 'failed'),
-    );
-    await Promise.all(calls);
+    await Promise.all(Array.from({ length: 20 }, (_, i) =>
+      c.end(i, i % 2 === 0 ? { state: 'succeeded', result: i } : { state: 'failed', error: 'boom', sideEffect: false })));
 
     // 10 succeeded (even indices) → maxToolCalls=10 should be reached EXACTLY.
-    const gate = await checkToolGate(journal, runId, 'noop', 'h-next', { maxToolCalls: 10 });
+    const gate = await checkToolGate(journal, runId, 'noop', h('next'), { maxToolCalls: 10 });
     expect(gate).toBeDefined();
     expect(gate?.detail).toMatchObject({ value: 10, limit: 10 });
   });

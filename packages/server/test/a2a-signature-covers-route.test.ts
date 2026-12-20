@@ -29,7 +29,7 @@ function server() {
     journal: new InMemoryJournal(),
     agents: { a: { model: mkModel('a') }, b: { model: mkModel('b') }, 'müşteri destek': { model: mkModel('md') } },
     workflows: { x: workflow<unknown>().then(step('s', async () => 'output-of-X')) },
-  } as any, { a2aSecret: SECRET, protectionsBanner: false } as any);
+  } as any, { allowOpenAccess: true, a2aSecret: SECRET, protectionsBanner: false } as any);
 }
 
 /** Runs the real client once against `api` (the host strips `/api`), capturing the request it sent. */

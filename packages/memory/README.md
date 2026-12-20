@@ -76,24 +76,11 @@ reserved: a knowledge-base document written with the same `source` and `threadId
 
 ## Upgrading from 0.6
 0.6.0 kept working memory under `res:<resourceId>` and the bare thread id; 0.7 reads
-`resource:<id>` / `thread:<id>` only. Move the old records once:
-
-```ts
-import { SqliteStorage } from '@gnldev/durable/sqlite';
-import { withOrgStorage } from '@gnldev/durable';
-import { migrateWorkingMemoryKeys } from '@gnldev/memory';
-
-const storage = new SqliteStorage('./gnl.db');
-await migrateWorkingMemoryKeys(storage.memory!); // every thread the store lists, and their owners
-// one organization, named people and threads only:
-await migrateWorkingMemoryKeys(withOrgStorage(storage, 'acme').memory!, { resourceIds: ['ayse'], threadIds: ['t-1'] });
-// → { moved: ['res:ayse', …], kept: [...], skipped: [...] }
-```
-
-`resourceIds` and `threadIds` narrow it to those people and threads; omitted, they are every thread
-the store lists and those threads' owners. A value already under the new key is never overwritten (the old key is reported in `kept` and left
-in place); a thread id that begins `thread:`, `resource:` or `res:` is ambiguous and reported in
-`skipped`. Running it twice moves nothing the second time.
+`resource:<id>` / `thread:<id>` only. `gnl upgrade` moves the old records when it carries 0.18's working
+memory into the store (step `legacy-working-memory`): a value already under the new key is never
+overwritten, and a key the move leaves (its scope already has a value, or it is not recognised) is carried
+labelled with its person or thread, so that person's erasure still reaches it. `migrateWorkingMemoryKeys`
+is removed (CHANGELOG).
 
 ## Honest caveats
 - **`scope: 'resource'` recall brings an earlier conversation back as a plain user message.** The recalled
@@ -130,13 +117,11 @@ in place); a thread id that begins `thread:`, `resource:` or `res:` is ambiguous
   view then sees none of its own threads (it warns once per store when no store read the partition).
 - **Threads 0.9 let the root create under `org:`:** the root scope can no longer name such an id, and
   one shaped like an organization's (`org:acme:support`) is read by that organization.
-  `migrateReservedRootThreads(storage)` moves the root's to `legacy-<id>` (messages, working memory,
-  observations, owner record); `{ dryRun: true }` reports first. The root's are the ids no organization
-  can produce (`org:123`) and the ones whose root owner record the root wrote itself — a record 0.9's gate
-  backfilled is no evidence. One the organization's owner record claims is never moved; any other may be
-  the organization's own, is listed as `undecided`, and is moved only when named in `threadIds`. An
-  organization's `AgentMemory` writes that record when it creates a thread, so its threads are never
-  undecided.
+  `gnl upgrade` places each one that carries 0.18's memory (step `legacy-threads`): an organization's owner
+  record makes it that organization's thread; otherwise it stays the root's as `legacy-<id>`, the undecided
+  ones listed in the upgrade's report. In the store an organization reads only its own rows, so a root thread
+  whose id looks like an organization's is never read by that organization. `migrateReservedRootThreads` is
+  removed (CHANGELOG).
 
 ## Lite alternative
 For anyone who just wants simple topK recall, `SemanticMemory` in `@gnldev/rag` is lighter; it uses the same

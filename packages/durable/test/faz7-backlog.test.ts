@@ -17,6 +17,17 @@ import { createGnl } from '../src/registry.js';
 import { createMockModel, createMockStreamAgent, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 import { tool } from 'ai';
 import { z } from 'zod';
+import { openedStore, portIfAny } from '../src/bundled-store.js';
+
+/** The journal's store refuses every append into the idem-conflict ledger ('audit store down'); other writes pass. */
+async function failLedgerAppends(journal: object): Promise<void> {
+  const owners = (await openedStore(portIfAny(journal)!.store)).owners;
+  const real = owners.appendRecord.bind(owners);
+  vi.spyOn(owners, 'appendRecord').mockImplementation(async (i) => {
+    if (i.namespace === 'idem:conflict') throw new Error('audit store down');
+    return real(i);
+  });
+}
 
 const base = (journal: InMemoryJournal, runId: string, extra: Record<string, unknown>) => ({
   runId, journal, stopWhen: stepCountIs(6), prompt: 'x', ...extra,
@@ -163,30 +174,20 @@ describe('PHASE-7 lookup × suspended→approval (audit K6)', () => {
 
 describe("PHASE-7 auditOnReject: 'require'", () => {
   it('if the ledger write blows up, an audit error propagates INSTEAD OF the rejection; best-effort keeps the old behavior', async () => {
-    const mkJournal = (failLedger: boolean) => {
-      const inner = new InMemoryJournal();
-      const j: any = new Proxy(inner, {
-        get: (t, p) => {
-          if (p === 'put' && failLedger) {
-            return async (k: string, v: unknown) => {
-              if (k.startsWith('idem:conflict:')) throw new Error('audit store down');
-              return inner.put(k, v);
-            };
-          }
-          const val = (t as any)[p];
-          return val instanceof Function ? val.bind(t) : val;
-        },
-      });
-      return j;
+    // The ledger's store goes down: every append into the `idem:conflict` namespace of the journal's store fails.
+    const mkJournal = async (failLedger: boolean) => {
+      const j = new InMemoryJournal();
+      if (failLedger) await failLedgerAppends(j);
+      return j as any;
     };
     // require: the audit write is a precondition of the refusal — if it can't be written, an audit error replaces the 409
-    const j1 = mkJournal(true);
+    const j1 = await mkJournal(true);
     await runDurable(base(j1, 'ar1', { model: textModel(), prompt: 'A', strictInput: true, conflictLedger: true, auditOnReject: 'require' }) as any);
     await expect(
       runDurable(base(j1, 'ar1', { model: textModel(), prompt: 'B', strictInput: true, conflictLedger: true, auditOnReject: 'require' }) as any),
     ).rejects.toThrow('audit store down');
     // best-effort (default): the rejection propagates as-is, the ledger error just gets a warn
-    const j2 = mkJournal(true);
+    const j2 = await mkJournal(true);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       await runDurable(base(j2, 'ar2', { model: textModel(), prompt: 'A', strictInput: true, conflictLedger: true }) as any);
@@ -200,16 +201,8 @@ describe("PHASE-7 auditOnReject: 'require'", () => {
 describe("FAZ-7 require × the RunBusy site (a minor audit finding)", () => {
   it('a lock refusal cannot go unrecorded either: if the ledger fails, the audit error surfaces instead of RunBusy', async () => {
     const inner = new InMemoryJournal();
-    const journal: any = new Proxy(inner, {
-      get: (t, p) => {
-        if (p === 'put') return async (k: string, v: unknown) => {
-          if (k.startsWith('idem:conflict:')) throw new Error('audit store down');
-          return inner.put(k, v);
-        };
-        const val = (t as any)[p];
-        return val instanceof Function ? val.bind(t) : val;
-      },
-    });
+    await failLedgerAppends(inner);
+    const journal: any = inner;
     const held = await acquireRunLock(journal, 'rb1', 'other', 60_000);
     expect(held).not.toBeNull();
     await expect(

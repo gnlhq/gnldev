@@ -20,15 +20,14 @@
 // parent's journal (its organization), with the parent recorded as theirs: the parent's erasure is
 // theirs (erasure-fence.ts `lineage`), and the erasure model finds them from the parent's tool records
 // (model.ts `RUN_DEPENDENTS.children`).
-import { callOfRunId, runIdFamilyOf } from './run-id-grammar.js';
-import { claim, listRunsWhere, asReaderJournal, runKeys, type Journal } from './journal.js';
+import { callOfRunId } from './run-id-grammar.js';
+import { runKeys, type Journal } from './journal.js';
 import { readCallOutcome } from './call-outcome.js';
-import { compareAndSet } from './attempt.js';
 import { readRunOutcome } from './outcome.js';
-import { isOrganizationKey } from './organization.js';
+import { scopeOf } from './store-scope.js';
 import { runErasedSince, RunErasedError, type ErasureBaseline } from './erasure-fence.js';
 import { isDraining } from './process-liveness.js';
-import { lastRunEvent, readRunEvents } from './run-events.js';
+import { readRunEvents } from './run-events.js';
 
 /** What a task executes — its frozen input (the task run's prompt), so a takeover executes the same call. */
 export interface TaskSpec { gnlTask: 1; tool: string; parentRunId: string; toolCallId: string; requestRunId?: string; input: unknown }
@@ -85,7 +84,7 @@ export function taskModel(): unknown {
 
 /**
  * How a task ended — the one place it is decided. From its tool record; or, when its call has NO record
- * and its run has ended, from what the run's model was given for the call, as every reader of the run
+ * and its run has ended (its outcome record), from what the run's model was given for the call, as every reader of the run
  * reads it (its event log): the call's error (`tool-error` — the store refused its record, say), or the
  * run's own failure. That ending is what the agent is woken to hear, as any agent run's model hears its
  * call's error. Before this the ending threw ("not settled"), the next sweep executed the task again,
@@ -106,14 +105,16 @@ export async function taskOutcome(journal: Journal, taskRunId: string, toolCallI
   // that result. (A claim beside one is not decided here: its attempt settles its own record.)
   if (rec?.status === 'failed') return effect.state === 'happened' ? { state: 'completed', output: effect.output } : { state: 'failed', error: rec.error };
   if (rec === undefined) {
-    const last = await lastRunEvent(journal, taskRunId);
-    const ending = last?.kind === 'status' ? (last.data as { state?: string; error?: { message?: string } }) : undefined;
-    if (ending?.state !== 'completed' && ending?.state !== 'failed') return undefined;
+    // The run's ending from its outcome RECORD, not its log's last event: the record is written before the
+    // run's ending work (the wake) runs, while a completed run's status event is published only after that
+    // work has settled — read from the log, the wake waited on the event its own success writes, for good.
+    const ending = await readRunOutcome(journal, taskRunId);
+    if (ending?.status !== 'completed' && ending?.status !== 'failed') return undefined;
     const callError = (await readRunEvents(journal, taskRunId, 0))
       .filter((e) => e.kind === 'tool-error' && (e.data as { toolCallId?: string }).toolCallId === toolCallId)
       .map((e) => (e.data as { error?: { message?: string } }).error?.message)
       .pop();
-    return { state: 'failed', error: callError ?? ending.error?.message ?? 'the task ended before its call ran' };
+    return { state: 'failed', error: callError ?? ending.error ?? 'the task ended before its call ran' };
   }
   return undefined;
 }
@@ -125,23 +126,29 @@ export function continuationPrompt(taskRunId: string, toolName: string, outcome:
 }
 
 
-/** Who holds a thread's turn for a continuation (`runKeys.threadTurn`): the continuation, and the run that made it. */
-interface ThreadTurn { runId: string; parentRunId: string; at: number }
-
 /**
  * ONE WRITER AT A TIME ON A THREAD, for the writer a background tool adds: a continuation is born only
  * while it HOLDS the thread's turn and no other run of the thread executes (a turn the user started
  * meanwhile, or the parent turn still answering) — else it would answer from a history without that
  * turn, and its question and answer would land inside it.
  *
- * The turn is one record of the thread (`xthr:<thread>:turn`, deleted with the thread), taken by a
- * compare-and-set: two wakes that look at a quiet thread together cannot both be born — the second one
- * finds the first holding the turn (measured: without it, two tasks ending on one tick answered at once).
- * The holder keeps it until its run is over or waits on a human; nothing releases it by hand, so a holder
- * whose process dies keeps it while its run is continued elsewhere. A holder that was erased frees it.
+ * The turn is the thread's own row in the store (`threads.turn_run_id`, `turn_parent_run_id`, `turn_at`;
+ * design §8 "take a thread's turn for a background continuation"; 0.18 kept it in the record
+ * `xthr:<thread>:turn`), deleted with the thread, taken by ONE compare-and-set on the row as read: two wakes
+ * that look at a quiet thread together cannot both be born — the second one finds the first holding the
+ * turn (measured: without it, two tasks ending on one tick answered at once). The holder keeps it until
+ * its run is over or waits on a human; nothing releases it by hand, so a holder whose process dies keeps
+ * it while its run is continued elsewhere. A holder that was erased frees it.
+ *
+ * Each round is the store's (`store.admission.takeThreadTurn`): the thread's state and holder, the
+ * compare-and-set, the thread's other runs. Whether the holder is free and whether another run executes
+ * are judged here (`turnIsFree`, the executor's `executing`), from the run's execution record, its outcome
+ * and its erasure, until those are the store's columns too.
  *
  * Waits; stops when the waiting task (or its parent) is erased, and when the process drains (the task is
- * released, and ended — and waits again — elsewhere).
+ * released, and ended — and waits again — elsewhere). A thread that is not `live` (being deleted, a copy
+ * being built, not there) is refused at once, nothing written (`ThreadNotLiveError`): the refusal ends the
+ * task's wake, as the continuation's admission on such a thread would.
  *
  * The user's own turns keep their rule (concurrent turns land in send order, answers in completion
  * order): gating every turn behind a background answer would make the person wait for it.
@@ -153,27 +160,23 @@ export async function takeThreadTurn(
   executing: (runIds: string[]) => Promise<boolean>,
   opts: { pollMs: number; signal?: AbortSignal },
 ): Promise<void> {
-  const key = runKeys.threadTurn(threadId);
+  const s = await scopeOf(journal, 'takeThreadTurn');
+  const judge = {
+    holderFree: (held: { runId: string; parentRunId: string | null }) => turnIsFree(journal, held, executing),
+    executing: (runIds: readonly string[]) => executing([...runIds]),
+  };
   for (;; await new Promise((r) => setTimeout(r, opts.pollMs))) {
     if (await runErasedSince(journal, me.waiting, me.baseline)) throw new RunErasedError(me.waiting);
     if (opts.signal?.aborted) throw opts.signal.reason ?? new Error('aborted');
     if (isDraining()) throw new Error(`@gnldev/durable: '${me.waiting}' released by a draining process before it woke its agent`);
-    const held = await journal.get<ThreadTurn>(key);
-    if (held?.runId !== me.runId) {
-      if (held && !(await turnIsFree(journal, held, executing))) continue;
-      const mine: ThreadTurn = { runId: me.runId, parentRunId: me.parentRunId, at: Date.now() };
-      if (!(held ? await compareAndSet(journal, key, held, mine) : await claim(journal, key, mine))) continue;
-    }
-    const runs = ((await listRunsWhere(asReaderJournal(journal), { threadId })) ?? [])
-      .map((r) => r.runId)
-      .filter((id) => id !== me.runId && runIdFamilyOf(id) !== 'task' && !isOrganizationKey(id));
-    if (!(await executing(runs))) return;
+    const round = await s.store.admission.takeThreadTurn({ ...s.at, threadId, runId: me.runId, parentRunId: me.parentRunId, judge });
+    if (round.outcome === 'taken') return;
   }
 }
 
 /** A turn's holder is done with it: its run is over or waits on a human (not executing, and started), or it was erased. */
-async function turnIsFree(journal: Journal, held: ThreadTurn, executing: (runIds: string[]) => Promise<boolean>): Promise<boolean> {
-  if (await runErasedSince(journal, held.runId, { lineage: [held.parentRunId] })) return true;
+async function turnIsFree(journal: Journal, held: { runId: string; parentRunId: string | null }, executing: (runIds: string[]) => Promise<boolean>): Promise<boolean> {
+  if (await runErasedSince(journal, held.runId, { lineage: held.parentRunId !== null ? [held.parentRunId] : [] })) return true;
   if (await executing([held.runId])) return false;
   // Not executing and never started: decided, not yet born — the window the turn exists for.
   return (await readRunOutcome(journal, held.runId)) !== undefined;

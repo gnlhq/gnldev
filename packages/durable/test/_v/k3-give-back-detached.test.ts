@@ -29,7 +29,7 @@ describe.each(kinds)('k3-b2 give-back, detached — %s', (kind) => {
     let keys: string[] = [];
     const t0 = Date.now();
     for (;;) {
-      keys = await (await fetch(b.url('/keys?prefix=__exec__:'))).json();
+      keys = await (await fetch(b.url('/execs'))).json();
       if (keys.length === 0 || Date.now() - t0 > 5_000) break;
       await sleep(100);
     }

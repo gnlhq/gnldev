@@ -11,22 +11,21 @@
 //      pg is async → two separate connection pools genuinely race concurrently.
 //   3. D4-real (P1.6b/P0.3 real-backend proof): applyBatch's REAL atomicity — a genuine Postgres
 //      transaction (BEGIN/COMMIT/ROLLBACK, not pg-mem's non-undoing ROLLBACK) — under real concurrent
-//      races AND a genuine mid-transaction failure; plus deletePrefix's GDPR counter-sweep fix and
-//      countRunsByStatus/getMany against a real engine (storage-backend.test.ts only proves these
+//      races AND a genuine mid-transaction failure (now the store's: see the REMOVED note below); plus
+//      countRunsByStatus against a real engine (storage-backend.test.ts only proves these
 //      against pg-mem).
 import { createRequire } from 'node:module';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { stepCountIs } from 'ai';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { acquireRunLock } from '../src/run-lock.js';
-import { runRecordKey } from '../src/run-id-grammar.js';
-import { purgeResource } from '../src/retention.js';
-import { toJournal } from '../src/index.js';
+import { scopeOf } from '../src/store-scope.js';
 import { runDurable } from '../src/run.js';
 import { RunBusyError } from '../src/errors.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 import { emit, createConsumer } from '../../events/src/index.js';
 import { memoryConformance } from './memory-conformance.js';
+import { seedModelStep, seedRun, seedToolCall } from './store-seed.js';
 import { Pool as PgPool } from 'pg';
 
 const RUN = process.env.GNL_INTEGRATION === '1';
@@ -35,6 +34,14 @@ const PG_URL = process.env.GNL_PG_URL ?? 'postgres://postgres:gnl@localhost:5543
 // A unique key space per run → leftovers from previous runs don't pollute tests (no TRUNCATE needed).
 const SEED = `it${Date.now().toString(36)}`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** The store's claim on tool call `toolCallId` of `runId` (admitted at `epoch`), taken through `storage`'s own pool. */
+async function takeToolClaim(storage: PostgresStorage, runId: string, epoch: number, toolCallId: string, holdId: string): Promise<string> {
+  const s = await scopeOf(storage.runs, 'integration-real');
+  const call = { callId: `c-${runId}-${toolCallId}`, toolCallId, toolName: 'tool', callAddress: `${runId}:tool:${toolCallId}`, argsHash: '0000000000000007', sideEffect: false };
+  const taken = await s.store.toolCalls.takeClaim({ ...s.at, runId, attemptEpoch: epoch, call, claimTtlMs: 60_000, holdId } as never) as { outcome: string };
+  return taken.outcome;
+}
 
 describe.skipIf(!RUN)('REAL Postgres — multi-pool CAS + run-lock + exactly-once', () => {
   let a: PostgresStorage; // SEPARATE Pool
@@ -61,24 +68,28 @@ describe.skipIf(!RUN)('REAL Postgres — multi-pool CAS + run-lock + exactly-onc
     await b?.close();
   });
 
-  it('the putIfAbsent boolean on REAL PG: two separate Pools concurrently → EXACTLY ONE true per round', async () => {
+  // The key-value `putIfAbsent` is gone (CHANGELOG: "its key methods are gone (K34)"); a tool call's claim is the store's
+  // `tool_calls` row, taken with `toolCalls.takeClaim`. The race it decides is the same: exactly one taker per call.
+  it('a tool call\'s claim on REAL PG: two separate Pools concurrently → EXACTLY ONE taken per round', async () => {
     // This boolean is exactly the thing pg-mem could not prove. 20 rounds of a real race:
     for (let round = 0; round < 20; round++) {
-      const key = `${SEED}:cas:${round}:tool:t`; // a tool key → the real journal write path
-      const results = await Promise.all([a.runs.putIfAbsent(key, { w: 'a' }), b.runs.putIfAbsent(key, { w: 'b' })]);
-      expect(results.filter(Boolean).length).toBe(1); // this assertion was UNRELIABLE under pg-mem
-      const [va, vb] = await Promise.all([a.runs.get(key), b.runs.get(key)]);
-      expect(va).toEqual(vb); // both pools read the single real record
+      const runId = `${SEED}:cas:${round}`;
+      const epoch = await seedRun(a.runs, runId);
+      const results = await Promise.all([takeToolClaim(a, runId, epoch, 't', 'ha'), takeToolClaim(b, runId, epoch, 't', 'hb')]);
+      expect(results.filter((o) => o === 'taken').length, JSON.stringify(results)).toBe(1); // this assertion was UNRELIABLE under pg-mem
+      // Both pools read the single real record: the run counts one call, whichever pool reads it.
+      const [ra, rb] = await Promise.all([a, b].map(async (x) => (await x.runs.listRuns({ limit: 100_000 })).items.find((r) => r.runId === runId)?.toolCalls));
+      expect(ra).toBe(1);
+      expect(rb).toBe(1);
     }
   });
 
-  it('a putIfAbsent storm: 10 concurrent attempts on the same key from two pools → exactly 1 winner', async () => {
-    const key = `${SEED}:storm:tool:t`;
-    const attempts = Array.from({ length: 10 }, (_, i) =>
-      (i % 2 === 0 ? a : b).runs.putIfAbsent(key, { attempt: i }),
-    );
+  it('a claim storm: 10 concurrent takers of the same tool call from two pools → exactly 1 winner', async () => {
+    const runId = `${SEED}:storm`;
+    const epoch = await seedRun(a.runs, runId);
+    const attempts = Array.from({ length: 10 }, (_, i) => takeToolClaim(i % 2 === 0 ? a : b, runId, epoch, 't', `h${i}`));
     const results = await Promise.all(attempts);
-    expect(results.filter(Boolean).length).toBe(1);
+    expect(results.filter((o) => o === 'taken').length, JSON.stringify(results)).toBe(1);
   });
 
   it('an acquireRunLock fresh race across two pools: exactly one winner (10 rounds)', async () => {
@@ -135,9 +146,13 @@ describe.skipIf(!RUN)('REAL Postgres — multi-pool CAS + run-lock + exactly-onc
     // process — and a live process's lock is never taken over, expired or not (unbinding first no
     // longer helps: the next acquisition binds again). What is raced is unchanged: two pools CAS one
     // expired record.
+    // The lock is the store's `run_holds` row now: the expired holder's row is written through the store's own
+    // take (no process named, a 1 ms life on the store's clock), then left to expire.
+    const s = await scopeOf(a.runs, 'test');
     for (let round = 0; round < 10; round++) {
       const runId = `${SEED}:takeover:${round}`;
-      await a.runs.put(runRecordKey(runId, 'lock'), { owner: 'old', expires: Date.now() - 60_000, token: `dead-${round}` });
+      expect(await s.store.admission.takeHold({ ...s.at, runId, kind: 'lock', owner: 'old', token: `dead-${round}`, ttlMs: 1 })).toBe('taken');
+      await sleep(30);
       const [lB, lC] = await Promise.all([
         acquireRunLock(a.runs, runId, 'B', 60_000),
         acquireRunLock(b.runs, runId, 'C', 60_000),
@@ -156,27 +171,25 @@ describe.skipIf(!RUN)('REAL Postgres — multi-pool CAS + run-lock + exactly-onc
 
   it('H12: compact() on REAL PG — VACUUM (lock-free) runs without corrupting data', async () => {
     const runId = `${SEED}:compact`;
-    for (let i = 0; i < 50; i++) await a.runs.put(`${runId}:model:${i}`, { i, blob: 'x'.repeat(200) });
+    for (let i = 0; i < 50; i++) await seedModelStep(a.runs, runId, { i, blob: 'x'.repeat(200) }, { step: i, end: 'none' });
     const res = await (a as any).compact(); // default VACUUM (NO ACCESS EXCLUSIVE lock)
     expect(res.reclaimedBytes).toBe(-1); // PG doesn't report size → unknown (contract)
     expect((await b.runs.readRun(runId)).length).toBe(50); // data intact (compact is non-destructive)
   });
 
-  it('T1: concurrent put(same NEW key) across two pools → the gnl_runs counter is exactly 1 (pg-mem CANNOT PROVE THIS)', async () => {
+  it('T1: concurrent writes of the same NEW tool call across two pools → the run\'s tool-call count is exactly 1 (pg-mem CANNOT PROVE THIS)', async () => {
     // Under pg-mem this test showed the counter could reach 2 (verified experimentally: pg-mem does
     // NOT enforce real row-level locking/blocking between concurrent BEGIN'd clients — see
     // multi-worker.test.ts §T1(e) HONESTY NOTE). On real PG, journal.put() locks the JOURNAL row
     // (`writeRecord`: SELECT … FOR UPDATE, or the INSERT itself for a new key) and SERIALIZES the two
     // pools: the second one's INSERT waits for the first's commit, loses, and goes round to read the
     // committed row as its prev → the counter is applied exactly once as +1.
+    // The write is the store's claim of the call (`tool_calls`, the key-value `put` is gone: CHANGELOG K34); the winner settles it.
     const runId = `${SEED}:t1race`;
-    const key = `${runId}:tool:call-x`;
-    await Promise.all([
-      a.runs.put(key, { status: 'succeeded', output: 'from-a' }),
-      b.runs.put(key, { status: 'succeeded', output: 'from-b' }),
-    ]);
+    const epoch = await seedRun(a.runs, runId);
+    await Promise.all([takeToolClaim(a, runId, epoch, 'call-x', 'ha'), takeToolClaim(b, runId, epoch, 'call-x', 'hb')]);
     const entries = await a.runs.readRun(runId);
-    expect(entries.length).toBe(1); // same key → a single journal row
+    expect(entries.filter((e) => e.key === `${runId}:tool:call-x`).length).toBe(1); // same call → a single row
     // Read from the OTHER pool — cross-pool consistency. listRuns is paginated with created_at ASC +
     // default limit(50): since earlier tests in this file created dozens of runs with the SAME SEED,
     // the most-recently-created t1race can land on the last page and flake this lookup (not the
@@ -198,16 +211,14 @@ describe.skipIf(!RUN)('REAL Postgres — multi-pool CAS + run-lock + exactly-onc
     expect(await (a.runs as any).getCounters(key)).toEqual({ runs: 40, tokens: 200, costUsd: 10 });
   });
 
-  it('H8: listStaleRuns + readRunStats on REAL PG (indexed age query, a statistic that doesn\'t move data)', async () => {
+  // `listStaleRuns` is gone (CHANGELOG: "its key methods are gone (K34), as are `listStaleRuns`, `exportSchema` and
+  // `checkSchema`"); `readRunStats` stays.
+  it('H8: readRunStats on REAL PG (a statistic that doesn\'t move data)', async () => {
     const runId = `${SEED}:stale`;
-    await a.runs.put(`${runId}:model:0`, { blob: 'x'.repeat(2000) });
+    await seedModelStep(a.runs, runId, { blob: 'x'.repeat(2000) }, { end: 'none' });
     const stats = await (b.runs as any).readRunStats(runId);
     expect(stats.entries).toBe(1);
     expect(stats.bytes).toBeGreaterThan(2000);
-    const future = Date.now() + 60_000; // everything counts as "stale"
-    const stale = await (b.runs as any).listStaleRuns(future);
-    expect(stale).toContain(runId);
-    expect(await (b.runs as any).listStaleRuns(0)).toEqual([]); // a cutoff in the past → nothing is stale
   });
 
   it('H10a: durabilityReport on REAL PG — honestly reports a single node (NOT failover-safe)', async () => {
@@ -221,90 +232,24 @@ describe.skipIf(!RUN)('REAL Postgres — multi-pool CAS + run-lock + exactly-onc
   it('the readRun ordering contract + superjson type preservation on REAL PG', async () => {
     const runId = `${SEED}:order`;
     // First-write order (the store's `ord`), whatever the clock: the three writes may share a millisecond.
-    await a.runs.put(`${runId}:model:0`, { step: 0, at: new Date(1700000000000) });
-    await a.runs.put(`${runId}:tool:t1`, { status: 'succeeded' });
-    await a.runs.put(`${runId}:model:1`, { step: 1 });
+    const epoch = await seedModelStep(a.runs, runId, { step: 0, at: new Date(1700000000000) }, { end: 'none' });
+    await seedToolCall(a.runs, runId, epoch, 't1', { ok: true });
+    await seedModelStep(a.runs, runId, { step: 1 }, { step: 1, end: 'none' });
     const entries = await b.runs.readRun(runId); // read from the OTHER pool
     expect(entries.map((e) => e.key)).toEqual([`${runId}:model:0`, `${runId}:tool:t1`, `${runId}:model:1`]);
     expect((entries[0]!.value as any).at).toBeInstanceOf(Date); // superjson roundtrip
   });
 
-  // D4-real (P1.6b): applyBatch — pg-mem's INSERT...ON CONFLICT DO NOTHING misreports rowCount=1 even on
-  // a genuine conflict (see postgres-storage.ts applyBatch's JSDoc), so storage-backend.test.ts gates its
-  // "second call is a no-op" assertion behind caps.exactCas=false for Postgres — it CANNOT prove the
-  // exactly-one-winner invariant under real concurrency, or that a mid-batch failure genuinely rolls back
-  // (pg-mem's ROLLBACK does not actually undo). Both are proven here against a REAL transaction.
-  it('D4-real (P1.6b): applyBatch atomicity under CONCURRENCY — two pools race the SAME claim key with different increments, exactly ONE batch lands', async () => {
-    for (let round = 0; round < 10; round++) {
-      const key = `${SEED}:batch-race:${round}`;
-      const batchA = {
-        claim: { key: `${key}:claim`, value: { w: 'a' } },
-        incrs: [{ key: `${key}:ctr`, fields: { n: 1 } }],
-        puts: [{ key: `${key}:row`, value: { from: 'a' } }],
-      };
-      const batchB = {
-        claim: { key: `${key}:claim`, value: { w: 'b' } },
-        incrs: [{ key: `${key}:ctr`, fields: { n: 100 } }],
-        puts: [{ key: `${key}:row`, value: { from: 'b' } }],
-      };
-      const results = await Promise.all([(a.runs as any).applyBatch(batchA), (b.runs as any).applyBatch(batchB)]);
-      expect(results.filter(Boolean).length).toBe(1); // exactly ONE batch landed — this is what pg-mem cannot prove
-      const counters = await (a.runs as any).getCounters(`${key}:ctr`);
-      const row = await a.runs.get<{ from: string }>(`${key}:row`);
-      const claimVal = await a.runs.get<{ w: string }>(`${key}:claim`);
-      // The LOSER's increment/put must be totally ABSENT — not merged (101), not partially applied.
-      if (results[0]) {
-        expect(claimVal?.w).toBe('a');
-        expect(counters).toEqual({ n: 1 });
-        expect(row?.from).toBe('a');
-      } else {
-        expect(claimVal?.w).toBe('b');
-        expect(counters).toEqual({ n: 100 });
-        expect(row?.from).toBe('b');
-      }
-    }
-  });
-
-  it('D4-real (P1.6b): applyBatch — a genuine mid-batch failure ROLLS BACK the whole transaction on REAL PG (claim + the individually-valid FIRST incr are BOTH undone)', async () => {
-    const runId = `${SEED}:batch-fail`;
-    const claimKey = `${runId}:tool:call-fail`;
-    const ctrKeyA = `${SEED}:batch-fail:ctr-a`;
-    const ctrKeyB = `${SEED}:batch-fail:ctr-b`;
-    const batch = {
-      claim: { key: claimKey, value: { status: 'succeeded', output: 1 } },
-      incrs: [
-        { key: ctrKeyA, fields: { n: 1 } }, // would succeed in isolation
-        { key: ctrKeyB, fields: { bad: 'not-a-number' } }, // gnl_counters.value is DOUBLE PRECISION → this
-        // non-numeric text fails the INSERT with "invalid input syntax for type double precision" —
-        // a genuine SQL error raised MID-TRANSACTION, reachable through the public applyBatch API alone
-        // (no src hook needed) — exactly the kind of failure pg-mem's non-undoing ROLLBACK can't prove safe.
-      ],
-    };
-    await expect((a.runs as any).applyBatch(batch)).rejects.toThrow();
-    expect(await a.runs.get(claimKey)).toBeUndefined(); // the claim insert was undone too
-    expect(await (a.runs as any).getCounters(ctrKeyA)).toBeUndefined(); // the FIRST (valid-on-its-own) incr was undone too
-    expect(await (a.runs as any).getCounters(ctrKeyB)).toBeUndefined();
-  });
-
-  it('D4-real (GDPR fix): deletePrefix sweeps org usage + metrics counters on REAL PG (gnl_counters), leaves a neighbor org intact', async () => {
-    const org = `${SEED}:gdpr-org`;
-    await (a.runs as any).incrBy(`${org}:__usage__`, { runs: 3, costUsd: 1.5 });
-    await (a.runs as any).incrBy(`${org}:__metrics__:calls`, { n: 5 });
-    await a.runs.put(`${org}:r1:input`, { p: 'x' }); // an ordinary (non-counter) key under the same prefix
-    await (a.runs as any).incrBy(`${SEED}:gdpr-neighbor:__usage__`, { runs: 7 });
-    await (a.runs as any).deletePrefix(`${org}:`);
-    expect(await (b.runs as any).getCounters(`${org}:__usage__`)).toBeUndefined(); // swept (cross-pool read)
-    expect(await (b.runs as any).getCounters(`${org}:__metrics__:calls`)).toBeUndefined();
-    expect(await b.runs.get(`${org}:r1:input`)).toBeUndefined();
-    expect(await (b.runs as any).getCounters(`${SEED}:gdpr-neighbor:__usage__`)).toEqual({ runs: 7 }); // neighbor untouched
-  });
-
+  // REMOVED here, with the key-value port they exercised (CHANGELOG: "`storage.runs` keeps the reads, `incrBy`/`getCounters`,
+  // `now` and (Postgres, MySQL, MongoDB) `durabilityReport()`; its key methods are gone (K34)"): `applyBatch` under a race and
+  // under a mid-batch failure, `deletePrefix` over an organization's counters, and `getMany`. The promises they carried are
+  // asserted on the store, on the real Postgres cell (store/harness.ts `postgres` leg, GNL_PG_URL):
+  //   - one taker per claim under a real race: the tool-call claim tests above and store/tool-calls/calls.test.ts;
+  //   - a transaction that fails at any statement leaves nothing of it: store/system/crash.test.ts (store/faults.ts, a kill
+  //     at every statement, before it is sent and after it ran).
   it('D4-real (P1.6b): countRunsByStatus on REAL PG — matches a listRuns-derived count exactly (mixed completed/suspended)', async () => {
-    for (let i = 0; i < 3; i++) await a.runs.put(`${SEED}:crs-done-${i}:model:0`, { ok: true });
-    for (let i = 0; i < 2; i++) {
-      await a.runs.put(`${SEED}:crs-susp-${i}:model:0`, { ok: true });
-      await a.runs.put(`${SEED}:crs-susp-${i}:tool:t1`, { status: 'suspended', output: {} });
-    }
+    for (let i = 0; i < 3; i++) await seedModelStep(a.runs, `${SEED}:crs-done-${i}`, { ok: true });
+    for (let i = 0; i < 2; i++) await seedModelStep(a.runs, `${SEED}:crs-susp-${i}`, { ok: true }, { end: 'suspended' });
     const counted = await (b.runs as any).countRunsByStatus(); // cross-pool read, indexed GROUP BY
     // The describe block's earlier tests also created SEED-prefixed runs on this same table — compare
     // against the WHOLE table's listRuns-derived truth (same source countRunsByStatus itself groups over),
@@ -314,15 +259,6 @@ describe.skipIf(!RUN)('REAL Postgres — multi-pool CAS + run-lock + exactly-onc
     for (const r of page.items) expected[r.status] = (expected[r.status] ?? 0) + 1;
     expect(counted).toEqual(expected);
     expect(expected.suspended).toBeGreaterThanOrEqual(2); // sanity: the mixed statuses really landed
-  });
-
-  it('D4-real (P1.6b): getMany on REAL PG — order-preserving, undefined for misses, cross-pool read', async () => {
-    await a.runs.put(`${SEED}:gm:a`, { v: 1 });
-    await a.runs.put(`${SEED}:gm:c`, { v: 3 });
-    const [va, vb, vc] = await (b.runs as any).getMany([`${SEED}:gm:a`, `${SEED}:gm:b`, `${SEED}:gm:c`]);
-    expect(va).toEqual({ v: 1 });
-    expect(vb).toBeUndefined();
-    expect(vc).toEqual({ v: 3 });
   });
 
   // The events package's delivery guarantee on a real server, two pools racing. These ran on the Redis
@@ -479,54 +415,10 @@ describe.skipIf(!RUN)('REAL Postgres — prefix ranges under this server\'s coll
     expect(bo, 'a C-collated database must order by bytes').toBe(coll === 'C' || coll.startsWith('C.') ? true : bo);
   });
 
-  it('listKeys returns the keys under a prefix — on a linguistic collation too', async () => {
-    const run = `${SEED}coll1`;
-    await s.runs.put(`${run}:model:a`, { i: 1 });
-    await s.runs.put(`${run}:model:b`, { i: 2 });
-    await s.runs.put(`${run}:model:c`, { i: 3 });
-
-    const keys = await s.runs.listKeys(`${run}:`);
-    // THE assertion. With the fix reverted this is [] on en_US.utf8 — an empty list, no error.
-    expect(keys.sort()).toEqual([`${run}:model:a`, `${run}:model:b`, `${run}:model:c`]);
-    // The bounded probe (`runOwnerOf` asks it on every new run): at most `limit` keys, from inside the prefix.
-    const probe = await s.runs.listKeys(`${run}:`, { limit: 2 });
-    expect(probe.length).toBe(2);
-    for (const k of probe) expect(k.startsWith(`${run}:`)).toBe(true);
-    expect(await s.runs.listKeys(`${SEED}nothing:`, { limit: 2 })).toEqual([]);
-  });
-
-  it('deletePrefix really deletes, and stops at the prefix boundary', async () => {
-    const run = `${SEED}coll2`;
-    const neighbour = `${SEED}coll2x`; // shares the prefix's leading bytes; must NOT be swept
-    await s.runs.put(`${run}:model:k1`, { i: 1 });
-    await s.runs.put(`${run}:model:k2`, { i: 2 });
-    await s.runs.put(`${neighbour}:model:keep`, { i: 3 });
-
-    const n = await s.runs.deletePrefix(`${run}:`);
-    // A count, not just an absence: deletePrefix returning 0 while claiming success is the bug.
-    expect(n, 'deletePrefix reported a row count of 0 — the range matched nothing').toBeGreaterThanOrEqual(2);
-    expect(await s.runs.listKeys(`${run}:`)).toEqual([]);
-    // And the boundary: an over-wide range would take the neighbour's row with it.
-    expect(await s.runs.listKeys(`${neighbour}:`)).toEqual([`${neighbour}:model:keep`]);
-  });
-
-  it('a key beginning with an astral character is inside its own prefix range', async () => {
-    // UTF-8 sorts every astral character above U+FFFF, which the old `prefix + U+FFFF` bound put
-    // OUTSIDE the range. In memory the same code passed, because JS compares UTF-16 where a surrogate
-    // pair starts below U+FFFF — so this could only ever be caught against a real engine.
-    const run = `${SEED}astral`;
-    // The astral character must come FIRST after the prefix — that is the position the range bound
-    // decides. An earlier version put it deeper (`${run}:model:<emoji>`), where the first byte after
-    // the prefix is an ordinary 'm', so the bound was never consulted and the test passed with the
-    // bug still in place. Caught by reverting the fix and seeing it stay green.
-    await s.runs.put(`${run}:plain:model:0`, { i: 1 });
-    await s.runs.put(`${run}:\u{1F600}emoji:model:0`, { i: 2 });
-
-    const keys = await s.runs.listKeys(`${run}:`);
-    expect(keys.length, `listKeys returned ${keys.length} of 2 — an astral key fell outside its prefix`).toBe(2);
-    expect(await s.runs.deletePrefix(`${run}:`)).toBe(2);
-    expect(await s.runs.listKeys(`${run}:`)).toEqual([]);
-  });
+  // REMOVED here with the key-value port (CHANGELOG: "its key methods are gone (K34)"): `listKeys` under a prefix, `deletePrefix`
+  // at the prefix boundary, an astral key inside its prefix range. The store's own prefix ranges (an extension record's
+  // `keyPrefix`, the facts' prefix) are read under this server's collation, astral keys and the boundary included, in
+  // prefix-astral-postgres.test.ts (GNL_PG_URL, both CI collations), and on every leg in prefix-astral.test.ts.
 });
 
 // The store-assigned append path, on a real server. pg-mem cannot host this test: it has no
@@ -583,50 +475,10 @@ describe.skipIf(!RUN)('REAL Postgres — concurrent appends to one thread', () =
 // default suite with it. `recall`, `messageRange`, the filter operators and `deleteMessagesAfter` are
 // Postgres-specific SQL; a capability declaration removing their coverage would be exactly the false
 // comfort that declaration exists to remove. Here they run where the guarantee is actually real.
-// Erasure is the one operation with a legal deadline behind it, and the one whose failure is
-// invisible: nothing throws, the person is told "deleted", and a record built from their own
-// arguments stays on disk. The ordering gap (retention deletes the run that names the person, THEN
-// the erasure request arrives) is pinned end to end on the in-memory journal, where a run can
-// actually be created through `runDurable`.
-//
-// What is pinned HERE is the half that is adapter behaviour and cannot be argued from a simulation:
-// `purgeResource` finds the leftover thread through a `resthr:<person>:` PREFIX SCAN and then
-// deletes that family by PREFIX. Both are real SQL — a broken range or an unescaped pattern would
-// agree with the in-memory journal right up until production.
-describe.skipIf(!RUN)('REAL Postgres — erasure reaches a thread through the ownership trace', () => {
-  it('a trace written by the sweep is read, followed, and then erased itself', async () => {
-    const s = new PostgresStorage({ connectionString: PG_URL });
-    const journal = toJournal(s.runs) as never as {
-      listKeys(p: string): Promise<string[]>; put(k: string, v: unknown): Promise<void>;
-    };
-    const uniq = Date.now().toString(36);
-    // A threadId containing ':' on purpose — the trace key is `resthr:<person>:<thread>` and the
-    // remainder after the person's boundary is the WHOLE threadId, colons and all.
-    const person = `${SEED}-p-${uniq}`;
-    const thread = `${SEED}:th:${uniq}`;
-    // A NEIGHBOUR person whose id extends ours by one character: `resthr:<p>:` must not reach them.
-    const neighbour = `${person}X`;
-    try {
-      await journal.put(`resthr:${person}:${thread}`, { at: Date.now() });
-      await journal.put(`xthr:${thread}:sem-pay-h1`, { v: 1, canonical: 'pay: iban-tr55', at: Date.now() });
-      await journal.put(`resthr:${neighbour}:other`, { at: Date.now() });
-      await journal.put(`xthr:other:sem-pay-h2`, { v: 1, canonical: 'pay: someone-else', at: Date.now() });
-
-      await purgeResource(journal as never, person);
-
-      expect(await journal.listKeys(`xthr:${thread}:`),
-        "the person's own argument survived their erasure request").toEqual([]);
-      expect(await journal.listKeys(`resthr:${person}:`),
-        'the trace names a person and must not outlive them').toEqual([]);
-      // The boundary: erasing one person does not erase the next one along.
-      expect((await journal.listKeys(`resthr:${neighbour}:`)).length,
-        'a person whose id merely EXTENDS the purged one was swept too').toBe(1);
-      expect((await journal.listKeys('xthr:other:')).length).toBe(1);
-    } finally {
-      await (s as any).close?.();
-    }
-  }, 30_000);
-});
+// REMOVED here: erasure following the ownership trace `resthr:<person>:<thread>` by a prefix scan. Its mechanism is gone
+// (CHANGELOG: "A deletion no longer writes or deletes the journal's ... ownership trace (`resthr:…`): nothing writes them
+// any more ... (the `threads` row replaces them)"). The promise (erasure reaches a thread whose runs retention already
+// deleted, and stops at the neighbour person `p-1X`) is asserted on the real Postgres in erasure-trace-backends.test.ts.
 
 describe.skipIf(!RUN)('REAL Postgres — MemoryStore conformance', () => {
   const made: PostgresStorage[] = [];
@@ -700,30 +552,29 @@ describe.skipIf(!RUN)('REAL Postgres — a failover does not take the process wi
       // `en_US.utf8` job passed. Same code, different runner speed. The bug that race exposed is
       // real and fixed (see the boot-interrupted test below); this line is about pointing the kill
       // at what this test claims to measure.
-      await s.runs.put(`${runId}:tool:warm`, { status: 'succeeded', output: 'warm' });
+      // A write is a run's admission (one store transaction: the key-value `put` is gone, CHANGELOG K34): `${runId}-w<i>`.
+      await seedRun(s.runs, `${runId}-warm`);
       const writes = Array.from({ length: N }, (_, i) =>
-        s.runs.put(`${runId}:tool:t${i}`, { status: 'succeeded', output: { i } })
-          .then(() => true).catch(() => false));
+        seedRun(s.runs, `${runId}-w${i}`).then(() => true).catch(() => false));
       kill = new Promise((r) => setTimeout(() => r(killBackends(killer, app).catch(() => 0)), 40));
       const results = await Promise.all(writes);
 
       // Reaching this line at all is half the assertion: before the fix the process was gone.
       const succeeded = results.filter(Boolean).length;
-      const stats = await s.runs.readRunStats(runId);
+      const landed = (await s.runs.listRuns({ limit: 1_000_000 })).items.filter((r) => r.runId.startsWith(`${runId}-`)).length;
 
       // THE HONESTY INVARIANT, and the reason a count is asserted rather than "some writes failed":
       // every write that reported success is in the journal, and every write that reported failure
       // is NOT. A mismatch either way is a silent lie — a lost write that was called durable, or a
       // refused write that landed anyway.
       // +1 for the warm-up write above, which is in the journal but not in `results`.
-      expect(stats.entries, `${succeeded} writes reported success (+1 warm-up) but the journal holds ${stats.entries}`)
+      expect(landed, `${succeeded} writes reported success (+1 warm-up) but the store holds ${landed} runs`)
         .toBe(succeeded + 1);
       expect(succeeded, 'the kill landed after everything had already committed — the test proved nothing')
         .toBeLessThan(N);
 
       // And the pool recovers rather than staying poisoned.
-      await expect(s.runs.put(`${runId}:tool:after`, { status: 'succeeded', output: 'after' }))
-        .resolves.not.toThrow();
+      await expect(seedRun(s.runs, `${runId}-after`)).resolves.toBeTypeOf('number');
     } finally {
       await kill; // the kill is not left running into the cleanup
       await killer.end();
@@ -748,7 +599,7 @@ describe.skipIf(!RUN)('REAL Postgres — a failover does not take the process wi
     let kill: Promise<unknown> = Promise.resolve();
     try {
       await killer.query('SELECT 1');   // a session to terminate from, outside the pool under test
-      const boot = s.runs.put('r:tool:a', { status: 'succeeded', output: 1 }).then(() => null, (e: Error) => e);
+      const boot = seedRun(s.runs, 'r-a').then(() => null, (e: Error) => e);
       kill = new Promise((r) => setTimeout(() => r(killBackends(killer).catch(() => 0)), 8));
       const bootErr = await boot;
       // If the kill missed the window there is nothing to assert — say so rather than pass quietly.
@@ -757,13 +608,13 @@ describe.skipIf(!RUN)('REAL Postgres — a failover does not take the process wi
       await new Promise((r) => setTimeout(r, 400));
       // Independent proof the backend is fine, so a failure below is about the instance, not the DB.
       const fresh = new PostgresStorage({ connectionString: url.toString() });
-      await fresh.runs.put('r:tool:fresh', { status: 'succeeded', output: 1 });
+      await seedRun(fresh.runs, 'r-fresh');
       await (fresh as any).close?.();
 
       await expect(
-        s.runs.put('r:tool:b', { status: 'succeeded', output: 2 }),
+        seedRun(s.runs, 'r-b'),
         'the instance never retried the schema after the backend came back',
-      ).resolves.not.toThrow();
+      ).resolves.toBeTypeOf('number');
     } finally {
       await kill; // the kill is not left running into the cleanup
       await killer.end();
@@ -786,14 +637,14 @@ describe.skipIf(!RUN)('REAL Postgres — a failover does not take the process wi
     pool.on('connect', (c: any) => { counts.push(c.listenerCount('error')); });
     const s = new PostgresStorage({ pool: pool as any });
     try {
-      await s.runs.put(`${SEED}-listener:tool:x`, { status: 'succeeded', output: 1 });
+      await seedRun(s.runs, `${SEED}-listener`);
       expect(counts.length, 'no connection was opened — nothing was measured').toBeGreaterThan(0);
       // This assertion reads the count AFTER our handler had its chance, on a later connection.
       const pool2 = new PgPool({ connectionString: PG_URL });
       const s2 = new PostgresStorage({ pool: pool2 as any });
       let observed = -1;
       pool2.on('connect', (c: any) => { setTimeout(() => { observed = c.listenerCount('error'); }, 0); });
-      await s2.runs.put(`${SEED}-listener2:tool:x`, { status: 'succeeded', output: 1 });
+      await seedRun(s2.runs, `${SEED}-listener2`);
       await new Promise((r) => setTimeout(r, 20));
       expect(observed, "pg's own listener is 1; ours makes 2 — a count of 1 means ours never attached")
         .toBeGreaterThanOrEqual(2);

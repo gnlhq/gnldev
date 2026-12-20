@@ -11,6 +11,10 @@ import {
   RunBusyError,
   StepTimeoutError,
 } from '../src/index.js';
+import { readToolEntry, seedModelStep, seedRunningCall } from './store-seed.js';
+import { callRowOf } from './fixtures/question-seed.js';
+import { scopeOf } from '../src/store-scope.js';
+import { ageClaim } from './store/tool-calls/fixture.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -24,7 +28,7 @@ describe('Y1/Y3 — timeout + claim TTL', () => {
       'slowTool',
     );
     await expect(dt.execute!({}, { toolCallId: 'call-1' })).rejects.toThrow(StepTimeoutError);
-    const rec = await journal.get<any>(runKeys.tool('to1', 'call-1'));
+    const rec = await readToolEntry(journal, 'to1', runKeys.tool('to1', 'call-1'));
     expect(rec?.status).toBe('failed');
     expect(rec?.error).toContain('timed out');
   });
@@ -69,16 +73,28 @@ describe('Y1/Y3 — timeout + claim TTL', () => {
 
   it('claimTtlMs raised: a long-running legitimate tool is not "assumed crashed" (RunBusyError, not reclaimed)', async () => {
     const journal = new InMemoryJournal();
-    // A 'running' claim started 45s ago: with the default TTL (30s) it would be considered STALE (idempotent → a
-    // second copy would run); with claimTtlMs=120s it is still FRESH → treated as in-flight, RunBusyError.
-    await journal.put(runKeys.tool('to5', 'call-1'), { status: 'running', startedAt: Date.now() - 45_000 });
+    // A 'running' claim last renewed 45s ago. The claim carries the TTL its holder took it with (the row's `claim_ttl_ms`): with the
+    // default TTL (30s) it is STALE (idempotent → a second copy runs, the counterfactual); with the holder's claimTtlMs=120s it is
+    // still FRESH → treated as in-flight, RunBusyError.
+    const epochOf = (runId: string) => seedModelStep(journal, runId, { content: [], finishReason: 'tool-calls' }, { end: 'open' });
     let calls = 0;
-    const dt = durableTool(
-      { idempotent: true, claimTtlMs: 120_000, execute: async () => { calls++; return 'ok'; } },
-      { journal, runId: 'to5' },
-      'longTool',
-    );
-    await expect(dt.execute!({}, { toolCallId: 'call-1' })).rejects.toThrow(RunBusyError);
+    const tool = { idempotent: true, claimTtlMs: 120_000, execute: async () => { calls++; return 'ok'; } };
+
+    await seedRunningCall(journal, 'to5-stale', await epochOf('to5-stale'), 'call-1', { toolName: 'longTool', claimTtlMs: 30_000, ageMs: 45_000 });
+    expect(await durableTool(tool, { journal, runId: 'to5-stale' }, 'longTool').execute!({}, { toolCallId: 'call-1' })).toBe('ok');
+    expect(calls).toBe(1); // the claim of a 30s holder, 45s old, is reclaimed
+
+    // The tool's OWN claim (it declares claimTtlMs=120s and is still inside its body), renewed 45s ago: a second copy is told it is in flight.
+    calls = 0;
+    await epochOf('to5');
+    const holding = durableTool({ idempotent: true, claimTtlMs: 120_000, execute: async () => new Promise(() => {}) } as any, { journal, runId: 'to5' }, 'longTool');
+    void holding.execute!({}, { toolCallId: 'call-1' }).catch(() => {});
+    let row = await callRowOf(journal, 'to5', 'call-1');
+    for (let i = 0; i < 100 && row?.state !== 'running'; i++) { await sleep(10); row = await callRowOf(journal, 'to5', 'call-1'); }
+    expect(row?.state, 'the first copy holds its claim').toBe('running');
+    const sc = await scopeOf(journal, 'to5');
+    await ageClaim(sc.store, sc.at.orgId ?? '', row!.callId, 45_000);
+    await expect(durableTool(tool, { journal, runId: 'to5' }, 'longTool').execute!({}, { toolCallId: 'call-1' })).rejects.toThrow(RunBusyError);
     expect(calls).toBe(0); // second copy did NOT start — the gap Y3 closes
   });
 

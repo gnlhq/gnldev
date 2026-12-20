@@ -33,6 +33,7 @@ async function viaGate(provider: AuthProvider | undefined, allowCrossSite: boole
 async function viaDoor(provider: AuthProvider | undefined, allowCrossSite: boolean, h: Record<string, string>): Promise<Outcome> {
   const door = doorGate({
     door: 'createChatRoute',
+    allowOpenAccess: true,
     ...(provider ? { identify: async (req: Request) => (await provider.authenticate(req)) ?? undefined, authorize: provider.authorize } : {}),
     ...(allowCrossSite ? { allowCrossSite: true } : {}),
   });

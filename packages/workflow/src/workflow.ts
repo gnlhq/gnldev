@@ -1,56 +1,114 @@
-// Durable deterministic workflow: each step's output is journaled with (runId, stepId).
+// Durable deterministic workflow: each step's output is recorded with (runId, stepId) on the store.
 // On crash→resume, COMPLETED steps do NOT run again (exactly-once); resumes from where it left off.
-// Structurally compatible with @gnldev/durable's Journal (JournalLike) — zero dependency for the package.
+// The package imports nothing from @gnldev/durable: the store is reached through the object it is handed (THE LINK).
 
 import { refuseUnknownNames } from '@gnldev/options';
 import { STEP_OPTS_NAMES, WAIT_FOR_RESUME_OPTS_NAMES, CANCEL_WORKFLOW_RUN_OPTS_NAMES, LIST_WORKFLOW_RUNS_OPTS_NAMES, LOOP_NAMES, RUN_RESUMABLE_NAMES } from './option-names.js';
-export interface JournalLike {
-  get<T = unknown>(key: string): Promise<T | undefined>;
-  put(key: string, value: unknown): Promise<void>;
-  /**
-   * Optional (CAS): writes and returns `true` when the key is ABSENT, returns `false` without
-   * touching anything if it exists. Prevents the same step from running twice in multi-worker
-   * setups (structurally compatible with @gnldev/durable Journal.putIfAbsent). If undefined, falls
-   * back to get+put (single-process safe, behavior unchanged).
-   */
-  putIfAbsent?(key: string, value: unknown): Promise<boolean>;
-  /**
-   * Optional: field-based ATOMIC counter increment (structurally compatible with @gnldev/durable
-   * Journal.incrBy). Saves the retry counter from get→put's lost-update race. If undefined,
-   * falls back to the existing path.
-   */
-  incrBy?(key: string, fields: Record<string, number>): Promise<Record<string, number> | void>;
-  /** Optional: read counter fields written via incrBy (undefined if absent). */
-  getCounters?(key: string): Promise<Record<string, number> | undefined>;
-  /**
-   * Optional: the run's ENTRY, on a journal that keeps run owners (every @gnldev/durable journal has it).
-   * Called before a run's first write: the owner is recorded for `ctx.identity` (or, with `from`, the
-   * source run's), an id the store may not begin under is refused, and a run the identity may not act
-   * on is refused — with nothing written. What it returns is the run's lease (`WorkflowRunLease`): the
-   * engine asks it at every step boundary whether the run still exists, and once more after the
-   * attempt's last write. A journal without it keeps no owners, as before.
-   */
-  beginRun?(runId: string, ctx?: { identity?: WorkflowRunIdentity; from?: string }): Promise<WorkflowRunLease | void>;
-  /**
-   * P0.4 (optional): keys starting with a prefix — structurally compatible with @gnldev/durable
-   * Journal.listKeys. Only `listWorkflowRuns` (the suspended-run registry query) needs it; every
-   * engine path works without it.
-   */
-  listKeys?(prefix: string): Promise<string[]>;
-  /**
-   * Optional (CAS): conditional replace — writes `value` and returns `true` ONLY if the current
-   * record equals `expected` (serialized equality); `false` without touching anything otherwise.
-   * Structurally compatible with @gnldev/durable Journal.putIfMatch. Used by the side-effect claim
-   * takeover (a stale claim is adopted atomically — two resuming workers can't both run the step).
-   * If undefined, falls back to best-effort get→put (single-process safe, documented risk).
-   */
-  putIfMatch?(key: string, expected: unknown, value: unknown): Promise<boolean>;
-  /**
-   * Optional: the STORAGE's own clock (ms epoch) — structurally compatible with @gnldev/durable
-   * Journal.now. Claim-staleness decisions use it when present, so wall-clock skew between workers
-   * cannot disrupt takeover timing (same posture as run-lock's H2).
-   */
-  now?(): Promise<number>;
+
+/**
+ * AN OBJECT THAT CARRIES THE STORE'S LINK: the store, one of its handles (`storage.runs`), `toJournal(storage)`, or a
+ * view made from them (`withOrg`, ...). It has no required member: the engine reads the store's port from it through
+ * the link, never through methods of its own. An object without the link (a hand-made `{ get, put }`, a wrapper, a
+ * spread copy, a 0.18 store) compiles and is refused at run time with `StorePortMissingError`, nothing read or written.
+ */
+export type JournalLike = object;
+
+// ── THE STORE, THROUGH THE LINK ─────────────────────────────────────────────────────────────────
+// The registered symbol of the store's link (@gnldev/durable store/link.ts) and of a port's domains.
+const STORE_LINK = Symbol.for('@gnldev/durable.storeLink');
+const STORE_OPS = Symbol.for('@gnldev/durable.storeOps');
+
+/** The named refusal of an object that carries no port (the store layer's own name, `StorePortMissingError`). */
+function portRefusal(where: string, cause?: unknown): Error {
+  const e = new Error(
+    `@gnldev/workflow: ${where} was handed an object the 0.19 store did not make (a wrapper, a copy, a hand-made journal, or a 0.18 store), `
+    + 'so it has no port and nothing is read or written through it. Pass the store, one of its handles, '
+    + 'toJournal(store), or a view made from them (a 0.18 store carries no link: upgrade it).', cause === undefined ? undefined : { cause });
+  e.name = 'StorePortMissingError';
+  return e;
+}
+
+/** The port of the object the caller handed in, by THE RESOLVER under the link's symbol, called with that object. */
+function structuralPortOf(given: unknown, where: string): object {
+  let answer: unknown;
+  try {
+    answer = (given as Record<symbol, ((g: unknown) => unknown) | undefined>)[STORE_LINK]?.(given);
+  } catch (thrown) {
+    throw portRefusal(where, thrown);
+  }
+  if (typeof answer !== 'object' || answer === null) throw portRefusal(where);
+  return answer;
+}
+
+/** A claim's state and start as the store saw it (the compare-and-set's operand of an adoption). */
+interface SeenClaim { readonly state: string; readonly claimStartedAt: unknown }
+/** A workflow step's row as the store answers it. */
+interface StepRow extends SeenClaim {
+  readonly output?: { readonly value: unknown };
+  readonly attempts: number;
+  readonly fallbackStepKey?: string;
+  readonly ageMs: number;
+}
+type ClaimAnswer =
+  | { readonly outcome: 'claimed' }
+  | { readonly outcome: 'answered'; readonly output: unknown }
+  | { readonly outcome: 'released'; readonly seen: SeenClaim }
+  | { readonly outcome: 'in-flight'; readonly ageMs: number }
+  | { readonly outcome: 'unresolved'; readonly seen: SeenClaim; readonly ageMs: number }
+  | { readonly outcome: 'no-run' };
+interface StepRef { readonly runId: string; readonly stepKey: string }
+/** The store's status of a workflow run, as it answers it. */
+type StoredRunStatus = Omit<WorkflowRunStatus, 'status'> & { status: WorkflowRunStatus['status'] | 'forked'; forkedFrom?: { runId: string; fromStepId: string } };
+/** The store's workflow domain, the operations this engine calls (@gnldev/durable `store.workflow`). */
+interface WorkflowDomain {
+  beginRun(i: { runId: string; caller: unknown }): Promise<{ outcome: string }>;
+  readStep(i: StepRef): Promise<StepRow | undefined>;
+  writeStepOutput(i: StepRef & { output: unknown }): Promise<{ outcome: 'written' } | { outcome: 'lost'; output: unknown } | { outcome: 'no-run' }>;
+  claimStep(i: StepRef & { claimTtlMs: number }): Promise<ClaimAnswer>;
+  adoptStep(i: StepRef & { seen: SeenClaim }): Promise<boolean>;
+  stampStep(i: StepRef & { stamp: 'released' | 'failed'; mine: unknown }): Promise<boolean>;
+  countAttempt(i: StepRef): Promise<number>;
+  markFallback(i: StepRef & { fallbackStepKey: string }): Promise<boolean>;
+  resolveStep(i: StepRef & { claimTtlMs: number; verdict: StepVerdict }): Promise<boolean>;
+  putResumePayload(i: { runId: string; waitKey: string; payload: unknown }): Promise<'written' | 'no-run'>;
+  readResumePayload(i: { runId: string; waitKey: string }): Promise<{ payload: unknown } | undefined>;
+  cancelAtBoundary(i: { runId: string; stepId: string; workflowName?: string }): Promise<{ reason: unknown }>;
+  suspendRun(i: { runId: string; stepId: string; waitKey: string; reason?: unknown; workflowName?: string }): Promise<{ suspendSeq: number }>;
+  completeRun(i: { runId: string; workflowName?: string; callerEnds?: boolean }): Promise<boolean>;
+  failRun(i: { runId: string; error: unknown }): Promise<string>;
+  cancelRun(i: { runId: string; reason?: unknown }): Promise<boolean>;
+  readStatus(i: { runId: string }): Promise<StoredRunStatus | undefined>;
+  listRuns(i: { status?: string }): Promise<{ items: StoredRunStatus[] }>;
+  forkRun(i: { sourceRunId: string; fromStepId: string; topLevelStepIds: string[]; dstRunId: string }): Promise<{ dstRunId: string; copiedSteps: string[] }>;
+}
+interface WorkflowStore {
+  readonly workflow: WorkflowDomain;
+  readonly cancel: { readCancelFlag(i: { runId: string }): Promise<{ at: number; reason?: unknown } | undefined> };
+}
+
+/**
+ * The store behind the object the caller handed in: its port read through the link (refused by name when there is
+ * none), then the port's own domains. Every call lands through that port: its organization, its person binding.
+ */
+function storeOf(given: unknown, where: string): WorkflowStore {
+  const port = structuralPortOf(given, where);
+  const ops = (port as Record<symbol, unknown>)[STORE_OPS];
+  if (typeof ops !== 'function') throw portRefusal(where);
+  const domain = ops as (d: string) => unknown;
+  return { workflow: domain('workflow') as WorkflowDomain, cancel: domain('cancel') as WorkflowStore['cancel'] };
+}
+
+/** A workflow step's STORED KEY: `wf:<keyPrefix><step id>`. */
+const stepKeyOf = (keyPrefix: string | undefined, id: string) => `wf:${keyPrefix ?? ''}${id}`;
+
+/** The store's `RunNotFoundError`, read by name, answered as this package's (a door answers both alike). */
+async function runOf<T>(runId: string, call: () => Promise<T>): Promise<T> {
+  try {
+    return await call();
+  } catch (e) {
+    if ((e as { name?: unknown } | null)?.name === 'RunNotFoundError' && !(e instanceof RunNotFoundError)) throw new RunNotFoundError(runId);
+    throw e;
+  }
 }
 
 /**
@@ -64,8 +122,24 @@ export type WorkflowRunIdentity =
   | ({ kind: 'unknown' } & WorkflowRunPlace);
 type WorkflowRunPlace = { runId: string; threadId?: string; parentRunId?: string };
 
+/**
+ * What the engine's own workflow knew about a run when a call began, from a read it makes anyway (K-7b B86/B89):
+ * `'canceled'` — the run's cancel flag was already there at the first step boundary; `'open'` — nothing more is
+ * certain. Told to the run's entry after the call (`WorkflowRunLease.ended`, `WorkflowEntryCtx.inputCompared`).
+ */
+export type WorkflowKnownBefore = 'canceled' | 'open';
+
 /** What a caller hands `run`/`runResumable`: a step context whose identity the engine may fill. */
-export type WorkflowEntryCtx = Omit<StepCtx, 'identity'> & { identity?: WorkflowRunIdentity };
+export type WorkflowEntryCtx = Omit<StepCtx, 'identity'> & {
+  identity?: WorkflowRunIdentity;
+  /**
+   * The caller has already compared this call's input with the run's (@gnldev/durable's `runWorkflow` does, at its
+   * door): the entry does not hand the input to `beginRun` again (one fingerprint per start), and tells this caller,
+   * after the attempt, what was known when the call began (`ended`). Taken off the context before any step
+   * sees it, so a step that spreads its context into another run carries none of it. @internal
+   */
+  inputCompared?: { ended(known: WorkflowKnownBefore): void };
+};
 
 export interface StepCtx {
   runId: string;
@@ -124,25 +198,56 @@ export interface StepCtx {
 export interface WorkflowRunLease {
   live(): Promise<void>;
   settle(): Promise<void>;
+  /** Told after the call what was known when it began (structurally @gnldev/durable's `RunLease.ended`); never throws. */
+  ended?(known: WorkflowKnownBefore): void;
 }
 
-/** The run's entry, on a journal that keeps owners (`JournalLike.beginRun`) — before its first write. */
-async function beginRunOn(journal: JournalLike, runId: string, ctx: { identity?: WorkflowRunIdentity; from?: string }): Promise<WorkflowRunLease | undefined> {
-  if (typeof journal.beginRun !== 'function') return undefined;
-  return (await journal.beginRun(runId, ctx)) ?? undefined;
+/**
+ * The run's entry, before its first write. A journal of @gnldev/durable that keeps owners (`beginRun`) admits it there
+ * (its owner, the run-id gate, the erasure lease); any other object that carries the link births the run on the store
+ * (a birth record of kind `workflow` for the caller's identity; a run that exists is entered as it is).
+ */
+async function beginRunOn(journal: JournalLike, runId: string, ctx: { identity?: WorkflowRunIdentity; from?: string; input?: unknown; resuming?: boolean }): Promise<WorkflowRunLease | undefined> {
+  const begin = (journal as { beginRun?: unknown }).beginRun;
+  if (typeof begin === 'function') return ((await begin.call(journal, runId, ctx)) as WorkflowRunLease | void) ?? undefined;
+  const st = storeOf(journal, 'a workflow run');
+  const id = ctx.identity;
+  const caller = id?.kind === 'user' ? { kind: 'user', id: id.id, ...(id.orgId !== undefined ? { orgId: id.orgId } : {}) }
+    : id?.kind === 'staff' ? { kind: 'staff', ...(id.orgId !== undefined ? { orgId: id.orgId } : {}) } : { kind: 'unknown' };
+  const a = await st.workflow.beginRun({ runId, caller });
+  if (a.outcome === 'lost') throw new Error(`@gnldev/workflow: run '${runId.slice(0, 80)}' was begun by another caller at the same moment; nothing was written.`);
+  return undefined;
 }
 
-/** An attempt under its lease: settled after its last write, whichever way it ends — a deletion meanwhile wins over the outcome. */
-async function underLease<T>(lease: WorkflowRunLease | undefined, attempt: () => Promise<T>): Promise<T> {
-  if (!lease) return attempt();
+/**
+ * The input a run's entry hands `beginRun`, or none. A workflow used as a step of another (`asStep`: a key prefix)
+ * runs inside its parent's run, under the parent's id, on the previous step's output — a step, not a start, so it
+ * brings no input of its own to that run (K-7b B36); a caller that already compared it (`inputCompared`) neither.
+ */
+const entryInput = (entry: WorkflowEntryCtx, input: unknown): { input?: unknown } =>
+  entry.keyPrefix !== undefined || entry.inputCompared !== undefined ? {} : { input };
+
+/**
+ * An attempt under its lease: settled after its last write, whichever way it ends — a deletion meanwhile wins over
+ * the outcome. When it has settled, the lease's `ended` and the caller's (`inputCompared`) are told what was known
+ * when the call began (they only word a warning with it, and never throw into the run).
+ */
+async function underLease<T>(lease: WorkflowRunLease | undefined, entry: WorkflowEntryCtx, attempt: () => Promise<T>, known: () => WorkflowKnownBefore = () => 'open'): Promise<T> {
+  const tell = () => {
+    const k = known();
+    try { lease?.ended?.(k); } catch { /* advice only */ }
+    try { entry.inputCompared?.ended(k); } catch { /* advice only */ }
+  };
   let out: T;
   try {
     out = await attempt();
   } catch (e) {
-    await lease.settle();
+    tell();
+    if (lease) await lease.settle();
     throw e;
   }
-  await lease.settle();
+  tell();
+  if (lease) await lease.settle();
   return out;
 }
 
@@ -158,95 +263,42 @@ export class RunNotFoundError extends Error {
   }
 }
 
-/** A run started without an identity is `unknown` — never staff by omission. */
-function withIdentity(entry: WorkflowEntryCtx): StepCtx {
-  return entry.identity ? (entry as StepCtx) : { ...entry, identity: { kind: 'unknown', runId: entry.runId } };
+/** The entry without the caller's `inputCompared`: its own business with this entry, which no step's context and no journal carries (K-7b B59). */
+function ownEntry(entry: WorkflowEntryCtx): Omit<WorkflowEntryCtx, 'inputCompared'> {
+  if (entry.inputCompared === undefined) return entry;
+  const { inputCompared: _own, ...rest } = entry;
+  return rest;
 }
 
-/** Resume payload for a waitId (per-run namespace, NOT keyPrefix-scoped — see StepCtx.resumeData). */
-const resumeKey = (runId: string, waitId: string) => `${runId}:wf:_resume:${waitId}`;
-/** Durable cancel flag — once written, NO worker will run further steps of this run (cross-process). */
-const canceledKey = (runId: string) => `${runId}:wf:_canceled`;
+/** A run started without an identity is `unknown` — never staff by omission. */
+function withIdentity(entry: WorkflowEntryCtx): StepCtx {
+  const rest = ownEntry(entry);
+  return rest.identity ? (rest as StepCtx) : { ...rest, identity: { kind: 'unknown', runId: rest.runId } };
+}
+
+/**
+ * Whether the entry's caller writes the run's ending itself: the door (@gnldev/durable's `runWorkflow`, the one caller
+ * that compares the input, `inputCompared`) ends the run it runs with its own ending package (`completeRunOnStore`,
+ * `failRunOnStore`), so the workflow writes the status only and no second ending.
+ */
+const callerEnds = (entry: WorkflowEntryCtx): boolean => entry.inputCompared !== undefined;
+
+/**
+ * A run's ENDING `failed`, when its attempt threw: the store writes it with the error and its counts when the error is
+ * the run's failure (the rule every run kind ends by), and nothing for any other (a cancel, an erasure, a refusal). A
+ * workflow nested under another run's id (`keyPrefix`) is a step of that run, not its ending; an attempt whose right to
+ * run was revoked leaves the run to whoever holds it now; a run whose caller ends it (`callerEnds`) is ended there. The
+ * attempt's own error is what the caller gets, whatever the write answers.
+ */
+async function failedOn(entry: WorkflowEntryCtx, e: unknown): Promise<void> {
+  if (entry.keyPrefix !== undefined || callerEnds(entry) || (e as { name?: unknown } | null)?.name === 'ExecutionRevokedError') return;
+  try { await storeOf(entry.journal, 'a workflow run').workflow.failRun({ runId: entry.runId, error: e }); } catch { /* the attempt's own error stands */ }
+}
 
 /** An abort reason that ends an execution's right to run without canceling the run (@gnldev/durable execution-grant.ts, read by name). */
 function revokedNotCanceled(reason: unknown): boolean {
   const r = reason as { name?: unknown; why?: unknown } | null | undefined;
   return !!r && typeof r === 'object' && r.name === 'ExecutionRevokedError' && r.why !== 'canceled';
-}
-
-/**
- * Where a retry records that a step's output came from its fallback rather than from the step.
- *
- * The `_` is the reserved-control-key convention (`_suspend`, `_resume:*`, `_canceled`) and it is
- * load-bearing here rather than cosmetic. A nested workflow's steps live at
- * `<runId>:wf:<outerId>:<innerId>`, so a plain `:fallback` suffix is ALSO the key of an inner step
- * literally named `fallback` — measured, its output was then read back as a substitution marker, and
- * A step that never failed reported that it had. That is worse than the ambiguity this marker exists
- * to remove: it does not fail to say, it says the wrong thing.
- *
- * The prefix also puts the key inside `forkWorkflowRun`'s existing `:_` skip, which is what a fork
- * needs: the marker describes a specific output and must not outlive it (see the explicit copy there).
- */
-const FALLBACK_MARKER_BRAND = '__gnlFallback' as const;
-const fallbackMarkerKey = (runId: string, keyPrefix: string | undefined, stepId: string) =>
-  `${runId}:wf:${keyPrefix ?? ''}${stepId}:_fallback`;
-/**
- * Top-level status registry key. Deliberately NOT under `<runId>:` — a `wfrun:` prefix scan
- * (`listKeys('wfrun:')`) enumerates every workflow run in ONE query, which a runId-prefixed key
- * cannot offer (no suffix scans). Same pattern precedent as @gnldev/durable's `xrun:` cross-run keys:
- * invisible to parseJournalKey (not part of any single run's timeline) and org-prefixed automatically
- * by `withOrg` (it prefixes ALL keys unconditionally) → organization isolation is preserved.
- * Cleanup note (same as xrun:): a `<runId>:*` prefix delete does NOT touch this key — @gnldev/durable's
- * `purgeRun` deletes it for the run it purges (and for the nested workflow children it cascades into),
- * neighbor-safely; anything sweeping the journal itself must handle it.
- * purge explicitly via `deletePrefix('wfrun:')` (all) — but BEWARE the per-run form:
- * `deletePrefix('wfrun:<runId>')` is PREFIX-matched, so runId 'r1' would also sweep 'r10'/'r1x'
- * (there is no trailing terminator in this key shape). Safe only when runIds cannot share prefixes
- * (UUIDs). Org deployments don't need it at all: the key is org-prefixed, so a GDPR
- * `purgeOrganization`/`deletePrefix('org:<id>:')` sweeps the org's wfrun records exactly.
- */
-const statusKey = (runId: string) => `wfrun:${runId}`;
-const WFRUN_PRE = 'wfrun:';
-
-/** A registry record as stored: written before `suspendSeq` existed, it has none. */
-type StoredRunStatus = Omit<WorkflowRunStatus, 'suspendSeq'> & { suspendSeq?: number };
-
-/**
- * A stored registry record as `WorkflowRunStatus` — the one place a missing `suspendSeq` gets its
- * meaning. A record written before the field existed is at the only suspend point anyone can still
- * address, and it reads as 0: the next suspend is 1, a new point.
- */
-function asRunStatus(raw: StoredRunStatus): WorkflowRunStatus {
-  return { ...raw, suspendSeq: raw.suspendSeq ?? 0 };
-}
-
-/** One registry record (by its key), read through `asRunStatus`. */
-async function readRunStatus(journal: JournalLike, key: string): Promise<WorkflowRunStatus | undefined> {
-  const raw = await journal.get<StoredRunStatus>(key);
-  return raw === undefined ? undefined : asRunStatus(raw);
-}
-
-/**
- * Every write of a run's registry record goes through here. The new record is built from the one it
- * replaces — `suspendSeq` carried over, +1 when the run suspends — and is written only if that record
- * is still the stored one, so two attempts writing at once can never take the counter back (a lost
- * update would put the run back on a suspend point a waker already marked woken). Without CAS the
- * write is get→put: single-process safe, same posture as `adoptClaim`.
- */
-async function writeStatus(
-  journal: JournalLike,
-  runId: string,
-  next: (prev: WorkflowRunStatus | undefined) => { record: Omit<WorkflowRunStatus, 'suspendSeq'>; suspends: boolean },
-): Promise<void> {
-  const key = statusKey(runId);
-  for (;;) {
-    const raw = await journal.get<StoredRunStatus>(key);
-    const prev = raw === undefined ? undefined : asRunStatus(raw);
-    const { record, suspends } = next(prev);
-    const value: WorkflowRunStatus = { ...record, suspendSeq: (prev?.suspendSeq ?? 0) + (suspends ? 1 : 0) };
-    if (!journal.putIfMatch || !journal.putIfAbsent) return journal.put(key, value);
-    if (raw === undefined ? await journal.putIfAbsent(key, value) : await journal.putIfMatch(key, raw, value)) return;
-  }
 }
 
 export interface Step<I = any, O = any> {
@@ -292,35 +344,28 @@ export interface StepDurability<I = any, O = any> {
 
 const DEFAULT_CLAIM_TTL_MS = 60_000;
 
-/** The write-ahead claim record (at `<stepKey>:_claim` — inside the `:_` control-key namespace). */
-interface StepClaimRecord {
-  startedAt: number;
-  /** The attempt ended in a CLEAN suspend (WorkflowSuspended) — re-running on resume is the step's documented contract. */
-  released?: true;
-  /** The attempt THREW — the effect is uncertain, but we know it's not in flight → resume skips the TTL wait and goes straight to recover/blocked. */
-  failed?: true;
-}
-
 /**
  * FAZ-1 — a side-effect step's resume was refused. Two states:
  * 'in-flight': a live claim exists (another worker, or an attempt younger than claimTtlMs) — retry
  *   After the TTL; the block clears on its own.
  * 'unresolved': the previous attempt died inside the crash window (stale claim / stamped `failed`)
  *   And the step has no `recover` — the engine will not guess whether the effect fired. Provide
- *   `recover()` on the step, or resolve manually after checking the external system:
- *   · effect LANDED   → `journal.put(detail.key, <the real output>)` — the resume replays it.
- *   · effect NOT fired → `journal.put(`${detail.key}:_claim`, { startedAt: Date.now(), released: true })`
- *     — the resume adopts the claim and re-runs the step.
+ *   `recover()` on the step, or resolve it by hand after checking the external system:
+ *   `resolveWorkflowStep(journal, err.detail, { kind: 'landed', output })` when the effect landed (the resume
+ *   replays that output), `resolveWorkflowStep(journal, err.detail, { kind: 'never-fired' })` when it did not
+ *   (the resume adopts the claim and runs the step again).
+ * `detail.key` is the step's idempotency key (`<runId>:wf:<keyPrefix><stepId>`); `detail.runId`, `detail.stepId` and
+ * `detail.stepKey` (the step's stored key, `wf:<keyPrefix><stepId>`) name the step to resolve.
  */
 export class StepRetryBlockedError extends Error {
   constructor(
     stepId: string,
-    public readonly detail: { key: string; state: 'in-flight' | 'unresolved'; ageMs?: number; claimTtlMs?: number },
+    public readonly detail: { key: string; runId: string; stepId: string; stepKey: string; state: 'in-flight' | 'unresolved'; ageMs?: number; claimTtlMs?: number },
   ) {
     super(
       detail.state === 'in-flight'
         ? `@gnldev/workflow: step '${stepId}' has a live side-effect claim (age ${detail.ageMs ?? '?'}ms < ttl ${detail.claimTtlMs ?? '?'}ms) — another worker may be running it; retry after the TTL.`
-        : `@gnldev/workflow: step '${stepId}' died inside the side-effect crash window — the effect may have fired. Provide 'recover()' on the step, or verify the external system and write '${detail.key}' manually.`,
+        : `@gnldev/workflow: step '${stepId}' died inside the side-effect crash window — the effect may have fired. Provide 'recover()' on the step, or verify the external system and resolve it with resolveWorkflowStep(journal, error.detail, verdict).`,
     );
     this.name = 'StepRetryBlockedError';
   }
@@ -335,34 +380,17 @@ export function step<I = any, O = any>(
   return opts ? { id, run, durability: opts } : { id, run };
 }
 
-// Atomic claim — identical contract to `claim` in @gnldev/durable (packages/durable/src/journal.ts;
-// kept as a local copy since the package stays zero-dependency): CAS if putIfAbsent exists, else
-// get+put fallback (single-process safe). Returns `true` if this call created the key.
-async function claim(journal: JournalLike, key: string, value: unknown): Promise<boolean> {
-  if (journal.putIfAbsent) return journal.putIfAbsent(key, value);
-  if ((await journal.get(key)) !== undefined) return false;
-  await journal.put(key, value);
-  return true;
-}
-
-// ── The step record ────────────────────────────────────────────────────────────
-// A step's record is its output, stored as-is — with two exceptions, both under ONE reserved key:
+// ── The step record ────────────────────────────────────────────────────────────────────────────
+// A step's record is its output, stored as-is in its row's `payload` — with two exceptions:
 //
-//   • `undefined`. Every backend reads a key holding `undefined` back as `undefined`, which is also what
-//     `get` answers for "no key", so a `void` step (send an email, write a row) was journaled but looked
-//     unrun: it re-ran on every resume, and a `sideEffect` one blocked on its own finished claim. It is
-//     written as `{ __gnlStepRecord: 'void' }`.
+//   • `undefined`, which a stored JSON value cannot hold: written as `{ __gnlStepRecord: 'void' }`, so a `void`
+//     step (send an email, write a row) reads back as completed and is not run again on resume.
 //   • an output that itself carries the reserved key. It is written wrapped,
 //     `{ __gnlStepRecord: 'value', value: <output> }`, so no output a step can return reads back as
-//     anything but itself. (The first cut branded void as `{ __gnlVoid: true }` and read EVERY value of
-//     that shape as `undefined` — a step that returned that object replayed as `undefined`.)
+//     anything but itself.
 //
-// Every other output keeps the plain shape it has always had, so records written by 0.9.0 replay
-// unchanged, and a reader that `get`s a step key sees what the step returned.
-//
-// The same pair lives in @gnldev/durable (`encodeStepRecord` / `decodeStepRecord`), which is what
-// Studio and the durable registry read step records with. This package stays dependency-free, so it
-// keeps this copy; durable's test suite runs a table of outputs through THIS writer and THAT reader
+// The same pair lives in @gnldev/durable (`decodeStepRecord`), which is what Studio and the durable registry read
+// step records with; durable's test suite runs a table of outputs through THIS writer and THAT reader
 // (step-record-parity.test.ts), so the two cannot drift apart unnoticed.
 const STEP_RECORD_KEY = '__gnlStepRecord' as const;
 const VOID_RECORD = { [STEP_RECORD_KEY]: 'void' } as const;
@@ -377,7 +405,7 @@ function toStepRecord(out: unknown): unknown {
   return hasOwn(out, STEP_RECORD_KEY) ? { [STEP_RECORD_KEY]: 'value', value: out } : out;
 }
 
-/** The output a stored record stands for (the inverse of `toStepRecord`; a plain 0.9.0 value is itself). */
+/** The output a stored record stands for (the inverse of `toStepRecord`; a plain value is itself). */
 function fromStepRecord(v: unknown): unknown {
   if (!hasOwn(v, STEP_RECORD_KEY)) return v;
   const r = v as Record<string, unknown>;
@@ -396,79 +424,68 @@ export function isVoidStepRecord(v: unknown): boolean {
   return hasOwn(v, STEP_RECORD_KEY) && (v as Record<string, unknown>)[STEP_RECORD_KEY] === 'void' && Object.keys(v as object).length === 1;
 }
 
-/** A step's completion, told apart from its value: `undefined` = no record; `{ output }` = completed. */
-async function readStepRecord(journal: JournalLike, key: string): Promise<{ output: unknown } | undefined> {
-  const v = await journal.get(key);
-  if (v === undefined) return undefined;
-  return { output: fromStepRecord(v) };
+/** A step's completion, told apart from its value: `undefined` = no output recorded; `{ output }` = completed. */
+async function readStepRecord(st: WorkflowStore, ref: StepRef): Promise<{ output: unknown } | undefined> {
+  const row = await st.workflow.readStep(ref);
+  return row?.output ? { output: fromStepRecord(row.output.value) } : undefined;
 }
 
 /**
- * A void output journaled by 0.9.0 or earlier: the key EXISTS but holds a raw `undefined`, which `get`
- * cannot tell from absence. Only `listKeys` can see it, so it is asked only where a record was
- * expected and none was readable — never on the fresh-step path.
+ * THE STEP'S OUTPUT, ONE PUBLISHED READ: the output of the step stored under `stepKey` in run `runId`, as the step
+ * returned it. `stepKey` is the step's stored key exactly (`wf:<keyPrefix><stepId>`, with any nested, parallel or
+ * branch part: the value `StepRetryBlockedError`'s `detail.stepKey` carries). The shape tells the two answers apart:
+ * `undefined` when no output is recorded (no such step, or a step not yet run), `{ output }` when one is (`output` is
+ * `undefined` for a step that completed with `undefined`).
  */
-async function isLegacyVoidRecord(journal: JournalLike, key: string): Promise<boolean> {
-  if (!journal.listKeys) return false;
-  return (await journal.listKeys(key)).includes(key);
+export async function readWorkflowStepOutput(journal: JournalLike, runId: string, stepKey: string): Promise<{ output: unknown } | undefined> {
+  return readStepRecord(storeOf(journal, 'readWorkflowStepOutput'), { runId, stepKey });
 }
+
+/** The developer's verdict on a step blocked `unresolved`: the effect landed (with its output), or it never fired. */
+export type StepVerdict = { kind: 'landed'; output: unknown } | { kind: 'never-fired' };
 
 /**
- * Journals `out` first-writer-wins and returns the output that won. The loser of a race DISCARDS its
- * own result and returns the winner's (single source of truth across workers). A winner that is a
- * 0.9.0 void record is rewritten in the new shape, so the next resume replays it.
+ * THE HAND EXIT of a side-effect step blocked `unresolved` (`StepRetryBlockedError`): after checking the external
+ * system, record what happened. `{ kind: 'landed', output }`: the output is recorded as the step's, and the resume
+ * replays it; `{ kind: 'never-fired' }`: the claim is released, and the resume adopts it and runs the step again.
+ * Takes the error's `detail` (its `runId` and `stepKey`; `claimTtlMs` when it carries one). `true` when the verdict was
+ * written; `false`, writing nothing, when the step is not unresolved (it completed, is in flight, or does not exist).
  */
-async function recordStepOutput(journal: JournalLike, key: string, out: unknown): Promise<unknown> {
-  if (await claim(journal, key, toStepRecord(out))) return out;
-  const winner = await readStepRecord(journal, key);
-  if (winner) return winner.output;
-  if (await isLegacyVoidRecord(journal, key)) {
-    await journal.put(key, VOID_RECORD);
-    return undefined;
-  }
-  return out;
-}
-
-// Runs a step exactly-once: if a record exists, returns it (replay); otherwise runs it and records it
-// via CAS. This is @gnldev/durable's `frozenGet` adapted to workflow; the difference is the record
-// shape — workflow records stay plain values (no `{ v }` wrapper) so existing records remain readable,
-// with the one exception of `undefined` described above.
-async function runStep(s: Step, input: any, ctx: StepCtx): Promise<any> {
-  const key = `${ctx.runId}:wf:${ctx.keyPrefix ?? ''}${s.id}`;
-  const cached = await readStepRecord(ctx.journal, key);
-  if (cached) return cached.output;
-  // FAZ-1: the step's journal key doubles as its idempotencyKey — single source of truth, injected
-  // into ctx so the step body can hand it to external APIs (see StepCtx.idempotencyKey).
-  const ctx2: StepCtx = { ...ctx, idempotencyKey: key };
-  if (s.durability?.sideEffect) return runSideEffectStep(s, s.durability, input, ctx2, key);
-  return recordStepOutput(ctx.journal, key, await s.run(input, ctx2));
-}
-
-/** The storage's clock when it has one (multi-worker skew safety — run-lock's H2 posture), else local. */
-async function clockOf(journal: JournalLike): Promise<number> {
-  return journal.now ? journal.now() : Date.now();
-}
-
-/** Adopt an existing claim atomically. CAS operand is the RAW record we read (durable-tool's war
- * story: hashing/reshaping the operand makes the CAS compare a record that was never stored). A lost
- * CAS means another resume adopted it first → blocked, the winner runs. Fallback without putIfMatch
- * is best-effort put (single-process safe — same posture as `claim` above). */
-async function adoptClaim(
+export async function resolveWorkflowStep(
   journal: JournalLike,
-  claimKey: string,
-  cur: StepClaimRecord,
-  next: StepClaimRecord,
-  stepId: string,
-  key: string,
-  info?: { ageMs?: number; claimTtlMs?: number },
-): Promise<void> {
-  if (journal.putIfMatch) {
-    if (!(await journal.putIfMatch(claimKey, cur, next))) {
-      throw new StepRetryBlockedError(stepId, { key, state: 'in-flight', ...info });
-    }
-    return;
-  }
-  await journal.put(claimKey, next);
+  detail: { runId: string; stepKey: string; claimTtlMs?: number },
+  verdict: StepVerdict,
+): Promise<boolean> {
+  const st = storeOf(journal, 'resolveWorkflowStep');
+  return st.workflow.resolveStep({
+    runId: detail.runId, stepKey: detail.stepKey, claimTtlMs: detail.claimTtlMs ?? DEFAULT_CLAIM_TTL_MS,
+    verdict: verdict.kind === 'landed' ? { kind: 'landed', output: toStepRecord(verdict.output) } : { kind: 'never-fired' },
+  });
+}
+
+/**
+ * Records `out` first-writer-wins and returns the output that won. The loser of a race DISCARDS its
+ * own result and returns the winner's (single source of truth across workers).
+ */
+async function recordStepOutput(st: WorkflowStore, ref: StepRef, out: unknown): Promise<unknown> {
+  const a = await st.workflow.writeStepOutput({ ...ref, output: toStepRecord(out) });
+  if (a.outcome === 'written') return out;
+  if (a.outcome === 'lost') return fromStepRecord(a.output);
+  throw new RunNotFoundError(ref.runId);
+}
+
+// Runs a step exactly-once: if its output is recorded, returns it (replay); otherwise runs it and records it
+// first-wins.
+async function runStep(s: Step, input: any, ctx: StepCtx): Promise<any> {
+  const st = storeOf(ctx.journal, 'a workflow step');
+  const ref: StepRef = { runId: ctx.runId, stepKey: stepKeyOf(ctx.keyPrefix, s.id) };
+  const cached = await readStepRecord(st, ref);
+  if (cached) return cached.output;
+  // FAZ-1: the step's key, under its run, doubles as its idempotencyKey — injected into ctx so the step body can hand
+  // it to external APIs (see StepCtx.idempotencyKey).
+  const ctx2: StepCtx = { ...ctx, idempotencyKey: `${ctx.runId}:${ref.stepKey}` };
+  if (s.durability?.sideEffect) return runSideEffectStep(st, s, s.durability, input, ctx2, ref);
+  return recordStepOutput(st, ref, await runStepBody(s, input, ctx2));
 }
 
 function assertRecoverShape(r: unknown, stepId: string): asserts r is { done: true; output: unknown } | { done: false } {
@@ -481,18 +498,17 @@ function assertRecoverShape(r: unknown, stepId: string): asserts r is { done: tr
   }
 }
 
-// FAZ-1 — the side-effect path: write-ahead claim BEFORE execute, so the effect can never fire
-// without a trace. Protocol details on StepDurability's JSDoc. Ordering is the whole point: the old
-// get→run→claim sequence journaled the step only AFTER its body ran, so the CAS chose which OUTPUT
-// survived but never prevented a duplicate EFFECT.
+// FAZ-1 — the side-effect path: the claim BEFORE the body, so the effect can never fire without a trace. Protocol
+// details on StepDurability's JSDoc; the claim is the step's own row on the store (`running`, its start on the store's
+// clock), and its adoption one compare-and-set on what the claim saw.
 async function runSideEffectStep(
+  st: WorkflowStore,
   s: Step,
   d: StepDurability,
   input: any,
   ctx: StepCtx,
-  key: string,
+  ref: StepRef,
 ): Promise<any> {
-  const journal = ctx.journal;
   if (ctx.strictSideEffects && typeof d.recover !== 'function') {
     // The critical preset's runtime net (K6): build()-time scanning cannot see a parallel leg's or a
     // nested child's declaration — this point CAN, because every path funnels through runStep.
@@ -500,72 +516,59 @@ async function runSideEffectStep(
       `@gnldev/workflow: strictSideEffects — step '${s.id}' declares sideEffect without recover(); the crash window must be answered (give recover(), or run without the critical policy).`,
     );
   }
-  const claimKey = `${key}:_claim`; // `:_` control-key namespace → skipped by fork's sweep (a fork gets a fresh claim budget)
   const ttl = d.claimTtlMs ?? DEFAULT_CLAIM_TTL_MS;
+  const key = ctx.idempotencyKey ?? `${ref.runId}:${ref.stepKey}`;
+  const blocked = (state: 'in-flight' | 'unresolved', info: { ageMs?: number; claimTtlMs?: number }) =>
+    new StepRetryBlockedError(s.id, { key, runId: ref.runId, stepId: s.id, stepKey: ref.stepKey, state, ...info });
+  /** Adopt the claim as seen (atomically — two resumes must not both run), then one last read for a sibling's output. */
+  const adopt = async (seen: SeenClaim, ageMs?: number): Promise<{ landed: { output: unknown } } | { mine: unknown }> => {
+    if (!(await st.workflow.adoptStep({ ...ref, seen }))) throw blocked('in-flight', { ...(ageMs !== undefined ? { ageMs } : {}), claimTtlMs: ttl });
+    const row = await st.workflow.readStep(ref);
+    return row?.output ? { landed: { output: fromStepRecord(row.output.value) } } : { mine: row?.claimStartedAt };
+  };
 
-  let mine: StepClaimRecord = { startedAt: await clockOf(journal) };
-  if (!(await claim(journal, claimKey, mine))) {
-    // A claim already exists: crash-resume, a clean suspend, or a concurrent worker.
-    const done = await readStepRecord(journal, key);
-    if (done) return done.output; // completed between the cache check and here
-    if (await isLegacyVoidRecord(journal, key)) {
-      // Completed under 0.9.0 with `undefined`: its claim is a finished attempt's, not a live one.
-      await journal.put(key, VOID_RECORD);
-      return undefined;
-    }
-    const cur = await journal.get<StepClaimRecord>(claimKey); // RAW record — the CAS operand
-    const at = await clockOf(journal);
-    if (!cur) {
-      // The claim was lost but the record can't be read either (raced with a purge) → one more atomic try.
-      mine = { startedAt: at };
-      if (!(await claim(journal, claimKey, mine))) {
-        throw new StepRetryBlockedError(s.id, { key, state: 'in-flight' });
-      }
-    } else if (cur.released) {
+  let mine: unknown;
+  const c = await st.workflow.claimStep({ ...ref, claimTtlMs: ttl });
+  switch (c.outcome) {
+    case 'claimed':
+      mine = (await st.workflow.readStep(ref))?.claimStartedAt;
+      break;
+    case 'answered':
+      return fromStepRecord(c.output); // completed between the cache check and here
+    case 'released': {
       // A clean suspend: re-running on resume is the step's documented contract (suspendWorkflow) — adopt and run.
-      mine = { startedAt: at };
-      await adoptClaim(journal, claimKey, cur, mine, s.id, key, { ageMs: at - cur.startedAt, claimTtlMs: ttl });
-      const landed = await readStepRecord(journal, key);
-      if (landed) return landed.output; // a sibling completed between our reads — replay, don't re-fire
-    } else if (!cur.failed && at - cur.startedAt < ttl) {
-      throw new StepRetryBlockedError(s.id, { key, state: 'in-flight', ageMs: at - cur.startedAt, claimTtlMs: ttl });
-    } else {
+      const a = await adopt(c.seen);
+      if ('landed' in a) return a.landed.output;
+      mine = a.mine;
+      break;
+    }
+    case 'in-flight':
+      throw blocked('in-flight', { ageMs: c.ageMs, claimTtlMs: ttl });
+    case 'unresolved': {
       // THE CRASH WINDOW: a stale claim (process death) or a stamped `failed` attempt — the effect
       // May or may not have fired. Ask the external system first; never guess.
-      if (!d.recover) {
-        throw new StepRetryBlockedError(s.id, { key, state: 'unresolved', ageMs: at - cur.startedAt, claimTtlMs: ttl });
-      }
+      if (!d.recover) throw blocked('unresolved', { ageMs: c.ageMs, claimTtlMs: ttl });
       const r = await d.recover(input, { idempotencyKey: key });
       assertRecoverShape(r, s.id);
-      if (r.done) return recordStepOutput(journal, key, r.output);
-      // The effect never landed → adopt the claim (atomically — two resumes must not both re-run) and execute.
-      mine = { startedAt: at };
-      await adoptClaim(journal, claimKey, cur, mine, s.id, key, { ageMs: at - cur.startedAt, claimTtlMs: ttl });
-      // A sibling resume's recover({done:true}) writes the OUTPUT without touching the claim — one
-      // last point-read closes that window before re-firing (heyet: Deniz'in çift-recover senaryosu).
-      const landed = await readStepRecord(journal, key);
-      if (landed) return landed.output;
+      if (r.done) return recordStepOutput(st, ref, r.output);
+      // The effect never landed → adopt the claim and execute; a sibling resume's recover({done:true}) writes the
+      // OUTPUT without touching the claim, which the read after the adoption sees.
+      const a = await adopt(c.seen, c.ageMs);
+      if ('landed' in a) return a.landed.output;
+      mine = a.mine;
+      break;
     }
+    default:
+      throw new RunNotFoundError(ref.runId);
   }
   try {
-    return await recordStepOutput(journal, key, await s.run(input, ctx));
+    return await recordStepOutput(st, ref, await runStepBody(s, input, ctx));
   } catch (e) {
     // Stamp what we KNOW onto the claim so the resume needn't wait out the TTL: a clean suspend is
-    // safe to re-run; a throw means "not in flight, effect uncertain". Best-effort CAS against OUR
-    // record — a takeover in between wins, and a stamp failure must never mask the step's own error.
-    const stamp: StepClaimRecord =
-      e instanceof WorkflowSuspended ? { ...mine, released: true } : { ...mine, failed: true };
+    // safe to re-run; a throw means "not in flight, effect uncertain". On THIS claim only — a takeover in between
+    // wins, and a stamp failure must never mask the step's own error.
     try {
-      if (journal.putIfMatch) {
-        await journal.putIfMatch(claimKey, mine, stamp);
-      } else {
-        // No CAS: narrow the window with a read-compare — never stamp over a claim that is no
-        // longer ours (a takeover adopted it while our attempt was still failing).
-        const cur = await journal.get<StepClaimRecord>(claimKey);
-        if (cur && cur.startedAt === mine.startedAt && !cur.released && !cur.failed) {
-          await journal.put(claimKey, stamp);
-        }
-      }
+      if (mine !== undefined) await st.workflow.stampStep({ ...ref, stamp: e instanceof WorkflowSuspended ? 'released' : 'failed', mine });
     } catch {
       /* the step's own error wins */
     }
@@ -950,13 +953,25 @@ export class Workflow<I = any, O = any> {
   /** Run the workflow durably. Calling again with the same runId = resume (completed steps don't re-run).
    * Note: if it contains a suspending step (sleep/waitFor), use `runResumable` (run() throws the suspend). */
   async run(input: I, entry: WorkflowEntryCtx): Promise<O> {
-    const lease = await beginRunOn(entry.journal, entry.runId, entry);
+    // The input rides along so the journal can tell a run started again with other input (a journal without `beginRun` ignores it).
+    const lease = await beginRunOn(entry.journal, entry.runId, { ...ownEntry(entry), ...entryInput(entry, input) });
     const ctx = withIdentity(entry);
-    return underLease(lease, async () => {
+    return underLease(lease, entry, async () => {
       let cur: any = input;
-      for (const s of this.steps) {
-        await lease?.live();
-        cur = await runStep(s, cur, ctx);
+      try {
+        for (const s of this.steps) {
+          await lease?.live();
+          cur = await runStep(s, cur, ctx);
+        }
+      } catch (e) {
+        await failedOn(entry, e);
+        throw e;
+      }
+      // The run's ending, as `runResumable`'s: the status `completed` and the run's outcome with its counts, in one
+      // transaction (best-effort: the output returned is the source of truth). A workflow nested under another run's
+      // id (`asStep`) is a step of that run, not its ending.
+      if (entry.keyPrefix === undefined) {
+        try { await storeOf(entry.journal, 'run').workflow.completeRun({ runId: entry.runId, callerEnds: callerEnds(entry) }); } catch { /* the run's own result stands */ }
       }
       return cur as O;
     });
@@ -980,14 +995,12 @@ export class Workflow<I = any, O = any> {
    *   journal, so a crash between delivery and consumption loses nothing, and replay is deterministic.
    * `opts.signal` — in-process cancellation: checked between steps (and exposed as `ctx.signal` for
    *   steps to observe); an abort marks the run canceled DURABLY (see below).
-   * Durable cancel: `cancelWorkflowRun()` writes a `_canceled` journal flag — checked here BEFORE
-   * EVERY step, so cancellation reaches runs on OTHER workers at their next step boundary, and a
-   *   canceled run REFUSES to resume forever after (same terminal-refusal principle as
-   *   @gnldev/durable's compensated runs). Cancel never deletes journal state — completed steps stay
+   * Durable cancel: `cancelWorkflowRun()` (or any cancel of the run) sets the run's cancel flag — checked here
+   *   BEFORE EVERY step, so cancellation reaches runs on OTHER workers at their next step boundary, and a
+   *   canceled run REFUSES to resume forever after. Cancel never deletes recorded steps — they stay
    *   replayable/inspectable; the run just stops producing new work.
-   * Status registry: every terminal/suspend transition is mirrored to a top-level `wfrun:<runId>`
-   *   record → `listWorkflowRuns` answers "which runs are suspended right now, on which step,
-   *   waiting for which waitId" in ONE prefix scan.
+   * Status: every terminal/suspend transition is the run's status on the store → `listWorkflowRuns` answers
+   *   "which runs are suspended right now, on which step, waiting for which waitId" in one read.
    */
   async runResumable(
     input: I,
@@ -997,19 +1010,24 @@ export class Workflow<I = any, O = any> {
       resume?: Record<string, unknown>;
       signal?: AbortSignal;
       /**
-       * FLOW-08: the workflow's registered name, mirrored into the `wfrun:` status record (see
-       * `putStatus`) so `listWorkflowRuns`/the studio run list can display it without the caller
-       * re-deriving it from the runId. Purely additive — the `Workflow` class itself still doesn't
-       * carry a name (its constructor stays name-less); callers that know the name (e.g.
-       * @gnldev/durable's `runWorkflow`, which registers workflows by name) pass it here. Omitted =
-       * today's behavior exactly (no field written to the record).
+       * FLOW-08: the workflow's registered name, kept with the run's status (the run's entity name, when it has
+       * none yet) so `listWorkflowRuns`/the studio run list can display it. Callers that know the name (e.g.
+       * @gnldev/durable's `runWorkflow`, which registers workflows by name) pass it here.
        */
       workflowName?: string;
     } = {},
   ): Promise<WorkflowResult<O>> {
     refuseUnknownNames('runResumable', opts, RUN_RESUMABLE_NAMES);
-    const lease = await beginRunOn(entry.journal, entry.runId, entry);
-    return underLease(lease, () => this.attempt(input, withIdentity(entry), opts, lease));
+    const lease = await beginRunOn(entry.journal, entry.runId, { ...ownEntry(entry), ...entryInput(entry, input), resuming: opts.resume !== undefined });
+    const seen: { known: WorkflowKnownBefore } = { known: 'open' };
+    return underLease(lease, entry, async () => {
+      try {
+        return await this.attempt(input, withIdentity(entry), opts, lease, seen, callerEnds(entry));
+      } catch (e) {
+        await failedOn(entry, e);
+        throw e;
+      }
+    }, () => seen.known);
   }
 
   /** One attempt of `runResumable`, after its entry. */
@@ -1018,36 +1036,40 @@ export class Workflow<I = any, O = any> {
     ctx: StepCtx,
     opts: { maxSteps?: number; resume?: Record<string, unknown>; signal?: AbortSignal; workflowName?: string },
     lease: WorkflowRunLease | undefined,
+    seen?: { known: WorkflowKnownBefore },
+    endedByCaller = false,
   ): Promise<WorkflowResult<O>> {
     const limit = opts.maxSteps ?? Infinity;
-    const journal = ctx.journal;
-    // Deliver typed resume payloads FIRST (plain put — before consumption an operator may overwrite a
-    // wrong payload with a corrected one; after consumption the step's journaled output wins anyway).
+    const st = storeOf(ctx.journal, 'runResumable');
+    const runId = ctx.runId;
+    const name = opts.workflowName !== undefined ? { workflowName: opts.workflowName } : {};
+    // Deliver typed resume payloads FIRST (last write wins — before consumption an operator may overwrite a
+    // wrong payload with a corrected one; after consumption the step's recorded output wins anyway).
     for (const [waitId, payload] of Object.entries(opts.resume ?? {})) {
-      await journal.put(resumeKey(ctx.runId, waitId), payload);
+      if ((await st.workflow.putResumePayload({ runId, waitKey: waitId, payload })) === 'no-run') throw new RunNotFoundError(runId);
     }
     // Engine-injected ctx capabilities (spread-safe: asStep's `{...ctx, keyPrefix}` propagates them).
     const ctx2: StepCtx = {
       ...ctx,
       ...(opts.signal ? { signal: opts.signal } : {}),
-      resumeData: <T,>(waitId: string) => journal.get<T>(resumeKey(ctx.runId, waitId)),
+      resumeData: async <T,>(waitId: string) => (await st.workflow.readResumePayload({ runId, waitKey: waitId }))?.payload as T | undefined,
     };
     let cur: any = input;
     for (let i = 0; i < this.steps.length; i++) {
-      // P0.4 cancel — checked at EVERY step boundary: the durable flag (cross-process; one cheap point
-      // read per step) and the in-process signal. Order matters: the flag wins even if the signal is
-      // quiet (another worker/operator canceled), and an in-process abort is made durable immediately.
+      // P0.4 cancel — checked at EVERY step boundary: the run's cancel flag (cross-process; one point read per step,
+      // whichever door canceled it) and the in-process signal. The flag wins even if the signal is quiet (another
+      // worker/operator canceled), and an in-process abort is made durable at once (the cancel's STEP 1).
       // A deleted run is checked first: it is not canceled, it is gone — nothing of it is written again.
       await lease?.live();
       // A signal aborted because this attempt's RIGHT TO RUN ended (its lock taken by another poller, its
       // process releasing it, its time up — @gnldev/durable `ExecutionRevokedError`) is not a cancel: the
       // run is continued by whoever holds it now, or retried. The attempt stops here, nothing written.
       if (opts.signal?.aborted && revokedNotCanceled(opts.signal.reason)) throw opts.signal.reason;
-      const flag = await journal.get<{ reason?: unknown }>(canceledKey(ctx.runId));
+      const flag = await st.cancel.readCancelFlag({ runId });
+      // The flag was there when the call began: the run was canceled before it (B89; this read is made anyway).
+      if (i === 0 && flag !== undefined && seen) seen.known = 'canceled';
       if (flag !== undefined || opts.signal?.aborted) {
-        if (flag === undefined) await journal.put(canceledKey(ctx.runId), { at: Date.now(), reason: 'signal' });
-        const reason = flag?.reason ?? 'signal';
-        await this.putStatus(journal, ctx.runId, { status: 'canceled', stepId: this.steps[i]!.id, reason }, opts.workflowName);
+        const { reason } = await runOf(runId, () => st.workflow.cancelAtBoundary({ runId, stepId: this.steps[i]!.id, ...name }));
         return { status: 'canceled', stepId: this.steps[i]!.id, reason };
       }
       if (i >= limit) return { status: 'paused', stepId: this.steps[i]!.id, partial: cur };
@@ -1056,33 +1078,16 @@ export class Workflow<I = any, O = any> {
         cur = await runStep(s, cur, ctx2);
       } catch (e) {
         if (e instanceof WorkflowSuspended) {
-          await journal.put(`${ctx.runId}:wf:_suspend`, { stepId: s.id, waitId: e.waitId, reason: e.reason });
-          await this.putStatus(journal, ctx.runId, { status: 'suspended', stepId: s.id, waitId: e.waitId, reason: e.reason }, opts.workflowName);
+          // THE SUSPEND: one write on the store (the status, the step, the wait); its failure is thrown.
+          await runOf(runId, () => st.workflow.suspendRun({ runId, stepId: s.id, waitKey: e.waitId, ...(e.reason !== undefined ? { reason: e.reason } : {}), ...name }));
           return { status: 'suspended', stepId: s.id, waitId: e.waitId, reason: e.reason };
         }
         throw e;
       }
     }
-    await this.putStatus(journal, ctx.runId, { status: 'completed' }, opts.workflowName);
+    // The status `completed` — best-effort: the WorkflowResult returned is the source of truth.
+    try { await st.workflow.completeRun({ runId, ...name, callerEnds: endedByCaller }); } catch { /* the run's own result stands */ }
     return { status: 'completed', output: cur as O };
-  }
-
-  /** Status-registry mirror — best-effort (a registry write failure must not fail the run itself).
-   * FLOW-08: `workflowName` (from `runResumable`'s opts) is mirrored in ONLY when the caller passed
-   *  one — omitted entirely otherwise, so a `wfrun:` record written without a name is byte-for-byte
-   *  identical to pre-FLOW-08 records (backward compatible with readers of the old shape). */
-  private async putStatus(
-    journal: JournalLike,
-    runId: string,
-    s: Omit<WorkflowRunStatus, 'runId' | 'updatedAt' | 'workflowName' | 'suspendSeq'>,
-    workflowName?: string,
-  ): Promise<void> {
-    try {
-      await writeStatus(journal, runId, () => ({
-        record: { ...s, runId, ...(workflowName !== undefined ? { workflowName } : {}), updatedAt: Date.now() },
-        suspends: s.status === 'suspended',
-      }));
-    } catch { /* advisory registry — the WorkflowResult return value is the source of truth */ }
   }
 }
 
@@ -1091,14 +1096,47 @@ export type WorkflowResult<O = any> =
   | { status: 'suspended'; stepId: string; waitId?: string; reason?: unknown }
   /** Step-through: the maxSteps limit was reached — `stepId` is the NEXT (not yet run) step; `partial` is the output up to that point. */
   | { status: 'paused'; stepId: string; partial: unknown }
-  /** P0.4: the run was canceled (durable `_canceled` flag or opts.signal) — `stepId` is the step that would have run next. Terminal: resuming returns `canceled` again. */
+  /** P0.4: the run was canceled (the run's cancel flag or opts.signal) — `stepId` is the step that would have run next. Terminal: resuming returns `canceled` again. */
   | { status: 'canceled'; stepId?: string; reason?: unknown };
+
+/**
+ * The mark of the engine's own workflow: it keeps the run's step records itself. @gnldev/durable reads it by name (it
+ * cannot import this package) to choose the sentence of its "same id, different input" warning from the object REGISTERED
+ * under a name (K-7b B88/B97): an adapter around an engine workflow does not carry it, whatever it calls inside.
+ */
+Object.defineProperty(Workflow.prototype, Symbol.for('@gnldev/workflow.stepRecords'), { value: true, enumerable: false });
 
 /** Signal that lets a step suspend the workflow (thrown by sleep/waitFor). */
 export class WorkflowSuspended extends Error {
   constructor(public readonly waitId: string, public readonly reason?: unknown) {
     super(`workflow suspended: ${waitId}`);
     this.name = 'WorkflowSuspended';
+  }
+}
+
+/**
+ * A step's body, with the one error that is not the step failing read as what it is. An agent run inside the
+ * step that waits on a call's OUTCOME QUESTION (@gnldev/durable `OutcomeUnknownError`: "did this call's
+ * effect happen?" — a person answers it) is a run waiting on a person, as one suspended on an approval is:
+ * the workflow SUSPENDS on it, and the step runs again when the workflow is resumed (the agent's run
+ * continues from the answer, it does not run the call again). The engine carries the question; the step
+ * author does not have to. By name, one `cause` deep: this package does not depend on @gnldev/durable.
+ */
+async function runStepBody(s: Step, input: any, ctx: StepCtx): Promise<any> {
+  try {
+    return await s.run(input, ctx);
+  } catch (e) {
+    for (let x = e as { name?: unknown; message?: unknown; detail?: unknown; cause?: unknown } | null | undefined, i = 0; x && typeof x === 'object' && i < 2; x = x.cause as typeof x, i++) {
+      if (x.name === 'OutcomeUnknownError') {
+        const detail = (x.detail ?? {}) as { key?: unknown; toolCallId?: unknown; toolName?: unknown };
+        throw new WorkflowSuspended(`outcome:${String(detail.key ?? s.id)}`, {
+          kind: 'outcome', message: typeof x.message === 'string' ? x.message : undefined,
+          ...(detail.key !== undefined ? { key: detail.key } : {}), ...(detail.toolCallId !== undefined ? { toolCallId: detail.toolCallId } : {}),
+          ...(detail.toolName !== undefined ? { toolName: detail.toolName } : {}),
+        });
+      }
+    }
+    throw e;
   }
 }
 
@@ -1175,60 +1213,59 @@ export function waitForResume<T = unknown>(
   return gate;
 }
 
-// ── P0.4 — durable cancel + suspended-run registry ─────────────────────────────
+// ── P0.4 — durable cancel + the run's status ───────────────────────────────────────────────────
 
-/** One workflow run's registry record (the top-level `wfrun:<runId>` key — see `statusKey`'s JSDoc). */
+/** One workflow run's status, as the store keeps it on the run's row. */
 export interface WorkflowRunStatus {
   runId: string;
-  status: 'suspended' | 'completed' | 'canceled';
+  /** `forked`: a run `forkWorkflowRun` made, not run yet. */
+  status: 'suspended' | 'completed' | 'canceled' | 'forked';
   /** Suspended: the step waiting. Canceled: the step that would have run next. */
   stepId?: string;
   /** Suspended: the waitId to address in `runResumable({ resume: { [waitId]: … } })`. */
   waitId?: string;
   reason?: unknown;
-  /** FLOW-08: the workflow's registered name (from `runResumable`'s opts), when the caller provided
-   *  one. Absent on records written before FLOW-08 or when the caller didn't pass a name. */
+  /** FLOW-08: the workflow's registered name (from `runResumable`'s opts), when the caller provided one. */
   workflowName?: string;
+  /** A fork: the run and the step it was forked from. */
+  forkedFrom?: { runId: string; fromStepId: string };
+  /** The run's last activity, on the store's clock (ms). */
   updatedAt: number;
   /**
-   * How many times the run has suspended: +1 on every suspend, carried over by every later record.
-   * `(runId, suspendSeq)` names one suspend point — a waker marks THAT point woken. `updatedAt` cannot:
-   * it is a clock, and a run that re-suspends within the same millisecond would share it with the
-   * point just woken, and never be woken again (k3). Always present on a record read through this
-   * package (a record stored without it reads as 0 — see `asRunStatus`).
+   * How many times the run has suspended: +1 on every suspend. `(runId, suspendSeq)` names one suspend point — a
+   * waker marks THAT point woken.
    */
   suspendSeq: number;
 }
 
-/**
- * Durably cancels a workflow run: writes the `_canceled` flag (checked by `runResumable` before EVERY
- * step — reaches runs in-flight on OTHER workers at their next step boundary) and mirrors the registry
- * record. Terminal: a canceled run refuses to resume forever after (same principle as @gnldev/durable's
- * compensated-run refusal). Never deletes journal state — completed steps stay replayable/inspectable.
- * Returns `false` (no-op) if the run had already COMPLETED (nothing left to cancel); `true` otherwise
- * (idempotent — canceling an already-canceled run is `true` again).
- */
+/** The status as this package publishes it (the store's answer, its fields as given). */
+function asRunStatus(r: StoredRunStatus): WorkflowRunStatus {
+  return {
+    runId: r.runId, status: r.status,
+    ...(r.stepId !== undefined ? { stepId: r.stepId } : {}), ...(r.waitId !== undefined ? { waitId: r.waitId } : {}),
+    ...(r.reason !== undefined ? { reason: r.reason } : {}), ...(r.workflowName !== undefined ? { workflowName: r.workflowName } : {}),
+    ...(r.forkedFrom !== undefined ? { forkedFrom: r.forkedFrom } : {}),
+    updatedAt: r.updatedAt, suspendSeq: r.suspendSeq,
+  };
+}
+
 /**
  * Forks a workflow run at a step — the workflow twin of @gnldev/durable's `forkRun`.
  *
- * The substrate has carried this all along: every step's output already sits in the journal under
- * `<runId>:wf:<stepId>`, exactly-once. What was missing was only the wiring:
- * copy the recorded outputs of every step BEFORE the fork point to a new runId, run the workflow
- * under that id, and `runStep`'s cache check replays the prefix while everything from `fromStepId`
- * on executes for real.
+ * Copies the recorded outputs of every step BEFORE the fork point to a new run, born to the source's owner; running
+ * the workflow under the new id then replays that prefix, while everything from `fromStepId` on executes for real.
  *
  * Honest bounds, stated rather than discovered:
- *  · order comes from `build()`, so the copied prefix is exact for sequential flows; the keys a
+ *  · order comes from `build()`, so the copied prefix is exact for sequential flows; the records a
  *    kept step writes besides its own output (an `asStep`'s nested steps, parallel legs, branch
- *    arms, loop rounds, foreach items — see `stepOwnerOf`) are swept in when the journal has
- *    `listKeys`, best-effort without it. `forkedStepKeys` decides what travels.
+ *    arms, loop rounds, foreach items — see `stepOwnerOf`) travel with it.
  *  · the ORIGINAL INPUT is not recorded by the engine, so the caller passes it again when running
  *    the fork. For a fork past step 0 it only feeds already-cached steps and is inert.
  *  · retry counters are deliberately NOT copied — a forked step deserves its full retry budget.
- *  · FAZ-1: `:_claim` records are NOT copied either (the `:_` sweep skip) — the fork gets a fresh
- *    Claim budget. Corollary the operator must own: forking AT a step whose source run is blocked
- *    'unresolved' (crash-window) side-steps that protection — the fork re-runs the step under a NEW
- *    IdempotencyKey, so the effect can fire a second time. Verify the external system first.
+ *  · FAZ-1: side-effect claims are NOT copied either — the fork gets a fresh claim budget. Corollary the operator must
+ *    own: forking AT a step whose source run is blocked 'unresolved' (crash-window) side-steps that protection — the
+ *    fork re-runs the step under a NEW idempotencyKey, so the effect can fire a second time. Verify the external
+ *    system first.
  */
 export async function forkWorkflowRun(
   journal: JournalLike,
@@ -1237,65 +1274,14 @@ export async function forkWorkflowRun(
   fromStepId: string,
   dstRunId: string,
 ): Promise<{ dstRunId: string; copiedSteps: string[] }> {
+  const st = storeOf(journal, 'forkWorkflowRun');
   const order = wf.build().map((s) => s.id);
-  const at = order.indexOf(fromStepId);
-  if (at < 0) {
+  if (order.indexOf(fromStepId) < 0) {
     throw new Error(`forkWorkflowRun: step '${fromStepId}' is not in this workflow. Steps: ${order.join(' → ')}`);
   }
-  // A destination that already has records would silently MERGE two histories — the reader of the
-  // forked run could no longer tell which parts came from where. Refused instead. Probed at the
-  // STEP keys, not only the registry record: a plain `run()` journals its steps without writing a
-  // `wfrun:` record, and the registry-only check sailed straight past exactly that case in test.
-  if ((await journal.get(statusKey(dstRunId))) !== undefined) {
-    throw new Error(`forkWorkflowRun: '${dstRunId}' already has a workflow run recorded — pick a fresh id`);
-  }
-  for (const id of order) {
-    if ((await journal.get(`${dstRunId}:wf:${id}`)) !== undefined) {
-      throw new Error(`forkWorkflowRun: '${dstRunId}' already has step records — a fork must start from a fresh id, not merge into an existing run`);
-    }
-  }
-
-  // The fork is born before a row is copied — its owner the source's (`JournalLike.beginRun`).
-  const lease = await beginRunOn(journal, dstRunId, { from: srcRunId });
-  return underLease(lease, () => copyForkedSteps(journal, order, at, srcRunId, fromStepId, dstRunId));
-}
-
-/** `forkWorkflowRun`'s copy, after the fork's birth. */
-async function copyForkedSteps(
-  journal: JournalLike,
-  order: string[],
-  at: number,
-  srcRunId: string,
-  fromStepId: string,
-  dstRunId: string,
-): Promise<{ dstRunId: string; copiedSteps: string[] }> {
-  const kept = order.slice(0, at);
-  // Which keys travel is decided by `forkedStepKeys`, the one rule every fork path uses (Studio's
-  // fork door keeps a pinned copy, held to this one by a parity test). Without `listKeys` the only
-  // keys this can know are each kept step's own output and its fallback marker — best-effort, as
-  // documented above.
-  const rests = journal.listKeys
-    ? (await journal.listKeys(`${srcRunId}:wf:`)).map((k) => k.slice(`${srcRunId}:wf:`.length))
-    : kept.flatMap((id) => [id, `${id}:_fallback`]);
-  // A listed key that holds nothing is not a record (a store may list a key it holds `undefined`
-  // under), so the rule is asked twice: once to know what to read, once over what was actually there —
-  // which is how a fallback marker whose output is gone stays behind.
-  const held = new Map<string, unknown>();
-  for (const rest of forkedStepKeys(rests, order, kept)) {
-    const v = await journal.get(`${srcRunId}:wf:${rest}`);
-    if (v !== undefined) held.set(rest, v);
-  }
-  const copied = new Set<string>();
-  for (const rest of forkedStepKeys(held.keys(), order, kept)) {
-    await journal.put(`${dstRunId}:wf:${rest}`, held.get(rest));
-    copied.add(rest);
-  }
-  const copiedSteps = kept.filter((id) => copied.has(id));
-  // The registry record, so the fork is FINDABLE and says where it came from.
-  await journal.put(statusKey(dstRunId), {
-    runId: dstRunId, status: 'forked', forkedFrom: { runId: srcRunId, fromStepId }, at: Date.now(),
-  });
-  return { dstRunId, copiedSteps };
+  // A destination that already has records would silently MERGE two histories — refused (the store's checks: a
+  // status, or a top-level step's output, already there).
+  return st.workflow.forkRun({ sourceRunId: srcRunId, fromStepId, topLevelStepIds: order, dstRunId });
 }
 
 /**
@@ -1349,67 +1335,41 @@ export function forkedStepKeys(rests: Iterable<string>, stepIds: readonly string
   return out;
 }
 
+/**
+ * Durably cancels a workflow run: the run's cancel (its flag, checked by `runResumable` before EVERY step — reaches
+ * runs in-flight on OTHER workers at their next step boundary — the cancel of every run it delegated to, and the
+ * run's ending), and its status `canceled`. Terminal: a canceled run refuses to resume forever after. Never deletes
+ * recorded steps — they stay replayable/inspectable. Returns `false` (no-op) if the run had already COMPLETED
+ * (nothing left to cancel); `true` otherwise (canceling an already-canceled run is `true` again). A run that does not
+ * exist, or is not a workflow run, is refused with `RunNotFoundError`, nothing written.
+ */
 export async function cancelWorkflowRun(
   journal: JournalLike,
   runId: string,
   opts: { reason?: unknown } = {},
 ): Promise<boolean> {
   refuseUnknownNames('cancelWorkflowRun', opts, CANCEL_WORKFLOW_RUN_OPTS_NAMES);
-  const st = await readRunStatus(journal, statusKey(runId));
-  // A cancel continues a run; it does not begin one. A run with no registry record and no step record
-  // does not exist: refused, nothing written — its flag would have made the id read as a run.
-  if (st === undefined && !(await hasStepRecords(journal, runId))) throw new RunNotFoundError(runId);
-  if (st?.status === 'completed') return false;
-  await journal.put(canceledKey(runId), { at: Date.now(), ...(opts.reason !== undefined ? { reason: opts.reason } : {}) });
-  await writeStatus(journal, runId, (cur) => ({
-    record: {
-      runId,
-      status: 'canceled',
-      ...(cur?.stepId ? { stepId: cur.stepId } : {}),
-      // FLOW-08: carry the name forward from the existing record (same pattern as stepId above) —
-      // an external cancelWorkflowRun() call doesn't know the name itself, only runResumable does.
-      ...(cur?.workflowName ? { workflowName: cur.workflowName } : {}),
-      ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
-      updatedAt: Date.now(),
-    },
-    suspends: false,
-  }));
-  return true;
+  const st = storeOf(journal, 'cancelWorkflowRun');
+  return runOf(runId, () => st.workflow.cancelRun({ runId, ...(opts.reason !== undefined ? { reason: opts.reason } : {}) }));
 }
 
-/** Whether anything of the run's own is journaled under `<runId>:wf:`. A store that cannot list cannot tell: assumed. */
-async function hasStepRecords(journal: JournalLike, runId: string): Promise<boolean> {
-  if (typeof journal.listKeys !== 'function') return true;
-  return (await journal.listKeys(`${runId}:wf:`)).length > 0;
-}
-
-/** Reads one run's registry record (undefined: the run never wrote one — pre-P0.4, or still mid-flight without a suspend). */
+/** Reads one run's status (undefined: the run has none — not a workflow run, or still mid-flight without a suspend). */
 export async function getWorkflowRunStatus(journal: JournalLike, runId: string): Promise<WorkflowRunStatus | undefined> {
-  return readRunStatus(journal, statusKey(runId));
+  const r = await storeOf(journal, 'getWorkflowRunStatus').workflow.readStatus({ runId });
+  return r === undefined ? undefined : asRunStatus(r);
 }
 
 /**
- * The suspended-run registry query: every workflow run's registry record in ONE `wfrun:` prefix scan,
- * optionally filtered by status — answers "which runs are suspended right now, on which step, waiting
- * for which waitId" without touching any run's journal. Requires `listKeys` (throws a clear error
- * otherwise — no silent empty answer that would read as "nothing suspended").
+ * Every workflow run's status, optionally filtered by status — answers "which runs are suspended right now, on which
+ * step, waiting for which waitId" without touching any run's steps. In the runs' birth order, newest first.
  */
 export async function listWorkflowRuns(
   journal: JournalLike,
   opts: { status?: WorkflowRunStatus['status'] } = {},
 ): Promise<WorkflowRunStatus[]> {
   refuseUnknownNames('listWorkflowRuns', opts, LIST_WORKFLOW_RUNS_OPTS_NAMES);
-  if (typeof journal.listKeys !== 'function') {
-    throw new Error("@gnldev/workflow: listWorkflowRuns requires the journal to implement `listKeys` (see JournalLike) — without it the registry cannot be enumerated.");
-  }
-  const keys = await journal.listKeys(WFRUN_PRE);
-  const out: WorkflowRunStatus[] = [];
-  for (const k of keys) {
-    const st = await readRunStatus(journal, k);
-    if (st && (!opts.status || st.status === opts.status)) out.push(st);
-  }
-  out.sort((a, b) => b.updatedAt - a.updatedAt);
-  return out;
+  const page = await storeOf(journal, 'listWorkflowRuns').workflow.listRuns({ ...(opts.status !== undefined ? { status: opts.status } : {}) });
+  return page.items.map(asRunStatus);
 }
 
 /**
@@ -1454,41 +1414,11 @@ export class RetryExhaustedError extends Error {
   }
 }
 
-// ── Retry counter read/write ──
-// If the journal supports an atomic counter (incrBy + getCounters), use it: closes get→put's
-// lost-update race (two workers can't read the same value and overwrite each other; increments
-// accumulate). If not supported, falls back to the existing plain-value get→put path (single-process
-// safe, behavior unchanged). Backward compatibility: older runs may have a counter written via plain
-// `put` → the LARGER of the two sources is taken (the attempt count never rewinds).
-const ATTEMPTS_FIELD = 'n';
-
-async function readAttempts(journal: JournalLike, key: string): Promise<number> {
-  const legacy = (await journal.get<number>(key)) ?? 0;
-  if (journal.incrBy && journal.getCounters) {
-    const c = await journal.getCounters(key);
-    return Math.max(c?.[ATTEMPTS_FIELD] ?? 0, legacy);
-  }
-  return legacy;
-}
-
-async function bumpAttempts(journal: JournalLike, key: string, used: number): Promise<void> {
-  if (journal.incrBy && journal.getCounters) {
-    const counters = await journal.getCounters(key);
-    if (counters?.[ATTEMPTS_FIELD] === undefined) {
-      // First incrBy transition: the counter has never been initialized. At this point `used`
-      // already includes legacy (if any) — readAttempts read Math.max(counter=0, legacy) at the
-      // start of the call, and used has only grown by +1's since then — so seed the counter
-      // DIRECTLY to `used` (one-time). That way subsequent resumes' Math.max(counter, legacy)
-      // always yields the true total (counter now sits above legacy, even if legacy stays frozen).
-      // The legacy FIELD itself is never written to — the "plain field untouched on the incrBy
-      // path" contract (cas.test.ts) is preserved.
-      await journal.incrBy(key, { [ATTEMPTS_FIELD]: used });
-    } else {
-      await journal.incrBy(key, { [ATTEMPTS_FIELD]: 1 });
-    }
-  } else {
-    await journal.put(key, used);
-  }
+// ── Retry counter ──
+// THE COUNTER is the retried step's row's `attempts`, read with the step and added to by one atomic add after each
+// failed attempt (two workers cannot read the same value and overwrite each other; increments accumulate).
+async function readAttempts(st: WorkflowStore, ref: StepRef): Promise<number> {
+  return (await st.workflow.readStep(ref))?.attempts ?? 0;
 }
 
 /**
@@ -1517,17 +1447,18 @@ export function retry<I = any, O = any>(s: Step<I, O>, policy: RetryPolicy<I, O>
     // N in-process attempts, and a crash mid-sequence still resolves through recover/blocked).
     ...(s.durability ? { durability: s.durability as StepDurability } : {}),
     run: async (input, ctx) => {
-      const attemptsKey = `${ctx.runId}:wf:${ctx.keyPrefix ?? ''}${s.id}:attempts`;
-      let used = await readAttempts(ctx.journal, attemptsKey); // resume: consumed attempts are counted
+      const st = storeOf(ctx.journal, 'a retried workflow step');
+      const ref: StepRef = { runId: ctx.runId, stepKey: stepKeyOf(ctx.keyPrefix, s.id) };
+      let used = await readAttempts(st, ref); // resume: consumed attempts are counted
       let lastErr: unknown;
       while (used < policy.attempts) {
         try {
-          return await s.run(input, ctx);
+          return await runStepBody(s, input, ctx);
         } catch (e) {
           if (e instanceof WorkflowSuspended) throw e; // suspension does NOT consume an attempt
           lastErr = e;
           used += 1;
-          await bumpAttempts(ctx.journal, attemptsKey, used);
+          await st.workflow.countAttempt(ref);
           // FAZ-1: a sideEffect step's throw leaves the effect UNCERTAIN — the exact ambiguity the
           // crash-window state machine refuses to guess about. An in-process re-fire must clear the
           // SAME bar: consult recover between attempts ({done:true} → that IS the step's output,
@@ -1537,7 +1468,7 @@ export function retry<I = any, O = any>(s: Step<I, O>, policy: RetryPolicy<I, O>
           // same recover/blocked discipline).
           if (s.durability?.sideEffect) {
             if (!s.durability.recover) throw e;
-            const idempotencyKey = ctx.idempotencyKey ?? `${ctx.runId}:wf:${ctx.keyPrefix ?? ''}${s.id}`;
+            const idempotencyKey = ctx.idempotencyKey ?? `${ctx.runId}:${ref.stepKey}`;
             const r = await s.durability.recover(input, { idempotencyKey });
             assertRecoverShape(r, s.id);
             if (r.done) return r.output as O;
@@ -1550,21 +1481,11 @@ export function retry<I = any, O = any>(s: Step<I, O>, policy: RetryPolicy<I, O>
       }
       if (policy.fallback) {
         const out = (await runStep(policy.fallback, input, ctx)) as O;
-        // The fallback's output is written under the RETRIED step's id (this wrapper carries `s.id`),
-        // so the record cannot say which of the two produced it: a "charged via provider A" step reads
-        // identically whether it worked first time or failed twice and landed on provider B. The
-        // `:attempts` counter next to it does not close the gap — it may live in a counter map rather
-        // than a field, and the introspection in @gnldev/durable cannot import the reader that knows
-        // the difference without a circular dependency.
-        //
-        // A plain `put` for that reason: whatever reads this only needs `journal.get`. Written after
-        // the fallback, so a crash in between leaves no claim of a substitution that never ran; the
-        // repeat on resume is a same-value overwrite.
-        await ctx.journal.put(fallbackMarkerKey(ctx.runId, ctx.keyPrefix, s.id), {
-          [FALLBACK_MARKER_BRAND]: true,
-          attempts: used,
-          stepId: policy.fallback.id,
-        });
+        // The fallback's output is written under the RETRIED step's id (this wrapper carries `s.id`), so the output
+        // cannot say which of the two produced it: THE FALLBACK MARKER on the retried step's row names the fallback's
+        // stored key beside the counter. Written after the fallback, so a crash in between leaves no claim of a
+        // substitution that never ran; the repeat on resume writes the same value.
+        await st.workflow.markFallback({ ...ref, fallbackStepKey: stepKeyOf(ctx.keyPrefix, policy.fallback.id) });
         return out;
       }
       throw new RetryExhaustedError(s.id, policy.attempts, lastErr);

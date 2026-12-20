@@ -41,7 +41,8 @@ describe('createRestApi with a credential map as `auth`', () => {
       .toThrow(/authorise every request/);
   });
 
-  it('an omitted `auth` is still allowed — this does not force everyone to configure auth', () => {
-    expect(() => start(undefined)).not.toThrow();
+  it('an omitted `auth` refuses to start unless `allowOpenAccess: true` — open access is a named choice', () => {
+    expect(() => start(undefined)).toThrow(/allowOpenAccess: true/);
+    expect(() => createRestApi(base(), { allowOpenAccess: true } as never)).not.toThrow();
   });
 });

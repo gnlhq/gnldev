@@ -8,6 +8,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { InMemoryStorage } from '@gnldev/durable';
 import { emit, createConsumer, listDeadEvents } from '../src/index.js';
+import { deliveryOf, openedEventsOf } from './_store-view.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const never = () => new Promise<void>(() => {});
@@ -19,15 +20,24 @@ describe('an attempt counts when it starts', () => {
     const work = new InMemoryStorage().work!;
     await emit(work, 't', {}, { id: 'p' });
     let starts = 0;
-    // Each loop is a fresh process. Once its handler starts the process is gone: the handler never
-    // returns and every store call it would make fails, its heartbeat's included, so its hold runs out.
+    // Each loop is a fresh process. Once its handler starts the process is gone: the handler never returns and every store
+    // call it would make fails, its heartbeat's included, so its hold runs out. A process's calls are the ones that carry
+    // the hold it took (`holdToken`); the events domain of the store is wrapped so those calls reject.
+    const ops = (await openedEventsOf(work)) as any;
+    const taken = new Set<string>();
+    const gone = new Set<string>();
+    const origTake = ops.take.bind(ops);
+    vi.spyOn(ops, 'take').mockImplementation(async (i: any) => {
+      const r = await origTake(i);
+      if (r.outcome === 'held') taken.add(r.holder.holdToken);
+      return r;
+    });
+    for (const m of ['renew', 'acknowledge', 'fail', 'giveBack']) {
+      const orig = ops[m].bind(ops);
+      vi.spyOn(ops, m).mockImplementation((i: any) => (gone.has(i.holder.holdToken) ? Promise.reject(new Error('process gone')) : orig(i)));
+    }
     for (let i = 0; i < 6; i++) {
-      let dead = false;
-      const view = new Proxy(work, { get(t: any, k) {
-        const v = t[k];
-        return typeof v === 'function' ? (...a: unknown[]) => (dead ? Promise.reject(new Error('process gone')) : v.apply(t, a)) : v;
-      } });
-      const c = createConsumer(view, 't', () => { starts++; dead = true; return never(); }, { name: 'A', maxAttempts: 3, retryDelayMs: 0, leaseMs: 40 });
+      const c = createConsumer(work, 't', () => { starts++; for (const t of taken) gone.add(t); return never(); }, { name: 'A', maxAttempts: 3, retryDelayMs: 0, leaseMs: 40 });
       void c.poll().catch(() => {});
       await sleep(70);
     }
@@ -72,8 +82,8 @@ describe('an attempt counts when it starts', () => {
     const c = createConsumer(work, 't', (_p, ctx) => { if (ctx.id === 'flaky' && n++ === 0) throw new Error('once'); }, { name: 'A', retryDelayMs: 0 });
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     await c.poll(); await c.poll();
-    expect(await work.get<any>('evtatt:t:A:ok')).toMatchObject({ n: 1 });
-    expect(await work.get<any>('evtatt:t:A:flaky')).toMatchObject({ n: 2 });
+    expect(await deliveryOf(work, 't', 'A', 'ok')).toMatchObject({ attempts: 1 });
+    expect(await deliveryOf(work, 't', 'A', 'flaky')).toMatchObject({ attempts: 2 });
   });
 
   it('leaseMs and maxHoldMs must be positive numbers; leaseMs finite', () => {

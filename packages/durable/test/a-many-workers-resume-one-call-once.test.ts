@@ -13,6 +13,8 @@ import { InMemoryStorage, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { runKeys } from '../src/journal.js';
+import { toJournal } from '../src/storage.js';
+import { readToolEntry } from './store-seed.js';
 import type { DurableCtx, Journal } from '../src/journal.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
@@ -34,7 +36,8 @@ if (PG_URL) {
 const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const settled = <T>(p: Promise<T>) => p.then((v) => v, (e) => e);
-const statusOf = async (journal: Journal, key: string) => ((await journal.get(key)) as { status?: string } | undefined)?.status;
+// A call's record is the store's (`tool_calls`): the run's entry of the call, read as the engine reads it.
+const statusOf = async (journal: Journal, runId: string, key: string) => ((await readToolEntry(toJournal(journal) as never, runId, key)) as { status?: string } | undefined)?.status;
 
 describe.each(STORES)('many workers resume one call once — %s', (_name, make) => {
   it.each([3, 5, 8])('%i workers resume the same call at once, random crashes (journal stops answering, effect lands or not), truthful recover(): landings per call', async (N) => {
@@ -70,7 +73,7 @@ describe.each(STORES)('many workers resume one call once — %s', (_name, make) 
       // Survivors: keep resuming until a terminal record (or 30 tries).
       for (let t = 0; t < 30; t++) {
         await sleep(150);
-        const st = await statusOf(storage.runs, runKeys.tool(runId, 'c1'));
+        const st = await statusOf(storage.runs, runId, runKeys.tool(runId, 'c1'));
         if (st === 'succeeded') break;
         await settled(durableTool(tool as any, { journal: storage.runs, runId } as unknown as DurableCtx, 'charge').execute!({ x: 1 }, { toolCallId: 'c1' } as any));
       }

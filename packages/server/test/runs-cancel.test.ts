@@ -64,7 +64,7 @@ const run = (api: any, runId: string, headers: Record<string, string> = {}) =>
 
 describe('@gnldev/server GET /runs (P0.3 pagination + filters)', () => {
   it('no params → EXACTLY the legacy array response (backward compat)', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: mkModel('ok') } } });
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: mkModel('ok') } } }, { allowOpenAccess: true });
     await run(api, 'r1');
     await run(api, 'r2');
     const res = await call(api, '/runs');
@@ -84,7 +84,7 @@ describe('@gnldev/server GET /runs (P0.3 pagination + filters)', () => {
           guard: () => ({ action: 'require-approval' as const }),
         },
       },
-    });
+    }, { allowOpenAccess: true });
     await run(api, 'done-1');
     await call(api, '/agents/stall/run', {
       method: 'POST', headers: { 'content-type': 'application/json' },
@@ -102,7 +102,7 @@ describe('@gnldev/server GET /runs (P0.3 pagination + filters)', () => {
   });
 
   it('?limit clamps to [1,1000]; ?cursor round-trips a page', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: mkModel('ok') } } });
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: mkModel('ok') } } }, { allowOpenAccess: true });
     for (let i = 0; i < 3; i++) await run(api, `r${i}`);
     const p1 = await (await call(api, '/runs?limit=2')).json();
     expect(p1.items.length).toBe(2);
@@ -112,7 +112,7 @@ describe('@gnldev/server GET /runs (P0.3 pagination + filters)', () => {
   });
 
   it('invalid ?status= → 400', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: mkModel('ok') } } });
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: mkModel('ok') } } }, { allowOpenAccess: true });
     const res = await call(api, '/runs?status=bogus');
     expect(res.status).toBe(400);
     const body = await res.json();
@@ -123,7 +123,7 @@ describe('@gnldev/server GET /runs (P0.3 pagination + filters)', () => {
 describe('@gnldev/server POST /runs/:id/cancel (P0.3)', () => {
   it('aborts the composed AbortSignal reaching an in-flight stream generation on this instance', async () => {
     const captured: { signal?: AbortSignal } = {};
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { chat: { model: mkNeverEndingStreamModel(captured) } } });
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { chat: { model: mkNeverEndingStreamModel(captured) } } }, { allowOpenAccess: true });
     const streamRes = await call(api, '/agents/chat/stream', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -152,7 +152,7 @@ describe('@gnldev/server POST /runs/:id/cancel (P0.3)', () => {
   it('unknown run id / a run belonging to a different organization → 404 (no existence leak)', async () => {
     const api = createRestApi(
       { journal: new InMemoryJournal(), agents: { a: { model: mkModel('ok') } } },
-      { org: {} },
+      { allowOpenAccess: true, org: {} },
     );
     await run(api, 'r-acme', { 'x-gnl-org': 'acme' });
 

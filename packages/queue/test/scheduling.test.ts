@@ -10,47 +10,48 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { InMemoryStorage, acquireRunLock, type Storage } from '@gnldev/durable';
+import { InMemoryStorage, type Storage } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
 import * as queue from '../src/index.js';
 import { enqueue, createWorker, retryJob, cancelJob, type JobHandler } from '../src/index.js';
 import { listAllJobs as listJobs } from './fixtures/k5-list-all.js';
+import { storeOf, advance } from './fixtures/queue-store-view.js';
 
-const T0 = Date.UTC(2026, 9, 2, 12, 0, 0);
-function frozenClock() {
-  vi.useFakeTimers({ toFake: ['Date'] });
-  vi.setSystemTime(T0);
-}
+// A job's due time and its retry delay are the STORE's clock (CHANGELOG: "a job's due time and its retry delay are judged on
+// the store's clock, not the worker's"), which a fake `Date` does not move. Time passes the store's own way: its stored times
+// move back (`advance`). A delay is asserted with a margin of seconds, so the real time a test takes cannot make a job due.
+const MIN = 60_000;
 afterEach(() => vi.useRealTimers());
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe('K1 — the four reported gaps', () => {
   it('a failed job waits its retry delay before the next attempt', async () => {
-    frozenClock();
     const storage = new InMemoryStorage();
     let calls = 0;
-    const worker = createWorker(storage, { t: async () => { calls++; throw new Error('boom'); } }, { retryDelayMs: 1_000 });
+    const worker = createWorker(storage, { t: async () => { calls++; throw new Error('boom'); } }, { retryDelayMs: MIN });
     await enqueue(storage.work!, 't', {}, { id: 'j' });
     expect(await worker.runOnce()).toBe(true);
     expect(calls).toBe(1);
     // Immediately after the failure the job is not eligible.
     expect(await worker.runOnce()).toBe(false);
     expect(calls).toBe(1);
-    vi.setSystemTime(T0 + 1_000);
+    await advance(storage.work!, MIN - 5_000); // short of the delay
+    expect(await worker.runOnce()).toBe(false);
+    expect(calls).toBe(1);
+    await advance(storage.work!, 5_000); // the delay has passed
     expect(await worker.runOnce()).toBe(true);
     expect(calls).toBe(2);
   });
 
   it('a job enqueued with runAt does not run before that time', async () => {
-    frozenClock();
     const storage = new InMemoryStorage();
     let calls = 0;
     const worker = createWorker(storage, { t: async () => { calls++; } });
-    await enqueue(storage.work!, 't', {}, { id: 'later', runAt: T0 + 60_000 });
+    await enqueue(storage.work!, 't', {}, { id: 'later', runAt: Date.now() + MIN });
     expect(await worker.runOnce()).toBe(false);
     expect(calls).toBe(0);
-    vi.setSystemTime(T0 + 60_000);
+    await advance(storage.work!, MIN);
     expect(await worker.runOnce()).toBe(true);
     expect(calls).toBe(1);
   });
@@ -90,40 +91,42 @@ const allDone = async (storage: Storage, n: number) =>
 
 describe('retry delay — siblings', () => {
   it('the delay holds for EVERY worker on the storage, not just the one that saw the failure', async () => {
-    frozenClock();
     const storage = new InMemoryStorage();
     let calls = 0;
     const fail: JobHandler = async () => { calls++; throw new Error('boom'); };
-    const w1 = createWorker(storage, { t: fail }, { owner: 'w1', retryDelayMs: 5_000 });
+    const w1 = createWorker(storage, { t: fail }, { owner: 'w1', retryDelayMs: MIN });
     const w2 = createWorker(storage, { t: fail }, { owner: 'w2', retryDelayMs: 0 });
     await enqueue(storage.work!, 't', {}, { id: 'j' });
+    const before = Date.now();
     expect(await w1.runOnce()).toBe(true);
-    // w2 has no delay of its own, but the delay is the job's (`qnext`), written by the worker that failed it.
+    const after = Date.now();
+    // w2 has no delay of its own, but the delay is the job's, written by the worker that failed it.
     expect(await w2.runOnce()).toBe(false);
     expect(calls).toBe(1);
-    expect((await listJobs(storage.work!))[0]!.notBefore).toBe(T0 + 5_000);
-    vi.setSystemTime(T0 + 5_000);
+    const notBefore = (await listJobs(storage.work!))[0]!.notBefore;
+    expect(notBefore, 'the job says when it may run again: the failure time plus the delay, on the store clock').toBeGreaterThanOrEqual(before + MIN);
+    expect(notBefore).toBeLessThanOrEqual(after + MIN);
+    await advance(storage.work!, MIN);
     expect(await w2.runOnce()).toBe(true);
     expect(calls).toBe(2);
   });
 
   it('a delay function sees the attempt number; the last attempt dead-letters without waiting', async () => {
-    frozenClock();
     const storage = new InMemoryStorage();
     const seen: number[] = [];
     const worker = createWorker(storage, { t: async () => { throw new Error('boom'); } }, {
       maxAttempts: 3,
-      retryDelayMs: (n) => { seen.push(n); return 1_000 * 2 ** (n - 1); },
+      retryDelayMs: (n) => { seen.push(n); return MIN * 2 ** (n - 1); },
     });
     await enqueue(storage.work!, 't', {}, { id: 'j' });
-    expect(await worker.runOnce()).toBe(true); // attempt 1 → wait 1s
-    vi.setSystemTime(T0 + 999);
+    expect(await worker.runOnce()).toBe(true); // attempt 1 → wait 1 min
+    await advance(storage.work!, MIN - 5_000);
     expect(await worker.runOnce()).toBe(false);
-    vi.setSystemTime(T0 + 1_000);
-    expect(await worker.runOnce()).toBe(true); // attempt 2 → wait 2s
-    vi.setSystemTime(T0 + 2_999);
+    await advance(storage.work!, 5_000);
+    expect(await worker.runOnce()).toBe(true); // attempt 2 → wait 2 min
+    await advance(storage.work!, 2 * MIN - 5_000);
     expect(await worker.runOnce()).toBe(false);
-    vi.setSystemTime(T0 + 3_000);
+    await advance(storage.work!, 5_000);
     expect(await worker.runOnce()).toBe(true); // attempt 3 → dead letter
     expect(seen).toEqual([1, 2]);
     const [job] = await listJobs(storage.work!);
@@ -132,7 +135,6 @@ describe('retry delay — siblings', () => {
   });
 
   it('a restarted worker (new process on the same SQLite file) still waits the delay', async () => {
-    frozenClock();
     const dir = mkdtempSync(join(tmpdir(), 'gnl-q-delay-'));
     try {
       const file = join(dir, 'q.db');
@@ -145,7 +147,7 @@ describe('retry delay — siblings', () => {
       const b = new SqliteStorage(file);
       const restarted = createWorker(b as unknown as Storage, { t: fail });
       expect(await restarted.runOnce()).toBe(false);
-      vi.setSystemTime(T0 + 10_000);
+      await advance(b.work, 10_000);
       expect(await restarted.runOnce()).toBe(true);
       expect(calls).toBe(2);
       await b.close();
@@ -157,17 +159,16 @@ describe('retry delay — siblings', () => {
 
 describe('runAt — siblings', () => {
   it('a delayed job survives a restart and runs once its time comes, exactly once', async () => {
-    frozenClock();
     const dir = mkdtempSync(join(tmpdir(), 'gnl-q-runat-'));
     try {
       const file = join(dir, 'q.db');
       let calls = 0;
       const a = new SqliteStorage(file);
-      await enqueue(a.work, 't', {}, { id: 'later', runAt: new Date(T0 + 60_000) });
+      await enqueue(a.work, 't', {}, { id: 'later', runAt: new Date(Date.now() + MIN) });
       expect(await createWorker(a as unknown as Storage, { t: async () => { calls++; } }).runOnce()).toBe(false);
       await a.close();
-      vi.setSystemTime(T0 + 60_000);
       const b = new SqliteStorage(file);
+      await advance(b.work, MIN);
       const w = createWorker(b as unknown as Storage, { t: async () => { calls++; } });
       expect(await w.runOnce()).toBe(true);
       expect(await w.runOnce()).toBe(false);
@@ -179,28 +180,27 @@ describe('runAt — siblings', () => {
   });
 
   it('a delayed job neither blocks the jobs behind it nor gets skipped by the cursor', async () => {
-    frozenClock();
     const storage = new InMemoryStorage();
     const ran: string[] = [];
     const worker = createWorker(storage, { t: async (p) => { ran.push(p.n); } });
-    await enqueue(storage.work!, 't', { n: 'later' }, { id: 'later', runAt: T0 + 1_000 });
+    await enqueue(storage.work!, 't', { n: 'later' }, { id: 'later', runAt: Date.now() + 3_600_000 });
     // More than one store page (50) behind it, so the cursor has pages it could advance over.
     for (let i = 0; i < 60; i++) await enqueue(storage.work!, 't', { n: `now-${i}` }, { id: `now-${i}` });
     expect(await worker.drain()).toBe(60);
     expect(ran).not.toContain('later');
-    vi.setSystemTime(T0 + 1_000);
+    await advance(storage.work!, 3_600_000);
     expect(await worker.drain()).toBe(1);
     expect(ran.at(-1)).toBe('later');
   });
 
   it('re-enqueuing the same id keeps the first runAt; an invalid runAt is refused', async () => {
-    frozenClock();
     const storage = new InMemoryStorage();
     const worker = createWorker(storage, { t: async () => {} });
-    await enqueue(storage.work!, 't', {}, { id: 'x', runAt: T0 + 1_000 });
+    const runAt = Date.now() + MIN;
+    await enqueue(storage.work!, 't', {}, { id: 'x', runAt });
     await enqueue(storage.work!, 't', {}, { id: 'x' });
     expect(await worker.runOnce()).toBe(false);
-    expect((await listJobs(storage.work!))[0]!.notBefore).toBe(T0 + 1_000);
+    expect((await listJobs(storage.work!))[0]!.notBefore).toBe(runAt);
     await expect(enqueue(storage.work!, 't', {}, { runAt: new Date('nope') })).rejects.toThrow(/invalid runAt/);
   });
 });
@@ -246,10 +246,9 @@ describe('cancelJob — siblings', () => {
   });
 
   it('a job waiting out its retry delay is cancelled for good; finished jobs and repeats are no-ops', async () => {
-    frozenClock();
     const storage = new InMemoryStorage();
     let calls = 0;
-    const worker = createWorker(storage, { t: async () => { calls++; throw new Error('boom'); }, ok: async () => {} }, { retryDelayMs: 1_000 });
+    const worker = createWorker(storage, { t: async () => { calls++; throw new Error('boom'); }, ok: async () => {} }, { retryDelayMs: MIN });
     const id = await enqueue(storage.work!, 't', {}, { id: 'j' });
     const done = await enqueue(storage.work!, 'ok', {}, { id: 'd' });
     await worker.drain();
@@ -257,7 +256,7 @@ describe('cancelJob — siblings', () => {
     expect(await cancelJob(storage.work!, id)).toBe(false); // already cancelled
     expect(await cancelJob(storage.work!, done)).toBe(false); // already done
     expect(await cancelJob(storage.work!, 'no-such-job')).toBe(false);
-    vi.setSystemTime(T0 + 10_000);
+    await advance(storage.work!, 10 * MIN); // well past the delay it was waiting out
     expect(await worker.runOnce()).toBe(false);
     expect(calls).toBe(1);
     expect(await retryJob(storage.work!, id)).toBeNull(); // not a dead letter
@@ -291,15 +290,19 @@ describe('concurrency — siblings', () => {
 
   it('a slot held by a crashed worker is reclaimed after ttlMs — a crash never leaks capacity', async () => {
     const storage = new InMemoryStorage();
-    let calls = 0;
-    // A worker that took the only slot and died: its lease is never renewed or released.
-    expect(await acquireRunLock(storage.runs as any, 'qslot:t:0', 'dead-worker', 40)).not.toBeNull();
-    const worker = createWorker(storage, { t: async () => { calls++; } }, { ttlMs: 40, typeConcurrency: { t: 1 } });
+    const ran: string[] = [];
+    await enqueue(storage.work!, 't', {}, { id: 'dead-job' });
+    // A worker that took the type's only slot and died: its lease is never renewed or released (a real take of the store).
+    const q = (await storeOf(storage.work!)).queue;
+    expect((await q.takeJob({ owner: 'dead-worker', leaseMs: 40, limits: { t: 1 } })).job?.jobId).toBe('dead-job');
+    const worker = createWorker(storage, { t: async (_p, ctx) => { ran.push(ctx.jobId); } }, { ttlMs: 40, typeConcurrency: { t: 1 } });
     await enqueue(storage.work!, 't', {}, { id: 'j' });
-    expect(await worker.runOnce()).toBe(false);
-    await sleep(60);
-    expect(await worker.runOnce()).toBe(true);
-    expect(calls).toBe(1);
+    expect(await worker.runOnce()).toBe(false); // the type's slot is held: 'j' waits behind it
+    expect(ran).toEqual([]);
+    await sleep(80);
+    expect(await worker.drain()).toBe(2); // the slot is free again: the dead worker's job runs again, then 'j'
+    expect(ran.sort()).toEqual(['dead-job', 'j']);
+    expect((await listJobs(storage.work!)).map((j) => j.status)).toEqual(['done', 'done']);
   });
 
   it('2 workers × 4 slots, 40 jobs: every job runs exactly once', async () => {

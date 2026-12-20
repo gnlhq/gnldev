@@ -1,8 +1,9 @@
 // Over the real AgentMemory, a recalled row from ANOTHER thread of the same person (resource-scope recall,
 // with and without messageRange expansion) is still labelled recall by the layout, and the layout reads present.
 import { describe, it, expect, vi, beforeAll } from 'vitest';
-import { InMemoryStorage, runDurable, runKeys, readRunMemoryLayout } from '@gnldev/durable';
+import { InMemoryStorage, runDurable, readRunMemoryLayout } from '@gnldev/durable';
 import { AgentMemory } from '../src/index.js';
+import { frozenOnStore } from './store-rows.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 // Diagnostics, printed with GNL_TEST_VERBOSE=1.
@@ -23,13 +24,12 @@ describe('resource-scope recall', () => {
     it(`a recalled row from another thread of the same person (messageRange ${messageRange})`, async () => {
       const storage = new InMemoryStorage();
       const mem = new AgentMemory({ storage, embed, recentN: 2, recall: { topK: 1, scope: 'resource', messageRange } });
-      await storage.memory.upsertThread({ id: 'other', resourceId: 'ayse', createdAt: 1, updatedAt: 1 });
-      await storage.memory.upsertThread({ id: 'cur', resourceId: 'ayse', createdAt: 2, updatedAt: 2 });
+      await mem.createThread({ id: 'other', resourceId: 'ayse' });
+      await mem.createThread({ id: 'cur', resourceId: 'ayse' });
       await mem.append('other', [u('hello'), a('hi'), u('refund for order 7 please'), a('done'), u('bye')]);
       await mem.append('cur', [u('weather today'), a('sunny'), u('joke please'), a('a joke')]);
       await runDurable({ runId: 'rs' + messageRange, journal: storage.runs, memory: mem, threadId: 'cur', resourceId: 'ayse', model, prompt: 'what about my refund?' } as any);
-      const rec: any = await storage.runs.get(runKeys.memoryContext('rs' + messageRange));
-      const inp: any = await storage.runs.get(runKeys.input('rs' + messageRange));
+      const { rec, inp } = await frozenOnStore(storage, 'rs' + messageRange); // the run's frozen request on the store
       const reading = await readRunMemoryLayout(storage.runs, 'rs' + messageRange);
       const L = rec.layout;
       log('resource', messageRange, { input: inp.messages.map(text), layout: L, recalled: rec.recalled.map((r: any) => [r.threadId, r.seq]), recentCount: rec.recentCount, reading: reading.status });

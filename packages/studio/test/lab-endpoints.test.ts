@@ -1,8 +1,17 @@
 // The Lab tab's routes: on only when the host gives `lab`; a run is looked up through THIS request's
 // org-scoped reader (another organization's run is not found); an explanation calls a model many times,
 // so it takes 'write', is validated against what the host offers, and is audited. A plan calls no model.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, purgeRun, withOrg } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, purgeRun, withOrg, completeRunOnStore, recordsOf, STAFF } from '@gnldev/durable';
+import { dumpHits } from '../../durable/test/store/erasure/fixture.js';
+import { frozenRequestOf } from '../../durable/src/run-identity.js';
+import { scopeOf } from '../../durable/src/store-scope.js';
+import { seedModelStep } from '../../durable/test/store-seed.js';
+
+// ONE copy of durable: the journal this file makes, the helper that admits on it and the server that reads it must
+// all share one store link (a second copy refuses the first copy's journal by design), so `@gnldev/durable` is the
+// source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 import { createStudioApi, type StudioLab } from '../src/server.js';
 import { call } from './call.js';
 
@@ -18,14 +27,30 @@ const authProvider = {
 };
 const AS = { acme: { authorization: 'Bearer acme' }, globex: { authorization: 'Bearer globex' } };
 
+/**
+ * A completed run of `org` on the store: admitted (of `agent`, when it has one), its model step answered, its input frozen
+ * as the engine freezes it, then ended through the engine's finish.
+ */
+async function seedRun(journal: InMemoryJournal, org: string, runId: string, prompt: string, agent?: string): Promise<void> {
+  const scoped = withOrg(journal, org);
+  const epoch = await seedModelStep(scoped, runId, { content: [{ type: 'text', text: 'ok' }], finishReason: 'stop', usage: { inputTokens: 10, outputTokens: 1, totalTokens: 11 } },
+    { end: 'open', ...(agent ? { entityName: agent } : {}) });
+  const s = await scopeOf(scoped, 'seedRun');
+  expect(await s.store.messages.freezeInput({ ...s.at, runId, attemptEpoch: epoch, freeze: { input: { prompt }, origin: 'host' } } as never)).toBe('frozen');
+  await completeRunOnStore(scoped, runId, epoch);
+}
+
 async function seeded() {
   const j = new InMemoryJournal();
-  for (const [org, run] of [['acme', 'r-acme'], ['globex', 'r-globex']] as const) {
-    await j.put(`org:${org}:${run}:input`, { prompt: 'hi', agent: 'support', at: 1 });
-    await j.put(`org:${org}:${run}:model:0`, { content: [{ type: 'text', text: 'ok' }], finishReason: 'stop', usage: { inputTokens: { total: 10 }, outputTokens: { total: 1 } } });
-    await j.put(`org:${org}:${run}:outcome`, { status: 'completed', at: 3 });
-  }
+  for (const [org, run] of [['acme', 'r-acme'], ['globex', 'r-globex']] as const) await seedRun(j, org, run, 'hi', 'support');
   return j;
+}
+
+/** A run's record as the stand-in lab shows it: the input the store froze, and the agent the run was admitted for. */
+async function inputOf(journal: any, runId: string) {
+  const frozen = await frozenRequestOf(journal, runId);
+  const run = (await journal.listRuns()).find((r: { runId: string }) => r.runId === runId);
+  return frozen ? { ...frozen.input, agent: run?.agent } : undefined;
 }
 
 /** A stand-in lab that reports what it was asked and what its reader can see. */
@@ -35,12 +60,12 @@ function recordingLab() {
   const capsuled: unknown[] = [];
   const lab: StudioLab = {
     catalog: () => ({ agents: ['support'], models: ['cheap/model'] }),
-    plan: async (journal, req) => ({ ...req, input: await journal.get(`${req.runId}:input`) }),
+    plan: async (journal, req) => ({ ...req, input: await inputOf(journal, req.runId) }),
     explain: async (_journal, req) => { explained.push(req); return { runId: req.runId, shares: [] }; },
     scenarios: () => [{ id: 'refund-full', category: 'support', prompt: 'Refund order 1042.' }],
     formPlan: (req) => { if (req.scenarios?.includes('nope')) throw new RangeError("@gnldev/lab: no scenario 'nope'"); return { ...req, forms: 4 }; },
     bestForm: async (req) => { formed.push(req); return { best: { components: ['section 1'] } }; },
-    capsuleBase: async (journal, req) => ({ runId: req.runId, input: await journal.get(`${req.runId}:input`) }),
+    capsuleBase: async (journal, req) => ({ runId: req.runId, input: await inputOf(journal, req.runId) }),
     capsule: async (_journal, req) => { capsuled.push(req); return { runId: req.runId, paths: [] }; },
   };
   return { lab, explained, formed, capsuled };
@@ -51,12 +76,12 @@ const post = (app: any, path: string, body: unknown, headers: Record<string, str
 
 describe('the lab tab', () => {
   it('capabilities.lab only when the host gives one; without it every route answers 501', async () => {
-    const off = createStudioApi({ reader: await seeded() });
+    const off = createStudioApi({ allowOpenAccess: true, reader: await seeded() });
     expect((await (await call(off, '/capabilities')).json()).lab).toBe(false);
     expect((await call(off, '/lab')).status).toBe(501);
     expect((await call(off, '/lab/plan?runId=r-acme&model=cheap/model')).status).toBe(501);
     expect((await post(off, '/lab/explain', { runId: 'r-acme', model: 'cheap/model' })).status).toBe(501);
-    const on = createStudioApi({ reader: await seeded(), lab: recordingLab().lab });
+    const on = createStudioApi({ allowOpenAccess: true, reader: await seeded(), lab: recordingLab().lab });
     expect((await (await call(on, '/capabilities')).json()).lab).toBe(true);
     expect(await (await call(on, '/lab')).json()).toEqual({ agents: ['support'], models: ['cheap/model'] });
   });
@@ -177,12 +202,16 @@ describe('the lab tab', () => {
     const list = async (q: string) => (await (await call(app, `/lab/experiments?${q}`, { headers: AS.acme })).json()).items;
     expect(await list('kind=explain&target=r-acme')).toHaveLength(1);
     expect(await list('kind=capsule&target=r-acme')).toHaveLength(1);
-    expect((await j.listKeys('org:acme:r-acme:derived:lab:exp:')).length).toBe(2);
-    expect((await j.listKeys('org:acme:__lab__:exp:capsule:')).length).toBe(0); // nothing of the run's left outside it
+    // The experiments on the run are the organization's `lab:exp` records (labelled with the run), the run's own: two of them.
+    const kept = async (prefix: string) => recordsOf(withOrg(j, 'acme') as never, 'lab test').listRecords('lab:exp', prefix);
+    expect((await kept('explain:r-acme:')).length + (await kept('capsule:r-acme:')).length).toBe(2);
+    expect((await kept('capsule:')).length, 'every kept capsule is the run\'s: nothing of it outside').toBe(1);
+    const store = (await scopeOf(j, 'lab test')).store;
+    expect(Object.keys(await dumpHits(store as never, 'Ayse SECRET')).length, 'the person\'s text is on the store before the purge').toBeGreaterThan(0);
     await purgeRun(withOrg(j, 'acme') as any, 'r-acme');
     expect(await list('kind=explain&target=r-acme')).toEqual([]);
     expect(await list('kind=capsule&target=r-acme')).toEqual([]);
-    expect(JSON.stringify([...(j as any).store.entries()])).not.toContain('Ayse SECRET');
+    expect(await dumpHits(store as never, 'Ayse SECRET'), 'no table of the store holds the person\'s text after the purge').toEqual({});
     expect(await list('kind=best-form')).toHaveLength(1); // an agent's, no run's: not the run's to take
   });
 
@@ -197,8 +226,7 @@ describe('the lab tab', () => {
   it("the real lab names why a run is refused: a scheduler run has no agent, another agent was not given it", async () => {
     const { studioLab } = await import('../../lab/src/index.js');
     const j = await seeded();
-    await j.put('org:acme:r-sched:input', { prompt: 'tick', at: 1 });
-    await j.put('org:acme:r-sched:outcome', { status: 'completed', at: 2 });
+    await seedRun(j, 'acme', 'r-sched', 'tick');
     const lab = studioLab({ config: { agents: { billing: {} } }, models: { 'cheap/model': 'cheap/model' as never } });
     const app = createStudioApi({ reader: j, auth: authProvider as any, lab: lab as never });
     const none = await call(app, '/lab/plan?runId=r-sched&model=cheap/model', { headers: AS.acme });
@@ -210,7 +238,7 @@ describe('the lab tab', () => {
 
   it("a new agent's form: the plan reads no journal; trying the forms is validated and audited", async () => {
     const { lab, formed } = recordingLab();
-    const app = createStudioApi({ reader: await seeded(), lab });
+    const app = createStudioApi({ allowOpenAccess: true, reader: await seeded(), lab });
     expect((await (await call(app, '/lab/scenarios?agent=support')).json()).items[0].id).toBe('refund-full');
     expect((await call(app, '/lab/scenarios?agent=nobody')).status).toBe(400);
     expect(await (await call(app, '/lab/form-plan?agent=support&trials=3&scenarios=refund-full')).json()).toEqual({ agent: 'support', trials: 3, scenarios: ['refund-full'], forms: 4 });
@@ -224,7 +252,7 @@ describe('the lab tab', () => {
     expect(formed).toEqual([{ agent: 'support', model: 'cheap/model', trials: 2, scenarios: ['refund-full'] }]);
     const audit = await (await call(app, '/audit?action=lab.best-form')).json();
     expect(audit.items[0]).toMatchObject({ actor: 'ops@acme.co', target: 'support', detail: { model: 'cheap/model', trials: 2 } });
-    const off = createStudioApi({ reader: await seeded() });
+    const off = createStudioApi({ allowOpenAccess: true, reader: await seeded() });
     expect((await post(off, '/lab/best-form', { agent: 'support', model: 'cheap/model' })).status).toBe(501);
   });
 

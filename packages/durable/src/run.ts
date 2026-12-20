@@ -1,33 +1,43 @@
 import { generateText, streamText, stepCountIs } from 'ai';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { memoryScopeOf, sameStoreScope, scopeOf, type StoreScope } from './store-scope.js';
+import { producedHalfKey, userHalfKey, type FreezeValues, type TurnHalf } from './store/messages/types.js';
+import { ThreadNotLiveError, refuseKeyValueJournal } from './store/errors.js';
+import { madeKindOf } from './store/link.js';
+import type { AnswerAnswer, RunCallRow } from './store/tool-calls/types.js';
+import { protectionsRecordOf, startedByOfId } from './store/admission/rules.js';
+import type { Admitted } from './store/admission/types.js';
+import { admitIn, frozenRequestOf, limitColumnsOf } from './run-identity.js';
+import { mintOf } from './run-id-grammar.js';
 import type { ToolSchemaRuleLike } from './types.js';
 import type { StreamTextResult } from 'ai';
 import { withDurableModel } from './durable-model.js';
-import { durableTools } from './durable-tool.js';
+import { durableTools, owesOutcomeQuestion } from './durable-tool.js';
 import { CLAIM_TTL_MS, claimIsLive, journalNow } from './liveness.js';
 import { RunDrainedError, holdWhile, bindOwnLiveness } from './process-liveness.js';
 import { acquireRunLock } from './run-lock.js';
-import { assertMayAnswer, answererOfCaller, startedByOf, needsOfSuspend, isSupersededFailure, type Answerer, type AnsweredAs, type Approvers, type OpenQuestion, type QuestionNeeds } from './approval-authority.js';
+import { assertMayAnswer, answererOfCaller, startedByOf, needsOfSuspend, type Answerer, type AnsweredAs, type Approvers, type OpenQuestion, type QuestionNeeds } from './approval-authority.js';
 import { AmbiguousApprovalKeyError, RunBusyError, runBusyMessage, SideEffectRetryBlockedError, RetryLimitExceededError, OutcomeUnknownError, RunThreadMismatchError, RunInputMismatchError, RunActorMismatchError, RunOwnerMismatchError, RunSweptError, ThreadOwnerMismatchError } from './errors.js';
 import { admitThreadRun } from './thread-owner.js';
-import { UNKNOWN, ownerFields, callerFromResourceId, callerOf, userIdOf, user, runIdentity, runOwnerOf, requestOf, actingCaller, assertRunTarget, runOwnerRefusal, claimRunOwner, ownerLabel, type Caller, type RunIdentity, type RunOwner, engineBorn } from './run-identity.js';
-import { withMintOf, assertRunIdSafe, runRecordPrefix, runRecordKey, isDerivedRunId } from './run-id-grammar.js';
+import { UNKNOWN, callerFromResourceId, callerOf, userIdOf, user, runIdentity, runOwnerOf, requestOf, actingCaller, assertRunTarget, runOwnerRefusal, ownerLabel, refuseSweptRunId, type Caller, type RunIdentity, type RunOwner, engineBorn } from './run-identity.js';
+import { withMintOf, assertRunIdSafe, runRecordKey, isDerivedRunId } from './run-id-grammar.js';
+import { warnSameIdDifferentContentAfter, agentRunKind, type IdNamedBy } from './run-input-warning.js';
 import { argsHash, rawInputFingerprint, type WorkScope, type WorkScopeKind } from './hash.js';
 import { recordIdemConflict } from './idem-ledger.js';
 import { createProcessorCtx, composePrepareStep, composeOnStepFinish, durableProcessorStep, ProcessorRetry, RetryExhaustedByProcessorError, type StepHookFailure } from './processor.js';
-import { loadReplayCache, runKeys, claim, assertJournalGuarantees } from './journal.js';
+import { loadReplayCache, runKeys, assertJournalGuarantees, nestedAgentRunId } from './journal.js';
 // Statically safe: model-router imports only ./journal, and the provider packages it can reach are
 // behind dynamic import(), so this costs the core bundle nothing.
 import { resolveModel, setChainToolShaper } from './model-router.js';
 import { stampFormat, upgradeFormat } from './format.js';
-import { recordRunUsage } from './budget.js';
-import { recordRunMetrics } from './metrics.js';
-import type { Journal, JournalReader, DurableCtx } from './journal.js';
+import type { Journal, JournalReader, DurableCtx, ToolAttempt } from './journal.js';
 import type { Guard, Interrupt } from './guard.js';
 import { addressedId } from './guard.js';
+import { questionIdOf, isAskedAgainId } from './call-identity.js';
 import { isGnlCallId, providerIdOf } from './call-identity.js';
-import { PROVENANCE_RECENT_CAP, messagePreview } from './memory.js';
-import type { Memory, MemoryContextProvenance } from './memory.js';
+import { loadReplayCalls, readRecordAt, recordOfRow, windowPointerOf } from './call-row.js';
+import { PROVENANCE_RECENT_CAP, messagePreview, storeKeptOf } from './memory.js';
+import type { Memory, MemoryContextProvenance, StoreKept } from './memory.js';
 import { buildMemoryLayout, settleProvenance, rowKey, type LayoutSeed, type MemoryLayout, type SystemSpans } from './memory-layout.js';
 import type { Processor, ProcessorCtx, ProcessorInput, ProcessorOutput } from './processor.js';
 import type { ModelInput, ToolSet } from './types.js';
@@ -35,19 +45,20 @@ import { DuplicateSideEffectError, RunLimitExceededError, TaintedSideEffectError
 import { assertNotCompensated, CompensatedRunError } from './compensation.js';
 import { assertNotCanceled } from './cancel.js';
 import { assertNotErased, erasureBaseline, runErasedSince, RunErasedError } from './erasure-fence.js';
+import { readRunTombstone, sweptRunRefusal } from './run-tombstone.js';
 import type { ErasureBaseline } from './erasure-fence.js';
-import { settleErasedRun, windowClaimPointerKey, type RunAppends } from './model.js';
-import { markRunTainted, readThreadTaint, readDirectRunTaint, recordTaintProvenance, isThreadTaintExpired } from './taint.js';
+import { settleErasedRun, type RunAppends } from './model.js';
+import { markRunTainted, readThreadTaint, readDirectRunTaint, recordTaintProvenance, isThreadTaintExpired, inheritParentTaint, taintContentHash } from './taint.js';
 import type { RunLimits } from './limits.js';
 
 import type { LanguageModelV4 } from '@ai-sdk/provider';
 import { systemText, finishReasonText, producedMessages, type InstructionsLike } from './sdk-compat.js';
 import { importOptionalPeer } from './optional-peer.js';
-import { attemptStart, runFailed, runFailedIfUnrecorded, runStarted, runSucceeded, classifyRunError, isRunFailure, readRunOutcome } from './outcome.js';
+import { completeRunOnStore, failRunOnStore, classifyRunError, isRunFailure, readRunOutcome } from './outcome.js';
 import { recordedInputProblem, type InputOrigin } from './request-body.js';
-import { recordRunOutput } from './scoring.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { refuseDurableArgNames, refuseRunLimitNames, RESUME_NAMES } from './option-names.js';
+import { LIMITS_LOST, PROTECTION_FIELDS, canon, protectionsOfRecord, stepBound, stepBoundOf, tightenLimits, type CallProtections, type RunProtections } from './recorded-protections.js';
 
 type GenerateTextOptions = Parameters<typeof generateText>[0];
 type StreamTextOptions = Parameters<typeof streamText>[0];
@@ -177,8 +188,9 @@ export type RunDurableArgs = GenerateTextOptions & {
   replayDisclosure?: 'explain' | 'silent';
   /** The developer's sentence for a repeat question (see question-text.ts); the default when absent or when it answers undefined. */
   questionText?: import('./question-text.js').QuestionTextHook;
-  /** FAZ-4: what a retention-swept runId's late retry does — 'ignore' (default, re-runs: today's
-   *  Behavior) or 'reject' (RunSweptError; the critical profile's choice). */
+  /** What a retention-swept runId's repeat does: 'reject' (the default, on every profile) refuses it with
+   *  RunSweptError; 'ignore' runs a RAW id once more on purpose (an id derived from a workKey is always refused:
+   *  a new workKey is new work). See run-tombstone.ts. */
   tombstonePolicy?: 'ignore' | 'reject';
   /** FAZ-4: opaque caller identity, bound into the frozen input FIRST-WINS — a different actor
    *  Re-driving the runId gets RunActorMismatchError. Absent on either side = no check (auth-less
@@ -293,8 +305,9 @@ export type StreamDurableArgs = StreamTextOptions & {
   replayDisclosure?: 'explain' | 'silent';
   /** The developer's sentence for a repeat question (see question-text.ts); the default when absent or when it answers undefined. */
   questionText?: import('./question-text.js').QuestionTextHook;
-  /** FAZ-4: what a retention-swept runId's late retry does — 'ignore' (default, re-runs: today's
-   *  Behavior) or 'reject' (RunSweptError; the critical profile's choice). */
+  /** What a retention-swept runId's repeat does: 'reject' (the default, on every profile) refuses it with
+   *  RunSweptError; 'ignore' runs a RAW id once more on purpose (an id derived from a workKey is always refused:
+   *  a new workKey is new work). See run-tombstone.ts. */
   tombstonePolicy?: 'ignore' | 'reject';
   /** FAZ-4: opaque caller identity, bound into the frozen input FIRST-WINS — a different actor
    *  Re-driving the runId gets RunActorMismatchError. Absent on either side = no check (auth-less
@@ -320,7 +333,31 @@ export type DurableResult = Awaited<ReturnType<typeof generateText>> & {
    *  answered from pre-existing journal records instead of executing. UI/adapters may surface it
    *  (badge, signed suffix); it never enters the model's context by itself — see DurableCtx.replayLog. */
   replayedToolCalls?: Array<{ toolCallId: string; toolName?: string; status: string; origin: 'self' | 'window' }>;
+  /**
+   * Set ONLY on a result handed back by a carrier that treats a run waiting on a call's OUTCOME question
+   * ("did this call's effect happen?" — OutcomeUnknownError) like a run suspended on an approval: the queue's
+   * `ctx.run` returns this result instead of throwing, so the job ends its delivery without a failed attempt.
+   * The wait is also in `interrupts` (an entry with `outcome: { key }` and no `needs`), so a handler that reads an
+   * empty `interrupts` as "finished" does not. No approval answers it: a person does, in `gnl pending`
+   * (declareInDoubtDone / declareInDoubtNotDone); then re-drive the run. `runDurable` itself throws OutcomeUnknownError and never
+   * sets it. Interim surface (K-4 decides the proper one).
+   */
+  outcomeUnknown?: OutcomeUnknownInfo;
 };
+
+/** What a run waits on when its outcome question is open (DurableResult.outcomeUnknown). */
+export interface OutcomeUnknownInfo {
+  /** The OutcomeUnknownError's message: what happened and how to answer. */
+  message: string;
+  /** The call's record (what `gnl pending` lists as `key`). */
+  key?: string;
+  toolCallId?: string;
+  toolName?: string;
+  /** The attempt the question is about. */
+  attempts?: number;
+  /** True when a person answers it (the call's process died or its body threw); absent at the retry ceiling. */
+  person?: true;
+}
 
 /**
  * Replay-disclosure model note (`replayDisclosure: 'explain'`): wraps the (possibly absent)
@@ -361,20 +398,64 @@ function withReplayDisclosure(prev: ((step: any) => any) | undefined, ctx: Durab
     const fresh = seen.filter((f) => f.origin === 'window' && f.status === 'succeeded');
     if (fresh.length === 0) return base;
     const names = [...new Set(fresh.map((f) => f.toolName ?? f.toolCallId))].join(', ');
-    const note = {
-      role: 'system' as const,
-      content:
-        `[gnl] The result(s) of ${names} above were NOT produced by this request — the same work was ` +
-        `already completed earlier and the recorded outcome was returned (nothing executed now). ` +
-        `Tell the user this explicitly, in their language: the operation was not performed again; ` +
-        `what they see is the record of the earlier one.`,
-    };
-    // The instructions this step would have gone out with (a prepareStep override wins over the call's own).
-    const b = (base ?? {}) as { instructions?: unknown; system?: unknown };
-    const cur = b.instructions ?? b.system ?? step.initialInstructions;
-    const head = cur === undefined ? [] : Array.isArray(cur) ? cur : [typeof cur === 'string' ? { role: 'system' as const, content: cur } : cur];
-    return { ...(base ?? {}), instructions: [...head, note] };
+    return withInstructionsNote(base, step,
+      `[gnl] The result(s) of ${names} above were NOT produced by this request — the same work was ` +
+      `already completed earlier and the recorded outcome was returned (nothing executed now). ` +
+      `Tell the user this explicitly, in their language: the operation was not performed again; ` +
+      `what they see is the record of the earlier one.`);
   };
+}
+
+/**
+ * A step's prepareStep result with one transient system note added to its instructions — the one transport the
+ * engine's notes to the model use (the replay-disclosure note, the attempt note): the instructions ride as the head
+ * `system` of the prompt, which every provider family accepts (a mid-list one is not: see withReplayDisclosure).
+ */
+function withInstructionsNote(base: any, step: any, content: string): any {
+  // The instructions this step would have gone out with (a prepareStep override wins over the call's own).
+  const b = (base ?? {}) as { instructions?: unknown; system?: unknown };
+  const cur = b.instructions ?? b.system ?? step.initialInstructions;
+  const head = cur === undefined ? [] : Array.isArray(cur) ? cur : [typeof cur === 'string' ? { role: 'system' as const, content: cur } : cur];
+  return { ...(base ?? {}), instructions: [...head, { role: 'system' as const, content }] };
+}
+
+/**
+ * THE ATTEMPT NOTE (Q6.3, V1, Y6): a call whose success came after more than one attempt — an `idempotent` tool the
+ * engine attempted again inside its step, or a call recover() or a person settled after it — is told to the model in
+ * the step that receives the success, beside the result: the tool result part is byte-identical to a first-attempt
+ * success, and the note names the tool, the call and how many attempts it took. Only this run's own attempts (X3).
+ * Always on (not
+ * behind `replayDisclosure`), only when the call took more than one attempt, and derived from the call's record
+ * (`attempts`, collected in `ctx.attemptLog` wherever the record answers the call), so a continuation after a kill
+ * between the success and the next step says the same. Transient like the replay note: never journaled.
+ */
+function withAttemptNote(prev: ((step: any) => any) | undefined, ctx: DurableCtx): (step: any) => Promise<any> {
+  let announced = 0;
+  return async (step: any) => {
+    const base = prev ? await prev(step) : undefined;
+    const log = ctx.attemptLog ?? [];
+    if (log.length <= announced) return base;
+    const seen = log.slice(announced);
+    announced = log.length;
+    // How many attempts the call took — never that its last body succeeded (Y6): a call recover() or a person settled
+    // after its attempts had a result no body of it returned.
+    const lines = seen.map((a) =>
+      `'${a.toolName ?? 'tool'}' (call ${providerAliasOf(a.toolCallId)}) took ${a.attempts} attempts: ` +
+      `an attempt that did not complete was made again with the same idempotency key.`);
+    return withInstructionsNote(base, step, `[gnl] ${lines.join(' ')} The result shown is the call's recorded result.`);
+  };
+}
+
+/**
+ * A stream's tool attempts as they end (Q6.2, `ctx.onToolAttempt`), held until the executor that drives the stream
+ * subscribes — its event log is where they are visible (`tool-attempt`). Only the executor path has an event log;
+ * a stream nobody subscribes to keeps them in memory for the run's length (one entry per attempt).
+ */
+function attemptFeed(ctx: DurableCtx): (to: (attempt: ToolAttempt) => void) => void {
+  const held: ToolAttempt[] = [];
+  let to: ((attempt: ToolAttempt) => void) | undefined;
+  ctx.onToolAttempt = (a) => { if (to) to(a); else held.push(a); };
+  return (listener) => { to = listener; for (const a of held.splice(0)) listener(a); };
 }
 
 function hasSuspend(part: any): boolean {
@@ -425,6 +506,8 @@ export function surfacedInterrupts(sus: any): Interrupt[] {
     reason: `The ${nested.agent ? `'${nested.agent}' ` : ''}sub-agent asks: ${i.reason ?? 'approval required'}`,
     ...(i.semPair ? { semPair: i.semPair } : {}),
     ...(i.needs ? { needs: i.needs } : {}),
+    // A descendant's OUTCOME question stays one at every depth (T3): named by its call's record, never an approval.
+    ...(i.outcome ? { outcome: i.outcome } : {}),
     delegatedTo: { runId: nested.runId, ...(nested.agent ? { agent: nested.agent } : {}), ...(i.delegatedTo ? { via: i.delegatedTo } : {}) },
   }));
 }
@@ -492,7 +575,18 @@ function errorFromBlocked(b: { code: string; message: string; detail?: any }): E
  */
 export function streamFinishError(steps: any[]): Error | undefined {
   const blocked = blockedFromSteps(steps);
-  if (blocked) return errorFromBlocked(blocked);
+  if (blocked) {
+    const err = errorFromBlocked(blocked);
+    // A STEP THAT WAITS ON AN OUTCOME QUESTION AND ON AN APPROVAL waits on both (Y8(b), R25): the approvals its other
+    // calls asked ride on the error (`alsoAsked`), so a parent delegating to this run surfaces each — the approval as
+    // an approval — instead of the outcome question alone (measured: the approval was visible only in pendingWork).
+    if (err instanceof OutcomeUnknownError) {
+      const asked: Interrupt[] = [];
+      for (const step of steps ?? []) for (const part of step.content ?? []) if (hasSuspend(part)) asked.push(...surfacedInterrupts(part.output.__gnl_suspend));
+      if (asked.length) Object.defineProperty(err, 'alsoAsked', { value: asked, enumerable: false, configurable: true });
+    }
+    return err;
+  }
   const limitBreach = limitBreachFromSteps(steps);
   if (limitBreach) {
     return limitBreach.kind === 'loop'
@@ -563,10 +657,158 @@ type TerminalMask = (prop: string, value: unknown, steps: any[]) => Promise<unkn
 //
 // `mask` (only passed when output processors exist) runs AFTER the breach gate: a breached run keeps
 // rejecting with the typed error, and only a clean run's value is transformed.
-function guardStreamTerminalPromises<T extends object>(raw: T, mask?: TerminalMask): T {
+/** The ending-write errors a caller-facing stream ended with: an executor reads them as `run_ending_not_recorded`. */
+const endingRefusals = new WeakSet<object>();
+/** Whether `e` is the store's refusal of a run's ending write, as a stream of the run ended with it. @internal */
+export function isEndingRefusal(e: unknown): boolean {
+  return typeof e === 'object' && e !== null && endingRefusals.has(e);
+}
+
+/** How long what a refused stream already holds may wait to be read before the stream errors (an error drops what is unread). */
+const UNREAD_BEFORE_ERROR_MS = 5_000;
+
+/** Waits until the reader has read what `controller` holds (or stops reading), so the error that follows drops nothing. */
+async function drained(controller: TransformStreamDefaultController<unknown>): Promise<void> {
+  const until = Date.now() + UNREAD_BEFORE_ERROR_MS;
+  while ((controller.desiredSize ?? 0) < 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 5));
+}
+
+/** The ending's answer: undefined when recorded (or no ending to wait for), else the store's error, marked. */
+async function endingAnswer(ending: () => Promise<void>): Promise<unknown> {
+  try {
+    await ending();
+    return undefined;
+  } catch (e) {
+    if (typeof e === 'object' && e !== null) endingRefusals.add(e);
+    return e ?? new Error('the run\'s ending was not recorded');
+  }
+}
+
+/**
+ * THE RUN'S PART STREAM, GATED ON ITS ENDING: what closes the run is held until the ending is recorded — the `finish`
+ * part, and a `finish-step` until a later part shows it was not the last step's. Recorded: they go out and the stream
+ * ends. Refused: they never go out; an `error` part with the store's error goes out instead, and the stream then ends
+ * with that error (`hard`, a caller's `fullStream`) or closes (`soft`, the source the result's own helpers read — their
+ * output is ended with the error by `tailGated`, the outermost layer, so no layer between drops the error part).
+ */
+function partsGated(stream: ReadableStream<unknown>, ending: () => Promise<void>, hard: boolean): ReadableStream<unknown> {
+  let held: unknown[] = [];
+  return stream.pipeThrough(new TransformStream<unknown, unknown>({
+    transform(chunk, controller) {
+      const type = (chunk as { type?: unknown } | null)?.type;
+      if (type === 'finish' || type === 'finish-step') { held.push(chunk); return; }
+      for (const h of held) controller.enqueue(h);
+      held = [];
+      controller.enqueue(chunk);
+    },
+    async flush(controller) {
+      const refused = await endingAnswer(ending);
+      if (refused === undefined) { for (const h of held) controller.enqueue(h); return; }
+      controller.enqueue({ type: 'error', error: refused });
+      if (!hard) return;
+      await drained(controller);
+      throw refused;
+    },
+  }));
+}
+
+/**
+ * The outermost layer of a stream the caller reads (text, a helper's output, a response body): on a refused ending it
+ * ends with the store's error once what it holds is read. `sseDone`: a response body, whose closing `data: [DONE]`
+ * (the model library's clean end of a chat stream) is not sent for a run whose ending was refused.
+ */
+function tailGated(stream: ReadableStream<unknown>, ending: () => Promise<void>, sseDone = false): ReadableStream<unknown> {
+  let last: unknown;
+  let has = false;
+  const isDone = (c: unknown) => (typeof c === 'string' ? c : c instanceof Uint8Array ? new TextDecoder().decode(c) : '').trim() === 'data: [DONE]';
+  return stream.pipeThrough(new TransformStream<unknown, unknown>({
+    transform(chunk, controller) {
+      if (!sseDone) { controller.enqueue(chunk); return; }
+      if (has) controller.enqueue(last);
+      last = chunk; has = true;
+    },
+    async flush(controller) {
+      const refused = await endingAnswer(ending);
+      if (has && !(refused !== undefined && isDone(last))) controller.enqueue(last);
+      if (refused === undefined) return;
+      await drained(controller);
+      throw refused;
+    },
+  }));
+}
+
+/** A `Response` whose body is `tailGated`, the status and headers kept. */
+function responseGated(made: Response, ending: () => Promise<void>): Response {
+  if (!made.body) return made;
+  return new Response(tailGated(made.body, ending, true) as ReadableStream<Uint8Array>, { status: made.status, statusText: made.statusText, headers: made.headers });
+}
+
+interface NodeResponseLike { writeHead(status: number, headers: Record<string, string>): unknown; write(chunk: Uint8Array, done?: (e?: unknown) => void): unknown; end(): unknown; destroy(error?: unknown): unknown }
+
+/** A gated `Response` piped to a Node response: a body that errors ABORTS it (`destroy`), never ends it as finished. */
+function pipeResponse(made: Response, res: NodeResponseLike): void {
+  const headers: Record<string, string> = {};
+  made.headers.forEach((v, k) => { headers[k] = v; });
+  res.writeHead(made.status, headers);
+  // What was written before the error reaches the client first (the error part): the abort waits for the last write.
+  let written: Promise<void> = Promise.resolve();
+  void (async () => {
+    try {
+      if (made.body) {
+        for await (const chunk of made.body as unknown as AsyncIterable<Uint8Array>) {
+          written = new Promise<void>((r) => { res.write(chunk, () => r()); });
+        }
+      }
+      res.end();
+    } catch (e) {
+      await Promise.race([written, new Promise<void>((r) => setTimeout(r, UNREAD_BEFORE_ERROR_MS))]);
+      res.destroy(e);
+    }
+  })();
+}
+
+/**
+ * The result's members that hand out its stream, each gated on the run's ending (THE STREAM'S LAST CHUNK WAITS FOR
+ * THE RUN'S ENDING). The model library's own helpers build them, reading the `soft` part stream (`this.stream`); the
+ * gate wraps only what they hand out. `null`: not one of them.
+ */
+function streamMember(target: any, prop: string, receiver: any, ending: () => Promise<void>): unknown {
+  // The result as its own helpers see it: `this.stream` is the soft part stream (made only for a member that reads it).
+  const soft = (): any => new Proxy(target, {
+    get(t: any, p, r) {
+      if (p === 'stream') return partsGated(Reflect.get(t, 'stream', t), ending, false);
+      const v = Reflect.get(t, p, r);
+      return typeof v === 'function' ? v.bind(r) : v;
+    },
+  });
+  const call = (name: string, args: unknown[]) => (Reflect.get(target, name, target) as (...a: unknown[]) => unknown).apply(soft(), args);
+  switch (prop) {
+    case 'stream': case 'fullStream': return partsGated(Reflect.get(target, 'stream', target), ending, true);
+    case 'textStream': case 'partialOutputStream': case 'experimental_partialOutputStream': case 'elementStream':
+      return tailGated(Reflect.get(target, prop, soft()) as ReadableStream<unknown>, ending);
+    case 'toUIMessageStream': return (o?: unknown) => tailGated(call('toUIMessageStream', [o]) as ReadableStream<unknown>, ending);
+    case 'toUIMessageStreamResponse': return (o?: unknown) => responseGated(call('toUIMessageStreamResponse', [o]) as Response, ending);
+    case 'toTextStreamResponse': return (i?: unknown) => responseGated(call('toTextStreamResponse', [i]) as Response, ending);
+    case 'pipeUIMessageStreamToResponse': return (res: NodeResponseLike, o?: unknown) => pipeResponse(responseGated(call('toUIMessageStreamResponse', [o]) as Response, ending), res);
+    case 'pipeTextStreamToResponse': return (res: NodeResponseLike, i?: unknown) => pipeResponse(responseGated(call('toTextStreamResponse', [i]) as Response, ending), res);
+    case 'consumeStream': {
+      const f = Reflect.get(target, prop, target) as (...a: unknown[]) => unknown;
+      return (...a: unknown[]) => f.apply(receiver, a);
+    }
+    default: return null;
+  }
+}
+
+function guardStreamTerminalPromises<T extends object>(raw: T, mask?: TerminalMask, ending?: () => Promise<void>): T {
   const cache = new Map<string, Promise<unknown>>();
   return new Proxy(raw, {
-    get(target: any, prop, _receiver) {
+    get(target: any, prop, receiver) {
+      // THE STREAM'S LAST CHUNK WAITS FOR THE RUN'S ENDING: a caller who reads a stream, or a server or chat UI that reads
+      // it through the result's helpers, is told a refused ending write as the stream's error, never a clean finish.
+      if (ending && typeof prop === 'string') {
+        const member = streamMember(target, prop, receiver, ending);
+        if (member !== null) return member;
+      }
       if (typeof prop === 'string' && STREAM_BREACH_REJECT_PROPS.has(prop)) {
         let gated = cache.get(prop);
         if (!gated) {
@@ -574,6 +816,8 @@ function guardStreamTerminalPromises<T extends object>(raw: T, mask?: TerminalMa
             const [value, steps] = await Promise.all([Reflect.get(target, prop, target), target.steps]);
             const err = streamFinishError(steps ?? []);
             if (err) throw err;
+            // The run's ending, once written: a write the store refused rejects the terminal promise (the caller is told).
+            if (ending) await ending();
             return mask ? await mask(prop, value, steps ?? []) : value;
           })();
           gated.catch(() => { /* pre-handled — the rejection is delivered to whoever awaits the getter */ });
@@ -616,25 +860,9 @@ function composeStopWhen(stopWhen: any, stepHookFailure?: StepHookFailure): any[
 }
 
 /**
- * AUDIT (approval first-class): the approval decision was not first-class in the journal —
- * `approvals` was passed as an EXTERNAL parameter on every call; in the 'approved but crashed before
- * the tool ran' scenario (approved, but the process died before execute completed), the decision was
- * not PERSISTED anywhere → resume would require the `approvals` parameter again, forcing the caller
- * to maintain its own decision history.
- *
- * This function is called at the START of runDurableInner/streamDurable (BEFORE ctx is set up), in
- * two steps:
- *  (a) writes EVERY decision that comes in via the parameter to the journal with `claim` — idempotent:
- *      `claim` only writes if the key is EMPTY, so the FIRST decision in the journal always wins
- *      (the exactly-once spirit — it NEVER overwrites with a DIFFERENT parameter that arrives later).
- *  (b) reads ALL recorded approvals for this run and MERGES them with the parameter — on conflict,
- *      the (FIRST) decision in the journal wins and is surfaced via `console.warn`.
- *
- * Read cost: a SINGLE enumeration call via `listKeys` + one `get` per approval record actually FOUND
- * (not for every possible tool/toolCallId — only for approval records that ACTUALLY exist).
- */
-/**
- * The journal shape of one human answer.
+ * The journal shape of one human answer, as 0.18 kept it (`<run>:approval:<id>`). The engine no longer reads or writes
+ * it: an answer is the store's (`answerQuestion` / `readAnswers`), and `gnl upgrade` carries this shape there
+ * (store/upgrade/questions.ts, read with `decisionOf`).
  *
  * WHY IT IS NO LONGER A BARE BOOLEAN. `true` is a decision with no author, no time and no state, and
  * all three were load-bearing:
@@ -665,11 +893,13 @@ export interface ApprovalRecord {
    * before this field existed: read as `'approve'` (it was given under the rules then in force).
    */
   grants?: QuestionNeeds;
+  /**
+   * The input fingerprint of the request that carried this answer (K-7b B64), kept on the write that records the
+   * answer. A later request with the same approval and the same fingerprint is that request resent (an at-least-once
+   * retry after a lost response), not new content. Absent on an answer recorded before this field (B66).
+   */
+  requestHash?: string;
 }
-
-/** A spent slot (`approvalScope: 'attempt'`) — a consumed answer, not an answer. */
-const isSpent = (raw: unknown): boolean =>
-  typeof raw === 'object' && raw !== null && (raw as { __gnl_approval_spent?: boolean }).__gnl_approval_spent === true;
 
 /**
  * The decision inside a row, whichever era wrote it. `undefined` = "no answer yet" (missing row,
@@ -700,7 +930,9 @@ function bindProviderAliases(open: ReadonlyMap<string, OpenQuestion>, runId: str
   const out: Record<string, boolean> = {};
   for (const [key, decision] of Object.entries(approvals)) {
     if (!aliases.includes(key) || open.has(key)) { out[key] = decision; continue; }
-    const hits = [...open.keys()].filter((id) => providerAliasOf(id) === key);
+    // A question asked again has an identity of its own (K-12): an answer given by the provider's bare id is the first
+    // question's, and never answers a later one.
+    const hits = [...open.keys()].filter((id) => providerAliasOf(id) === key && !isAskedAgainId(id));
     if (hits.length > 1) throw new AmbiguousApprovalKeyError({ runId, key, candidates: hits });
     const target = hits[0] ?? key;
     // The same question answered under both names: the GNL id's own answer stands.
@@ -710,69 +942,154 @@ function bindProviderAliases(open: ReadonlyMap<string, OpenQuestion>, runId: str
   return out;
 }
 
-/** Is this failed call's shared claim held by a question now (`isSupersededFailure`)? */
-async function supersededByQuestion(journal: Journal, rec: { status?: string; sideEffect?: boolean; mirrorOf?: string }): Promise<boolean> {
-  if (typeof rec.mirrorOf !== 'string') return false;
-  return isSupersededFailure(rec, await journal.get<{ status?: string }>(rec.mirrorOf));
-}
-
 /**
- * The run's OPEN questions, by id: its suspended tool calls, the questions its sub-agents surfaced
- * through them (addressed `<delegation id>/<child id>`), and the crash ladder's "it MAY have already run"
- * question — a side-effect call left `running` (a crash) or `failed` is asked about by the retry ladder
- * (SideEffectRetryBlockedError) under its own id, so a provider-id answer binds to it exactly as it does
- * to a suspended one.
+ * The run's OPEN questions, by id: its suspended tool calls and the questions its sub-agents surfaced
+ * through them (addressed `<delegation id>/<child id>`). A call whose attempt's outcome is unknown — left
+ * `running` by a process that died, `failed` by a side-effecting body that threw, or a 0.18 gate question
+ * over such an attempt — is NOT among them: whether its effect happened is the outcome question, which an
+ * approval does not answer (durable-tool owesOutcomeQuestion; answered through pending-work.ts).
  *
  * This is the one place "was this asked?" is answered, and with it "which kind of question is it?"
  * (`needs`: confirm or approve) — what `resolveApprovals` reads to ignore an answer nobody asked for and to
  * decide who may give the one that was asked.
  */
-async function openQuestions(journal: Journal, runId: string, max = 500): Promise<Map<string, OpenQuestion>> {
-  const out = new Map<string, OpenQuestion>();
-  const prefix = runKeys.tool(runId, '');
-  type Sus = { kind?: string; needs?: unknown; toolCallId?: string; toolName?: string; args?: unknown; nested?: { interrupts?: Array<{ toolCallId?: string; toolName?: string; args?: unknown; needs?: unknown; kind?: string }> } };
-  for (const key of (await journal.listKeys(prefix)).slice(0, max)) {
-    const rec = await journal.get<{ status?: string; sideEffect?: boolean; mirrorOf?: string; toolName?: string; input?: unknown; output?: { __gnl_suspend?: Sus } }>(key);
-    const id = key.slice(prefix.length);
-    // Left running or failed after it may have reached the provider: whether it happened is not the
-    // requester's to say, so it is an APPROVE question whatever gate first asked about the call.
-    if (rec?.status === 'running' || (rec?.status === 'failed' && rec.sideEffect === true && !(await supersededByQuestion(journal, rec)))) {
-      out.set(id, { toolCallId: id, needs: 'approve', ...(rec.toolName !== undefined ? { toolName: rec.toolName } : {}), ...(rec.input !== undefined ? { args: rec.input } : {}) });
-      continue;
-    }
+async function openQuestions(journal: Journal, runId: string, max = 500): Promise<Map<string, AskedQuestion>> {
+  const out = new Map<string, AskedQuestion>();
+  type Sus = { kind?: string; needs?: unknown; toolCallId?: string; toolName?: string; args?: unknown; nested?: { runId?: string; interrupts?: Array<{ toolCallId?: string; toolName?: string; args?: unknown; needs?: unknown; kind?: string }> } };
+  type Rec = { status?: string; sideEffect?: boolean; mirrorOf?: string; toolName?: string; input?: unknown; output?: { __gnl_suspend?: Sus } };
+  // The run's calls, each its own row in the store (its `result` the question's sentinel, written with the question's
+  // row in one transaction): a call-mode call's record, a windowed call's mirror (B4 S4) — a mirror whose row also
+  // points at its window is still the call's question (a row with no record yet reads as none).
+  const recs: Array<{ id: string; rec: Rec | undefined }> = [];
+  const s = await scopeOf(journal, 'openQuestions');
+  for (const r of await s.store.toolCalls.listRunCalls({ ...s.at, runId })) {
+    if (r.dedupe !== 'call') continue;
+    recs.push({ id: r.toolCallId, rec: recordOfRow(r) as Rec | undefined });
+  }
+  for (const { id, rec } of recs.slice(0, max)) {
+    // A call whose attempt's outcome is unknown — its process died, its side-effecting body threw, or a gate's
+    // question (0.18) sits over such an attempt — is asked the OUTCOME question first; no approval answers it.
+    if (owesOutcomeQuestion({}, true, rec as never)) continue;
     if (rec?.status !== 'suspended') continue;
     const sus = rec.output?.__gnl_suspend;
     if (sus?.kind === 'nested') {
       for (const i of sus.nested?.interrupts ?? []) {
         if (!i?.toolCallId) continue;
         const aid = addressedId(sus.toolCallId, i.toolCallId);
-        out.set(aid, { toolCallId: aid, needs: needsOfSuspend(i), ...(i.toolName !== undefined ? { toolName: i.toolName } : {}), ...(i.args !== undefined ? { args: i.args } : {}) });
+        out.set(aid, { toolCallId: aid, callId: id, ...(typeof sus.nested?.runId === 'string' ? { childRunId: sus.nested.runId } : {}), needs: needsOfSuspend(i), ...(i.toolName !== undefined ? { toolName: i.toolName } : {}), ...(i.args !== undefined ? { args: i.args } : {}) });
       }
     } else {
       const toolName = sus?.toolName ?? rec.toolName;
-      out.set(id, { toolCallId: id, needs: needsOfSuspend(sus), ...(toolName !== undefined ? { toolName } : {}), ...(sus?.args !== undefined ? { args: sus.args } : {}) });
+      // A question asked again (K-12 A7) is answered under its own new identity, not the call's.
+      const qid = questionIdOf(id, sus);
+      out.set(qid, { toolCallId: qid, callId: id, needs: needsOfSuspend(sus), ...(toolName !== undefined ? { toolName } : {}), ...(sus?.args !== undefined ? { args: sus.args } : {}) });
     }
   }
-  // A call under an idempotency window (`'args'`) claims under the WINDOW's key, and a new call of the same work
-  // (another id) that meets a claim left failed or running is refused as "it may already have happened" — naming
-  // ITS OWN id as the one to answer — without a record of its own. The run points at that claim; read there.
-  const pointers = windowClaimPointerKey(runId, '');
-  for (const key of (await journal.listKeys(pointers)).slice(0, max)) {
-    const id = key.slice(pointers.length);
-    if (out.has(id)) continue;
-    const ptr = await journal.get<{ claim?: unknown }>(key);
-    if (typeof ptr?.claim !== 'string') continue;
-    const claimed = await journal.get<{ status?: string; sideEffect?: boolean; toolName?: string; input?: unknown }>(ptr.claim);
-    if (claimed?.status === 'running' || (claimed?.status === 'failed' && claimed.sideEffect === true)) {
-      out.set(id, { toolCallId: id, needs: 'approve', ...(claimed.toolName !== undefined ? { toolName: claimed.toolName } : {}), ...(claimed.input !== undefined ? { args: claimed.input } : {}) });
+  // A window claim left failed or running by a call of the same work is the outcome question's too (the
+  // ladder asks it under the asking call's id): no approval answers it.
+  return out;
+}
+
+/** An open question, with the call it is about (`callId`: its record's id) and, for a sub-agent's, the child's run. */
+type AskedQuestion = OpenQuestion & { callId: string; childRunId?: string };
+
+/**
+ * A person's recorded answer as the resume reads it: the store's (`questions` / `call_denials`, `readAnswers`) for every
+ * call (a windowed one's question is its own row's, B4 S4) or a "no" with no question.
+ * `spent`: a slot the removed `approvalScope: 'attempt'` consumed — no decision, read only as a resend's base (B66).
+ */
+interface Recorded { decision: boolean; grants: QuestionNeeds; requestHash?: string; spent?: true }
+
+/** The call a question id is about: a re-ask's `~q<n>` removed (call-identity.ts `askedAgainId`). */
+const callOfQuestion = (id: string): string => id.replace(/~q\d+$/, '');
+
+/** How deep a sub-agent's answers are followed (a delegation chain is a handful of levels; a loop must not hang a resume). */
+const NESTED_DEPTH = 16;
+
+/** The run's call rows as one read at the start found them (`listRunCalls`), handed on so the start reads them once. */
+interface RunCallsSeen { rows?: readonly RunCallRow[] }
+
+/**
+ * THE RUN'S RECORDED ANSWERS, by the id they answer (the store's: an approval question's latest answer, a "no" kept for a
+ * call, `readAnswers`), and — for a sub-agent's question waiting on one of the run's delegating calls — the answer the
+ * CHILD's run holds, under the id the parent surfaces (`<delegation>/<child id>`): one answer, given where the question is
+ * (the child's run), releases both (design §4.3; durable-tool `nestedAnswered`). A kept "no" wins over a question's answer.
+ */
+async function recordedAnswers(journal: Journal, s: StoreScope, runId: string, depth = 0, runCalls?: RunCallsSeen): Promise<Map<string, Recorded>> {
+  const out = new Map<string, Recorded>();
+  const rows = await s.store.toolCalls.readAnswers({ ...s.at, runId });
+  for (const a of rows.filter((r) => r.from === 'question')) out.set(a.id, { decision: a.decision, grants: a.grants ?? 'approve', ...(a.requestHash !== null ? { requestHash: a.requestHash } : {}) });
+  for (const a of rows.filter((r) => r.from === 'denial')) out.set(a.id, { decision: false, grants: 'approve', ...(a.requestHash !== null ? { requestHash: a.requestHash } : {}) });
+  if (depth >= NESTED_DEPTH) return out;
+  for (const p of await delegationsOf(journal, s, runId, runCalls)) {
+    for (const [own, a] of await recordedAnswers(journal, s, p.childRunId, depth + 1)) {
+      const id = `${p.callId}/${own}`;
+      if (a.spent !== true && !out.has(id)) out.set(id, a);
     }
   }
   return out;
 }
 
-/** What a recorded yes covers; a row from before the field is read as an authorised yes. */
-const grantOf = (raw: unknown): QuestionNeeds | undefined =>
-  typeof raw === 'object' && raw !== null && (raw as ApprovalRecord).v === 1 ? ((raw as ApprovalRecord).grants ?? 'approve') : undefined;
+/**
+ * The run's delegating calls (a sub-agent run by a tool call) and the child's run each one runs: the run its suspension
+ * names (`nested.runId`), else the engine's id for it (`nestedAgentRunId`). A sub-agent's answer is its own run's; the
+ * parent reads it there under the id it surfaces (`<delegation>/<child id>`), as 0.18 kept it under the parent's.
+ */
+async function delegationsOf(journal: Journal, s: StoreScope, runId: string, runCalls?: RunCallsSeen): Promise<Array<{ callId: string; childRunId: string }>> {
+  type Rec = { status?: string; delegation?: boolean; output?: { __gnl_suspend?: { kind?: string; nested?: { runId?: unknown } } } };
+  const recs: Array<{ id: string; rec: Rec | undefined }> = [];
+  const rows = await s.store.toolCalls.listRunCalls({ ...s.at, runId });
+  if (runCalls) runCalls.rows = rows;
+  // Each call's own row (a windowed call's mirror too, B4 S4; a row that only points at its window reads as no record).
+  for (const r of rows) {
+    if (r.dedupe !== 'call' || !r.delegation) continue;
+    const rec = recordOfRow(r) as Rec | undefined;
+    if (rec === undefined && r.windowPointed) continue;
+    recs.push({ id: r.toolCallId, rec: { ...rec, delegation: true } });
+  }
+  return recs.map(({ id, rec }) => {
+    const named = rec?.status === 'suspended' ? rec.output?.__gnl_suspend?.nested?.runId : undefined;
+    return { callId: id, childRunId: typeof named === 'string' ? named : nestedAgentRunId(runId, id) };
+  });
+}
+
+/**
+ * A person's answer, recorded where its question is (the store's "answer", `answerQuestion`): a call's own question in
+ * this run; a sub-agent's (`<delegation>/<child id>`) in the CHILD's run, followed hop by hop through each delegating
+ * call's suspension; a "no" with no question waiting kept for the call while it has not run. Today's change of mind
+ * (ruling 4 Dec 2026) is the store's: decided under the call row's lock, not by a probe before the write.
+ */
+async function recordAnswer(
+  journal: Journal, s: StoreScope, runId: string, id: string, decision: boolean,
+  how: { grants?: QuestionNeeds; answeredBy?: string; answeredAs: string; actor?: string; requestHash?: string; callId?: string; childRunId?: string; hasRun?: (toolCallId: string) => Promise<boolean> },
+  depth = 0,
+): Promise<AnswerAnswer['outcome']> {
+  const slash = id.indexOf('/');
+  if (slash > 0 && depth < NESTED_DEPTH) {
+    const head = id.slice(0, slash);
+    let child = how.childRunId;
+    if (child === undefined) {
+      const rec = (await readRecordAt(journal, runKeys.tool(runId, head))).rec as { status?: string; output?: { __gnl_suspend?: { kind?: string; nested?: { runId?: unknown } } } } | undefined;
+      const sus = rec?.status === 'suspended' ? rec.output?.__gnl_suspend : undefined;
+      if (sus?.kind === 'nested' && typeof sus.nested?.runId === 'string') child = sus.nested.runId;
+    }
+    if (child !== undefined) {
+      // The child's call is the child's: its own run's probe (a windowed child's answer); a call-mode one, the store decides.
+      const { childRunId: _c, callId: _d, hasRun: _h, ...rest } = how;
+      return recordAnswer(journal, s, child, id.slice(slash + 1), decision, { ...rest, hasRun: hasRunProbe(journal, child) }, depth + 1);
+    }
+  }
+  const callId = how.callId ?? callOfQuestion(id);
+  // A windowed call's question is its own row's too (its mirror, B4 S4): one writer for every call's answer.
+  const out = await s.store.toolCalls.answerQuestion({
+    ...s.at, runId, call: { callAddress: runKeys.tool(runId, callId), toolCallId: callId }, questionId: id, decision,
+    ...(decision && how.grants !== undefined ? { grants: how.grants } : {}),
+    ...(how.answeredBy !== undefined ? { answeredBy: how.answeredBy } : {}), answeredAs: how.answeredAs,
+    ...(how.actor !== undefined ? { actor: how.actor, answer: { actor: how.actor } } : {}),
+    ...(how.requestHash !== undefined && /^([0-9a-f]{2})+$/.test(how.requestHash) ? { requestHash: how.requestHash } : {}),
+  });
+  return out.outcome;
+}
 
 /** @internal — engine plumbing shared with the GNL door, memory and rag packages; gnl builds its argument, no host writes it. */
 export async function resolveApprovals(
@@ -792,6 +1109,10 @@ export async function resolveApprovals(
     startedBy?: string;
     /** Filled with what each recorded yes covers (see `ApprovalRecord.grants`). */
     grantsOut?: Record<string, QuestionNeeds>;
+    /** The input fingerprint of this request, kept on each answer it records (`ApprovalRecord.requestHash`). */
+    requestHash?: string;
+    /** Filled with the run's call rows as this resolution last read them (handed to `loadReplayCalls`: one read per start). */
+    runCallsOut?: RunCallsSeen;
   },
 ): Promise<Record<string, boolean> | undefined> {
   const who = opts?.answerer ?? answererOfCaller(opts?.caller);
@@ -800,6 +1121,9 @@ export async function resolveApprovals(
   // run is about to make is predictable — is not an answer: it is ignored, written nowhere, and so cannot
   // release the question when it is finally asked. A NO is kept: it only ever prevents the effect, and
   // the call it was meant for stops when it comes.
+  const s = await scopeOf(journal, 'resolveApprovals');
+  let recorded: Map<string, Recorded> | undefined;
+  const answersNow = async () => (recorded ??= await recordedAnswers(journal, s, runId, 0, opts?.runCallsOut));
   if (approvals && Object.keys(approvals).length > 0) {
     const open = await openQuestions(journal, runId);
     // The keys of the parameter, as GNL names the calls (call-identity.ts): an answer given under a
@@ -812,7 +1136,7 @@ export async function resolveApprovals(
       const q = open.get(toolCallId);
       if (q === undefined) {
         if (decision === false) { kept[toolCallId] = false; continue; }
-        if (await journal.get(runKeys.approval(runId, toolCallId)) === undefined) {
+        if (!(await answersNow()).has(toolCallId)) {
           console.warn(
             `@gnldev/durable: '${runId}' approval ignored — '${toolCallId}' names no question that is waiting. ` +
               'An approval answers a question the run has asked (an interrupt it returned); one sent before the question exists is not recorded and cannot release it later.',
@@ -826,91 +1150,54 @@ export async function resolveApprovals(
       }
     }
     approvals = kept;
-    // (a) claim every decision from the parameter into the journal (idempotent — first decision wins).
-    // A SPENT slot (approvalScope:'attempt' consumed the previous answer before executing) is not a
-    // decision: the human's fresh answer takes it over by CAS. Without this, the claim silently lost to
-    // the leftover row and the new decision lived only in-process — a crash after this point forgot it.
+    // (a) every decision of the parameter is recorded where its question is (the store's "answer"). A differing answer
+    // replaces an earlier one while the call has NOT run — a change of mind, decided by the store under the call row's
+    // lock (no live claim, no answer record: today's `hasRun`); once it has run, the new answer is ignored, said loudly.
     for (const [toolCallId, decision] of Object.entries(kept)) {
-      const key = runKeys.approval(runId, toolCallId);
+      const q = open.get(toolCallId);
       const grant = grants.get(toolCallId);
-      const record: ApprovalRecord = {
-        v: 1, decision, at: Date.now(),
-        ...(opts?.actor ? { actor: opts.actor } : {}),
-        ...(who.answeredBy !== undefined ? { answeredBy: who.answeredBy } : {}),
-        answeredAs: who.answeredAs,
+      const before = (await answersNow()).get(toolCallId)?.decision;
+      const out = await recordAnswer(journal, s, runId, toolCallId, decision, {
         ...(grant !== undefined ? { grants: grant } : {}),
-      };
-      const won = await claim(journal, key, record);
-      if (won) continue;
-      const raw = await journal.get(key);
-      // A spent slot is not a decision — the human's fresh answer takes it over (unchanged).
-      if (isSpent(raw)) {
-        await journal.putIfMatch(key, raw, record);
-        continue;
-      }
-      // CHANGING ONE'S MIND, while it is still possible to change anything.
-      //
-      // first-decision-wins exists so a crash cannot lose an answer, and that stays. What it must NOT
-      // mean is that an answer becomes unbeatable BEFORE the work it answers for has happened: an
-      // approve whose turn then died left a live `true`, and the operator's follow-up "Deny" lost to
-      // it silently — the row stayed `suspended`, so the inbox invited exactly that second click.
-      //
-      // The line drawn here is the EFFECT, not the clock: a differing answer may replace a decision
-      // only while the tool call has not reached a terminal record. Once it has, the decision is
-      // spent history and mutating it would rewrite an outcome rather than direct one. Ownership of
-      // "may THIS caller answer" is decided above (approval-authority.ts), before anything is written.
-      const previous = decisionOf(raw);
-      // The same yes, but the earlier one only CONSENTED (a requester's confirm) and the question is now an
-      // approve one — a second question over the same call: the authorised person's yes takes the row over.
-      if (previous === true && decision === true && grant === 'approve' && grantOf(raw) === 'confirm') {
-        await journal.putIfMatch(key, raw, record);
-        continue;
-      }
-      if (previous === undefined || previous === decision) continue;
-      const ran = opts?.hasRun ? await opts.hasRun(toolCallId).catch(() => true) : true; // unknown → treat as run (safe direction)
-      if (ran) {
-        // "Has finished" was the whole story while only terminal records closed the window; now a
-        // LIVE claim closes it too, and an operator told "it has finished" about a charge still in
-        // flight would go looking for a completion that isn't there yet.
+        ...(who.answeredBy !== undefined ? { answeredBy: who.answeredBy } : {}), answeredAs: who.answeredAs,
+        ...(opts?.actor ? { actor: opts.actor } : {}), ...(opts?.requestHash !== undefined ? { requestHash: opts.requestHash } : {}),
+        ...(opts?.hasRun ? { hasRun: opts.hasRun } : {}),
+        ...(q ? { callId: q.callId, ...(q.childRunId !== undefined ? { childRunId: q.childRunId } : {}) } : {}),
+      });
+      if (out === 'final') {
         console.warn(
-          `@gnldev/durable: '${runId}' approval conflict — '${toolCallId}' already has a decision (${previous}) ` +
+          `@gnldev/durable: '${runId}' approval conflict — '${toolCallId}' already has a decision${before !== undefined ? ` (${before})` : ''} ` +
             `whose tool call is no longer open to a change of mind (it has finished, or is executing right now); ` +
             `the new answer (${decision}) is ignored.`,
         );
-        continue;
       }
-      await journal.putIfMatch(key, raw, record);
     }
+    recorded = undefined;
   }
 
-  // (b) read all approval records in the journal + merge with the parameter (the journal's FIRST decision wins).
-  const prefix = runRecordPrefix(runId, 'approval');
-  const keys = await journal.listKeys(prefix);
-  if (keys.length === 0) return approvals;
+  // (b) the recorded answers, merged with the parameter (the recorded decision wins).
+  const answers = await answersNow();
+  if ([...answers.values()].every((a) => a.spent === true)) return approvals;
 
   const merged: Record<string, boolean> = { ...approvals };
-  for (const key of keys) {
-    const toolCallId = key.slice(prefix.length);
-    const raw = await journal.get(key);
-    const journalDecision = decisionOf(raw);
-    // No answer yet: missing, spent, or unrecognised. An unreadable row must never read as approval.
-    if (journalDecision === undefined) continue;
+  for (const [toolCallId, a] of answers) {
+    if (a.spent === true) continue;
     const paramDecision = approvals?.[toolCallId];
-    if (paramDecision !== undefined && paramDecision !== journalDecision) {
+    if (paramDecision !== undefined && paramDecision !== a.decision) {
       console.warn(
         `@gnldev/durable: '${runId}' approval conflict — for toolCallId '${toolCallId}' the parameter approval ` +
-          `(${paramDecision}) differs from the RECORDED decision in the journal (${journalDecision}); ` +
-          `the journal's FIRST decision wins (in the spirit of exactly-once).`,
+          `(${paramDecision}) differs from the RECORDED decision (${a.decision}); ` +
+          `the recorded decision wins (in the spirit of exactly-once).`,
       );
     }
-    merged[toolCallId] = journalDecision; // the journal's FIRST decision wins
-    if (opts?.grantsOut && journalDecision === true) opts.grantsOut[toolCallId] = grantOf(raw) ?? 'approve';
+    merged[toolCallId] = a.decision;
+    if (opts?.grantsOut && a.decision === true) opts.grantsOut[toolCallId] = a.grants;
   }
   return merged;
 }
 
 /**
- * The answer to resolveApprovals' "has the work happened?", read from the journal. ONE copy, because
+ * The answer to resolveApprovals' "has the work happened?", read from the call's record (its store row). ONE copy, because
  * the question is asked from FOUR call sites now — runDurableInner, streamDurable, batch.ts's
  * mini-runner and Studio's resume endpoint — and two copies of a rule this subtle is two rules a
  * release apart. EXPORTED for exactly that reason: the two outside callers were passing no probe at
@@ -942,7 +1229,8 @@ export async function resolveApprovals(
 export function hasRunProbe(journal: Journal, runId: string, claimTtlMs?: number): (toolCallId: string) => Promise<boolean> {
   const decided = (rec: { status?: string } | undefined) => rec?.status === 'succeeded' || rec?.status === 'denied' || rec?.status === 'reflected' || rec?.status === 'refused';
   return async (toolCallId) => {
-    const rec = await journal.get<{ status?: string; startedAt?: number; claimTtlMs?: number }>(runKeys.tool(runId, toolCallId));
+    // The call's record where it is kept: a call-mode call's row in the store (`readCallOf`), a window call's mirror.
+    const rec = (await readRecordAt(journal, runKeys.tool(runId, toolCallId))).rec as { status?: string; startedAt?: number; claimTtlMs?: number } | undefined;
     if (decided(rec)) return true;
     // A 'running' with no `startedAt` cannot be dated, so it reads as stale — the SAME verdict
     // durable-tool's reclaim ladder gives it, through the same rule (liveness.ts): the claim's OWN
@@ -950,14 +1238,13 @@ export function hasRunProbe(journal: Journal, runId: string, claimTtlMs?: number
     // claim stale at 30 s, and a late "deny" replaced the approval its call was running on
     // (a-a-long-call-keeps-the-answer-it-runs-on.test.ts).
     if (rec?.status === 'running') return claimIsLive(rec, await journalNow(journal), claimTtlMs ?? CLAIM_TTL_MS, journal);
-    // A call under an idempotency window claims under the WINDOW's key, not the run's: the run's own key
-    // holds only a mirror of the last terminal write (a 'suspended' question while the approved call
-    // runs). The run points at that claim (durable-tool pointAtWindowClaim) — read it there. Reading the
-    // run key alone, a late "deny" replaced the approval of an 'args' call already in its body
-    // (release audit E7).
-    const pointer = await journal.get<{ claim?: unknown }>(windowClaimPointerKey(runId, toolCallId));
-    if (typeof pointer?.claim !== 'string') return false;
-    const claimed = await journal.get<{ status?: string; startedAt?: number; claimTtlMs?: number }>(pointer.claim);
+    // A call under an idempotency window claims under the WINDOW's row, not its own: its own row holds only a
+    // mirror of the last terminal write (a 'suspended' question while the approved call runs). The row points at
+    // that window (`window_pointed`, B4 S4) — read it there. Reading the own row alone, a late "deny" replaced the
+    // approval of an 'args' call already in its body (release audit E7).
+    const pointed = await windowPointerOf(journal, runId, toolCallId);
+    if (pointed === undefined) return false;
+    const claimed = (await readRecordAt(journal, pointed)).rec as { status?: string; startedAt?: number; claimTtlMs?: number } | undefined;
     return decided(claimed) || claimIsLive(claimed, await journalNow(journal), claimTtlMs ?? CLAIM_TTL_MS, journal);
   };
 }
@@ -969,23 +1256,11 @@ export function hasRunProbe(journal: Journal, runId: string, claimTtlMs?: number
  * degrades a debugging panel, never the run — but the WRITE is on the run path and not try/caught,
  * matching persistInput (a journal that can't write is a failed run anyway).
  */
-async function persistMemoryContext(journal: Journal, runId: string, prov: MemoryContextRecord | undefined, freezing: boolean): Promise<void> {
-  // Only the attempt that froze `:input` writes it. A later attempt's memory read describes TODAY's
-  // thread, not what the frozen input was built from — measured: recentCount 5 against a 3-row input.
-  // Such a record is no evidence, so none is written; a reader of that run gets `absent`
-  // (readMemoryLayout), and the turn is located by `:input.turn`, which never depended on it.
-  if (!prov || !freezing) return;
-  const key = runKeys.memoryContext(runId);
-  if ((await journal.get(key)) !== undefined) return;
-  await journal.put(key, prov);
-}
-
-/** The turn's locator frozen into `:input` — the same numbers `:memctx` carries, in the same write as the input. */
-function frozenTurnOf(memCtx: MemoryContextRecord | undefined): FrozenTurn | undefined {
-  if (!memCtx) return undefined;
-  const count = memCtx.incomingUnrecoverable ? 0 : memCtx.incomingCount;
-  return { count, ...(memCtx.chainAppended ? { appended: memCtx.chainAppended } : {}), ...(memCtx.layout?.token ? { token: memCtx.layout.token } : {}) };
-}
+// Since B3 the `:memctx` provenance is `run_details.memory_layout`, written by THE FREEZE in the same first-wins
+// statement as the input (persistInput below; MB11): only the attempt that froze the input writes it, as before (a
+// later attempt's memory read describes TODAY's thread, not what the frozen input was built from), and the turn's
+// locator (`:input.turn`) is an expression over it (§9g.1 (1); store/admission/rules.ts `turnOfLayout`), so the
+// crash window between two writes the locator existed for is gone.
 
 /**
  * Write the layout into `:memctx` and settle its counts with what the chain left (memory-layout.ts) —
@@ -999,14 +1274,19 @@ function settleMemoryContext(memCtx: MemoryContextRecord, seed: LayoutSeed, rest
   settleProvenance(memCtx, seed, survivors);
 }
 
+/**
+ * THE FREEZE of a run's input (§8; MB11, MC11): `run_details.input` (the processed `prompt`, `messages`, `system`)
+ * and, in the same first-wins statement, the frozen request's rule fields (`actor`, `starter`, `origin`), the work
+ * key and scope (only where still NULL), the raw request's fingerprint (`input_hash`, form `request`, rebuilt as the
+ * record's `hash`), `memory_layout` (today's `:memctx`) and `input_at` (the store's clock). The run's owner, thread,
+ * agent and parent are its `runs` row, written by its admission; its protections are its limit columns.
+ */
 async function persistInput(
   journal: Journal,
   runId: string,
+  attemptEpoch: number,
   input: { prompt?: unknown; messages?: unknown; system?: unknown },
   alreadyFrozen: boolean,
-  threadId?: string,
-  agentName?: string,
-  owner: Caller = UNKNOWN,
   // FAZ-4: the RAW caller input's fingerprint (computed BEFORE memory prep mutates `input.messages` —
   // post-prep content grows with the thread, so a post-prep hash would 409 every legitimate resume)
   // and the opaque actor identity. Both first-wins with the rest of the entry.
@@ -1025,46 +1305,37 @@ async function persistInput(
   work?: { workKey?: string; workScope?: WorkScope },
   // Who supplied this input: a door (a request) or the host's own code. First-wins with the rest.
   origin: InputOrigin = 'host',
-  // The run that started this one, when it is a child — lets a run list show requests, not sub-agents.
-  parentRunId?: string,
-  // Where the turn sits in `messages` (memory runs only). In THIS write, not only in `:memctx`: the
-  // two are separate puts, and a process that died between them left a frozen input whose turn no
-  // re-entry could locate — the answer was stored with no question (memctx-crash-window.test.ts).
-  turn?: FrozenTurn,
+  // The `:memctx` provenance of the attempt that freezes the input (memory runs only): `memory_layout`, in THIS
+  // write, so the turn's locator (an expression over it) is never apart from the input it locates.
+  memCtx?: MemoryContextRecord,
   // WHO started the run, by the name an answer is attributed with (`answeredBy`): what a four-eyes rule
   // compares an approver with. A staff run has no owner id, so this is where an operator's start is kept.
   startedBy?: string,
-): Promise<void> {
-  const key = runKeys.input(runId); // ':input' doesn't match parseJournalKey → invisible in the reader
+  // The turn of a memory whose messages are the store's (`STORE_KEPT`): its user half and THE FREEZE are ONE
+  // transaction (§3b P1), so a crash never leaves a frozen input without its user half, or the reverse.
+  turn?: { memory: Memory; threadId: string; incoming: any[]; alreadyStored: boolean; limits: RunLimits | undefined; title?: string },
+): Promise<boolean> {
   // `alreadyFrozen` is the SAME read, done once by the caller because the frozen-input adoption needs
   // it too (see applyInputProcessors) — first-wins is unchanged, and so is the round-trip count.
-  if (alreadyFrozen) return;
-  // `resourceId` — WHOSE run this is — rides along for the same reason threadId does, and answers a
-  // question the journal previously could not: `ThreadRecord.resourceId` is a REQUIRED field and the
-  // memory layer keys working memory by it (`res:<id>`), so the subject was already first-class for
-  // CONVERSATIONS while runs stayed anonymous. A caller could group a user's threads and not their
-  // runs. Frozen with the input rather than added as a column because that is where `threadId`/`agent`
-  // already live: one write, no schema migration, and every adapter surfaces it through the read it
-  // already does.
-  //
-  // FIRST-WINS, like the rest of this entry: the early return above means a resume never rewrites the
-  // owner. A run belongs to whoever started it.
-  //
-  // We freeze threadId + the agent NAME together with the input (both optional): studio /runs reads
-  // this to group runs by thread and to LABEL each run with its agent (no per-run journal N+1). It
-  // sits in the invisible `:input` entry → doesn't leak into reader/time-travel, doesn't affect step counting.
-  // `at` = the run's TRUE start (this write precedes the first model call). recordRunMetrics needs it
-  // because the visible entries can't carry it: a streamed step's `model:N` row is written when the
-  // step FINISHES — a single-step streamed run has exactly one visible row, at the very end, so a
-  // ts-span duration read 0ms (live repro: a 27s stream recorded as 0ms). Additive field; readers of
-  // the input blob ignore unknown fields.
-  //
-  // The workKey joins the SAME first-wins entry, which is the point: a run's name is fixed by
-  // whoever started it, so a later call cannot rename work that is already under way (or already
-  // answered). The `...(x ? {x} : {})` spelling is not cosmetic either — every reader here asks
-  // `'workKey' in record`, and an explicit `undefined` would turn "this caller never declared a
-  // name" into "this caller declared nothing", which are different facts.
-  await journal.put(key, stampFormat({ at: Date.now(), prompt: input.prompt, messages: input.messages, system: input.system, ...(threadId ? { threadId } : {}), ...(agentName ? { agent: agentName } : {}), ...ownerFields(owner), ...(rawInputHash ? { hash: rawInputHash } : {}), ...(actor ? { actor } : {}), ...(work?.workKey ? { workKey: work.workKey } : {}), ...(work?.workScope ? { workScope: work.workScope } : {}), origin, ...(parentRunId ? { parentRunId } : {}), ...(turn ? { turn } : {}), ...(startedBy ? { startedBy } : {}) })); // H13
+  const freeze: FreezeValues | undefined = alreadyFrozen ? undefined : {
+      input: { prompt: input.prompt, messages: input.messages, system: input.system },
+      ...(memCtx ? { memoryLayout: memCtx } : {}), ...(actor ? { actor } : {}), ...(startedBy ? { starter: startedBy } : {}), origin,
+      ...(work?.workKey ? { workKey: work.workKey, workKeyHash: Buffer.from(createHash('sha256').update(work.workKey).digest()) } : {}),
+      ...(work?.workScope ? { workScope: work.workScope.value, workScopeKind: work.workScope.kind } : {}),
+      ...(rawInputHash ? { inputHash: { hash: rawInputHash, form: 'request' as const } } : {}),
+  };
+  const kept = turn && !turn.alreadyStored && turn.incoming.length > 0 ? await storeKeptFor(turn.memory, journal) : undefined;
+  if (kept) {
+    await writeAheadOnStore(journal, kept, runId, attemptEpoch, turn!.threadId, turn!.incoming, turn!.limits, freeze, turn!.title);
+    return true;
+  }
+  if (!freeze) return false;
+  const s = await scopeOf(journal, 'persistInput');
+  const frozen = await s.store.messages.freezeInput({ ...s.at, runId, attemptEpoch, freeze });
+  // `frozen`: this attempt froze it; `kept`: an earlier one had (first wins); `stale`: a later attempt entered the run
+  // meanwhile and freezes its own. A run with no row was never admitted: not a run this engine may write.
+  if (frozen === 'no-run') throw new Error(`@gnldev/durable: run '${runId}' has no admitted row to freeze its input into`);
+  return false;
 }
 
 /** FAZ-6: `limits` is FROZEN to the journal and must stay serializable — the semantic block's
@@ -1073,7 +1344,8 @@ async function persistInput(
  * thresholds) so introspection stays honest; a resume that recovers limits from the journal runs with
  * the semantic gate INACTIVE (double opt-in unmet: no embed) unless the caller re-supplies it —
  * fail-open, same posture as an unreachable embedder. */
-function serializableLimits(limits: RunLimits): RunLimits {
+/** @internal — registry.ts records a network run's limits with its birth. */
+export function serializableLimits(limits: RunLimits): RunLimits {
   const dup = limits.sideEffectDuplicates;
   if (!dup || typeof dup !== 'object' || !dup.semantic) return limits;
   // FAZ-7: `judge.complete` is a closure too, and it sits one level deeper — leaving it in place
@@ -1095,34 +1367,84 @@ function serializableLimits(limits: RunLimits): RunLimits {
 }
 
 /**
- * The child toolCallIds this run has SURFACED to a human — read back off the parent's own records.
+ * Does `approvals` answer a question THIS RUN asked and has NOT answered yet (escape 2 below; K-7b B56)? Only then is
+ * the request an answer turn, whatever body it carries; an id naming a call that asked nothing, or a question already
+ * answered, earns nothing — that request carries content and is compared like any other.
  *
- * A nested suspend writes the parent a `suspended` tool record whose sentinel is `kind: 'nested'` and
- * whose `nested.interrupts[]` carries the child's questions verbatim (agent-tool.ts). `run.ts`'s
- * `surfacedInterrupts` turns exactly that list into what the caller sees, so this function reads the
- * same field from the other direction: given a parent, which ids did we ask about?
- *
- * COLD PATH ONLY — called from the input-fingerprint mismatch branch, after escape 1 has already
- * failed, and at most once per admissibility check (the caller memoises it). Scoped to
- * `${runId}:tool:`, so a neighbour run whose id EXTENDS this one is not read (its keys sit under
- * `${runId}:<rest>:tool:`), and capped: a run with thousands of tool records is not worth an
- * unbounded scan to answer a question about a handful of pending approvals.
- *
+ * A question is open when its call's record says so: `suspended` (it stopped to ask), or left `running` / `failed`
+ * after it may have reached the provider (the crash ladder's "it MAY have already run" question, `openQuestions`).
+ * Three shapes of answer, each found by the record it names, never by a scan of the run:
+ *   - a call's own id (`call_0.gnl-…`, or a record written under a provider's id before 0.17.1): its record;
+ *   - the PROVIDER's id of a call (`call_0` — the documented alias `bindProviderAliases` accepts): the record whose
+ *     provider id it is, found in the run's tool keys (one listing);
+ *   - a sub-agent's question, addressed `<delegation id>/<child id>` (guard.ts `addressedId`, which is what
+ *     `surfacedInterrupts` shows): the DELEGATION's record — the parent's `suspended` nested sentinel — with the
+ *     question in its list, and no answer recorded for it yet; the delegation id may be its provider alias too.
+ * So the cost does not grow with the number of calls the run made. The run's calls are its own rows in the store (one
+ * listing by run id), so a neighbour run whose id EXTENDS this one is not read. Reached only for a request that
+ * carries content AND answers.
  */
-async function nestedSurfacedToolCallIds(journal: Journal, runId: string, max = 500): Promise<Set<string>> {
-  const out = new Set<string>();
-  const keys = await journal.listKeys(runKeys.tool(runId, ''));
-  for (const key of keys.slice(0, max)) {
-    const rec = await journal.get<{
-      status?: string;
-      output?: { __gnl_suspend?: { kind?: string; nested?: { interrupts?: Array<{ toolCallId?: string }> } } };
-    }>(key);
-    if (rec?.status !== 'suspended') continue;
-    const sus = rec.output?.__gnl_suspend;
-    if (sus?.kind !== 'nested') continue;
-    for (const i of sus.nested?.interrupts ?? []) if (i?.toolCallId) out.add(addressedId((sus as { toolCallId?: string }).toolCallId, i.toolCallId));
+async function answersAQuestionOfThisRun(journal: Journal, runId: string, approvals: Record<string, boolean>, requestHash: string): Promise<boolean> {
+  const st = await scopeOf(journal, 'answersAQuestionOfThisRun');
+  let listed: string[] | undefined;
+  // The run's calls, each its own row in the store: a call-mode call's record, a windowed call's mirror (B4 S4) — a
+  // mirror whose row also points at its window is still the call's question (as `openQuestions` reads it).
+  const callIds = async () => (listed ??= (await st.store.toolCalls.listRunCalls({ ...st.at, runId })).filter((r) => r.dedupe === 'call').map((r) => r.toolCallId));
+  type Rec = { status?: string; sideEffect?: boolean; output?: { __gnl_suspend?: { kind?: string; toolCallId?: string; nested?: { interrupts?: Array<{ toolCallId?: string }> } } } };
+  const recordOf = async (id: string) => (await readRecordAt(journal, runKeys.tool(runId, id))).rec as Rec | undefined;
+  const asks = (rec: Rec | undefined): boolean =>
+    rec !== undefined && (rec.status === 'suspended' || rec.status === 'running' || (rec.status === 'failed' && rec.sideEffect === true));
+  // The run's recorded answers (the store's, a sub-agent's under the id the parent surfaces), read once on this path.
+  let answers: Map<string, Recorded> | undefined;
+  const answersNow = async () => (answers ??= await recordedAnswers(journal, st, runId));
+  // AN ANSWER RESENT (B64): the question is answered, and its answer was carried by this very request — the same
+  // fingerprint, kept on the answer's own record. An answer recorded before that field existed cannot tell a resend
+  // from changed content; it is taken as on the base, a resend (B66).
+  const resentAnswer = async (id: string): Promise<boolean> => {
+    const ans = (await answersNow()).get(id);
+    if (ans === undefined) return false;
+    return ans.requestHash === undefined || ans.requestHash === requestHash;
+  };
+  // An answer given under a provider alias is recorded under the canonical id it named (`bindProviderAliases`): a
+  // resend under the alias finds it among the run's answers (one listing, on this path only).
+  const resentUnderAlias = async (key: string): Promise<boolean> => {
+    for (const id of [...(await answersNow()).keys()].filter((a) => a !== key && providerAliasOf(a) === key)) if (await resentAnswer(id)) return true;
+    return false;
+  };
+  for (const key of Object.keys(approvals)) {
+    const slash = key.indexOf('/');
+    if (slash < 0) {
+      const own = await recordOf(key);
+      if (asks(own) && own?.output?.__gnl_suspend?.kind !== 'nested') return true;
+      if (own !== undefined && (await resentAnswer(key))) return true;
+      if (own === undefined && !isGnlCallId(key)) {
+        for (const id of (await callIds()).filter((c) => c !== key && providerIdOf(c) === key)) {
+          const rec = await recordOf(id);
+          if (asks(rec) && rec?.output?.__gnl_suspend?.kind !== 'nested') return true;
+          if (rec !== undefined && (await resentAnswer(id))) return true;
+        }
+        if (await resentUnderAlias(key)) return true;
+      }
+      continue;
+    }
+    const head = key.slice(0, slash);
+    const delegations = isGnlCallId(head) ? [head] : [head, ...(await callIds()).filter((id) => id !== head && providerIdOf(id) === head)];
+    for (const delegation of delegations) {
+      const rec = await recordOf(delegation);
+      const sus = rec?.status === 'suspended' ? rec.output?.__gnl_suspend : undefined;
+      if (sus?.kind !== 'nested') continue;
+      for (const i of sus.nested?.interrupts ?? []) {
+        if (!i?.toolCallId) continue;
+        const asked = addressedId(sus.toolCallId, i.toolCallId);
+        if (asked !== key && providerAliasOf(asked) !== key) continue;
+        // The delegation stays suspended until its last question is answered: this one may be answered already.
+        if (!(await answersNow()).has(asked)) return true;
+      }
+    }
+    if (await resentAnswer(key)) return true;
+    if (!isGnlCallId(key.slice(key.lastIndexOf('/') + 1)) && (await resentUnderAlias(key))) return true;
   }
-  return out;
+  return false;
 }
 
 /** FAZ-4 admissibility gate — runs right after assertThreadOwnership in BOTH entry points, BEFORE
@@ -1149,40 +1471,14 @@ async function assertRunAdmissible(
   frozen: FrozenInput | undefined,
   rawInputHash: string,
   sent: { prompt?: unknown; messages?: unknown; system?: unknown },
-  opts: { strictInput?: boolean; conflictLedger?: boolean; auditOnReject?: 'best-effort' | 'require'; tombstonePolicy?: 'ignore' | 'reject'; actor?: string; resourceId?: string; approvals?: Record<string, boolean>; continuesRecorded?: boolean; staffAnswers?: boolean; noNewContent?: boolean },
-): Promise<void> {
+  opts: { strictInput?: boolean; conflictLedger?: boolean; auditOnReject?: 'best-effort' | 'require'; tombstonePolicy?: 'ignore' | 'reject'; actor?: string; resourceId?: string; approvals?: Record<string, boolean>; continuesRecorded?: boolean; staffAnswers?: boolean; noNewContent?: boolean; namedBy?: IdNamedBy },
+): Promise<(() => Promise<void>) | undefined> {
   // Computed once: three decisions below read it, and it is a regex over a short string either way.
   const derived = isDerivedRunId(runId);
   const refuse = async (err: Error, code: string, detail: Record<string, string | number>): Promise<never> => {
     if (opts.conflictLedger) await recordIdemConflict(journal, { runId, code, ...(opts.actor ? { actor: opts.actor } : {}), detail }, opts.auditOnReject ?? 'best-effort');
     throw err;
   };
-  // Derived ids don't wait for a profile: the caller never chose `run1_...` and cannot choose a
-  // different one, so a swept-and-silently-rerun outcome would be invisible to them. Same reasoning
-  // as the workflow gate (assertWorkflowAdmissible), where the check is unconditional too.
-  if (opts.tombstonePolicy === 'reject' || derived) {
-    const tomb = await journal.get<{ at?: number; workKeyHash?: string; workScope?: WorkScopeKind }>(runRecordKey(runId, 'swept'));
-    if (tomb !== undefined) {
-      // What the marker knows about the dead run travels with the refusal (see RunSweptError.detail
-      // and retention.ts's `tombstoneFor`): a hash and a scope kind, never a workKey. The ledger gets
-      // the same two — it is the "codes, hashes, never content" record, and a hash is what it is for.
-      const swept = {
-        ...(tomb.at !== undefined ? { sweptAt: tomb.at } : {}),
-        ...(tomb.workKeyHash ? { workKeyHash: tomb.workKeyHash } : {}),
-        ...(tomb.workScope ? { workScope: tomb.workScope } : {}),
-      };
-      await refuse(
-        new RunSweptError(
-          derived
-            ? `@gnldev/durable: the run this workKey names was retention-swept — its dedup window died with it, and a late retry must not silently re-run the side effects. Name the work differently (a new workKey means a new job), or verify the external system first.`
-            : `@gnldev/durable: run '${runId}' was retention-swept — its dedup window died with it, and a late retry must not silently re-run the side effects (tombstonePolicy 'reject'). Use a fresh runId, or verify the external system first.`,
-          { runId, ...swept },
-        ),
-        'run_swept',
-        swept,
-      );
-    }
-  }
   // THE ACTOR LOCK AND THE AUTHORISED ANSWER. An operator answering a question on an end user's run is not
   // "another actor re-driving it": the answer is the authorised person's to give (approval-authority.ts), and the
   // run continues as its owner. So the lock stands aside for exactly that — an AUTHORISED answerer, carrying
@@ -1226,10 +1522,16 @@ async function assertRunAdmissible(
       { owner: frozen.resourceId, requested: opts.resourceId },
     );
   }
-  if ((opts.strictInput || derived) && frozen?.hash !== undefined && frozen.hash !== rawInputHash) {
-    // ESCAPE 0 — the engine continuing its own run (CONTINUES_RECORDED_INPUT): a takeover brings no
-    // content of its own, it runs the recorded input (adoptFrozenInput), so there is nothing to compare.
-    if (opts.continuesRecorded) return;
+  // THE COMPARISON IS MADE ONLY FOR A REQUEST THAT CARRIES CONTENT (K-7b B36), for a run that already has its
+  // recorded input (an earlier start). A call with no prompt and no messages brings nothing to compare: a resume
+  // (`resumeRun`, REST `/resume`, `client.resume`), an answer turn that carries only `approvals` (an A2A reply on a
+  // task, a sub-agent's question answered), the engine's own takeover (CONTINUES_RECORDED_INPUT, which counts only
+  // on such a call) — each continues the RECORDED input (adoptFrozenInput) and cannot carry new work past here. So
+  // it is not compared, not warned about, not refused (an earlier shape refused it under `strictInput` and for a
+  // derived id: "DIFFERENT input" for a call that sent none), and pays no read for this.
+  // With content: without `strictInput` a mismatch that passes the escapes below is WARNED about (once per runId per
+  // process) and the run goes on as before; with it (or a derived id), refused. The two sets are the same.
+  if (!opts.noNewContent && frozen?.hash !== undefined && frozen.hash !== rawInputHash) {
     // ESCAPE 1 — driving the run with the frozen record's OWN stored content is by definition a
     // replay, not new content: resumeRun feeds `:input` back verbatim, and its messages are the
     // POST-prep view while `hash` fingerprints the PRE-prep raw input (see persistInput) — without
@@ -1244,11 +1546,11 @@ async function assertRunAdmissible(
     const systemChanged = argsHash({ system: sent.system }) !== argsHash({ system: frozen.system });
     if (systemChanged && rawInputFingerprint({ prompt: sent.prompt, messages: sent.messages, system: frozen.system }) === frozen.hash) return;
     // ESCAPE 2 — bound to the JOURNAL's approval trace (heyet İhtilaf B), NOT to the mere presence
-    // of an approvals field: the addressed toolCallId must have a RECORD in this run. Any status, on
-    // purpose: after the approval lands the record moves suspended→succeeded/denied, and the SAME
-    // re-POST retried by an at-least-once client must replay — answering a request that deserves
-    // idempotent replay with "use a fresh runId" would be the contract lying (denetçi K18 bulgusu).
-    // An approval naming a toolCallId this run never journaled still earns nothing.
+    // of an approvals field: the addressed toolCallId must name a question this run ASKED and has NOT
+    // answered yet (K-7b B56). An approval naming a call that asked nothing, a question already answered
+    // (its record has moved on from `suspended`), or a toolCallId this run never journaled earns nothing:
+    // that request carries content and is compared. (This replaces the earlier "any status" rule, under
+    // which an at-least-once retry of an answered approval with a grown body replayed under strictInput.)
     //
     // "IN THIS RUN" HAD TO GROW ONE FRAME. A nested suspend surfaces the CHILD's toolCallId — that is
     // the whole point of `surfacedInterrupts`, and nested-suspend-visibility.test.ts pins it: the
@@ -1256,14 +1558,18 @@ async function assertRunAdmissible(
     // several child questions at once. But that id lives in the CHILD's journal, so the lookup above
     // missed every one of them, and a client following the documented contract got a 409 the moment
     // its body grew by a turn — which is exactly what a chat surface's approval round looks like.
-    // The escape now also recognises the ids this run PUT ON SCREEN (`nestedSurfacedToolCallIds`),
-    // read from the parent's own suspended records. A made-up id still earns nothing.
-    let surfaced: Set<string> | undefined;
-    for (const toolCallId of Object.keys(opts.approvals ?? {})) {
-      const rec = await journal.get<{ status?: string }>(runKeys.tool(runId, toolCallId));
-      if (rec !== undefined) return;
-      surfaced ??= await nestedSurfacedToolCallIds(journal, runId);
-      if (surfaced.has(toolCallId)) return;
+    // The escape now also recognises the ids this run PUT ON SCREEN (addressed `<delegation>/<child>`, read from
+    // the delegation's own suspended record) and the provider's alias of either (`answersAQuestionOfThisRun`).
+    // A made-up id still earns nothing.
+    if (opts.approvals !== undefined && Object.keys(opts.approvals).length > 0 && (await answersAQuestionOfThisRun(journal, runId, opts.approvals, rawInputHash))) return;
+    if (!(opts.strictInput || derived)) {
+      // The sentence is true for the run's state (B46): one read, made only the first time this run is warned about.
+      // Handed back, not said here: it is said only once the request is admitted (B71) — a refusal below this gate
+      // (the run's owner, a recorded input that cannot be used, a swept id) comes first and says nothing.
+      return () => warnSameIdDifferentContentAfter(journal, agentRunKind, runId, async () => ({
+        state: (await readRunOutcome(journal, runId))?.status === 'completed' ? 'finished' : 'open',
+        ...(opts.namedBy ? { namedBy: opts.namedBy } : {}),
+      }));
     }
     // TWO SENTENCES FOR ONE REFUSAL, because the caller of a derived run did not choose this id and
     // cannot "use a fresh" one — the advice would name a thing they never touched. Inside `run1_` the
@@ -1307,6 +1613,13 @@ async function assertRunAdmissible(
  * isThreadTaintExpired in taint.ts). A RESUMED tainted run is unaffected by expiry: its own run-taint
  * key was already claimed on the original execution, so skipping the inherit changes nothing.
  */
+async function inheritDelegatorTaint(journal: Journal, runId: string, identity: RunIdentity): Promise<void> {
+  // A delegated child (agent-as-tool, a network's member: an `agent:` run with its parent's identity, agent-tool.ts
+  // `runDelegated`) starts with its parent's taint, now that the store holds its row (taint.ts `inheritParentTaint`).
+  // The SINGLE shared hook for runDurable and streamDurable, as `inheritThreadTaint` below.
+  if (identity.parentRunId && startedByOfId(runId) === 'sub_agent') await inheritParentTaint(journal, identity.parentRunId, runId);
+}
+
 async function inheritThreadTaint(
   journal: Journal,
   runId: string,
@@ -1691,12 +2004,18 @@ async function prepareMemoryContext(
   resourceId: string | undefined,
   rest: PreparedInput,
   echoView?: (rows: any[], system?: unknown) => Promise<any[] | undefined>,
-): Promise<{ incoming: any[]; wmTool?: Record<string, any>; alreadyStored: boolean; provenance?: MemoryContextRecord; historyCount: number; adoptedResourceId?: string; layoutSeed?: LayoutSeed }> {
+  trigger?: { runId: string; requestRootId: string },
+): Promise<{ incoming: any[]; wmTool?: Record<string, any>; alreadyStored: boolean; provenance?: MemoryContextRecord; historyCount: number; adoptedResourceId?: string; layoutSeed?: LayoutSeed; title?: string }> {
   const rawIncoming: any[] = rest.messages ?? (rest.prompt != null ? [{ role: 'user', content: rest.prompt }] : []);
   delete rest.prompt;
   const echoSystem = rest.system;
   const echoProcessed = echoView ? await echoView(rawIncoming, echoSystem) : rawIncoming;
   const echoCompare = echoProcessed ?? rawIncoming;
+  // `:cut`, the title the write-ahead gives a thread with none: cut from the input chain's VIEW of the first user
+  // text, never from the raw message. No view (a processor that cannot answer a dry run) leaves the thread untitled:
+  // an absent title costs a label, a raw one costs the redaction. The stored message is the chain's REAL output,
+  // which may be raw when the chain does not mask — the title still never comes from anything but the view.
+  const title = echoProcessed ? cutTitle(echoProcessed) : undefined;
   // Özne beyan edilmemişse thread'in sahibi BENİMSENİR (ve `:input`'a o yazılır — persistInput).
   // Uyuşmazlık KONTROLÜ burada DEĞİL: hiçbir şey yazılmadan önce, çağıranın erken kapısında
   // (runDurableInner/streamDurableInner). İki yerde kontrol iki gerçeklik demek olurdu; burada
@@ -1717,7 +2036,12 @@ async function prepareMemoryContext(
     // written to `gnl_threads.title` — plain, listed in Studio, and left behind by a journal-only purge.
     // When the chain's view cannot be computed (`echoProcessed` undefined) the thread is left untitled:
     // an absent title costs a label, a raw one costs the redaction.
-    const mc = await memory.loadContext(threadId, { query: lastUserText(rawIncoming), resourceId: rid, incoming: rawIncoming, titleIncoming: echoProcessed ?? [] });
+    // `runId` and `requestRootId`: THE TRIGGERING RUN of a memory builder pass the load starts (MB20): the builder's model
+    // spend counts on this run and its request, and a canceled run starts no builder call (MB22).
+    const mc = await memory.loadContext(threadId, {
+      query: lastUserText(rawIncoming), resourceId: rid, incoming: rawIncoming, titleIncoming: echoProcessed ?? [],
+      ...(trigger ? { runId: trigger.runId, requestRootId: trigger.requestRootId } : {}),
+    });
     const history = mc.messages ?? [];
     // F1: strip client-echoed history first (full-history POSTing clients), THEN the retry dedupe.
     const incoming = dropEchoedHistory(history, rawIncoming, echoCompare);
@@ -1747,7 +2071,7 @@ async function prepareMemoryContext(
     };
     // `historyCount` is the history/incoming BOUNDARY inside `rest.messages` — see
     // reconcileProcessedIncoming for why the split has to be recoverable after the input processors ran.
-    return { incoming, wmTool: mc.tools, alreadyStored, provenance, historyCount: history.length, layoutSeed, ...(rid ? { adoptedResourceId: rid } : {}) };
+    return { incoming, wmTool: mc.tools, alreadyStored, provenance, historyCount: history.length, layoutSeed, ...(rid ? { adoptedResourceId: rid } : {}), ...(title !== undefined ? { title } : {}) };
   }
   // Legacy path (BasicMemory / SemanticMemory) — provenance is the limited truth this path can see:
   // everything loaded counts as the recent window (no recall refs, no OM).
@@ -1778,7 +2102,7 @@ async function prepareMemoryContext(
     incomingCount: incoming.length,
     echoTrimmed: rawIncoming.length - incoming.length,
   };
-  return { incoming, alreadyStored, provenance, historyCount: history.length, layoutSeed, ...(rid ? { adoptedResourceId: rid } : {}) };
+  return { incoming, alreadyStored, provenance, historyCount: history.length, layoutSeed, ...(rid ? { adoptedResourceId: rid } : {}), ...(title !== undefined ? { title } : {}) };
 }
 
 /**
@@ -2279,7 +2603,8 @@ async function adoptFrozenInput(
   rest.messages = frozen.messages as PreparedInput['messages'];
   rest.prompt = frozen.prompt as PreparedInput['prompt'];
   if (span === undefined) return undefined; // no memory, or this turn is already stored → nothing to locate
-  const rec = await journal.get<MemoryContextRecord>(runKeys.memoryContext(runId));
+  // `run_details.memory_layout` (today's `:memctx`), frozen in the same write as the input (§9g.1 (1)).
+  const rec = (await frozenRequestOf(journal, runId))?.memoryLayout as MemoryContextRecord | undefined;
   // Same identity rule one layer down: a record describing another thread cannot locate this turn.
   // `:input`'s own check (see applyInputProcessors) already covers the common case; this covers a
   // `:memctx` that is stale or miskeyed on its own, where believing `incomingCount` would slice
@@ -2620,93 +2945,58 @@ async function applyToolProcessors(
   return out;
 }
 
-// review finding A (see task note): previously claiming the marker with boolean `true`/absent meant
-// that when append threw a TRANSIENT error, the marker was left PERMANENTLY 'claimed' — a legitimate
-// retry with the same runId ALWAYS lost the claim, so append was skipped FOREVER (permanent loss of
-// conversation history; the old get→put was at least self-healing). Fix: a two-phase marker —
-// `{status:'pending', startedAt}` (append has NOT finished yet, only CLAIMED) → promoted to `true`
-// (DONE) once append SUCCEEDS.
-const MEM_APPEND_TTL_MS = 60_000; // staleness threshold for a 'pending' record — same order of magnitude as the H7/§5.3 claim TTLs.
+// THE APPEND MARKERS of a developer's own memory (design §4.1 `runs.user_append_state` / `produced_append_state`;
+// 0.18 kept them in the journal, `mem-user-appended:<run>` / `mem-appended:<run>`): a half's two-phase guard on the
+// run's row. `claimAppend` answers `claimed` to one attempt (a fresh claim, or the take-over of a `pending` claim older
+// than 60 s by one taker), `busy` to a fresh claim of another, `done` once appended; a fenced attempt (`stale`,
+// `ended`, `no-run`) appends nothing. The marker is promoted to `done` AFTER the append succeeds, so a transient error
+// leaves it `pending` and a later retry takes it over (review finding A). The residual, stated: a memory with neither
+// `appendOnce` nor a store-kept side whose process dies between its append and `finishAppend` appends the half again
+// on the take-over, because the marker and the rows are two writes to two stores. A store-kept memory (`STORE_KEPT`)
+// and `appendOnce` close that window: the batch's identity commits with its rows.
 
-type MemAppendMarker = true | { status: 'pending'; startedAt: number };
+/** The run's half a batch key names (`userHalfKey` / `producedHalfKey`). */
+type MemHalf = 'user' | 'produced';
+const halfKey = (runId: string, half: MemHalf): string => (half === 'user' ? userHalfKey(runId) : producedHalfKey(runId));
 
-/**
- * Claim the memory-append marker. Three outcomes:
- * Returns `undefined` → SKIP the append: the marker is `true` (finished) or another worker has a
- * FRESH (< MEM_APPEND_TTL_MS) pending claim (in-flight, no self-heal needed).
- * Returns an object → YOU do the append: either you won a fresh `claim` on an empty key, or you
- *    took over a STALE pending claim (crash/transient-error self-heal — see task note finding A). When
- *    done, promote it to `true` with `markMemoryAppendDone(journal, marker, the-returned-object)`.
- * Takeover is atomic if putIfMatch(CAS) is available: even if two workers see the same stale pending
- * claim, only ONE takes it over. Otherwise falls back to a best-effort put — the SAME narrow window
- * as the old get→put (documented, the core-hardening review).
- */
-async function claimMemoryAppend(
-  journal: Journal,
-  marker: string,
-): Promise<{ status: 'pending'; startedAt: number } | undefined> {
-  const mine = { status: 'pending' as const, startedAt: Date.now() };
-  if (await claim(journal, marker, mine)) return mine; // empty key → won a fresh claim
+async function claimMemoryAppend(journal: Journal, runId: string, attemptEpoch: number, half: MemHalf): Promise<boolean> {
+  const s = await scopeOf(journal, 'claimMemoryAppend');
+  return (await s.store.messages.claimAppend({ ...s.at, runId, attemptEpoch, half })) === 'claimed';
+}
 
-  const cur = await journal.get<MemAppendMarker>(marker);
-  if (cur === true || cur === undefined) return undefined; // finished, or someone else just finished it
-  if (Date.now() - cur.startedAt < MEM_APPEND_TTL_MS) return undefined; // FRESH pending → another worker is in-flight
+async function markMemoryAppendDone(journal: Journal, runId: string, half: MemHalf): Promise<void> {
+  const s = await scopeOf(journal, 'markMemoryAppendDone');
+  await s.store.messages.finishAppend({ ...s.at, runId, half });
+}
 
-  // STALE pending: the owner likely crashed / threw a transient error → take it over (self-heal).
-  const takeover = { status: 'pending' as const, startedAt: Date.now() };
-  return (await journal.putIfMatch(marker, cur, takeover)) ? takeover : undefined; // CAS lost → someone else just took it over
+async function memoryHalfDone(journal: Journal, runId: string, half: MemHalf): Promise<boolean> {
+  const s = await scopeOf(journal, 'readAppendState');
+  return (await s.store.messages.readAppendState({ ...s.at, runId, half })) === 'done';
 }
 
 /**
- * Promotes the pending record returned by `claimMemoryAppend` to `true` AFTER the append SUCCEEDS.
- * If putIfMatch is available, uses CAS (writes only if the record is still OUR pending claim — if a
- * takeover happened, it's a no-op, harmless: the new owner will already do/have done its own append).
- * NARROW WINDOW (documented, the SAME window as the old get→put): if append succeeds but a crash
- * happens BEFORE this call starts, the marker stays 'pending' → the NEXT retry takes it over after
- * the TTL and tries the append ONE MORE TIME (double-append) — the safer side compared to a missing
- * message (old behavior: lost forever), and the window is very narrow (about the width of one put call).
- *
- * WHAT "THE SAFER SIDE" COSTS, stated plainly, because the sentence above undersells it. The repeated
- * append writes the WHOLE turn again, and the assistant message it carries holds the same
- * `toolCallId` as the first copy. The AI SDK does not object; Anthropic and OpenAI reject a duplicate
- * `tool_use` id, so the thread can end up failing at the provider on every later turn — the same
- * unrecoverable shape as a missing tool result, arrived at from the opposite direction. Safer than
- * silent loss, yes. Harmless, no.
- *
- * This window is not only a crash window. Measured with no process ever dying: a worker holding the
- * per-thread append lock on a connection that vanished without closing (TCP blackhole) parks every
- * other append on that thread; 60 seconds later this marker is stale, a retry takes it over, the lock
- * is finally released, and both writes land. `appendMessages` bounds that wait with `lock_timeout`
- * well under MEM_APPEND_TTL_MS precisely so the queued writer fails instead of outliving the TTL.
- *
- * The real fix is to write this marker in the SAME transaction as the messages, which needs the
- * marker to live beside them rather than in the journal. Deferred deliberately: it moves an
- * established key out of the journal and needs a read-fallback or a backfill for markers already
- * written there, plus cascade deletes in `deleteThread`/`deleteMessagesAfter` and the org adoption
- * key lists. See the durability risk audit.
+ * The memory's store-kept side when it writes THIS run's store scope (the same opened store, the same organization):
+ * then the run appends its turn itself, in the store's own transactions. A store-kept memory over another store is a
+ * developer's memory like any other (its `append`, under the markers).
  */
-async function markMemoryAppendDone(
-  journal: Journal,
-  marker: string,
-  pending: { status: 'pending'; startedAt: number },
-): Promise<void> {
-  await journal.putIfMatch(marker, pending, true);
+async function storeKeptFor(memory: Memory, journal: Journal): Promise<StoreKept | undefined> {
+  const kept = storeKeptOf(memory);
+  if (!kept || !(await sameStoreScope(kept.journal, journal, 'runDurable'))) return undefined;
+  await memoryScopeOf(journal, 'runDurable'); // the conversation tables, created on their first use
+  return kept;
 }
 
 /**
  * WRITE-AHEAD user-message append: persist this turn's `incoming` message(s) to memory BEFORE the
- * first model call. The thread ROW was already write-ahead (AgentMemory.loadContext →
- * ensureThreadIndexed creates it, titled from the first user message, before any token arrives) —
- * but the MESSAGES only landed at completion, so a run that died before its first token left a
- * titled-but-EMPTY thread: the user's own message was gone from every read surface even though the
- * journal's `:input` still held it. Appending `incoming` here closes that asymmetry; the
- * completion-time append (both call sites below) then persists only the PRODUCED messages.
+ * first model call, so a run that dies before its first token keeps the user's own message in the thread; the
+ * completion then persists only the PRODUCED messages.
  *
- * Idempotency is two-layered, mirroring the completion marker:
- * `alreadyStored` (prepareMemoryContext's tail-dedupe) — covers retries across DIFFERENT runIds
- *    re-sending the identical text (the playground mints a fresh runId per attempt).
- * the `memUserAppended` two-phase marker — covers SAME-runId retries racing concurrently, where
- *    the tail check can't see the other worker's in-flight append.
+ * Idempotency is two-layered: `alreadyStored` (prepareMemoryContext's tail-dedupe) covers retries across DIFFERENT
+ * runIds re-sending the identical text; the user half's batch (a store-kept memory: `message_batches`, first wins,
+ * one transaction with the rows) or its marker (a developer's own memory) covers SAME-runId retries.
+ *
+ * A store-kept memory's write-ahead (§3b P1) is fenced: another attempt, a final ending or a deleted run writes
+ * nothing; a thread that is not `live` (being purged, or gone) refuses the attempt before the model runs.
  *
  * DELIBERATELY NOT try/caught: this runs pre-model, so failing the run here is cheap (no tokens
  * spent) and honest — completing a turn whose user message could not be persisted would produce a
@@ -2717,14 +3007,72 @@ async function writeAheadIncoming(
   memory: Memory,
   threadId: string,
   runId: string,
+  attemptEpoch: number,
   incoming: any[],
   alreadyStored: boolean,
   limits: RunLimits | undefined,
 ): Promise<void> {
   if (alreadyStored || incoming.length === 0) return;
-  const wrote = await appendBatchOnce(memory, journal, runId, threadId, runKeys.memUserAppended(runId), incoming);
+  // A store-kept memory's write-ahead is THE FREEZE's transaction (`persistInput` → `writeAheadOnStore`).
+  if (await storeKeptFor(memory, journal)) return;
+  // A memory kept elsewhere opens the thread under the owner this store records for it (the run's admission wrote it),
+  // before its first message: its own append would open it ownerless, and that person's erasure would not find it.
+  if (memory.createThread) {
+    const s = await scopeOf(journal, 'writeAhead');
+    const owner = (await s.store.memory.threadOwnership({ ...s.at, threadId })).owner;
+    if (owner !== undefined) await memory.createThread({ id: threadId, resourceId: owner });
+  }
+  const wrote = await appendBatchOnce(memory, journal, runId, attemptEpoch, threadId, 'user', incoming);
   // PHASE 3: provenance stamp for the incoming half — the completion append stamps only `produced`.
   if (wrote) await recordAppendedTaintProvenance(journal, runId, threadId, limits, incoming);
+}
+
+/**
+ * The content-window taint stamp of appended messages (opt-in `taintLifetime: 'content-window'`, a run that untrusted
+ * content entered DIRECTLY): their hashes, merged into the thread's `taint_prov` under the thread's lock by the
+ * transaction that appends them (§3b P1 step 5, P2). Undefined when nothing is stamped.
+ */
+async function appendedTaintHashes(journal: Journal, runId: string, limits: RunLimits | undefined, messages: readonly any[]): Promise<string[] | undefined> {
+  if (messages.length === 0 || limits?.taintScope !== 'thread' || limits.taintLifetime !== 'content-window') return undefined;
+  if (!(await readDirectRunTaint(journal, runId))) return undefined;
+  return messages.map(taintContentHash);
+}
+
+/**
+ * `:cut` (§3b P1): the first user text of the rows given, runs of white space made one space, cut to 80 characters.
+ * Called on the input chain's view only (`prepareMemoryContext`): a title is never cut from the raw message.
+ */
+function cutTitle(incoming: readonly any[]): string | undefined {
+  for (const m of incoming) {
+    if (m?.role !== 'user') continue;
+    const text = typeof m.content === 'string' ? m.content
+      : Array.isArray(m.content) ? m.content.filter((p: any) => typeof p?.text === 'string').map((p: any) => p.text).join(' ') : '';
+    const cut = text.replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (cut) return cut;
+  }
+  return undefined;
+}
+
+/**
+ * §3b P1 for a store-kept memory, ONE transaction (holder state): the user half (its batch first wins), the thread's
+ * `next_seq`, its title when it has none (`:cut`) and the taint provenance of the appended text, then THE FREEZE of the
+ * run's input (first wins; absent when an earlier attempt froze it). A crash leaves both or neither. An attempt fenced
+ * out (another attempt, a final ending) writes nothing; a thread being deleted or gone refuses the attempt before the
+ * model runs.
+ */
+async function writeAheadOnStore(
+  journal: Journal, kept: StoreKept, runId: string, attemptEpoch: number, threadId: string, incoming: any[], limits: RunLimits | undefined, freeze: FreezeValues | undefined,
+  title: string | undefined,
+): Promise<void> {
+  const messages = await kept.rows(incoming);
+  const taintHashes = await appendedTaintHashes(journal, runId, limits, incoming);
+  const s = await scopeOf(journal, 'writeAhead');
+  const a = await s.store.messages.writeAhead({
+    ...s.at, runId, attemptEpoch, threadId, user: { batchKey: userHalfKey(runId), messages },
+    ...(title !== undefined ? { title } : {}), ...(taintHashes ? { taintHashes } : {}), ...(freeze ? { freeze } : {}),
+  });
+  if (a.outcome === 'thread-not-live') throw new ThreadNotLiveError(threadId, 'gone');
+  if (a.outcome === 'no-run') throw new Error(`@gnldev/durable: run '${runId}' has no admitted row to freeze its input into`);
 }
 
 /**
@@ -2732,21 +3080,28 @@ async function writeAheadIncoming(
  * write-ahead already landed, but where OTHER turns were appended to the thread in between — the
  * tail-dedupe no longer matches (this run's incoming isn't the thread tail anymore), so the prompt
  * would carry the question twice: once inside the loaded history, once re-concatenated at the end.
- * Memory itself was never at risk (the memUserAppended marker blocks the re-append); this is purely
- * a prompt-fidelity fix. Keyed off the marker being DONE plus an explicit containment check — if
+ * Memory itself was never at risk (the user half's batch or marker blocks the re-append); this is purely
+ * a prompt-fidelity fix. Keyed off the half being stored ("already appended", MB11: the user half's batch for a
+ * store-kept memory, its marker `done` otherwise) plus an explicit containment check — if
  * compaction/windowing dropped the stored copy out of the loaded context, the re-concatenated one is
  * KEPT (prompt correctness beats deduplication when the two conflict). Returns the updated
  * `alreadyStored`.
  */
 async function dropIncomingIfAppendedEarlier(
   journal: Journal,
+  memory: Memory,
+  threadId: string,
   runId: string,
   rest: PreparedInput,
   incoming: any[],
   alreadyStored: boolean,
 ): Promise<boolean> {
   if (alreadyStored || incoming.length === 0 || !rest.messages) return alreadyStored;
-  if ((await journal.get(runKeys.memUserAppended(runId))) !== true) return alreadyStored;
+  const kept = await storeKeptFor(memory, journal);
+  if (kept) {
+    const s = await scopeOf(journal, 'readTurnBatch');
+    if (!(await s.store.messages.readTurnBatch({ ...s.at, threadId, batchKey: userHalfKey(runId) }))) return alreadyStored;
+  } else if (!(await memoryHalfDone(journal, runId, 'user'))) return alreadyStored;
   const history = rest.messages.slice(0, rest.messages.length - incoming.length);
   const needle = incoming.map((m) => JSON.stringify(m));
   outer: for (let i = 0; i + needle.length <= history.length; i++) {
@@ -2760,39 +3115,57 @@ async function dropIncomingIfAppendedEarlier(
 }
 
 /**
- * Append a batch at most once, preferring the store's own identity when it has one.
- *
- * Two mechanisms exist and this picks between them. `memory.appendOnce` writes the batch identity in
- * the SAME transaction as the rows, so "appended but not marked" is not a reachable state. The older
- * marker below is two writes to two stores, and the gap between them is real: a process that dies
- * there leaves the marker unset and the retry appends the whole turn again — measured, 25 rows became
- * 50, with the same `toolCallId` twice, which real providers reject.
- *
- * READ THE OLD MARKER FIRST, ALWAYS. This is the migration, and without it the upgrade is a data
- * hazard rather than an improvement: every batch marked in the journal BEFORE the new path existed is
- * invisible to a store that only consults its own table, so any resume or retry of those runs would
- * apply them a second time. The window is not "the deploy" — it is every run still reachable by a
- * retry. One extra journal read on a path that already does several is a small price for not needing
- * a backfill migration at all.
+ * The completion's message half of a store-kept memory (§3b P2), handed to "complete" (`endings.completeRun`'s
+ * `thread`): the user half when the write-ahead did not store it, then the produced half, each its batch first wins,
+ * in the completion's own transaction. A completion racing the thread's purge is refused whole (`thread-not-live`), as
+ * a fenced attempt's. Undefined for any other memory: its append runs before (`appendCompletion`).
  */
+async function completionThread(
+  memory: Memory, journal: Journal, runId: string, threadId: string, incoming: any[], incomingStored: boolean, produced: any[], limits: RunLimits | undefined,
+): Promise<{ threadId: string; user?: TurnHalf; produced: TurnHalf; taintHashes?: string[] } | undefined> {
+  const kept = await storeKeptFor(memory, journal);
+  if (!kept) return undefined;
+  const needIncoming = !incomingStored && incoming.length > 0;
+  const taintHashes = await appendedTaintHashes(journal, runId, limits, [...(needIncoming ? incoming : []), ...produced]);
+  return {
+    threadId, ...(taintHashes ? { taintHashes } : {}),
+    ...(needIncoming ? { user: { batchKey: userHalfKey(runId), messages: await kept.rows(incoming) } } : {}),
+    produced: { batchKey: producedHalfKey(runId), messages: await kept.rows(produced) },
+  };
+}
+
 /**
- * The completion append, which has to be two different shapes for two different mechanisms.
+ * The halves of a turn that ends with no "complete" (a stream that errored): each by the write-ahead's fenced path,
+ * its batch first wins. Today's stream stores an errored turn's messages too; this keeps that.
+ */
+async function appendHalvesHeld(journal: Journal, runId: string, attemptEpoch: number, t: { threadId: string; user?: TurnHalf; produced: TurnHalf; taintHashes?: string[] }): Promise<boolean> {
+  const s = await scopeOf(journal, 'writeAhead');
+  let wrote = false;
+  for (const half of [t.user, t.produced]) {
+    if (!half || half.messages.length === 0) continue;
+    // The stamp rides with the first half written (a half already stored writes no thread update).
+    const a = await s.store.messages.writeAhead({ ...s.at, runId, attemptEpoch, threadId: t.threadId, user: half, ...(t.taintHashes && !wrote ? { taintHashes: t.taintHashes } : {}) });
+    if (a.outcome === 'thread-not-live' || a.outcome === 'stale' || a.outcome === 'ended' || a.outcome === 'no-run') return wrote;
+    wrote ||= a.outcome === 'stored';
+  }
+  return wrote;
+}
+
+/**
+ * The completion append of a developer's own memory (a store-kept memory's goes into "complete", `completionThread`),
+ * which has to be two different shapes for two different mechanisms.
  *
- * With per-batch identity the question and the answer are independent batches: each carries its own
- * key, each returns false if it already landed, and the per-thread lock keeps them in order. That is
- * the design F7 wanted, and the stale-claim takeover it used to need disappears with it.
+ * With per-batch identity (`appendOnce`) the question and the answer are independent batches: each carries its own
+ * key, each returns false if it already landed, and the per-thread lock keeps them in order.
  *
- * Without it, the old shape is preserved EXACTLY — one claim on the answer's marker gating a single
- * merged write. Not for compatibility's sake: the merge is what made the old path safe. Splitting it
- * into two writes there would change when each half lands and how many times `append` is called, and
- * the tests pinning that path are pinning a real guarantee, not an implementation detail.
+ * Without it, ONE claim on the answer's marker gates a single merged write: the merge is what made that path safe.
  */
 async function appendCompletion(
   memory: Memory,
   journal: Journal,
   runId: string,
+  attemptEpoch: number,
   threadId: string,
-  marker: string,
   incoming: any[],
   incomingStored: boolean,
   produced: any[],
@@ -2801,45 +3174,44 @@ async function appendCompletion(
   const needIncoming = !incomingStored && incoming.length > 0;
   if (memory.appendOnce) {
     if (needIncoming) {
-      const w = await appendBatchOnce(memory, journal, runId, threadId, runKeys.memUserAppended(runId), incoming);
+      const w = await appendBatchOnce(memory, journal, runId, attemptEpoch, threadId, 'user', incoming);
       if (w) await recordAppendedTaintProvenance(journal, runId, threadId, limits, incoming);
     }
-    const wrote = await appendBatchOnce(memory, journal, runId, threadId, marker, produced);
+    const wrote = await appendBatchOnce(memory, journal, runId, attemptEpoch, threadId, 'produced', produced);
     if (wrote) await recordAppendedTaintProvenance(journal, runId, threadId, limits, produced);
     return;
   }
-  const pending = await claimMemoryAppend(journal, marker);
-  if (!pending) return;
+  if (!(await claimMemoryAppend(journal, runId, attemptEpoch, 'produced'))) return;
   // F5: a write-ahead skipped over ANOTHER worker's pending claim, since gone stale — take it over so
   // the question rides along with the answer instead of being lost. A still-FRESH claim keeps the
   // safe-side skip; that sub-TTL window is the documented residual of this path.
-  const userPending = needIncoming ? await claimMemoryAppend(journal, runKeys.memUserAppended(runId)) : undefined;
-  const appended = userPending ? [...incoming, ...produced] : produced;
-  // Named by the marker, so a run deleted meanwhile can take it back (`Memory.retract`, `settleErasedRun`).
-  await memory.append(threadId, appended, marker);
+  const userClaimed = needIncoming ? await claimMemoryAppend(journal, runId, attemptEpoch, 'user') : false;
+  const appended = userClaimed ? [...incoming, ...produced] : produced;
+  // Named by the produced half's key, so a run deleted meanwhile can take it back (`Memory.retract`, `settleErasedRun`).
+  await memory.append(threadId, appended, producedHalfKey(runId));
   await recordAppendedTaintProvenance(journal, runId, threadId, limits, appended);
-  if (userPending) await markMemoryAppendDone(journal, runKeys.memUserAppended(runId), userPending);
-  await markMemoryAppendDone(journal, marker, pending);
+  if (userClaimed) await markMemoryAppendDone(journal, runId, 'user');
+  await markMemoryAppendDone(journal, runId, 'produced');
 }
 
 async function appendBatchOnce(
   memory: Memory,
   journal: Journal,
   runId: string,
+  attemptEpoch: number,
   threadId: string,
-  marker: string,
+  half: MemHalf,
   messages: any[],
 ): Promise<boolean> {
   if (messages.length === 0) return false;
   if (memory.appendOnce) {
-    // Written by the pre-upgrade path for this very batch → it is already in the thread.
-    if ((await journal.get(marker)) === true) return false;
-    return memory.appendOnce(threadId, messages, marker);
+    // Marked done by 0.18's journal marker (the upgrade carries it onto the run's row) → it is already in the thread.
+    if (await memoryHalfDone(journal, runId, half)) return false;
+    return memory.appendOnce(threadId, messages, halfKey(runId, half));
   }
-  const pending = await claimMemoryAppend(journal, marker);
-  if (!pending) return false;
-  await memory.append(threadId, messages, marker);
-  await markMemoryAppendDone(journal, marker, pending);
+  if (!(await claimMemoryAppend(journal, runId, attemptEpoch, half))) return false;
+  await memory.append(threadId, messages, halfKey(runId, half));
+  await markMemoryAppendDone(journal, runId, half);
   return true;
 }
 
@@ -3062,6 +3434,7 @@ async function normalizeEntryArgs<T extends { model?: unknown }>(args: T): Promi
 
 export async function runDurable(args: RunDurableArgs): Promise<DurableResult> {
   refuseDurableArgNames('runDurable', args);
+  refuseKeyValueJournal(args.journal, 'runDurable', (g) => madeKindOf(g) !== undefined);
   assertJournalGuarantees(args.journal, 'runDurable');
   // Its claims and its hand name this process, called directly too (process-liveness.ts bindOwnLiveness).
   await bindOwnLiveness(args.journal);
@@ -3071,7 +3444,7 @@ export async function runDurable(args: RunDurableArgs): Promise<DurableResult> {
 }
 
 /** What one attempt learns at its admission, read by its failure path: whether it was admitted, and when it began. */
-interface Admission { admitted: boolean; attempt?: number }
+interface Admission { admitted: boolean; epoch?: number }
 
 async function runDurableHeld(args: RunDurableArgs): Promise<DurableResult> {
   // The failure half of the run's outcome record. The success half is written at the completion choke
@@ -3094,11 +3467,9 @@ async function runDurableHeld(args: RunDurableArgs): Promise<DurableResult> {
   } catch (err) {
     if (!admission.admitted) throw err;
     const kind = classifyRunError(err);
-    if (kind === 'failure') await runFailed(args.journal, args.runId, err, Date.now(), admission.attempt);
-    // Fenced out MID-FLIGHT: this worker got in and lost to a concurrent executor. Fill-only, so the
-    // survivor's verdict — earlier or later — always stands; recording nothing left the run reading
-    // 'completed' while it was neither.
-    else if (kind === 'contended') await runFailedIfUnrecorded(args.journal, args.runId, err, Date.now(), admission.attempt);
+    // "fail" on the store for THIS attempt's epoch: a fenced-out attempt (another executor entered the run since) writes
+    // nothing, so the survivor's verdict stands; a store that refuses the write fails the call with its own error.
+    if ((kind === 'failure' || kind === 'contended') && admission.epoch !== undefined && admission.epoch >= 1) await failRunOnStore(args.journal, args.runId, admission.epoch, err);
     if (await settleErasedRun(args.journal, args.runId, erasure, appendsOf(args))) throw err instanceof RunErasedError ? err : new RunErasedError(args.runId);
     throw err;
   }
@@ -3114,9 +3485,11 @@ async function runDurableGuarded(args: RunDurableArgs, admission: Admission, era
   await assertNotCompensated(args.journal, args.runId);
   // P2-cancel: same terminal-refusal contract as compensation — a durably-canceled run never
   // (re)starts or resumes (the per-step mid-flight gate lives in durable-model.ts). Nor does a run
-  // that was deleted under a live worker (erasure-fence.ts).
-  await Promise.all([assertNotCanceled(args.journal, args.runId), assertNotErased(args.journal, args.runId, erasure)]);
+  // that was deleted under a live worker (erasure-fence.ts). Its OWN tombstone is the admission's to read (admitAgentEntry
+  // → the store's admission, in its transaction, before any write), so the start reads it once; a caller's `lock` is
+  // taken (written) before that admission, so with one the entry reads it here too.
   const lock = (args as any).lock;
+  await Promise.all([assertNotCanceled(args.journal, args.runId), assertNotErased(args.journal, args.runId, erasure, { ownAtAdmission: !lock })]);
   if (lock) {
     const handle = await acquireRunLock(args.journal, args.runId, lock.owner, lock.ttlMs);
     if (!handle) {
@@ -3216,17 +3589,124 @@ async function enterAgentRun(journal: Journal, runId: string, args: { resourceId
   };
 }
 
+
 /**
- * A NEW agent run is BORN here — its owner written before its first row (`claimRunOwner`, the one
- * start point every run kind shares), so a run that fails before it freezes its input still has an
- * owner and cannot be taken by someone else. `persistInput` later writes the frozen input over it
- * with the same owner fields.
+ * What a CALL itself carried, as opposed to what a process's defaults (the registry's `createGnl({ limits })`,
+ * its preset) added to it: the registry sets this on the arguments it builds. Only the call's own part may
+ * touch a run that already exists; the whole of `limits`/`toolPolicy`/… is for the run that is BORN here.
+ * A caller of the engine that does not set it (an embedded `runDurable`) gave everything itself.
+ * @internal
  */
-async function bornAs(journal: Journal, runId: string, owner: RunOwner, caller: Caller, fields: Record<string, unknown>): Promise<void> {
-  if (owner.state !== 'missing') return;
-  const recorded = await claimRunOwner(journal, runId, caller, fields);
-  if (actingCaller({ state: 'owned', owner: recorded, kind: 'agent', recorded: true }, caller) === undefined) {
-    throw runOwnerRefusal(runId, recorded, caller);
+export const CALL_PROTECTIONS: unique symbol = Symbol('gnl.callProtections');
+/** The fields of the owner record that hold a run's protections. */
+function protectionFields(p: RunProtections): Record<string, unknown> {
+  return {
+    limits: serializableLimits(p.limits),
+    ...(p.toolPolicy ? { toolPolicy: p.toolPolicy } : {}),
+    ...(p.exclusiveModelStep ? { exclusiveModelStep: p.exclusiveModelStep } : {}),
+    ...(p.replayDisclosure ? { replayDisclosure: p.replayDisclosure } : {}),
+    ...(p.maxSteps !== undefined ? { maxSteps: p.maxSteps } : {}),
+  };
+}
+
+/** What a run begun by this call is born with: everything the call and its process give it. */
+function birthProtections(args: Record<string | symbol, any>): RunProtections {
+  const maxSteps = stepBoundOf(args.stopWhen);
+  return {
+    limits: args.limits ?? {},
+    ...(args.toolPolicy ? { toolPolicy: args.toolPolicy } : {}),
+    ...(args.exclusiveModelStep ? { exclusiveModelStep: args.exclusiveModelStep } : {}),
+    ...(args.replayDisclosure ? { replayDisclosure: args.replayDisclosure } : {}),
+    ...(maxSteps !== undefined ? { maxSteps } : {}),
+  };
+}
+
+/** What an entry executes the run under, after the record spoke. @internal */
+export interface HeldProtections {
+  limits: RunLimits | undefined;
+  toolPolicy: 'strict' | 'strict-critical' | undefined;
+  exclusiveModelStep: { ttlMs?: number } | undefined;
+  replayDisclosure: 'explain' | 'silent' | undefined;
+  stopWhen: unknown;
+  /** The record's form of what is held: what `persistInput` writes so that freezing the input does not take it away. */
+  held: RunProtections;
+}
+
+/**
+ * The protections this execution of the run is held to (recorded-protections.ts). The run's record is the one
+ * truth: what it says wins over the process's defaults; the call may tighten a recorded limit (the new value is
+ * written back, compare-and-set, so two entries tightening at once keep the stricter) and a call that carries
+ * nothing changes nothing. A record that has none (a run born before they were recorded) is read from the legacy
+ * `cfg:limits` row, and failing that the process's values hold and are recorded now. A recorded limit that cannot
+ * be read refuses the entry (`RunLimitsUnreadableError`) — before anything is written.
+ */
+/** @internal — exported for its direct test only (the tightening race, B3). */
+export async function resolveProtections(journal: Journal, runId: string, args: Record<string | symbol, any>): Promise<HeldProtections> {
+  const call: CallProtections = (args[CALL_PROTECTIONS] as CallProtections | undefined) ?? {
+    limits: args.limits, toolPolicy: args.toolPolicy, exclusiveModelStep: args.exclusiveModelStep, replayDisclosure: args.replayDisclosure,
+  };
+  // The host that calls the engine itself (`runDurable`, `streamDurable`, `resumeRun`) names the run's limits: what it passes
+  // REPLACES the recorded ones and is recorded — the documented way to continue a run a limit stopped is to raise it and
+  // resume. A call that came through the registry (`CALL_PROTECTIONS`: `gnl.run`/`stream`, so REST, the doors, a
+  // takeover) may only tighten.
+  const override = args[CALL_PROTECTIONS] === undefined && call.limits !== undefined;
+  const processBound = stepBoundOf(args.stopWhen);
+  // The run's limit columns (§4.2; today the record's protection fields): written by its admission when the run had
+  // none (`limits_source = 'birth'`), and by a tightening or an override under `limits_version` (compare-and-set).
+  // The legacy `cfg:limits` row is the upgrade's (`legacy_row`); a run whose record said nothing (`legacy_absent`)
+  // executes under this process's values, which are not recorded (§4.2: the first entry's record over it, O-1, is not decided).
+  const s = await scopeOf(journal, 'resolveProtections');
+  let cols = await s.store.admission.readRunLimits({ ...s.at, runId });
+  // Ruling O-1: limits recorded and gone (a frozen input beside a NULL `limits_source`, store/admission/rules.ts
+  // `rebuildRecord`) refuse the entry like an unreadable record; the frozen request is read only on that rare row.
+  if (cols !== undefined && cols.limitsSource === undefined && (await s.store.admission.readFrozenRequest({ ...s.at, runId }))?.hasInput) {
+    protectionsOfRecord(runId, { limits: LIMITS_LOST });
+  }
+  for (let attempt = 0; ; attempt++) {
+    const inRecord = protectionsOfRecord(runId, protectionsRecordOf(cols));
+    const recorded = inRecord;
+    // Nothing else recorded: this process's values hold, and from now on they are the run's.
+    const birth = birthProtections(args);
+    const merged = recorded ? (override ? call.limits! : tightenLimits(recorded.limits, call.limits)) : birth.limits;
+    const pick = <K extends 'toolPolicy' | 'exclusiveModelStep' | 'replayDisclosure'>(k: K): RunProtections[K] | undefined => ((inRecord ? (inRecord[k] ?? call[k]) : birth[k]) as RunProtections[K] | undefined);
+    const held: RunProtections = {
+      limits: merged,
+      ...(pick('toolPolicy') ? { toolPolicy: pick('toolPolicy')! } : {}),
+      ...(pick('exclusiveModelStep') ? { exclusiveModelStep: pick('exclusiveModelStep')! } : {}),
+      ...(pick('replayDisclosure') ? { replayDisclosure: pick('replayDisclosure')! } : {}),
+      ...((inRecord?.maxSteps ?? processBound) !== undefined ? { maxSteps: (inRecord?.maxSteps ?? processBound)! } : {}),
+    };
+    // The record as it must read: the recorded values, tightened. Compared as text, so a run that nothing tightened writes nothing.
+    const next = protectionFields(held);
+    const stored = protectionFields(inRecord ?? { limits: {} });
+    const changed = !inRecord || PROTECTION_FIELDS.some((f) => canon(next[f]) !== canon(stored[f]));
+    if (changed && inRecord) {
+      const w = await s.store.admission.writeRunLimits({
+        ...s.at, runId, limits: limitColumnsOf(next as never), source: override ? 'override' : 'tightened',
+        ...(cols?.limitsVersion !== undefined ? { expectedVersion: cols.limitsVersion } : {}),
+      });
+      if (w.outcome === 'stale') {
+        if (attempt >= 8) throw new Error(`@gnldev/durable: run '${runId}': its record kept changing while its limits were being recorded`);
+        cols = await s.store.admission.readRunLimits({ ...s.at, runId });
+        continue;
+      }
+      if (w.outcome === 'no-run') throw new Error(`@gnldev/durable: run '${runId}' has no admitted row to record its limits on`);
+    }
+    // What executes keeps the closures of the process that executes it, when the recorded declaration is the same one.
+    let live = held.limits;
+    const dup = live.sideEffectDuplicates;
+    const mine = (args.limits as RunLimits | undefined)?.sideEffectDuplicates;
+    if (dup && typeof dup === 'object' && (dup as { semantic?: { embedStripped?: boolean } }).semantic?.embedStripped && mine && typeof mine === 'object'
+      && canon(serializableLimits({ sideEffectDuplicates: mine }).sideEffectDuplicates) === canon(dup)) live = { ...live, sideEffectDuplicates: mine };
+    const bound = held.maxSteps;
+    const given = args.stopWhen;
+    const stopWhen = bound === undefined ? given
+      : given === undefined || stepBoundOf(given) !== undefined ? stepBound(bound)
+      : [stepBound(bound), ...(Array.isArray(given) ? given : [given])];
+    return {
+      limits: Object.keys(live).length > 0 || args.limits !== undefined ? live : undefined,
+      toolPolicy: held.toolPolicy, exclusiveModelStep: held.exclusiveModelStep, replayDisclosure: held.replayDisclosure, stopWhen, held,
+    };
   }
 }
 
@@ -3243,6 +3723,37 @@ async function bornAs(journal: Journal, runId: string, owner: RunOwner, caller: 
  */
 export const CONTINUES_RECORDED_INPUT: unique symbol = Symbol('gnl.continuesRecordedInput');
 
+/** The tombstone rule in front of the agent entry's ownership question, with the conflict-ledger line a refusal leaves. */
+async function refuseSweptOrLedger(journal: Journal, runId: string, o: { again: boolean; conflictLedger?: boolean; actor?: string; auditOnReject?: 'best-effort' | 'require' }) {
+  try {
+    return await refuseSweptRunId(journal, runId, { again: o.again });
+  } catch (e) {
+    if (o.conflictLedger && e instanceof RunSweptError) await recordIdemConflict(journal, { runId, code: 'run_swept', ...(o.actor ? { actor: o.actor } : {}), detail: { ...(e.detail.sweptAt !== undefined ? { sweptAt: e.detail.sweptAt } : {}), ...(e.detail.workKeyHash ? { workKeyHash: e.detail.workKeyHash } : {}), ...(e.detail.workScope ? { workScope: e.detail.workScope } : {}) } }, o.auditOnReject ?? 'best-effort');
+    throw e;
+  }
+}
+
+/**
+ * What the CALLER of a door holds when the door made the run id from it, for the "same runId, different input"
+ * warning (run-input-warning.ts `IdNamedBy`; K-7b B41): A2A makes `a2a:<messageId>`, the chat route
+ * `<conversation>:<message id>`. The warning then names that (the thing the caller can change), not a `runId` it
+ * never sent. A symbol, like the mark above: no request body can carry it. Wording only — it decides nothing.
+ *
+ * @internal — set by the doors that make ids (`@gnldev/a2a`, `@gnldev/chat-adapter`).
+ */
+export const RUN_ID_NAMED_BY: unique symbol = Symbol('gnl.runIdNamedBy');
+
+/**
+ * Does this call carry content (K-7b B36/B58)? `null` is the same as absent for `prompt` and `messages` — only for
+ * this question: the fingerprint is the base formula on exactly what the call holds (B70), and the content itself
+ * reaches the model and the record untouched, as on the base.
+ */
+const carriesContent = (rest: { prompt?: unknown; messages?: unknown }): boolean => rest.prompt != null || rest.messages != null;
+const namedByOf = (args: object): IdNamedBy | undefined => {
+  const v = (args as Record<symbol, unknown>)[RUN_ID_NAMED_BY] as IdNamedBy | undefined;
+  return typeof v === 'object' && v !== null && typeof v.idName === 'string' ? v : undefined;
+};
+
 /**
  * THE ADMISSION of an agent run — every gate between "a caller names this run" and "the run is this
  * caller's to act in", in the order that keeps a refusal from writing anything (each gate's reason is
@@ -3251,9 +3762,46 @@ export const CONTINUES_RECORDED_INPUT: unique symbol = Symbol('gnl.continuesReco
  * of its own. Writes only the owner of a NEW run (`bornAs`, first writer wins), and on a refusal at
  * most a PII-free conflict-ledger line.
  */
-async function admitAgentEntry(journal: Journal, runId: string, args: RunDurableArgs | StreamDurableArgs, rest: Record<string, any>) {
+/**
+ * A copy of `value`'s arrays and plain objects (prototype `Object.prototype` or `null`), every other value kept as it is;
+ * shared and cyclic parts stay shared and cyclic. What the caller changes in their own arrays and plain objects after
+ * this no longer reaches the copy (B57).
+ */
+function takeStructure<T>(value: T, seen = new Map<object, unknown>()): T {
+  if (value === null || typeof value !== 'object') return value;
+  const had = seen.get(value);
+  if (had !== undefined) return had as T;
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    seen.set(value, out);
+    for (const x of value) out.push(takeStructure(x, seen));
+    return out as T;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out: Record<PropertyKey, unknown> = Object.create(proto);
+  seen.set(value, out);
+  for (const k of Reflect.ownKeys(value)) {
+    const d = Object.getOwnPropertyDescriptor(value, k)!;
+    if (d.enumerable) out[k] = takeStructure((value as Record<PropertyKey, unknown>)[k], seen);
+  }
+  return out as T;
+}
+
+async function admitAgentEntry(journal: Journal, runId: string, args: RunDurableArgs | StreamDurableArgs, rest: Record<string, any>, askOnly = false) {
+  // THE INPUT, TAKEN ONCE (B57): `rest` is this call's own object, but its `prompt`/`messages`/`system` are the caller's
+  // values, which the caller may still change while the run is admitted. Their structure, taken here before anything
+  // reads it, is what the fingerprint below hashes, what the processors and the memory see and what THE FREEZE writes,
+  // so a stored input never carries a fingerprint of other content. Only arrays and plain objects are taken: any other
+  // object (a class instance, a Date, bytes) is the caller's own, as the model is given it (B70).
+  for (const k of ['prompt', 'messages', 'system'] as const) if (rest[k] !== undefined) rest[k] = takeStructure(rest[k]);
   const { memory, threadId, agentName, workKey, workScope, strictInput, conflictLedger, tombstonePolicy, actor, auditOnReject, approvals, answerer, origin, trustRecordedInput } = args as RunDurableArgs & Record<string, any>;
   const entry = await enterAgentRun(journal, runId, args);
+  // A SWEPT ID is refused by THE TOMBSTONE CHECK of the admission below, in its own transaction (the one read of a new
+  // id's tombstone; "run a swept id again" deletes the row there), before anything is written; its conflict-ledger line is
+  // written at that refusal. A run's BIRTH RECORD (owned, not yet recorded) is the one case the admission does not refuse
+  // (its row is there), so that case alone is asked here, in front of the other gates (run-identity.ts `refuseSweptRunId`).
+  if (entry.owner.state === 'owned' && !entry.owner.recorded) await refuseSweptOrLedger(journal, runId, { again: tombstonePolicy === 'ignore', conflictLedger, actor, auditOnReject });
   const frozenInput = entry.frozenInput;
   // WHOSE runId IS THIS (run-identity.ts assertRunTarget), on the SAME read and before anything is
   // written: a runId started for another agent, a workflow, a network or a batch item is refused — an
@@ -3300,17 +3848,62 @@ async function admitAgentEntry(journal: Journal, runId: string, args: RunDurable
   const identity = runIdentity(caller, runId, { ...(threadId ? { threadId } : {}), ...(parentOf(args) ? { parentRunId: parentOf(args) } : {}), ...(requestOfArgs(args) ? { requestRunId: requestOfArgs(args) } : {}) });
   // FAZ-4: fingerprint the RAW caller input BEFORE memory prep mutates rest.messages (post-prep
   // content grows with the thread — hashing it would 409 every legitimate resume).
+  // Taken here, BEFORE anything is written (the birth below), as the base does: content that cannot be fingerprinted
+  // fails before the run leaves a record (K-7b B78/B83). The door (`admitAgentRun`) and the executor's entry each take
+  // it from the content they hold — the executor from the very content it records, never a value taken earlier
+  // (B70) — no more often than the base did (B83).
   const rawInputHash = rawInputFingerprint(rest);
   // Only a call that brings NO content may say it continues the recorded input: the mark cannot carry new work past the check.
-  const continuesRecorded = (args as Record<symbol, unknown>)[CONTINUES_RECORDED_INPUT] === true && rest.prompt === undefined && rest.messages === undefined;
-  await assertRunAdmissible(journal, runId, frozenInput, rawInputHash, rest, { strictInput, conflictLedger, auditOnReject, tombstonePolicy, actor, resourceId, approvals, continuesRecorded, noNewContent: rest.prompt === undefined && rest.messages === undefined, staffAnswers: (answerer ?? answererOfCaller((args as { caller?: Caller }).caller)).answeredAs === 'staff' });
+  const continuesRecorded = (args as Record<symbol, unknown>)[CONTINUES_RECORDED_INPUT] === true && !carriesContent(rest);
+  const sameIdWarning = await assertRunAdmissible(journal, runId, frozenInput, rawInputHash, rest, { strictInput, conflictLedger, auditOnReject, tombstonePolicy, actor, resourceId, approvals, continuesRecorded, noNewContent: !carriesContent(rest), ...(namedByOf(args) ? { namedBy: namedByOf(args) } : {}), staffAnswers: (answerer ?? answererOfCaller((args as { caller?: Caller }).caller)).answeredAs === 'staff' });
   if (entry.refusal) throw entry.refusal;
+  // Limits recorded with the run that cannot be read (a 0.18 run the upgrade marked `legacy_unreadable`, ruling K2-1)
+  // refuse the entry HERE, before its admission writes anything (`RunLimitsUnreadableError`); never run on defaults.
+  if (entry.owner.state === 'owned') protectionsOfRecord(runId, entry.recorded);
   await assertRecordedInputUsable(journal, runId, frozenInput, origin, trustRecordedInput);
   // The parent is recorded with the owner, at the birth: a run continued elsewhere before its input was
   // written (a takeover) still knows the run that made it — its erasure is this one's (erasure-fence.ts).
   const startedBy = startedByOf(answerer, (args as { caller?: Caller }).caller);
-  await bornAs(journal, runId, entry.owner, caller, withMintOf({ ...(agentName ? { agent: agentName } : {}), ...(threadId ? { threadId } : {}), ...(actor ? { actor } : {}), ...(startedBy ? { startedBy } : {}), ...(workKey ? { workKey } : {}), ...(workScope ? { workScope } : {}), ...(parentOf(args) ? { parentRunId: parentOf(args) } : {}) }, args));
-  return { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy: frozenInput?.startedBy ?? startedBy };
+  // The run's protections are born WITH it (recorded-protections.ts): the limit columns of its admission, written
+  // when the run has none recorded (a new run, or one born by a primitive or another kind before this entry).
+  // A run whose record said nothing at the upgrade (`legacy_absent`) is not written over (§4.2, O-1 not decided).
+  const born = birthProtections(args as Record<string | symbol, any>);
+  const recordedLimits = entry.recorded !== null && typeof entry.recorded === 'object' && 'limits' in (entry.recorded as object);
+  const s = await scopeOf(journal, 'admitAgentEntry');
+  const legacyAbsent = entry.owner.state === 'owned' && !recordedLimits
+    && (await s.store.admission.readRunLimits({ ...s.at, runId }))?.limitsSource === 'legacy_absent';
+  // THE ADMISSION (§8 "admit a run"): ONE transaction writes the run's row (born, admitted or entered), its thread's
+  // owner (the rule `admitThreadRun` asked above, applied under the thread's row lock), the frozen request's rule
+  // fields of a new run (`actor`, `starter`), its work key, and its limits. THE TOMBSTONE CHECK is its own:
+  // `tombstonePolicy: 'ignore'` on a raw id is the explicit "run it again" (the store deletes the id's `swept` row in
+  // that transaction); a swept id is refused there — the refusal is the admission's, not this door's; only the ledger line is.
+  // Asked only (`admitAgentRun`): a run that exists is not entered — every gate above has answered, and today's ask
+  // wrote nothing for it. A run that does not exist is born to this caller, as before.
+  if (askOnly && entry.owner.state === 'owned') {
+    if (sameIdWarning) await sameIdWarning();
+    return { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy: frozenInput?.startedBy ?? startedBy, attemptEpoch: 0 };
+  }
+  let admitted: Admitted;
+  try {
+    admitted = await admitIn(journal, {
+      runId, caller, kind: 'agent', ...(agentName ? { entityName: agentName } : {}), ...(parentOf(args) ? { parentRunId: parentOf(args) } : {}),
+      ...(requestOfArgs(args) ? { requestRootId: requestOfArgs(args) } : {}),
+      ...(threadId ? { threadId, ...(startedByOfId(runId) === 'sub_agent' ? { threadAccess: 'sub_agent' as const } : {}) } : {}),
+      details: {
+        ...(actor ? { actor } : {}), ...(startedBy ? { starter: startedBy } : {}),
+        ...(workKey ? { workKey, workKeyHash: createHash('sha256').update(workKey).digest('hex') } : {}),
+        ...(workScope ? { workScope: workScope.value, workScopeKind: workScope.kind } : {}),
+        ...(!recordedLimits && !legacyAbsent ? { limits: { ...limitColumnsOf(protectionFields(born) as never), limitsSource: 'birth' as const } } : {}),
+      },
+      again: tombstonePolicy === 'ignore' && !isDerivedRunId(runId), mint: mintOf(args), newRun: entry.owner.state === 'missing',
+    });
+  } catch (e) {
+    if (conflictLedger && e instanceof RunSweptError) await recordIdemConflict(journal, { runId, code: 'run_swept', ...(actor ? { actor } : {}), detail: { ...(e.detail.sweptAt !== undefined ? { sweptAt: e.detail.sweptAt } : {}), ...(e.detail.workKeyHash ? { workKeyHash: e.detail.workKeyHash } : {}), ...(e.detail.workScope ? { workScope: e.detail.workScope } : {}) } }, auditOnReject ?? 'best-effort');
+    throw e;
+  }
+  // Admitted: only now is a "same id, different content" warning said (B71).
+  if (sameIdWarning) await sameIdWarning();
+  return { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy: frozenInput?.startedBy ?? startedBy, attemptEpoch: admitted.attemptEpoch, priorOutcome: admitted.priorOutcome };
 }
 
 /**
@@ -3329,54 +3922,67 @@ export async function admitAgentRun(args: StreamDurableArgs): Promise<void> {
   await assertNotErased(args.journal, args.runId, await erasureBaseline(args.journal, parentOf(args)));
   const { journal, runId, guard: _g, approvals: _a, answerer: _an2, approvers: _ap2, memory: _m, threadId: _t, resourceId: _r, caller: _c, channel: _ch, agentName: _an, workKey: _wk, workScope: _ws, replay: _rp, lock: _l, processors: _p, schemaCompat: _sc, limits: _li, exclusiveModelStep: _e, replayCacheMaxBytes: _rc, toolPolicy: _tp, timeouts: _to, strictInput: _si, conflictLedger: _cl, tombstonePolicy: _tb, actor: _ac, auditOnReject: _ar, replayDisclosure: _rd, questionText: _qt, model: _mo, tools: _tl, stopWhen: _sw, onBlocked: _ob, origin: _or, trustRecordedInput: _tr, ...rest } =
     args as StreamDurableArgs & Record<string, any>;
-  await admitAgentEntry(journal, runId, args, rest);
+  // Asked, not entered: a run that exists is not admitted again here (its attempt is the launch's own admission), so
+  // an executor attaching a caller never moves the attempt of the run that executes (THE FREEZE is that attempt's).
+  await admitAgentEntry(journal, runId, args, rest, true);
 }
 
 async function runDurableInner(args: RunDurableArgs, admission: Admission, erasure: ErasureBaseline): Promise<DurableResult> {
   // `workKey`/`workScope` are pulled OUT of `rest` deliberately: `rest` is both the frozen input and
   // the option bag handed to `generateText`, so a declared name left in it would travel to the
   // provider as an unknown request field and land in `:input` twice under two different meanings.
-  const { journal, runId, guard, approvals, answerer, approvers, memory, threadId, resourceId: _declaredResourceId, caller: declaredCaller, channel, agentName, workKey, workScope, replay, lock: _lock, processors, schemaCompat, limits, exclusiveModelStep, replayCacheMaxBytes, toolPolicy, timeouts, strictInput, conflictLedger, tombstonePolicy, actor, auditOnReject, replayDisclosure, questionText, model, tools, stopWhen, origin, trustRecordedInput, ...rest } =
+  const { journal, runId, guard, approvals, answerer, approvers, memory, threadId, resourceId: _declaredResourceId, caller: declaredCaller, channel, agentName, workKey, workScope, replay, lock: _lock, processors, schemaCompat, limits: _givenLimits, exclusiveModelStep: _givenExclusive, replayCacheMaxBytes, toolPolicy: _givenToolPolicy, timeouts, strictInput, conflictLedger, tombstonePolicy, actor, auditOnReject, replayDisclosure: _givenDisclosure, questionText, model, tools, stopWhen: _givenStopWhen, origin, trustRecordedInput, ...rest } =
     args as RunDurableArgs & Record<string, any>;
   // `model` is already a model object here — string ids are resolved in normalizeEntryArgs.
   // ONE read of `:input`, shared by the ownership check, the adoption and persistInput below (see
   // applyInputProcessors). Read + asserted BEFORE runStarted/resolveApprovals — see
   // assertThreadOwnership's own doc for why the order matters (K2/K3 hardening).
-  const { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy } = await admitAgentEntry(journal, runId, args, rest);
+  const { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy, attemptEpoch, priorOutcome: admittedOver } = await admitAgentEntry(journal, runId, args, rest);
+  await inheritDelegatorTaint(journal, runId, identity);
+  // WHAT THE RUN IS HELD TO is what its record says (recorded-protections.ts); a recorded limit that cannot be read refuses
+  // the entry here, before it is admitted and before anything is written to the run.
+  const { limits, toolPolicy, exclusiveModelStep, replayDisclosure, stopWhen, held } = await resolveProtections(journal, runId, args as Record<string | symbol, any>);
   // ADMITTED: the run is this caller's to act in. From here on a failure is the run's own (runDurable).
   admission.admitted = true;
   // RESUME-GATE probe, BEFORE runStarted buries the verdict under 'running': a re-entry of a run
   // that already ENDED replays from the journal and must not be judged by the input gates — a throw
   // there overwrites the ending with 'failed' (see runResumeGates). 'failed' is NOT an ending here:
   // its retry does fresh work. Fresh runs (no frozen input) skip the read entirely.
-  const priorOutcome = frozenInput !== undefined ? await readRunOutcome(journal, runId) : undefined;
+  // What the run WAS when this attempt entered it: the admission's own read, before its write-ahead `running` (read
+  // after the admission, a failed run already says `running`, and the entry re-opened it). An entry the admission
+  // did not write (asked only) reads the run's outcome as it stands.
+  const priorOutcome = frozenInput === undefined ? undefined
+    : admittedOver !== undefined ? (admittedOver === null ? undefined : { status: admittedOver }) : await readRunOutcome(journal, runId);
   const gateResume = priorOutcome?.status !== 'completed' && priorOutcome?.status !== 'canceled';
   // WRITE-AHEAD outcome: this attempt has STARTED. A run SIGKILLed anywhere past this line reads
   // 'running' — never 'completed', which is what the absence of any record used to mean. Sits after
   // the lock (the guarded path acquires before calling here), so a caller that never got in never
   // touches the live run's record. Best-effort like every outcome write. The attempt's start is fixed
   // first and carried by every verdict it writes (outcome.ts `attemptStart`).
-  const attempt = await attemptStart(journal);
-  admission.attempt = attempt;
-  await runStarted(journal, runId, Date.now(), attempt);
+  // (The admission wrote this attempt's `running` and gave it its epoch: every ending of the attempt is fenced by it.)
+  admission.epoch = attemptEpoch;
   // AUDIT (approval first-class): BEFORE ctx is set up — claim the parameter's approvals into the
   // journal + merge with the journal's existing approvals (see the resolveApprovals header).
   // WHO answers: the door's reading of its principal, else what the declared `caller` stands for. Decided once and handed
   // down to a delegation's child run, which reads the same answer.
   const who = answerer ?? answererOfCaller(declaredCaller);
   const approvalGrants: Record<string, QuestionNeeds> = {};
+  // The run's call rows, read once by the approvals' resolution and handed to the replay's snapshot below.
+  const runCalls: RunCallsSeen = {};
   const resolvedApprovals = await resolveApprovals(journal, runId, approvals, {
     ...(actor ? { actor } : {}),
     answerer: who, ...(approvers ? { approvers } : {}),
-    ...(startedBy !== undefined ? { startedBy } : {}), grantsOut: approvalGrants,
+    ...(startedBy !== undefined ? { startedBy } : {}), grantsOut: approvalGrants, requestHash: rawInputHash, runCallsOut: runCalls,
     // Askıdaki (ve bayat/çökmüş) kayıt terminal DEĞİLDİR, yani fikir değiştirmeye açıktır; taze bir
     // 'running' ise kararın UYGULANDIĞI andır. Tek yardımcı, iki koşum yolu — bkz. hasRunProbe.
     hasRun: hasRunProbe(journal, runId, timeouts?.claimTtlMs),
   });
   // C2: on resume, fetch model/tool entries in a single query → hot replay reads take 1 round-trip instead of N.
+  // The run's settled call rows come with it, in one read (call-row.ts loadReplayCalls).
+  const replayCache = await loadReplayCache(journal, runId, { maxBytes: replayCacheMaxBytes });
   // On the first run there are no entries → undefined (no cache). Consume-once: see ctxGet.
   // Admitted (and so born) above: the primitives do not ask again (run-identity.ts `engineBorn`).
-  const ctx: DurableCtx = engineBorn({ journal, runId, threadId, identity, channel, guard, approvals: resolvedApprovals, approvalGrants, answerer: who, replay, limits, toolPolicy, blockedAsSentinel: true, questionText, toolTimeoutMs: timeouts?.toolMs, claimTtlMs: timeouts?.claimTtlMs, toolResultProcessors: processors, replayCache: await loadReplayCache(journal, runId, { maxBytes: replayCacheMaxBytes }), replayLog: [], erasure });
+  const ctx: DurableCtx = engineBorn({ journal, runId, threadId, identity, channel, guard, approvals: resolvedApprovals, approvalGrants, answerer: who, replay, limits, toolPolicy, blockedAsSentinel: true, questionText, toolTimeoutMs: timeouts?.toolMs, claimTtlMs: timeouts?.claimTtlMs, toolResultProcessors: processors, replayCache, replayCalls: await loadReplayCalls(journal, runId, replayCache, runCalls.rows), replayLog: [], attemptLog: [], erasure, ...(priorOutcome?.status === 'completed' ? { replaysCompletedRun: true } : {}), ...(priorOutcome?.status === 'failed' ? { replaysFailedRun: true } : {}), ...(priorOutcome?.status === 'running' ? { replaysUnendedRun: true } : {}) });
   const procCtx = processors?.length ? createProcessorCtx(journal, runId) : undefined;
 
   // Memory: load thread history (prepend to messages) + inject working memory into the system prompt.
@@ -3389,18 +3995,19 @@ async function runDurableInner(args: RunDurableArgs, admission: Admission, erasu
   let historyCount = 0; // where the loaded history ends inside rest.messages — see reconcileProcessedIncoming
   // Özne beyan edilmediğinde belleğin BENİMSEDİĞİ thread sahibi — `:input`'a o yazılır (aşağıya bak).
   let adoptedResourceId: string | undefined;
+  let threadTitle: string | undefined; // `:cut` from the input chain's view — see prepareMemoryContext
   let loadedHistory: any[] = []; // what MEMORY returned this turn — the dedupe's second witness
   // Said HERE rather than at the entry point, because here is where the id is actually dropped — the
   // condition below IS the drop, and a warning that sits next to the branch it describes cannot drift
   // away from it.
   if (threadId) warnThreadIgnored(threadId, memory);
   if (memory && threadId) {
-    ({ incoming, wmTool, alreadyStored: incomingStored, provenance: memCtx, historyCount, adoptedResourceId, layoutSeed } = await prepareMemoryContext(memory, threadId, resourceId, rest, makeEchoView(processors, journal, runId)));
+    ({ incoming, wmTool, alreadyStored: incomingStored, provenance: memCtx, historyCount, adoptedResourceId, layoutSeed, title: threadTitle } = await prepareMemoryContext(memory, threadId, resourceId, rest, makeEchoView(processors, journal, runId), { runId, requestRootId: requestOfArgs(args) ?? runId }));
     loadedHistory = Array.isArray(rest.messages) ? rest.messages.slice(0, historyCount) : [];
     // Keys taken BEFORE the chain: a processor may rewrite a row in place (see LayoutSeed.keys).
     if (layoutSeed && processors?.length && frozenInput === undefined) layoutSeed.keys = layoutSeed.history.map(rowKey);
     // F4: same-runId re-entry with interleaved turns — drop the re-concat if the stored copy is visible.
-    incomingStored = await dropIncomingIfAppendedEarlier(journal, runId, rest, incoming, incomingStored);
+    incomingStored = await dropIncomingIfAppendedEarlier(journal, memory, threadId, runId, rest, incoming, incomingStored);
   }
 
   // REDACTION: what goes to memory must be what the model saw, so the incoming block is re-read from
@@ -3433,15 +4040,12 @@ async function runDurableInner(args: RunDurableArgs, admission: Admission, erasu
   // The layout is computed against `rest` AFTER the chain — the very value persistInput freezes — and
   // BEFORE it, so the attempt token it mints rides in `:input.turn` too (persistInput does not touch `rest`).
   if (memCtx && layoutSeed && frozenInput === undefined) settleMemoryContext(memCtx, layoutSeed, rest, layoutLost, incomingStored);
-  await persistInput(journal, runId, rest, frozenInput !== undefined, threadId, agentName, caller, rawInputHash, actor, { ...(workKey ? { workKey } : {}), ...(workScope ? { workScope } : {}) }, origin, parentOf(args), frozenTurnOf(memCtx), startedBy);
-  await persistMemoryContext(journal, runId, memCtx, frozenInput === undefined);
-  // Freeze `limits` into the journal on the first run (idempotent via `claim` — the FIRST
-  // run's limits win, a later resume never overwrites them). resumeRun reads this back when the caller
-  // doesn't re-supply `limits`, so a resumed run keeps its cost cap / loop / duplicate / taint gates.
-  if (limits) await claim(journal, runKeys.cfgLimits(runId), serializableLimits(limits));
+  const wroteAhead = await persistInput(journal, runId, attemptEpoch, rest, frozenInput !== undefined, rawInputHash, actor, { ...(workKey ? { workKey } : {}), ...(workScope ? { workScope } : {}) }, origin, frozenInput === undefined ? memCtx : undefined, startedBy,
+    memory && threadId ? { memory, threadId, incoming, alreadyStored: incomingStored, limits, ...(threadTitle !== undefined ? { title: threadTitle } : {}) } : undefined);
+  // The run's limits were written with its birth and are read back by every entry (resolveProtections above).
   // WRITE-AHEAD user message (see writeAheadIncoming): journal `:input` first (the WAL), then memory —
   // a run that fails before its first token keeps the user's message visible in the thread.
-  if (memory && threadId) await writeAheadIncoming(journal, memory, threadId, runId, incoming, incomingStored, limits);
+  if (memory && threadId && !wroteAhead) await writeAheadIncoming(journal, memory, threadId, runId, attemptEpoch, incoming, incomingStored, limits);
   // (opt-in `taintScope: 'thread'`): if a prior turn on this thread was tainted, mark THIS
   // run tainted BEFORE the agent loop — the taint gate then fires for this run's side effects.
   // PHASE 3: `rest.messages` here is the FINAL visible context (memory + processors already applied)
@@ -3486,6 +4090,8 @@ async function runDurableInner(args: RunDurableArgs, admission: Admission, erasu
   if (replayDisclosure === 'explain') {
     options.prepareStep = withReplayDisclosure(options.prepareStep, ctx);
   }
+  // The attempt note (always on): a call that succeeded after more than one attempt is told to the next step.
+  options.prepareStep = withAttemptNote(options.prepareStep, ctx);
 
   // D4-retry: generateText + finishError/suspend handling + the output-processor gate, wrapped in the
   // bounded retry-with-feedback ladder (see runGenerateWithRetryLadder above for the full contract —
@@ -3506,6 +4112,7 @@ async function runDurableInner(args: RunDurableArgs, admission: Admission, erasu
   // DELIBERATELY NOT WRAPPED in try/catch: let the error propagate to the CALLER (runDurable rejects)
   // thanks to the pending marker, a legitimate retry with the SAME runId retries the append (see the
   // memory self-heal tests).
+  let completedThread: Awaited<ReturnType<typeof completionThread>>;
   if (memory && threadId && interrupts.length === 0) {
     // PRODUCED only — `incoming` was already persisted pre-model by writeAheadIncoming (or was found
     // already stored by the tail-dedupe); re-appending it here would duplicate the turn.
@@ -3517,30 +4124,18 @@ async function runDurableInner(args: RunDurableArgs, admission: Admission, erasu
     // The output processors' own messages when they ran (redaction/rewrite must reach the thread —
     // see the note at the end of the ladder), otherwise the SDK's, exactly as before.
     const produced = processedProduced ?? producedMessages(result);
-    await appendCompletion(memory, journal, runId, threadId, runKeys.memAppended(runId), incoming, incomingStored, produced, limits);
+    // A store-kept memory's turn goes into "complete" below (§3b P2); any other memory's is appended here.
+    completedThread = await completionThread(memory, journal, runId, threadId, incoming, incomingStored, produced, limits);
+    if (!completedThread) await appendCompletion(memory, journal, runId, attemptEpoch, threadId, incoming, incomingStored, produced, limits);
   }
 
-  // 1.1: IF the run COMPLETED (not suspended), increment the organization usage counter —
-  // checkBudget/getOrgUsage reads this in O(1) (instead of a full-run-scan). Best-effort: if something
-  // goes wrong, it does NOT affect the run.
   if (interrupts.length === 0) {
-    try { await recordRunUsage(journal, runId); } catch { /* counter is optional — must not affect the run */ }
-    // P1.6b: materialized metrics at the SAME choke point — this covers run()/resume/bare runDurable in
-    // one place (the registry-level hook was removed for exactly this reason: single source, and the
-    // stream path below gets the same call in its onFinish). Best-effort like the usage counter; the
-    // claim/applyBatch inside recordRunMetrics makes an accidental double call a no-op.
-    try {
-      await recordRunMetrics(journal, journal as unknown as JournalReader, runId, agentName ? { agentName } : {});
-    } catch { /* advisory aggregate — must not affect the run */ }
-    // The output this run RETURNS, for every runner that scores it (scoring.ts runScoreSample): when
-    // an output processor changed it, the journal's model records no longer say what the caller got.
+    // ONE store transaction ("complete", B5-S2): the outcome over any 'failed' of an earlier attempt, the output this run
+    // RETURNS (for every runner that scores it, scoring.ts runScoreSample: when an output processor changed it, the model
+    // records no longer say what the caller got), and the ending's counts (usage, daily stats) once per run. Inside the
+    // `interrupts.length === 0` branch, so a suspended run is not recorded as finished. A refused write throws.
     const returnedText = String((result as any).text ?? '');
-    await recordRunOutput(journal, runId, returnedText,
-      processedProduced !== undefined && returnedText !== String(rawText ?? ''));
-    // Overwrites any 'failed' from an earlier attempt: a run that was fixed and resumed to success is
-    // not a failed run. Inside the `interrupts.length === 0` branch, so a suspended run — which returns
-    // normally, awaiting a human — is not mislabelled as finished.
-    await runSucceeded(journal, runId, Date.now(), attempt);
+    await completeRunOnStore(journal, runId, attemptEpoch, { output: { text: returnedText, processed: processedProduced !== undefined && returnedText !== String(rawText ?? '') }, ...(completedThread ? { thread: completedThread } : {}) });
   }
 
   return Object.assign(result, { interrupts, ...(ctx.replayLog?.length ? { replayedToolCalls: ctx.replayLog } : {}) });
@@ -3609,8 +4204,9 @@ export interface ResumeAgentConfig {
   /** FAZ-7: 'require' makes the ledger append a PRECONDITION of the refusal — its failure propagates
    *  Instead of warning (never refuse unrecorded). Default 'best-effort'. Only meaningful with conflictLedger. */
   auditOnReject?: 'best-effort' | 'require';
-  /** FAZ-4: what a retention-swept runId's late retry does — 'ignore' (default, re-runs: today's
-   *  Behavior) or 'reject' (RunSweptError; the critical profile's choice). */
+  /** What a retention-swept runId's repeat does: 'reject' (the default, on every profile) refuses it with
+   *  RunSweptError; 'ignore' runs a RAW id once more on purpose (an id derived from a workKey is always refused:
+   *  a new workKey is new work). See run-tombstone.ts. */
   tombstonePolicy?: 'ignore' | 'reject';
   /** FAZ-4: opaque caller identity, bound into the frozen input FIRST-WINS — a different actor
    *  Re-driving the runId gets RunActorMismatchError. Absent on either side = no check (auth-less
@@ -3662,11 +4258,15 @@ export async function resumeRun(
 ): Promise<DurableResult> {
   refuseUnknownNames('resumeRun', opts, RESUME_NAMES);
   refuseRunLimitNames('resumeRun: limits', opts.limits);
-  const input = upgradeFormat(
-    await opts.journal.get<{ prompt?: unknown; messages?: unknown; system?: unknown; threadId?: string; resourceId?: string; agent?: string }>(runKeys.input(runId)),
-    runKeys.input(runId),
-  ); // H13: legacy-format input is upgraded to the current shape on resume
+  // The run's record, rebuilt from its store rows (§9g.1 (1b)): its frozen input, thread, owner and agent.
+  const recOwner = await runOwnerOf(opts.journal as never, runId);
+  if (recOwner.state === 'unreadable') throw recOwner.error;
+  const input = (recOwner.state === 'owned' ? recOwner.record : undefined) as { prompt?: unknown; messages?: unknown; system?: unknown; threadId?: string; resourceId?: string; agent?: string } | undefined;
   if (!input) {
+    // A swept run has no input either — and says so as what it is (run-tombstone.ts), not as an unknown id.
+    const sc = await scopeOf(opts.journal, 'resumeRun');
+    const tomb = (await sc.store.owners.readRunTombstone({ ...sc.at, runId })) as Parameters<typeof sweptRunRefusal>[1] | undefined;
+    if (tomb !== undefined) throw sweptRunRefusal(runId, tomb, isDerivedRunId(runId)).error;
     throw new Error(`@gnldev/durable: no recorded input for runId "${runId}" — cannot resume.`);
   }
   // …and the sibling of that refusal, which used to fall through it: the entry EXISTS but is a
@@ -3674,11 +4274,11 @@ export async function resumeRun(
   // silent — the refusal above says what is missing, this one says what the id actually is and
   // which door drives it (see identityOnlyInput).
   assertRunTarget(input, { kind: 'agent' }, runId);
-  // `limits` is a runtime value the CLI/embed callers can't re-supply (it isn't part of
-  // AgentConfig). If the caller passes `limits`, it wins (explicit override); otherwise recover the
-  // limits frozen at run start from the journal so the resumed run keeps its cost cap / loop /
-  // duplicate / taint gates instead of silently reverting to no-limits.
-  const limits = opts.limits ?? (await opts.journal.get<RunLimits>(runKeys.cfgLimits(runId)));
+  // `limits` is a runtime value the CLI/embed callers can't re-supply (it isn't part of AgentConfig).
+  // The run's limits are its recorded ones (recorded-protections.ts): the entry below reads them from the run's
+  // record, so a resume that passes none keeps its cost cap / loop / duplicate / taint gates. A host that passes
+  // `limits` here names the run's limits from now on — they replace the recorded ones, and are recorded
+  // (raise a limit and resume the run a limit stopped). Any other entry can only tighten.
   const given = opts as unknown as Record<string, unknown>;
   const forwarded: Record<string, unknown> = {};
   for (const [k, how] of Object.entries(RESUME_POLICY)) {
@@ -3692,7 +4292,7 @@ export async function resumeRun(
     tools: opts.tools,
     approvals: opts.approvals,
     stopWhen: opts.stopWhen,
-    limits,
+    ...(opts.limits ? { limits: opts.limits } : {}),
     ...(input.messages ? { messages: input.messages } : {}),
     ...(input.prompt ? { prompt: input.prompt } : {}),
     ...(input.system ? { system: input.system } : {}),
@@ -3822,7 +4422,7 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   await Promise.all([assertNotCanceled(args.journal, args.runId), assertNotErased(args.journal, args.runId, erasure)]);
   // Same reason as runDurableInner: the declared name leaves `rest` before `rest` becomes both the
   // frozen input and the `streamText` option bag.
-  const { journal, runId, guard, approvals, answerer, approvers, memory, threadId, resourceId: _declaredResourceId, caller: declaredCaller, channel, agentName, workKey, workScope, replay, lock, processors, schemaCompat, limits, exclusiveModelStep, replayCacheMaxBytes, toolPolicy, timeouts, strictInput, conflictLedger, tombstonePolicy, actor, auditOnReject, replayDisclosure, questionText, model, tools, stopWhen, onBlocked, origin, trustRecordedInput, ...rest } =
+  const { journal, runId, guard, approvals, answerer, approvers, memory, threadId, resourceId: _declaredResourceId, caller: declaredCaller, channel, agentName, workKey, workScope, replay, lock, processors, schemaCompat, limits: _givenLimits, exclusiveModelStep: _givenExclusive, replayCacheMaxBytes, toolPolicy: _givenToolPolicy, timeouts, strictInput, conflictLedger, tombstonePolicy, actor, auditOnReject, replayDisclosure: _givenDisclosure, questionText, model, tools, stopWhen: _givenStopWhen, onBlocked, origin, trustRecordedInput, ...rest } =
     args as StreamDurableArgs & Record<string, any>;
   // (a): opt-in run-lock — acquire BEFORE the setup work (reject a concurrent stream/run of the
   // same runId with RunBusyError). Released on stream finish/error (see the onFinish/onError wrappers).
@@ -3880,33 +4480,44 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   async function afterAcquire(): Promise<StreamTextResult<any, any, any>> {
   // ONE read of `:input`, shared with persistInput below — parity with runDurableInner. Read + asserted
   // BEFORE runStarted/resolveApprovals — see assertThreadOwnership's own doc (K2/K3 hardening).
-  const { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy } = await admitAgentEntry(journal, runId, args, rest);
+  const { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy, attemptEpoch, priorOutcome: admittedOver } = await admitAgentEntry(journal, runId, args, rest);
+  await inheritDelegatorTaint(journal, runId, identity);
+  // What the run is held to is what its record says (see runDurableInner): read before the run is admitted.
+  const { limits, toolPolicy, exclusiveModelStep, replayDisclosure, stopWhen, held } = await resolveProtections(journal, runId, args as Record<string | symbol, any>);
   // RESUME-GATE probe — the stream twin of runDurableInner's, and it matters MORE here: this is the
   // path chat/agui use, so an at-least-once redelivery of a finished turn arrives on this line.
   // Read BEFORE runStarted buries the verdict (see runResumeGates' "NOT on a run that already ENDED").
-  const priorOutcome = frozenInput !== undefined ? await readRunOutcome(journal, runId) : undefined;
+  // What the run WAS when this attempt entered it: the admission's own read, before its write-ahead `running` (read
+  // after the admission, a failed run already says `running`, and the entry re-opened it). An entry the admission
+  // did not write (asked only) reads the run's outcome as it stands.
+  const priorOutcome = frozenInput === undefined ? undefined
+    : admittedOver !== undefined ? (admittedOver === null ? undefined : { status: admittedOver }) : await readRunOutcome(journal, runId);
   const gateResume = priorOutcome?.status !== 'completed' && priorOutcome?.status !== 'canceled';
   // WRITE-AHEAD outcome — the stream twin of runDurableInner's. A stream abandoned mid-flight (the
   // process died, neither onFinish nor onError ran) reads 'running' instead of 'completed'. The
   // attempt's start, carried by every verdict this stream writes (outcome.ts `attemptStart`).
-  const attempt = await attemptStart(journal);
-  await runStarted(journal, runId, Date.now(), attempt);
+  // (The admission wrote this attempt's `running` and gave it its epoch, `attemptEpoch`: every ending below is fenced by it.)
   // AUDIT (approval first-class): SAME as runDurableInner — BEFORE ctx is set up (see resolveApprovals).
   // WHO answers: the door's reading of its principal, else what the declared `caller` stands for. Decided once and handed
   // down to a delegation's child run, which reads the same answer.
   const who = answerer ?? answererOfCaller(declaredCaller);
   const approvalGrants: Record<string, QuestionNeeds> = {};
+  // The run's call rows, read once by the approvals' resolution and handed to the replay's snapshot below.
+  const runCalls: RunCallsSeen = {};
   const resolvedApprovals = await resolveApprovals(journal, runId, approvals, {
     ...(actor ? { actor } : {}),
     answerer: who, ...(approvers ? { approvers } : {}),
-    ...(startedBy !== undefined ? { startedBy } : {}), grantsOut: approvalGrants,
+    ...(startedBy !== undefined ? { startedBy } : {}), grantsOut: approvalGrants, requestHash: rawInputHash, runCallsOut: runCalls,
     // SAME probe as runDurableInner's, from the same helper — the mind-change rule cannot mean one
     // thing on the generate path and another on the path chat/agui actually use (bkz. hasRunProbe).
     hasRun: hasRunProbe(journal, runId, timeouts?.claimTtlMs),
   });
   // C2: on resume, load the replay snapshot (same as runDurableInner).
+  // The run's settled call rows come with it, in one read (call-row.ts loadReplayCalls).
+  const replayCache = await loadReplayCache(journal, runId, { maxBytes: replayCacheMaxBytes });
   // Admitted (and so born) above: the primitives do not ask again (run-identity.ts `engineBorn`).
-  const ctx: DurableCtx = engineBorn({ journal, runId, threadId, identity, channel, guard, approvals: resolvedApprovals, approvalGrants, answerer: who, replay, limits, toolPolicy, blockedAsSentinel: true, questionText, toolTimeoutMs: timeouts?.toolMs, claimTtlMs: timeouts?.claimTtlMs, toolResultProcessors: processors, replayCache: await loadReplayCache(journal, runId, { maxBytes: replayCacheMaxBytes }), replayLog: [], erasure });
+  const ctx: DurableCtx = engineBorn({ journal, runId, threadId, identity, channel, guard, approvals: resolvedApprovals, approvalGrants, answerer: who, replay, limits, toolPolicy, blockedAsSentinel: true, questionText, toolTimeoutMs: timeouts?.toolMs, claimTtlMs: timeouts?.claimTtlMs, toolResultProcessors: processors, replayCache, replayCalls: await loadReplayCalls(journal, runId, replayCache, runCalls.rows), replayLog: [], attemptLog: [], erasure, ...(priorOutcome?.status === 'completed' ? { replaysCompletedRun: true } : {}), ...(priorOutcome?.status === 'running' ? { replaysUnendedRun: true } : {}) });
+  const toolAttempts = attemptFeed(ctx);
   const procCtx = processors?.length ? createProcessorCtx(journal, runId) : undefined;
 
   // Memory: load thread history + inject into system (BEFORE persistInput → replayable).
@@ -3919,15 +4530,16 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   let historyCount = 0;
   // runDurableInner ile parite: benimsenen thread sahibi `:input`'a yazılır.
   let adoptedResourceId: string | undefined;
+  let threadTitle: string | undefined; // `:cut` from the input chain's view — see prepareMemoryContext
   let loadedHistory: any[] = []; // parity with runDurableInner — the dedupe's second witness
   if (threadId) warnThreadIgnored(threadId, memory); // parity with runDurableInner
   if (memory && threadId) {
-    ({ incoming, wmTool, alreadyStored: incomingStored, provenance: memCtx, historyCount, adoptedResourceId, layoutSeed } = await prepareMemoryContext(memory, threadId, resourceId, rest, makeEchoView(processors, journal, runId)));
+    ({ incoming, wmTool, alreadyStored: incomingStored, provenance: memCtx, historyCount, adoptedResourceId, layoutSeed, title: threadTitle } = await prepareMemoryContext(memory, threadId, resourceId, rest, makeEchoView(processors, journal, runId), { runId, requestRootId: requestOfArgs(args) ?? runId }));
     loadedHistory = Array.isArray(rest.messages) ? rest.messages.slice(0, historyCount) : [];
     // Keys taken BEFORE the chain: a processor may rewrite a row in place (see LayoutSeed.keys).
     if (layoutSeed && processors?.length && frozenInput === undefined) layoutSeed.keys = layoutSeed.history.map(rowKey);
     // F4: same-runId re-entry with interleaved turns — parity with runDurableInner.
-    incomingStored = await dropIncomingIfAppendedEarlier(journal, runId, rest, incoming, incomingStored);
+    incomingStored = await dropIncomingIfAppendedEarlier(journal, memory, threadId, runId, rest, incoming, incomingStored);
   }
 
   // REDACTION: post-processor incoming — parity with runDurableInner (see trackIncomingBoundary).
@@ -3960,13 +4572,11 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   // The layout is computed against `rest` AFTER the chain — the very value persistInput freezes — and
   // BEFORE it, so the attempt token it mints rides in `:input.turn` too (persistInput does not touch `rest`).
   if (memCtx && layoutSeed && frozenInput === undefined) settleMemoryContext(memCtx, layoutSeed, rest, layoutLost, incomingStored);
-  await persistInput(journal, runId, rest, frozenInput !== undefined, threadId, agentName, caller, rawInputHash, actor, { ...(workKey ? { workKey } : {}), ...(workScope ? { workScope } : {}) }, origin, parentOf(args), frozenTurnOf(memCtx), startedBy);
-  await persistMemoryContext(journal, runId, memCtx, frozenInput === undefined);
-  // Freeze `limits` on the first run (parity with runDurableInner) — idempotent via `claim`.
-  if (limits) await claim(journal, runKeys.cfgLimits(runId), serializableLimits(limits));
+  const wroteAhead = await persistInput(journal, runId, attemptEpoch, rest, frozenInput !== undefined, rawInputHash, actor, { ...(workKey ? { workKey } : {}), ...(workScope ? { workScope } : {}) }, origin, frozenInput === undefined ? memCtx : undefined, startedBy,
+    memory && threadId ? { memory, threadId, incoming, alreadyStored: incomingStored, limits, ...(threadTitle !== undefined ? { title: threadTitle } : {}) } : undefined);
   // WRITE-AHEAD user message (parity with runDurableInner — see writeAheadIncoming). Pre-model, so a
   // memory failure rejects gnl.stream() itself (a clean JSON error) instead of surfacing mid-SSE.
-  if (memory && threadId) await writeAheadIncoming(journal, memory, threadId, runId, incoming, incomingStored, limits);
+  if (memory && threadId && !wroteAhead) await writeAheadIncoming(journal, memory, threadId, runId, attemptEpoch, incoming, incomingStored, limits);
   // Same run-start thread-taint inheritance as runDurableInner (opt-in; parity).
   // PHASE 3: same content-window visibility input as runDurableInner (parity).
   await inheritThreadTaint(journal, runId, threadId, limits, { messages: rest.messages, memory: memory || undefined });
@@ -4002,6 +4612,8 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   if (replayDisclosure === 'explain') {
     options.prepareStep = withReplayDisclosure(options.prepareStep, ctx);
   }
+  // The attempt note (always on): a call that succeeded after more than one attempt is told to the next step.
+  options.prepareStep = withAttemptNote(options.prepareStep, ctx);
   // Stream finish: output processors (only messages being persisted) + idempotent memory append
   // (marker; stream/non-stream do not double-write, replay-safe). ProcessorTripwire blocks the append
   // but cannot retroactively stop the stream — use an input processor for moderation in streaming.
@@ -4040,6 +4652,11 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
     return outputPass;
   };
 
+  let endingSettled!: { resolve: () => void; reject: (e: unknown) => void };
+  const endingWritten = new Promise<void>((resolve, reject) => { endingSettled = { resolve, reject }; });
+  endingWritten.catch(() => { /* read by the executor (`__gnlEnding`) and by a direct caller's terminal promises */ });
+  // Whether the stream's finish callback ran: only then is there an ending to wait for (an errored stream has none).
+  let finishStarted = false;
   {
     // Set by the onError wrapper below; also derived from the finish event itself, because some
     // providers surface a mid-stream failure only as finishReason:'error' without an error part.
@@ -4049,6 +4666,15 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
     let drained = false;
     const prevOnFinish = options.onFinish;
     options.onFinish = async (ev: any) => {
+      // THE ENDING'S WRITE, told to the executor that drives this stream (detached.ts `__gnlEnding`): it publishes the
+      // run's `completed` only once this write is in the store, and a write the store refused fails it too.
+      // The error is NOT thrown back into the model library's callback: from there it may escape the stream as an
+      // unhandled rejection, by timing, instead of reaching the caller. It is told through `endingWritten`: to the
+      // executor (`__gnlEnding`) and to a direct caller's terminal promises (guardStreamTerminalPromises' `ending`).
+      finishStarted = true;
+      try { await finishStream(ev); endingSettled.resolve(); } catch (e) { endingSettled.reject(e); }
+    };
+    const finishStream = async (ev: any) => {
       if (drained) { await releaseStreamLock(); if (prevOnFinish) await prevOnFinish(ev); return; }
       const stepsArr: any[] = ev?.steps ?? [];
       // (b): visibility callback — a block/limit sentinel at stream finish → hand the caller
@@ -4077,8 +4703,11 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
       }
       if (fenceUnread !== undefined) {
         console.warn(`@gnldev/durable: '${runId}' could not read whether it was deleted while it streamed, so its completion was not written (no messages, usage or metrics) and it is recorded failed:`, fenceUnread);
-        try { await runFailed(journal, runId, fenceUnread, Date.now(), attempt); } catch { /* the settle below still runs */ }
+        try { await failRunOnStore(journal, runId, attemptEpoch, fenceUnread); } catch { /* the settle below still runs */ }
       } else if (!pending && !erased) {
+        // The output this stream RETURNED, written by its "complete" below (I:27).
+        let streamOutput: { text: string; processed: boolean } | undefined;
+        let streamThread: Awaited<ReturnType<typeof completionThread>>;
         try {
           let produced: any[] = producedMessages(ev);
           if (procCtx) {
@@ -4090,11 +4719,11 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
             // Use runDurable/generateText for a processor that needs retry-with-feedback.
             const pout = await outputProcessed(async () => ev);
             if (pout) produced = pout.messages;
-            // What `await result.text` returns (maskTerminal reads the same pass) — see recordRunOutput.
+            // What `await result.text` returns (maskTerminal reads the same pass) — see completeRunOnStore's output.
             const returnedText = String((pout ? pout.text : ev?.text) ?? '');
-            await recordRunOutput(journal, runId, returnedText, returnedText !== String(ev?.text ?? ''));
+            streamOutput = { text: returnedText, processed: returnedText !== String(ev?.text ?? '') };
           } else {
-            await recordRunOutput(journal, runId, String(ev?.text ?? ''), false);
+            streamOutput = { text: String(ev?.text ?? ''), processed: false };
           }
           if (memory && threadId) {
             // TWO-PHASE MARKER — SAME pattern/parity as runDurableInner (see claimMemoryAppend).
@@ -4103,19 +4732,13 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
             // made VISIBLE via console.warn but the stream is NOT BROKEN (streamText's own contract).
             // PRODUCED only — `incoming` went in pre-model via writeAheadIncoming. Shared with
             // runDurableInner so the two paths cannot drift.
-            await appendCompletion(memory, journal, runId, threadId, runKeys.memAppended(runId), incoming, incomingStored, produced, limits);
+            streamThread = await completionThread(memory, journal, runId, threadId, incoming, incomingStored, produced, limits);
+            if (!streamThread) await appendCompletion(memory, journal, runId, attemptEpoch, threadId, incoming, incomingStored, produced, limits);
           }
         } catch (err) {
           // NO silent swallowing (audit): history could not be written for this run — surface it, don't break the stream.
           console.warn(`@gnldev/durable: '${runId}' stream memory/processor finalization failed — conversation history may be incomplete:`, err);
         }
-        // 1.1: usage counter only on a COMPLETED run (parity with runDurableInner; not counted while suspended).
-        try { await recordRunUsage(journal, runId); } catch { /* counter is optional — must not affect the stream */ }
-        // P1.6b: materialized metrics — PARITY with runDurableInner's completion hook (this closes the
-        // former registry TODO: streamed runs no longer depend on a manual backfill to be counted).
-        try {
-          await recordRunMetrics(journal, journal as unknown as JournalReader, runId, agentName ? { agentName } : {});
-        } catch { /* advisory aggregate — must not affect the stream */ }
         // Parity with runDurableInner: inside the completed branch only, so a suspended stream is not
         // recorded as finished. NOT on an errored stream: onFinish fires after onError, and the
         // success write here was measured OVERWRITING the failure the error path had just recorded —
@@ -4125,8 +4748,20 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
         // the worst possible lie for a durability engine to tell.
         const endedInError = streamFailed || finishReasonText(ev?.finishReason) === 'error'
           || stepsArr.some((st: any) => finishReasonText(st?.finishReason) === 'error');
-        if (!endedInError) await runSucceeded(journal, runId, Date.now(), attempt);
-        else await runFailed(journal, runId, new Error(String(ev?.finishReason ?? 'stream error')), Date.now(), attempt);
+        // ONE store transaction each (B5-S2): "complete" with the returned output and the ending's counts, or "fail".
+        // A store-kept memory's turn: in "complete"; an errored stream has no "complete", its halves go by the fenced
+        // write-ahead path (today's stream stores an errored turn's messages too).
+        if (streamThread && endedInError) {
+          try {
+            await appendHalvesHeld(journal, runId, attemptEpoch, streamThread);
+          } catch (err) {
+            console.warn(`@gnldev/durable: '${runId}' stream memory finalization failed — conversation history may be incomplete:`, err);
+          }
+        }
+        if (!endedInError) {
+          await completeRunOnStore(journal, runId, attemptEpoch, { ...(streamOutput ? { output: streamOutput } : {}), ...(streamThread ? { thread: streamThread } : {}) });
+        }
+        else await failRunOnStore(journal, runId, attemptEpoch, new Error(String(ev?.finishReason ?? 'stream error')));
       }
       // (a): the stream has finished (completed OR suspended) → release the run-lock so a resume
       // can proceed. Token-fenced + idempotent: a no-op if the lock was already taken over/released.
@@ -4148,7 +4783,7 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
       const err = (ev as { error?: unknown })?.error ?? ev;
       streamFailed = true; // onFinish still fires after an error — it must not record a success over this
       if (err instanceof RunDrainedError) drained = true;
-      if (isRunFailure(err)) await runFailed(journal, runId, err, Date.now(), attempt);
+      if (isRunFailure(err)) await failRunOnStore(journal, runId, attemptEpoch, err);
       await releaseStreamLock();
       try { await settleErasedRun(journal, runId, erasure, appendsOf({ memory, threadId })); } catch (e) {
         console.warn(`@gnldev/durable: '${runId}' was deleted while it streamed, and what it wrote since could not be deleted again:`, e);
@@ -4214,7 +4849,10 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   // The run's own reader, taken before the caller gets its copy: the run reaches its end — and its
   // callbacks fire — whether the caller reads, cancels, or never reads (streamDurable holds until then).
   run.ended = driveRun(rawStream.fullStream);
-  const guarded = guardStreamTerminalPromises(rawStream, procCtx ? maskTerminal : undefined);
+  // A terminal promise waits for the run's own reader to end (its finish callback has then run), then for the ending's
+  // write when the stream finished: a refused write rejects it with the store's error.
+  const endingOfRun = async () => { await run.ended?.catch(() => {}); if (finishStarted) await endingWritten; };
+  const guarded = guardStreamTerminalPromises(rawStream, procCtx ? maskTerminal : undefined, endingOfRun);
   // FAZ-7: the replay signal HTTP layers asked for (X-Gnl-Idempotency-Status) — true when this runId
   // had frozen input before this call (a resume/replay), false on a fresh run. A plain property on
   // the result; the proxy forwards reads/writes to the target.
@@ -4226,6 +4864,10 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
     get: () => (ctx.replayLog?.length ? ctx.replayLog : undefined),
     enumerable: false, configurable: true,
   });
+  // The run's tool attempts for the executor that drives this stream (detached.ts writes them as `tool-attempt`).
+  Object.defineProperty(guarded, '__gnlToolAttempts', { value: toolAttempts, enumerable: false, configurable: true });
+  // The ending's write of a stream that finished (onFinish): settled once it is in the store, rejected when the store refused it.
+  Object.defineProperty(guarded, '__gnlEnding', { value: endingWritten, enumerable: false, configurable: true });
   return guarded;
   } // afterAcquire — post-acquire body under the release-on-throw guard
 }

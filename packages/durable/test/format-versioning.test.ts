@@ -6,6 +6,11 @@ import {
   JOURNAL_FORMAT_VERSION, JournalFormatError, registerFormatUpgrade, stampFormat, upgradeFormat, isVersionedKey,
 } from '../src/index.js';
 import { ctxGet } from '../src/journal.js';
+import { runDurable } from '../src/run.js';
+import { STAFF } from '../src/run-identity.js';
+import { scopeOf } from '../src/store-scope.js';
+import { createMockModel, finalTextResult } from './mock.js';
+import { readModelStep, seedModelStep, seedRun, seedToolCall } from './store-seed.js';
 
 const disposers: Array<() => void> = [];
 afterEach(() => { while (disposers.length) disposers.pop()!(); });
@@ -84,29 +89,43 @@ describe('H13 — format units', () => {
   });
 });
 
+// The records the format gate guards are the STORE's rows (K34: no journal key is read or written): a model step's `record` is
+// stamped `_v` when answered and read back through `upgradeFormat` (durable-model.ts `readStep`); a tool call's row keeps its
+// output as it is (`result`), a record with no version of its own.
 describe('H13 — end-to-end: writes are stamped, reads are transparent', () => {
-  it('durableTool stamps the record it writes; a replay read returns unstamped content', async () => {
+  const model = (text: string, seen?: { n: number }) => createMockModel(async () => { if (seen) seen.n++; return finalTextResult(text); });
+
+  it('a model step is stamped on the store; a replay returns unstamped content, and a tool call row keeps its output unstamped', async () => {
     const journal = new InMemoryJournal();
-    const dt = durableTool(
-      { idempotent: true, execute: async () => ({ sonuc: 'ok' }) },
-      { journal, runId: 'fv1' },
-      'search',
-    );
+    const seen = { n: 0 };
+    const first = await runDurable({ runId: 'fv1', journal, model: model('hello', seen), prompt: 'x', caller: STAFF } as any);
+    expect(first.text).toBe('hello');
+    // RAW record (the store's row, as the engine's own read gets it before the format gate): written with a stamp
+    const row = await readModelStep(journal, 'fv1', 0);
+    expect(row?.state, 'setup: the step is answered on the store').toBe('succeeded');
+    expect((row!.record as any)._v).toBe(JOURNAL_FORMAT_VERSION); // 🔑 written to the store with a stamp
+
+    // Replay: the same run again is served from the store, the stamp does NOT LEAK into what the caller gets:
+    const again = await runDurable({ runId: 'fv1', journal, model: model('hello', seen), prompt: 'x', caller: STAFF } as any);
+    expect(again.text).toBe('hello');
+    expect(JSON.stringify(again)).not.toContain('"_v"');
+
+    // A tool's call row: its output as the tool returned it, replayed without re-executing, no stamp anywhere on it.
+    const tools = new InMemoryJournal();
+    let calls = 0;
+    const dt = durableTool({ idempotent: true, execute: async () => { calls++; return { sonuc: 'ok' }; } }, { journal: tools, runId: 'fv1t' }, 'search');
     await dt.execute!({ q: 'x' }, { toolCallId: 'c1' });
-
-    // RAW record (journal.get returns raw from the adapter — the format gate lives in ctxGet/durable-tool):
-    const ham = await journal.get<any>(runKeys.tool('fv1', 'c1'));
-    expect(ham._v).toBe(JOURNAL_FORMAT_VERSION); // 🔑 written to disk with a stamp
-
-    // Replay: the second call returns from the journal, the stamp does NOT LEAK:
-    const out = await dt.execute!({ q: 'x' }, { toolCallId: 'c1' });
-    expect(out).toEqual({ sonuc: 'ok' });
+    const sc = await scopeOf(tools, 'fv1t');
+    const [rowT] = await sc.store.toolCalls.listRunCalls({ ...sc.at, runId: 'fv1t' } as never);
+    expect(rowT?.result, 'the call row holds the output as it is').toEqual({ sonuc: 'ok' });
+    expect(await dt.execute!({ q: 'x' }, { toolCallId: 'c1' })).toEqual({ sonuc: 'ok' });
+    expect(calls).toBe(1);
   });
 
-  it('an OLD (unstamped) succeeded tool record replays identically under new code — backward compatibility', async () => {
+  it('an OLD (unstamped) succeeded tool call replays identically under new code — backward compatibility', async () => {
     const journal = new InMemoryJournal();
-    // A raw record written by yesterday's GNL (no stamp):
-    await journal.put(runKeys.tool('fv2', 'c1'), { status: 'succeeded', output: { charged: 20 } });
+    // A call row settled with the output yesterday's GNL kept (no stamp, no version):
+    await seedToolCall(journal, 'fv2', await seedRun(journal, 'fv2'), 'c1', { charged: 20 });
     let calls = 0;
     const dt = durableTool(
       { execute: async () => { calls++; return { charged: 99 }; } },
@@ -117,25 +136,32 @@ describe('H13 — end-to-end: writes are stamped, reads are transparent', () => 
     expect(calls).toBe(0); // replay — no re-execution
   });
 
-  it('a FUTURE-version tool record: replay does not silently break, JournalFormatError is thrown', async () => {
+  it('an OLD (unstamped, v1-shaped) model step replays upgraded to the current shape', async () => {
     const journal = new InMemoryJournal();
-    await journal.put(runKeys.tool('fv3', 'c1'), { _v: 99, status: 'succeeded', output: 1 });
-    const dt = durableTool(
-      { execute: async () => 2 },
-      { journal, runId: 'fv3' },
-      'x',
-    );
-    await expect(dt.execute!({}, { toolCallId: 'c1' })).rejects.toThrow(JournalFormatError);
+    // A step answered by yesterday's GNL: no stamp, the AI SDK v6 usage and finish-reason shapes.
+    await seedModelStep(journal, 'fv2m', { content: [{ type: 'text', text: 'from the old step' }], usage: { inputTokens: 3, outputTokens: 2, totalTokens: 5 }, finishReason: 'stop' }, { end: 'none' });
+    const seen = { n: 0 };
+    const r = await runDurable({ runId: 'fv2m', journal, model: model('a NEW answer', seen), prompt: 'x', caller: STAFF } as any);
+    expect(r.text).toBe('from the old step'); // the old record answered, converted on read
+    expect(seen.n, 'the model was not asked again').toBe(0);
+  });
+
+  it('a FUTURE-version model step: replay does not silently break, JournalFormatError is thrown', async () => {
+    const journal = new InMemoryJournal();
+    await seedModelStep(journal, 'fv3', { _v: 99, content: [{ type: 'text', text: 'x' }], finishReason: 'stop', usage: {} }, { end: 'none' });
+    await expect(runDurable({ runId: 'fv3', journal, model: model('new'), prompt: 'x', caller: STAFF } as any)).rejects.toThrow(JournalFormatError);
   });
 
   it('ctxGet format gate: a model key is upgraded, a proc/lock key is UNTOUCHED', async () => {
     const journal = new InMemoryJournal();
-    const ctx = { journal, runId: 'fv4' } as any;
+    // The replay snapshot the run loads from the store's rows is all `ctxGet` serves (consume-once).
+    const ctx = { journal, runId: 'fv4', replayCache: new Map<string, unknown>([
+      [runKeys.model('fv4', 0), { _v: 1, content: ['a'] }],
+      ['fv4:proc:__x', { _v: 99, raw: true }],
+    ]) } as any;
     // A fake-old model record + no v1→current converter is needed (v1 = current); the stamp must be stripped:
-    await journal.put(runKeys.model('fv4', 0), { _v: 1, content: ['a'] });
     expect(await ctxGet(ctx, runKeys.model('fv4', 0))).toEqual({ content: ['a'] });
     // proc key: even if it has _v, it does NOT ENTER the format gate (returned as-is):
-    await journal.put('fv4:proc:__x', { _v: 99, raw: true });
     expect(await ctxGet(ctx, 'fv4:proc:__x')).toEqual({ _v: 99, raw: true });
   });
 });

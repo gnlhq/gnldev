@@ -13,6 +13,8 @@ import { runDurable } from '../../src/run.js';
 import { compensateRun } from '../../src/compensation.js';
 import { SqliteStorage } from '../../src/sqlite-storage.js';
 import { BasicMemory } from '../../src/memory.js';
+import { claimRunOwner, user } from '../../src/run-identity.js';
+import { acquireRunLock } from '../../src/run-lock.js';
 import { armFixtureWatchdog } from './watchdog.js';
 
 armFixtureWatchdog(); // never outlive the test that spawned this — see watchdog.ts
@@ -95,13 +97,14 @@ try {
     await Promise.all(Array.from({ length: K }, (_, i) => mem.append('race-thread', [{ role: 'user', content: `${workerId}-${i}` }])));
     out({ ok: true, k: K });
   } else if (mode === 'grid') {
-    // Cross-process putIfAbsent proof: both processes sweep the SAME N keys — every key must have
-    // EXACTLY ONE winner, and each loser must have been told `false` (no silent double-claim).
+    // Cross-process first-wins proof on the store: both processes sweep the SAME N run ids and try to BIRTH each one under
+    // their own owner — the store's birth is a first-wins write, so every id has EXACTLY ONE winner, and each loser is
+    // refused (a different owner: no silent double-claim).
     const N = 120;
     const wins: number[] = [];
     await barrier();
     for (let i = 0; i < N; i++) {
-      if (await storage.runs.putIfAbsent!(`race:grid:k${i}`, { w: workerId })) wins.push(i);
+      try { await claimRunOwner(storage.runs, `race-grid-${i}`, user(workerId)); wins.push(i); } catch (e: any) { if (e?.name !== 'RunOwnerMismatchError') throw e; }
     }
     out({ ok: true, wins });
   } else if (mode === 'compensate') {
@@ -123,11 +126,16 @@ try {
     const report = await compensateRun('race-saga', { journal: storage.runs, tools: { chargeCard } });
     out({ ok: true, entries: report.entries.map((e) => [e.toolCallId, e.status]) });
   } else if (mode === 'lock') {
-    // Cross-process putIfMatch (H1 takeover) proof: both processes read the SAME stale record and
-    // race the conditional replace — the engine-side compare must admit EXACTLY ONE.
+    // Cross-process takeover (H1) proof: both processes meet the SAME expired lock and race to take it over — the store's
+    // conditional take must admit EXACTLY ONE.
     await barrier();
-    const won = await storage.runs.putIfMatch!('race:lockrec', { holder: 'stale' }, { holder: workerId });
-    out({ ok: true, won });
+    const lock = await acquireRunLock(storage.runs, 'race-lockrec', workerId, 10_000);
+    // The winner keeps its lock until the other has had its try (a process that exits releases its hold at once, and the
+    // other's take would then be a lawful second win, not a race).
+    writeFileSync(join(outDir, `tried-${workerId}`), '1');
+    const until = Date.now() + 10_000;
+    while (!(existsSync(join(outDir, 'tried-A')) && existsSync(join(outDir, 'tried-B'))) && Date.now() < until) await sleep(5);
+    out({ ok: true, won: lock !== null });
   } else {
     throw new Error(`unknown mode: ${mode}`);
   }

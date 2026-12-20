@@ -11,6 +11,7 @@ import {
   InMemoryStorage, createGnl, user, eraseSubject, toJournal, withOrgStorage, workingMemoryScope, type Storage,
 } from '@gnldev/durable';
 import { AgentMemory, memoryPreset } from '../src/index.js';
+import { convOf, dumpStoreTables, messagesOnStore, obsOnStore, threadOnStore } from './store-rows.js';
 
 (globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
 const usage = { inputTokens: { total: 1, text: 1 }, outputTokens: { total: 1, text: 1, reasoning: undefined }, totalTokens: 2 };
@@ -36,7 +37,11 @@ const obsModel: any = {
   doStream: async () => { throw new Error('no'); },
 };
 
-const wm = (s: Storage, key: string) => s.memory!.getWorkingMemory(key);
+/** Working memory as the STORE holds it, in the scope of `s` (the root's, or an organization's view). */
+const wm = async (s: Storage, key: string) => {
+  const c = await convOf(s);
+  return c.memory.getWorkingMemory({ ...c.at, key });
+};
 
 /** Ayse (and a namesake-free neighbour, zed) remembered through a resource-scoped agent. */
 async function world() {
@@ -60,19 +65,21 @@ describe('eraseSubject(storage) forgets what AgentMemory holds', () => {
     expect(report).toMatchObject({ memoryThreads: 1, workingMemory: 1 });
     // The neighbour keeps everything.
     expect(await wm(storage, workingMemoryScope.resource('u-zed'))).toEqual({ iban: 'ZED-KEEP' });
-    expect((await storage.memory.getMessages('zed-thread')).items.length).toBeGreaterThan(0);
+    expect((await messagesOnStore(storage, 'zed-thread')).length).toBeGreaterThan(0);
   });
 
   it('no store has to be listed: the threads go without naming the memory (M-2)', async () => {
     const { storage } = await world();
-    expect((await storage.memory.getMessages('ayse-thread')).items.length).toBeGreaterThan(0);
+    expect((await messagesOnStore(storage, 'ayse-thread')).length).toBeGreaterThan(0);
+    const naming = async () => (await dumpStoreTables(storage)).filter(([, r]) => r.includes('ayse')).map(([t]) => t);
+    expect((await naming()).length, 'rows name her before the erasure').toBeGreaterThan(0);
 
     await eraseSubject(storage, 'u-ayse');
 
-    expect((await storage.memory.getMessages('ayse-thread')).items).toEqual([]);
-    expect(await storage.memory.getThread('ayse-thread')).toBeUndefined();
-    const left = (await storage.runs.listKeys!('')).filter((k) => k.includes('ayse'));
-    expect(left).toEqual([]);
+    expect(await messagesOnStore(storage, 'ayse-thread')).toEqual([]);
+    expect(await threadOnStore(storage, 'ayse-thread')).toBeUndefined();
+    // No table of the store holds her id or her thread's any more.
+    expect(await naming()).toEqual([]);
   });
 
   it('a thread-scoped agent: the thread and its working memory go with the person', async () => {
@@ -87,7 +94,7 @@ describe('eraseSubject(storage) forgets what AgentMemory holds', () => {
     expect(await wm(storage, workingMemoryScope.thread('t-ayse'))).toBeUndefined();
   });
 
-  it("observational memory's journal records (the observer's summary) go with the thread", async () => {
+  it("observational memory's rows (the observer's summary) go with the thread", async () => {
     const storage = new InMemoryStorage();
     const mem = new AgentMemory({ storage, observationalMemory: { enabled: true, observerModel: obsModel, observation: { messageThreshold: 3 } } });
     for (const [t, who] of [['th-ayse', 'ayse'], ['th-ayse:2', 'zed']] as const) {
@@ -95,16 +102,19 @@ describe('eraseSubject(storage) forgets what AgentMemory holds', () => {
       for (let i = 0; i < 8; i++) await mem.append(t, [{ role: 'user', content: `iban ${who} ${i}` }]);
       await mem.compact(t);
     }
-    const j = toJournal(storage.runs);
-    expect((await j.listKeys!('om:th-ayse:proc:')).length).toBeGreaterThan(0);
+    const ayseObs = await obsOnStore(storage, 'th-ayse');
+    expect(ayseObs.length).toBeGreaterThan(0);
+    expect(ayseObs.map((o) => o.text).join()).toContain('ayse iban');
 
     const report = await eraseSubject(storage, 'ayse');
 
     expect(report.memoryThreads).toBe(1);
-    // `th-ayse:2` extends the id and is zed's: its records stay whole.
-    const left = await j.listKeys!('om:');
-    expect(left.length).toBeGreaterThan(0);
-    expect(left.every((k) => k.startsWith('om:th-ayse:2:'))).toBe(true);
+    expect(await obsOnStore(storage, 'th-ayse')).toEqual([]);
+    expect(await threadOnStore(storage, 'th-ayse')).toBeUndefined();
+    // `th-ayse:2` extends the id and is zed's: its thread, messages and observations stay whole.
+    expect(await threadOnStore(storage, 'th-ayse:2')).toBeDefined();
+    expect((await obsOnStore(storage, 'th-ayse:2')).length).toBeGreaterThan(0);
+    expect((await messagesOnStore(storage, 'th-ayse:2')).length).toBe(8);
   });
 
   it("in an organization: acme's ayse goes, the organization-less ayse keeps her working memory and threads", async () => {
@@ -119,25 +129,25 @@ describe('eraseSubject(storage) forgets what AgentMemory holds', () => {
     }
 
     await eraseSubject(storage, 'ayse', { orgId: 'acme' });
-    expect(await acme.memory!.getWorkingMemory(workingMemoryScope.resource('ayse'))).toBeUndefined();
-    expect(await acme.memory!.getThread('t-1')).toBeUndefined();
+    expect(await wm(acme, workingMemoryScope.resource('ayse'))).toBeUndefined();
+    expect(await threadOnStore(acme, 't-1')).toBeUndefined();
     expect(await wm(storage, workingMemoryScope.resource('ayse'))).toEqual({ iban: 'TR55' });
-    expect(await storage.memory.getThread('t-1')).toBeDefined();
+    expect(await threadOnStore(storage, 't-1')).toBeDefined();
 
     // And the other way round: the organization-less erasure leaves acme's (re-created) ayse alone.
     await inAcme.createThread({ id: 't-2', resourceId: 'ayse' });
     await inAcme.applyWorkingMemoryUpdate('t-2', { iban: 'ACME' }, 'ayse');
     await eraseSubject(storage, 'ayse');
     expect(await wm(storage, workingMemoryScope.resource('ayse'))).toBeUndefined();
-    expect(await storage.memory.getThread('t-1')).toBeUndefined();
-    expect(await acme.memory!.getWorkingMemory(workingMemoryScope.resource('ayse'))).toEqual({ iban: 'ACME' });
-    expect(await acme.memory!.getThread('t-2')).toBeDefined();
+    expect(await threadOnStore(storage, 't-1')).toBeUndefined();
+    expect(await wm(acme, workingMemoryScope.resource('ayse'))).toEqual({ iban: 'ACME' });
+    expect(await threadOnStore(acme, 't-2')).toBeDefined();
   });
 
   it('the old call shape, a list of stores, is refused rather than half-honoured', async () => {
     const { storage } = await world();
     await expect(eraseSubject({ journal: toJournal(storage.runs) } as any, 'u-ayse')).rejects.toThrow(/takes the storage itself/);
-    expect((await storage.memory.getMessages('ayse-thread')).items.length).toBeGreaterThan(0);
+    expect((await messagesOnStore(storage, 'ayse-thread')).length).toBeGreaterThan(0);
   });
 
   it("an organization's view of the storage is refused: jobs and events are in the root", async () => {

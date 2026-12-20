@@ -1,39 +1,65 @@
-// P1.6 (AUDIT-R2): GET /metrics + /metrics/runs — materialized-counter fast path vs the
-// legacy full-scan fallback. Mirrors runs-paging.test.ts's seeding style (raw journal.put model/tool keys).
+// P1.6 (AUDIT-R2): GET /metrics + /metrics/runs. B5-S2: the counters and every run's metrics row live on the store, so
+// a store-backed journal always answers `source: 'materialized'` (an empty store included) and the per-run scan is only
+// the path of a journal with no store port. Tests seed through the store's own operations (seedModelStep).
 import { describe, it, expect, vi } from 'vitest';
 import {
-  InMemoryJournal, recordRunMetrics, metricsDayKey, metricsRunKey, METRICS_ALL_KEY,
-  recordRunOutcome, runStarted, runCanceled, JOURNAL_GUARANTEES } from '@gnldev/durable';
+  InMemoryJournal, withOrg, JOURNAL_GUARANTEES } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
+import { recordRunScores } from '../../durable/src/metrics.js';
+import { failRunOnStore } from '../../durable/src/outcome.js';
+import { admitIn, STAFF } from '../../durable/src/run-identity.js';
+import { scopeOf } from '../../durable/src/store-scope.js';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
+import { registerOrganizationOnStore } from '@gnldev/durable';
 
-async function seedRun(journal: InMemoryJournal, runId: string, tokens: number) {
-  await journal.put(`${runId}:model:0`, { usage: { inputTokens: tokens / 2, outputTokens: tokens / 2, totalTokens: tokens } });
+// ONE copy of durable: the journal this file makes, the helper that seeds it and the code under test that reads it
+// must share one store link (a second copy refuses the first copy's journal by design), so `@gnldev/durable` is the
+// source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
+
+async function seedRun(journal: InMemoryJournal, runId: string, tokens: number, opts: Parameters<typeof seedModelStep>[3] = {}) {
+  await seedModelStep(journal, runId, { usage: { inputTokens: tokens / 2, outputTokens: tokens / 2, totalTokens: tokens } },
+    { spend: { inputTokens: Math.ceil(tokens / 2), outputTokens: Math.floor(tokens / 2) }, ...opts });
 }
 
 describe('GET /metrics', () => {
-  it('source: "scan" when no materialized counters exist yet (legacy behavior preserved)', async () => {
+  it('source: "materialized" with a store behind the journal, even before any run has ended (zeros, never a scan)', async () => {
     const journal = new InMemoryJournal();
-    await seedRun(journal, 'r1', 10);
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     const res = await (await call(app, '/metrics')).json();
-    expect(res.source).toBe('scan');
-    expect(res.total).toBe(1);
-    expect(res.tokens).toBe(10);
-    expect(res.byStatus.completed).toBe(1);
+    expect(res.source).toBe('materialized');
+    expect(res.total).toBe(0);
+    expect(res.tokens).toBe(0);
   });
 
-  it('source: "materialized" once the run has been recorded; byDay is present (default 14 days)', async () => {
+  it('a journal with no store port is refused loudly with its reason (500, code store_port_missing) — nothing is scanned', async () => {
+    const journal = new InMemoryJournal();
+    const portless = {
+      ...Object.fromEntries(JOURNAL_GUARANTEES.filter((m) => typeof (journal as any)[m] === 'function').map((m) => [m, (journal as any)[m].bind(journal)])),
+      listRuns: async () => [], readRun: async () => [],
+    };
+    const app = createStudioApi({ allowOpenAccess: true, reader: portless as any });
+    const res = await call(app, '/metrics');
+    expect(res.status).toBe(500);
+    const body = await res.json();
+    expect(body.code).toBe('store_port_missing');
+    expect(body.error).toMatch(/did not make .*no port/);
+    expect(body.source).toBeUndefined();
+  });
+
+  it('source: "materialized" once a run has ended; the figures are the store\'s; byDay is present (default 14 days)', async () => {
     const journal = new InMemoryJournal();
     await seedRun(journal, 'r1', 10);
-    await recordRunMetrics(journal, journal, 'r1');
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     const res = await (await call(app, '/metrics')).json();
     expect(res.source).toBe('materialized');
     expect(res.total).toBe(1);
     expect(res.tokens).toBe(10);
+    expect(res.byStatus.completed).toBe(1);
     expect(Array.isArray(res.byDay)).toBe(true);
     expect(res.byDay).toHaveLength(14);
   });
@@ -41,8 +67,7 @@ describe('GET /metrics', () => {
   it('?days=N controls the byDay window; out-of-range values are clamped to 1..90', async () => {
     const journal = new InMemoryJournal();
     await seedRun(journal, 'r1', 10);
-    await recordRunMetrics(journal, journal, 'r1');
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     const small = await (await call(app, '/metrics?days=3')).json();
     expect(small.byDay).toHaveLength(3);
@@ -54,77 +79,58 @@ describe('GET /metrics', () => {
     expect(tooSmall.byDay).toHaveLength(1);
   });
 
-  /** A reader wrapper WITHOUT `countRunsByStatus` (bound methods over the SAME underlying journal) —
-   *  forces server.ts's legacy listRuns-scan fallback while sharing identical underlying data. */
-  function withoutCountRunsByStatus(journal: InMemoryJournal) {
-    return {
-      // A store's guarantees, and deliberately no countRunsByStatus (an accelerator, not a guarantee).
-      ...Object.fromEntries(JOURNAL_GUARANTEES.map((m) => [m, (journal as any)[m].bind(journal)])),
-      get: journal.get.bind(journal),
-      put: journal.put.bind(journal),
-      listRuns: journal.listRuns.bind(journal),
-      readRun: journal.readRun.bind(journal),
-    };
-  }
-
-  // P1.6b: total/byStatus driven by the push-down countRunsByStatus aggregate instead of materializing
-  // every RunSummary via listRuns() just to count them. InMemoryJournal's OWN countRunsByStatus happens
-  // to derive from listRuns() internally (a cheap in-RAM convenience, not a separate indexed SQL
-  // aggregate — see journal.ts) — so the guaranteed win is "server.ts's OWN explicit listRuns() call for
-  // byStatus is skipped", which can only ever make the call count EQUAL OR LOWER than the no-aggregate
-  // fallback, never higher.
+  // P1.6b: total/byStatus driven by the push-down countRunsByStatus aggregate instead of materializing every RunSummary
+  // via listRuns() just to count them. The old test compared a hand-made reader WITHOUT the aggregate (a plain object,
+  // which carries no store port and is refused by design now) against the real one. The same fact is asserted on ONE
+  // store-backed journal: its own aggregate is shadowed (an own property over the method; the store link stays) for the
+  // baseline, then removed.
   it('total/byStatus via countRunsByStatus: listRuns is called no more than the no-aggregate fallback', async () => {
     const journal = new InMemoryJournal();
     await seedRun(journal, 'r1', 10);
-    await seedRun(journal, 'r2', 20);
-    await journal.put('r2:tool:t1', { status: 'suspended', output: {} }); // r2 → suspended
-    await recordRunMetrics(journal, journal, 'r1');
-    await recordRunMetrics(journal, journal, 'r2');
+    await seedRun(journal, 'r2', 20, { end: 'suspended' }); // r2 → suspended
 
-    const noAgg = withoutCountRunsByStatus(journal);
-    const listRunsSpyNoAgg = vi.spyOn(noAgg, 'listRuns');
-    const resNoAgg = await (await call(createStudioApi({ reader: noAgg as any }), '/metrics')).json();
-    const callsNoAgg = listRunsSpyNoAgg.mock.calls.length;
+    const listRunsSpy = vi.spyOn(journal, 'listRuns');
+    const proto = (journal as any).countRunsByStatus;
+    (journal as any).countRunsByStatus = undefined; // the no-aggregate baseline: server.ts counts by the listRuns scan
+    const resNoAgg = await (await call(createStudioApi({ allowOpenAccess: true, reader: journal }), '/metrics')).json();
+    const callsNoAgg = listRunsSpy.mock.calls.length;
     expect(resNoAgg.total).toBe(2);
     expect(resNoAgg.byStatus).toEqual({ completed: 1, suspended: 1 });
     expect(callsNoAgg).toBeGreaterThan(0); // confirms the fallback really did scan
 
-    const listRunsSpyAgg = vi.spyOn(journal, 'listRuns');
-    const resAgg = await (await call(createStudioApi({ reader: journal }), '/metrics')).json();
-    const callsAgg = listRunsSpyAgg.mock.calls.length;
+    delete (journal as any).countRunsByStatus; // the prototype's aggregate again
+    expect((journal as any).countRunsByStatus).toBe(proto);
+    listRunsSpy.mockClear();
+    const resAgg = await (await call(createStudioApi({ allowOpenAccess: true, reader: journal }), '/metrics')).json();
+    const callsAgg = listRunsSpy.mock.calls.length;
     expect(resAgg.total).toBe(2);
     expect(resAgg.byStatus).toEqual({ completed: 1, suspended: 1 });
 
     expect(callsAgg).toBeLessThanOrEqual(callsNoAgg); // never MORE listRuns calls than the fallback baseline
   });
 
-  it('countRunsByStatus omitted → falls back to the listRuns scan (unchanged legacy behavior)', async () => {
+  it('countRunsByStatus omitted → the counts come from the listRuns scan, the figures still the store\'s', async () => {
     const journal = new InMemoryJournal();
     await seedRun(journal, 'r1', 10);
-    await recordRunMetrics(journal, journal, 'r1');
-    const noAgg = withoutCountRunsByStatus(journal);
-    const app = createStudioApi({ reader: noAgg as any });
+    (journal as any).countRunsByStatus = undefined;
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await (await call(app, '/metrics')).json();
     expect(res.source).toBe('materialized');
     expect(res.total).toBe(1);
+    expect(res.tokens).toBe(10);
     expect(res.byStatus.completed).toBe(1);
   });
 
-  // P2-skor (AUDIT-R2): server.ts needs NO code change for this — readMetricsSummary already
-  // derives `score:<name>:avg` onto every day/all counter bundle it reads back (see withDerivedScores in
-  // metrics.ts), and `byDay` is returned as-is. Seeds the score:*:sumMilli/:count fields directly (the
-  // same shape recordRunScores writes, see packages/durable/test/metrics-scores.test.ts for the writer
-  // side) to keep this test @gnldev/durable-package-agnostic of recordRunScores itself (not exported off
-  // the package's public index — the writer is exercised from inside @gnldev/durable's own test suite).
-  it('a score:<name>:avg field appears in the materialized byDay response once score counters exist', async () => {
+  // P2-skor (AUDIT-R2): server.ts needs NO code change for this — readMetricsSummary derives `score:<name>:avg` onto every
+  // day/all bundle it reads back, and `byDay` is returned as-is. The score count is written through the store
+  // (recordRunScores: once per run, onto the run's day, its agent and all time).
+  it('a score:<name>:avg field appears in the materialized byDay response once a run\'s scores are counted', async () => {
     const journal = new InMemoryJournal();
     await seedRun(journal, 'r1', 10);
-    await recordRunMetrics(journal, journal, 'r1');
+    expect(await recordRunScores(journal, 'r1', undefined, { quality: { score: 0.8 } })).toBe(true);
     const today = new Date().toISOString().slice(0, 10);
-    await journal.incrBy(metricsDayKey(today), { 'score:quality:sumMilli': 800, 'score:quality:count': 1 });
-    await journal.incrBy(METRICS_ALL_KEY, { 'score:quality:sumMilli': 800, 'score:quality:count': 1 });
 
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await (await call(app, '/metrics')).json();
     expect(res.source).toBe('materialized');
     const todayBucket = res.byDay.find((d: any) => d.day === today);
@@ -133,13 +139,12 @@ describe('GET /metrics', () => {
 });
 
 describe('GET /metrics/runs', () => {
-  it('reads the materialized row for a finalized run — does NOT call readRun for it', async () => {
+  it('reads the run\'s own store row for a finished run — does NOT call readRun for it', async () => {
     const journal = new InMemoryJournal();
-    await seedRun(journal, 'r1', 10);
-    await recordRunMetrics(journal, journal, 'r1', { agentName: 'support' });
+    await seedRun(journal, 'r1', 10, { entityName: 'support' });
 
     const readRunSpy = vi.spyOn(journal, 'readRun');
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await (await call(app, '/metrics/runs')).json();
 
     expect(res.runs).toHaveLength(1);
@@ -147,25 +152,27 @@ describe('GET /metrics/runs', () => {
     expect(readRunSpy).not.toHaveBeenCalled();
   });
 
-  it('falls back to readRun+getRunCost for a run WITHOUT a materialized row (in-flight or pre-P1.6 legacy)', async () => {
+  // The old test: a run WITHOUT a materialized row (in flight, or pre-P1.6 legacy) fell back to readRun+getRunCost.
+  // Every run has its row now (the run's own `runs` row, written by its admission and steps), so the fact left is that an
+  // in-flight run is served from its row too: its spend so far, no duration yet, and no per-run scan.
+  it('an in-flight run is served from its row too: spend so far, no duration yet, no readRun', async () => {
     const journal = new InMemoryJournal();
-    await seedRun(journal, 'legacy', 20); // no recordRunMetrics call → no `__metrics__run:` row
+    await seedRun(journal, 'live', 20, { end: 'open' });
     const readRunSpy = vi.spyOn(journal, 'readRun');
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await (await call(app, '/metrics/runs')).json();
 
     expect(res.runs).toHaveLength(1);
-    expect(res.runs[0]).toMatchObject({ runId: 'legacy', totalTokens: 20 });
-    expect(readRunSpy).toHaveBeenCalled();
+    expect(res.runs[0]).toMatchObject({ runId: 'live', status: 'running', totalTokens: 20 });
+    expect(readRunSpy).not.toHaveBeenCalled();
   });
 
-  it('response shape is backward-compatible: mixes fast-path and scan rows in the same call', async () => {
+  it('response shape is backward-compatible: finished and in-flight rows in the same call carry the same keys', async () => {
     const journal = new InMemoryJournal();
     await seedRun(journal, 'fast', 10);
-    await recordRunMetrics(journal, journal, 'fast');
-    await seedRun(journal, 'slow', 5); // no row → scan fallback
+    await seedRun(journal, 'slow', 5, { end: 'open' });
 
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await (await call(app, '/metrics/runs')).json();
     const byId = Object.fromEntries(res.runs.map((r: any) => [r.runId, r]));
     expect(byId.fast.totalTokens).toBe(10);
@@ -182,57 +189,54 @@ describe('GET /metrics/runs', () => {
     }
   });
 
-  // P1.6b: ONE getMany round-trip for every fast-path row instead of a per-run rw.get loop.
-  it('getMany batches every fast-path row in ONE call — per-key get is not used when getMany exists', async () => {
+  // P1.6b: ONE round-trip for every row instead of a per-run get loop. Now every row is ONE store read of the scope:
+  // the per-run metrics rows are read once from the store, and no run is read.
+  it('every run\'s row comes in one store read — no per-key get, no getMany, no readRun', async () => {
     const journal = new InMemoryJournal();
     await seedRun(journal, 'r1', 10);
     await seedRun(journal, 'r2', 20);
-    await recordRunMetrics(journal, journal, 'r1');
-    await recordRunMetrics(journal, journal, 'r2');
 
-    const getSpy = vi.spyOn(journal, 'get');
-    const getManySpy = vi.spyOn(journal, 'getMany');
-    const app = createStudioApi({ reader: journal });
+    // The rows are the store's: ONE read of the scope's per-run metrics rows (a spy on the store the journal's port points at).
+    const sc = await scopeOf(journal, 'rows');
+    const rowsRead = vi.spyOn(sc.store.reads, 'listMetricsRuns');
+    const readRunSpy = vi.spyOn(journal, 'readRun');
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await (await call(app, '/metrics/runs')).json();
 
     expect(res.runs).toHaveLength(2);
-    expect(getManySpy).toHaveBeenCalledTimes(1); // ONE batched round-trip for both rows
-    expect(getSpy).not.toHaveBeenCalled(); // no per-key get loop
+    expect(rowsRead, 'every run\'s row in one store read').toHaveBeenCalledTimes(1);
+    expect(readRunSpy).not.toHaveBeenCalled();
   });
 
-  // D5: the two endpoints Observability shows on ONE screen — the runs list and the metrics table —
-  // disagreed about the same run. The `__metrics__run:` row is written once, the first time a run
-  // finishes successfully (exactly-once claim per runId), so a later verdict never reaches it.
-  it('a run re-run into FAILURE reads failed on /metrics/runs, not the stale row\'s completed', async () => {
+  // D5: the two endpoints Observability shows on ONE screen — the runs list and the metrics table — must not disagree
+  // about the same run. The row's status is live now, and a finished run's ending is final: a later failing attempt
+  // cannot re-decide a completed run, so both endpoints keep saying what the run's ending says.
+  it('a finished run\'s status is the same on /runs and /metrics/runs; a later failing attempt does not re-decide it', async () => {
     const journal = new InMemoryJournal();
     await seedRun(journal, 'r1', 10);
-    await recordRunMetrics(journal, journal, 'r1'); // first attempt succeeded → row written
-    expect(await journal.get(metricsRunKey('r1'))).toMatchObject({ status: 'completed' }); // the row itself stays at its finalize-time verdict
-    // The re-run fails. recordRunMetrics is a no-op (claim already held) — only the journal learns.
-    await recordRunOutcome(journal, 'r1', { status: 'failed', at: Date.now(), error: '401 invalid api key' });
-    expect(await recordRunMetrics(journal, journal, 'r1')).toBe(false);
+    const again = (await admitIn(journal, { runId: 'r1', caller: STAFF, kind: 'agent' })).attemptEpoch;
+    await failRunOnStore(journal, 'r1', again, new Error('401 invalid api key'));
+    await seedRun(journal, 'r2', 10, { outcome: 'failed' });
 
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const runs = await (await call(app, '/runs')).json();
     const metricsRuns = (await (await call(app, '/metrics/runs')).json()).runs;
 
-    expect(runs.find((r: any) => r.runId === 'r1').status).toBe('failed');
-    expect(metricsRuns.find((r: any) => r.runId === 'r1').status).toBe('failed'); // the aggregate agrees with the list
-    expect(metricsRuns[0].totalTokens).toBe(10); // cost/tokens still come off the materialized row
+    expect(runs.find((r: any) => r.runId === 'r1').status).toBe('completed');
+    expect(metricsRuns.find((r: any) => r.runId === 'r1').status).toBe('completed');
+    expect(runs.find((r: any) => r.runId === 'r2').status).toBe('failed');
+    expect(metricsRuns.find((r: any) => r.runId === 'r2').status).toBe('failed'); // the aggregate agrees with the list
+    expect(metricsRuns.find((r: any) => r.runId === 'r1').totalTokens).toBe(10); // cost/tokens come off the run's row
   });
 
   // The vocabulary grew ('canceled', 'running') AFTER this fast path was written — a run in either state
-  // must not be flattened into the row's finalize-time verdict on day one.
-  it('canceled and running runs keep their live status through the fast-row path', async () => {
+  // must not be flattened into a finalize-time verdict.
+  it('canceled and running runs keep their live status through the row path', async () => {
     const journal = new InMemoryJournal();
-    await seedRun(journal, 'gone', 10);
-    await recordRunMetrics(journal, journal, 'gone');
-    await seedRun(journal, 'live', 20);
-    await recordRunMetrics(journal, journal, 'live');
-    await runCanceled(journal, 'gone', Date.now()); // operator canceled it after that first finish
-    await runStarted(journal, 'live', Date.now()); // re-run in flight — write-ahead, no ending recorded
+    await seedRun(journal, 'gone', 10, { outcome: 'canceled' }); // operator canceled it
+    await seedRun(journal, 'live', 20, { end: 'open' }); // in flight — write-ahead, no ending recorded
 
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const runs = await (await call(app, '/runs')).json();
     const byIdRuns = Object.fromEntries(runs.map((r: any) => [r.runId, r.status]));
     const metricsRuns = (await (await call(app, '/metrics/runs')).json()).runs;
@@ -245,11 +249,8 @@ describe('GET /metrics/runs', () => {
   // P1.6b: ?limit= — clamped 1..1000, slicing the run list BEFORE fetching rows.
   it('?limit= clamps to 1..1000', async () => {
     const journal = new InMemoryJournal();
-    for (let i = 0; i < 5; i++) {
-      await seedRun(journal, `r${i}`, 10);
-      await recordRunMetrics(journal, journal, `r${i}`);
-    }
-    const app = createStudioApi({ reader: journal });
+    for (let i = 0; i < 5; i++) await seedRun(journal, `r${i}`, 10);
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     const limited = await (await call(app, '/metrics/runs?limit=2')).json();
     expect(limited.runs).toHaveLength(2);
@@ -283,21 +284,21 @@ describe('GET /organizations — counter read budget', () => {
   it('reads the running totals only, not fourteen daily buckets nobody asked for', async () => {
     const journal = new InMemoryJournal();
     await seedRun(journal, 'r1', 10);
-    await recordRunMetrics(journal, 'r1', { agent: 'a', tokens: 10, costUsdMicros: 5, ms: 1 } as never).catch(() => {});
-    await journal.put('org:acme:r-x:model:0', { usage: { totalTokens: 4 } });
-    await journal.put('__org__:acme', { id: 'acme' });
+    await seedModelStep(withOrg(journal, 'acme'), 'r-x', { usage: { totalTokens: 4 } });
+    await registerOrganizationOnStore(journal, 'acme');
 
-    const counterReads = vi.fn(journal.getCounters!.bind(journal));
-    const spied = new Proxy(journal, {
-      get: (t, p, r) => (p === 'getCounters' ? counterReads : Reflect.get(t, p, r)),
-    }) as InMemoryJournal;
+    // The counters are the store's rows now (`daily_stats` / `daily_scores`, shards summed inside the store), so a counter
+    // read is one `readDailyStats` of the store. The spy sits on the store the journal's port points at.
+    const sc = await scopeOf(journal, 'budget');
+    const counterReads = vi.spyOn(sc.store.metrics, 'readDailyStats');
 
-    const app = createStudioApi({ reader: spied, org: {} });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, org: {} });
     const res = await (await call(app, '/organizations')).json();
     expect(res.organizations.length).toBeGreaterThan(0);
 
     // One logical bucket per organization. The bound is deliberately loose — it is a budget, not a
     // fingerprint of the shard count — but 255-per-org cannot hide under it.
+    expect(counterReads).toHaveBeenCalled(); // the spy is on the path the endpoint reads
     const perOrg = counterReads.mock.calls.length / res.organizations.length;
     expect(perOrg, `${counterReads.mock.calls.length} counter reads for ${res.organizations.length} org(s)`).toBeLessThanOrEqual(40);
   });

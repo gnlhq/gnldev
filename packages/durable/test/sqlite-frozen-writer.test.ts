@@ -28,7 +28,9 @@ async function frozenWriter(): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), 'gnl-frozen-'));
   dirs.push(dir);
   const db = join(dir, 'app.db');
-  new SqliteStorage(db).close(); // the schema exists: what a deployment's file looks like
+  const opened = new SqliteStorage(db);
+  await opened.runs.listRuns(); // the store is opened: the schema exists, what a deployment's file looks like
+  await opened.close();
   const p = spawn(process.execPath, ['--import', tsxLoader, join(here, 'fixtures', 'frozen-writer-proc.ts'), db], { stdio: 'ignore' });
   for (let i = 0; i < 1500 && !existsSync(`${db}.frozen-ready`); i++) await new Promise((r) => setTimeout(r, 20));
   const pid = Number(readFileSync(`${db}.frozen-ready`, 'utf8'));
@@ -79,16 +81,18 @@ describe('opening a Sqlite file whose schema is current writes nothing (the rule
     const dir = mkdtempSync(join(tmpdir(), 'gnl-boot-'));
     dirs.push(dir);
     const db = join(dir, 'app.db');
-    await new SqliteStorage(db).close();
+    const first = new SqliteStorage(db);
+    await first.runs.listRuns(); // opened: the schema exists
+    await first.close();
     const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as { DatabaseSync: new (p: string) => any };
     const holder = new DatabaseSync(db);
     holder.exec('BEGIN IMMEDIATE');
-    holder.prepare('INSERT INTO gnl_meta(k, v) VALUES (?, ?)').run('held', '1');
+    holder.exec('CREATE TABLE gnl_held_probe (k TEXT)');
     const t0 = Date.now();
     let error: string | undefined;
     try {
       const s = new SqliteStorage(db);
-      await s.runs.get('nothing');
+      await s.runs.listRuns();
       await s.close();
     } catch (e) { error = String((e as Error).message); }
     const ms = Date.now() - t0;

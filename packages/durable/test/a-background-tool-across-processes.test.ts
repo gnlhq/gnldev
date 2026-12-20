@@ -133,17 +133,22 @@ describe.each(kinds)('D4 erased while the task runs (%s): nothing comes back', (
   for (const what of ['subject', 'thread'] as const) {
     it(`D4 ${kind}: erase the ${what} mid-task → no message, no continuation, no events`, { timeout: 60_000 }, async () => {
       const s = store(kind);
-      const env = { DF_TASK_MS: '2000', DF_SWEEP_MS: '200' };
+      // The body ends when the test says so — after the erase committed — not after a clock: a slow
+      // parent turn (a new Postgres connection) otherwise let the body end before the erase was sent.
+      const gate = `${s.effects}.gate`;
+      const env = { DF_TASK_GATE: gate, DF_SWEEP_MS: '200' };
       const a = await node(s, env);
       const b = await node(s, env);
       await chat(a, { runId: 'p5', threadId: 'T5', text: 'research dunes' });
       await waitFor(() => linesOf(`${s.effects}.started`).length === 1, 10_000, 'the body to start');
       const erased = await post(b, '/erase', what === 'subject' ? { kind: 'subject', subject: 'alice' } : { kind: 'thread', threadId: 'T5' });
       expect(erased.status, await erased.clone().text()).toBe(200);
-      await sleep(5_000); // the body's end, every sweep after it
+      writeFileSync(gate, ''); // the erase is committed: now the body may end
+      await waitFor(() => effectCount(s) === 1, 20_000, 'the body to end');
+      await sleep(5_000); // every sweep after the body's end
       expect(await thread(b, 'T5'), 'messages in the erased thread').toEqual([]);
       expect(contCalls(s), 'the agent was woken for an erased conversation').toEqual([]);
-      const left = (await get(b, '/keys?prefix=')).filter((k: string) => /p5|T5/.test(k) && !k.startsWith('__run_erased__'));
+      const left = (await get(b, '/keys?prefix=')).filter((k: string) => /p5|T5/.test(k));
       expect(left, 'records of the erased conversation').toEqual([]);
     });
   }

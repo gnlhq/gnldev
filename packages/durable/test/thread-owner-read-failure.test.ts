@@ -13,6 +13,7 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { runDurable, streamDurable } from '../src/run.js';
+import { frozenRequestOf } from '../src/run-identity.js';
 import { createMockModel, createMockStreamAgent, finalTextResult } from './mock.js';
 
 const BOOM = 'thread deposu arızalı';
@@ -49,7 +50,7 @@ describe('getThreadResource okuma hatası kapıyı açmaz', () => {
       runId: 'to-2', journal, model: createMockModel(async () => finalTextResult('ok')),
       prompt: 'x', threadId: 't-ayse', memory: brokenMemory(),
     } as any)).rejects.toThrow(BOOM);
-    expect(await journal.get('to-2:input'), 'sahipsiz bir girdi donduruldu').toBeUndefined();
+    expect(await frozenRequestOf(journal, 'to-2'), 'sahipsiz bir girdi donduruldu').toBeUndefined();
   });
 
   it('AKIŞ yolu da aynı — chat/agui buradan geçiyor', async () => {

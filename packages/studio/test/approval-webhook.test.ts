@@ -1,21 +1,28 @@
 // Approval webhook: ONE POST per pending tool approval (the __alert__ first-write-wins marker).
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { InMemoryJournal, mintCallId } from '@gnldev/durable';
+import { InMemoryJournal, mintCallId, recordsOf } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
+import { scopeOf } from '../../durable/src/store-scope.js';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
 
+// ONE copy of durable: the journal, the seed helper and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
 afterEach(() => vi.unstubAllGlobals());
 
-/** Seeds a suspended run (same pattern as governance.test). */
+/** Seeds a suspended run through the store: its model step answered with the tool call, which then asked a person. */
 async function seedSuspended(journal: InMemoryJournal, runId = 'sus-1') {
-  await journal.put(`${runId}:model:0`, {
+  const epoch = await seedModelStep(journal, runId, {
     content: [{ type: 'tool-call', toolCallId: 'call-1', toolName: 'chargeCard', input: '{"amount":99}' }],
     finishReason: 'tool-calls',
-  });
-  await journal.put(`${runId}:tool:call-1`, {
-    status: 'suspended',
-    output: { __gnl_suspend: { toolCallId: 'call-1', toolName: 'chargeCard', args: { amount: 99 }, reason: 'high amount' } },
-  });
+  }, { end: 'open' });
+  const s = await scopeOf(journal, 'approval-webhook');
+  const call = { callId: `c-${runId}-call-1`, toolCallId: 'call-1', toolName: 'chargeCard', callAddress: `${runId}:tool:call-1`, argsHash: '0000000000000007', sideEffect: false };
+  await s.store.toolCalls.askPerson({
+    ...s.at, runId, attemptEpoch: epoch, call, pass: 'before-claim', kind: 'confirm', needs: 'confirm', questionId: 'call-1',
+    prompt: { title: 'high amount' }, sentinel: { __gnl_suspend: { toolCallId: 'call-1', toolName: 'chargeCard', args: { amount: 99 }, reason: 'high amount', kind: 'confirm' } }, denialReason: 'Confirmation denied.',
+  } as never);
 }
 
 describe('approval webhook notification', () => {
@@ -24,7 +31,7 @@ describe('approval webhook notification', () => {
     await seedSuspended(journal);
     const hook = vi.fn(async () => ({ ok: true }));
     vi.stubGlobal('fetch', hook);
-    const app = createStudioApi({ reader: journal, alerts: { webhook: 'http://hook.test/gnl' } });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, alerts: { webhook: 'http://hook.test/gnl' } });
 
     const r1 = await (await call(app, '/approvals')).json();
     expect(r1.items).toHaveLength(1);
@@ -40,14 +47,14 @@ describe('approval webhook notification', () => {
     // Second listing: the marker is in the journal → the webhook is NOT fired again (one-time only).
     await call(app, '/approvals');
     expect(hook).toHaveBeenCalledTimes(1);
-    expect(await journal.get('__alert__:approval:sus-1:call-1')).toBeDefined();
+    expect(await recordsOf(journal, 'approval-webhook').getRecord('studio:alert', 'approval:sus-1:call-1')).toBeDefined();
   });
 
   it('a webhook error does not break the inbox flow (best-effort)', async () => {
     const journal = new InMemoryJournal();
     await seedSuspended(journal, 'sus-2');
     vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('down'); }));
-    const app = createStudioApi({ reader: journal, alerts: { webhook: 'http://hook.test/gnl' } });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, alerts: { webhook: 'http://hook.test/gnl' } });
     const res = await call(app, '/approvals');
     expect(res.status).toBe(200);
     expect((await res.json()).items).toHaveLength(1);
@@ -58,7 +65,7 @@ describe('approval webhook notification', () => {
     await seedSuspended(journal, 'sus-3');
     const hook = vi.fn();
     vi.stubGlobal('fetch', hook);
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     await call(app, '/approvals');
     expect(hook).not.toHaveBeenCalled();
   });
@@ -88,6 +95,7 @@ describe('approval webhook notification', () => {
       const journal = new InMemoryJournal();
       await seedSuspended(journal, 'sus-4');
       const app = createStudioApi({
+        allowOpenAccess: true,
         reader: journal,
         alerts: { webhook: `http://127.0.0.1:${port}/hook`, timeoutMs: 150 },
       });
@@ -139,7 +147,7 @@ describe('the inbox and cross-run tools', () => {
     await runDurable({ runId: 'runA', journal, model: model('call-A'), tools: { charge }, guard, prompt: 'go' } as never);
     await runDurable({ runId: 'runB', journal, model: model('call-B'), tools: { charge }, guard, prompt: 'go' } as never);
 
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const items = (await (await call(app, '/approvals')).json()).items as { runId: string; toolCallId: string }[];
 
     expect(items, 'two runs are parked on an approval and the inbox is empty').toHaveLength(2);

@@ -78,6 +78,17 @@ function expectEndedWith(door: Door, a: ReturnType<typeof answer>, code: string)
   expect(a.codes).toContain(code); // /stream: `error` event with `code`; AG-UI: RUN_ERROR with `code`
 }
 
+/** Waits until the first request's run is in flight (listed): its first request opens the store behind the journal, which takes a moment. */
+async function inFlightRunId(api: any): Promise<string | undefined> {
+  for (let k = 0; k < 400; k++) {
+    const listed = await (await call(api, '/runs')).json();
+    const id = (Array.isArray(listed) ? listed : listed.items ?? [])[0]?.runId;
+    if (id) return id;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return undefined;
+}
+
 describe('d25 P4 #10 — the client FOLLOWING a run that is canceled is told `run_canceled`, through every door', () => {
   for (const door of DOORS) {
     it(`${door}: followed run canceled mid-flight`, async () => {
@@ -85,7 +96,7 @@ describe('d25 P4 #10 — the client FOLLOWING a run that is canceled is told `ru
       const api = mkApi(gatedModel(gate));
       const runId = `fc-${door}`;
       const req = send(api, door, { runId });
-      await new Promise((r) => setTimeout(r, 150));
+      await inFlightRunId(api);
       expect((await call(api, `/runs/${runId}/cancel`, { method: 'POST' })).status).toBe(200);
       open();
       const res = await req;
@@ -105,9 +116,7 @@ describe('d25 P4 #10 sibling — a NEW request naming a canceled run is answered
         const api = mkApi(gatedModel(gate));
         const idObj = ident === 'runId' ? { runId: `cx-${door}` } : { workKey: `wk-${door}`, resourceId: 'ayse' };
         const first = send(api, door, idObj);
-        await new Promise((r) => setTimeout(r, 150));
-        const listed = await (await call(api, '/runs')).json();
-        const id = (Array.isArray(listed) ? listed : listed.items ?? [])[0]?.runId;
+        const id = await inFlightRunId(api);
         expect((await call(api, `/runs/${encodeURIComponent(id)}/cancel`, { method: 'POST' })).status).toBe(200);
         open(); await (await first).text().catch(() => undefined);
         await new Promise((r) => setTimeout(r, 100));

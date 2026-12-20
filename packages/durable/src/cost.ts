@@ -3,6 +3,10 @@ import { DEFAULT_PRICING, priceFor, costOf, effectivePricingTable, type ModelPri
 import { flattenUsage, finishReasonText } from './sdk-compat.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { RUN_COST_NAMES } from './option-names.js';
+import { portOfGiven } from './store/link.js';
+import type { RunCostOptions } from './contract/store-shapes.js';
+import { storeModelSteps } from './store-run-view.js';
+export type { RunCostOptions } from './contract/store-shapes.js';
 
 // Cost ledger & trace export — computed POST-HOC from the journal → exact, deterministic, replayable.
 // (As opposed to a typical "approximate/async" cost guard: ours is derived verbatim from journaled usage.)
@@ -21,12 +25,6 @@ export interface RunCost {
   byModel: Record<string, { calls: number; tokens: number; costUsd: number }>;
 }
 
-export interface RunCostOptions {
-  /** Default to use when the journal has no model id (e.g. mock). */
-  modelId?: string;
-  /** Custom pricing table. */
-  pricing?: Record<string, ModelPricing>;
-}
 
 /** Usage+cost extracted from a single model-step record — factored out so `getRunCost`'s inner loop
  * AND limits.ts's O(1) incremental counting (see limits.ts `applyModelStep`) SHARE the SAME pricing
@@ -110,18 +108,97 @@ export function usageAndCostFromModelValue(value: unknown, opts: RunCostOptions 
   return { inputTokens: inp, outputTokens: outp, cachedTokens: cached, cacheWriteTokens: written, totalTokens: total, costUsd, modelId, priced: !!pricing };
 }
 
+/** Approximate token count: the char/4 heuristic the engine's other packages use (`approxTokens` in @gnldev/memory and @gnldev/processors); not a tokenizer. */
+export function approxTokens(text: string): number {
+  return Math.ceil((text?.length ?? 0) / 4);
+}
+
+/**
+ * What a streamed step cost when the process that made it died before the stream finished (its record is still
+ * `partial`). Never 0: a step whose usage is unknown is not a free step.
+ *  1. the usage the record itself carries, if it has any;
+ *  2. else the LARGEST step this run recorded before it (`prior`: tokens and cost each, separately) — the run
+ *     has shown what one of its steps can cost;
+ *  3. else (the run has no earlier step) an estimate: the input tokens of the request it sent
+ *     (`estimatedInputTokens`, written with the first checkpoint) plus the output it recorded, by the char/4
+ *     heuristic, priced by the table.
+ * The known limit (either way): a cut step that really cost more than its charge lets the run pass `maxTokens` /
+ * `maxCostUsd` by SEVERAL steps, a first step or a later one; only `maxSteps` bounds it.
+ * `undefined` for a record that is not partial.
+ */
+export function partialStepUsage(value: unknown, opts: RunCostOptions = {}, prior?: { totalTokens: number; costUsd: number; modelId?: string }): ModelStepUsage | undefined {
+  const v: any = value;
+  if (v?.partial !== true) return undefined;
+  const known = usageAndCostFromModelValue(value, opts);
+  if (known) return known;
+  const modelId = modelRecordFacts(value).modelId ?? opts.modelId ?? (typeof v.configuredModelId === 'string' ? v.configuredModelId : prior?.modelId ?? 'unknown');
+  if (prior) return { inputTokens: prior.totalTokens, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, totalTokens: prior.totalTokens, costUsd: prior.costUsd, modelId, priced: true };
+  const parts: any[] = Array.isArray(v.parts) ? v.parts : [];
+  let out = 0;
+  for (const p of parts) {
+    if (typeof p?.delta === 'string') out += approxTokens(p.delta);
+    else if (typeof p?.text === 'string') out += approxTokens(p.text);
+    else if (p?.type === 'tool-call') out += approxTokens(String(p.toolName ?? '')) + approxTokens(typeof p.input === 'string' ? p.input : JSON.stringify(p.input ?? ''));
+  }
+  const inp = typeof v.estimatedInputTokens === 'number' ? v.estimatedInputTokens : 0;
+  const pricing = priceFor(modelId, opts.pricing ?? DEFAULT_PRICING);
+  const flat = { inputTokens: inp, outputTokens: out, cachedTokens: 0, cacheWriteTokens: 0, totalTokens: inp + out };
+  return { ...flat, costUsd: pricing ? costOf(flat as never, pricing) : 0, modelId, priced: !!pricing };
+}
+
+/**
+ * The cost of many runs at once (`gnl runs`' cost column): each run's model steps read in one store read per page
+ * (`storeModelSteps`), priced as `getRunCost` prices them, by the table given or the store's price table read once.
+ * Only the model-step figures (no tool count). @internal — plumbing for the CLI.
+ */
+export async function getRunCosts(
+  reader: JournalReader,
+  runIds: readonly string[],
+  opts: RunCostOptions = {},
+): Promise<Map<string, Omit<RunCost, 'toolCalls'>>> {
+  refuseUnknownNames('getRunCosts', opts, RUN_COST_NAMES);
+  portOfGiven(reader, 'getRunCosts');
+  const resolved: RunCostOptions = opts.pricing ? opts : { ...opts, pricing: await effectivePricingTable(reader as never) };
+  const steps = await storeModelSteps(reader as object, runIds);
+  const out = new Map<string, Omit<RunCost, 'toolCalls'>>();
+  for (const runId of runIds) {
+    const c: Omit<RunCost, 'toolCalls'> = { runId, inputTokens: 0, outputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, totalTokens: 0, modelCalls: 0, costUsd: 0, byModel: {} };
+    for (const value of steps.get(runId) ?? []) {
+      const u = usageAndCostFromModelValue(value, resolved);
+      if (!u) continue;
+      c.modelCalls++;
+      c.inputTokens += u.inputTokens;
+      c.outputTokens += u.outputTokens;
+      c.cachedTokens += u.cachedTokens;
+      c.cacheWriteTokens += u.cacheWriteTokens;
+      c.totalTokens += u.totalTokens;
+      c.costUsd += u.costUsd;
+      const bm = c.byModel[u.modelId] ?? { calls: 0, tokens: 0, costUsd: 0 };
+      bm.calls++;
+      bm.tokens += u.totalTokens;
+      bm.costUsd += u.costUsd;
+      c.byModel[u.modelId] = bm;
+    }
+    out.set(runId, c);
+  }
+  return out;
+}
+
 export async function getRunCost(
   reader: JournalReader,
   runId: string,
   opts: RunCostOptions = {},
 ): Promise<RunCost> {
   refuseUnknownNames('getRunCost', opts, RUN_COST_NAMES);
-  // The journal's `__pricing__` document, when the caller did not hand us a table. Provider list prices
+  // The store's pricing document (`__pricing__`), when the caller did not hand us a table. Provider list prices
   // change on their own schedule, and a table compiled into this package can only be corrected by
   // shipping a release — the wrong loop for someone whose ceiling is mispriced today.
   // `effectivePricingTable`/`readPricing` were exported and documented for exactly this, and NOTHING in
   // the product ever called them: measured, a `__pricing__` doc naming a model still produced costUsd 0,
   // so the escape hatch the docs point at did not exist.
+  // The stored table is read through the reader's store port: a hand-made reader has none and is refused, the
+  // refusal naming both ways out (a `pricing` table of the caller's own, or a reader the store made).
+  if (!opts.pricing) portOfGiven(reader, 'getRunCost (with no `pricing` option, it reads the stored price table; pass `pricing` to price with your own)');
   const resolved: RunCostOptions = opts.pricing ? opts : { ...opts, pricing: await effectivePricingTable(reader as never) };
   const entries = await reader.readRun(runId);
   const out: RunCost = {

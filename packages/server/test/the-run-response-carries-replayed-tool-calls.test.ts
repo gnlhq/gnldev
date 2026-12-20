@@ -27,7 +27,7 @@ const post = (api: any, path: string, body: unknown) =>
 
 describe('POST /agents/:name/run forwards replayedToolCalls', () => {
   it.fails('absent on fresh work, present when a repeat was answered from the journal', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model, tools, maxSteps: 4 } } }) as any;
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model, tools, maxSteps: 4 } } }, { allowOpenAccess: true }) as any;
     const first = await (await post(api, '/agents/a/run', { runId: 'r1', prompt: 'order', threadId: 'th' })).json();
     expect(first.replayedToolCalls).toBeUndefined();
     const second = await (await post(api, '/agents/a/run', { runId: 'r2', prompt: 'order', threadId: 'th' })).json();

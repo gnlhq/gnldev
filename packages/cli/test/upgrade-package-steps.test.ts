@@ -10,6 +10,10 @@ import Module from 'node:module';
 import * as durable from '@gnldev/durable';
 import { InMemoryStorage, toJournal, markUpgradeDue, registerUpgradeSteps } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
+import { write018 } from '../../durable/test/store/upgrade/fixture.js';
+import { legacy018 } from '../../durable/test/legacy-018.js';
+import { TEST_KEY } from '../../durable/test/store/harness.js';
+import { mkModel, finalText } from './helpers.js';
 
 const loadConfig = vi.fn();
 const settle = vi.fn(async () => ({ blocking: false }));
@@ -56,23 +60,41 @@ beforeEach(() => {
   settle.mockClear();
   settle.mockImplementation(async () => ({ blocking: false }));
 });
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks();
   loadConfig.mockReset();
   process.exitCode = undefined;
   rmSync(dir, { recursive: true, force: true });
+  for (const c of closers.splice(0)) await c();
 });
 const plain = () => logged.join('\n').replace(/\x1b\[[0-9;]*m/g, '');
 const run = async (argv: string[], storage: unknown) => {
   loadConfig.mockResolvedValue({ storage });
   await upgradeCommand.run({ argv: [...argv, '--config', join(dir, 'gnl.config.ts')] });
 };
-/** A thread an earlier version left without its owner record: `thread-records` is pending. */
-async function oldThread(s: InstanceType<typeof InMemoryStorage>) {
-  const j = toJournal(s.runs);
-  await j.put('r1:input', { _v: 1, threadId: 't1', resourceId: 'ayse' });
-  await j.put('r1:model:0', { text: 'x' });
+const closers: Array<() => Promise<void>> = [];
+/**
+ * A store as 0.18 left it: a database written by the published 0.18.0's own classes (its `runDurable` ran one finished run on a
+ * thread), opened by today's SqliteStorage. The store's own steps (`legacy-*`) are pending on it, and its first read is refused
+ * until the upgrade has run.
+ */
+async function oldStore() {
+  const old = await legacy018();
+  const path = await write018(async (j) => {
+    await old.durable.runDurable({ runId: 'r1', journal: j, prompt: 'p', threadId: 't1', resourceId: 'ayse', model: mkModel(async () => finalText('ok')) });
+  });
+  const had = process.env.GNL_HMAC_KEY;
+  process.env.GNL_HMAC_KEY = TEST_KEY;
+  const storage = new SqliteStorage(path);
+  closers.push(async () => { await storage.close().catch(() => undefined); if (had === undefined) delete process.env.GNL_HMAC_KEY; else process.env.GNL_HMAC_KEY = had; });
+  /** The file read again by a new storage (the command closes the one it is given). */
+  const reopen = () => { const s = new SqliteStorage(path); closers.push(async () => { await s.close().catch(() => undefined); }); return s; };
+  /** Whether the store still refuses its first read: it holds 0.18's tables and has not been upgraded. */
+  const refused = async () => reopen().memory.getThread('probe').then(() => false, () => true);
+  return { storage, refused, reopen };
 }
+/** The step names a printed report lists (a line is `  <name>   <description>`). */
+const stepNamesIn = (out: string): string[] => [...out.matchAll(/^ {2}([A-Za-z0-9/_-]+) {2,}\S/gm)].map((m) => m[1]!);
 
 describe('gnl upgrade finds the installed packages itself', () => {
   it('with no GNL package installed it says nothing about packages and runs the store steps as before', async () => {
@@ -84,11 +106,13 @@ describe('gnl upgrade finds the installed packages itself', () => {
     delete process.env.NODE_PATH;
     M._initPaths();
     try {
-      const storage = new InMemoryStorage();
-      await oldThread(storage);
+      const { storage, refused } = await oldStore();
+      const own = (await new InMemoryStorage().upgrade!({ dryRun: true })).steps.map((x) => x.name);
       await run([], storage);
-      expect(plain()).toMatch(/ran[\s\S]*thread-records/);
-      expect(plain()).not.toMatch(/queue|scheduler|\//);
+      expect(plain()).toMatch(/ran[\s\S]*legacy-threads/);
+      expect(await refused(), 'the store steps ran: the store is served').toBe(false);
+      // Nothing about packages: every step the report lists is one of the store's own (a package step is `<package>/<step>`).
+      expect(stepNamesIn(plain()).filter((n) => !own.includes(n))).toEqual([]);
       expect(process.exitCode ?? 0).toBe(0);
     } finally {
       if (nodePath !== undefined) process.env.NODE_PATH = nodePath;
@@ -98,34 +122,35 @@ describe('gnl upgrade finds the installed packages itself', () => {
 
   it('a package installed without a step factory (an older version) is skipped silently', async () => {
     installFake(dir, '@gnldev/queue', undefined, []);
+    const own = (await new InMemoryStorage().upgrade!({ dryRun: true })).steps.map((x) => x.name);
     await run(['--dry-run'], new InMemoryStorage());
-    expect(plain()).not.toMatch(/queue/);
+    // The package is installed but exports no step factory: it adds no step to the report (a package step is `<package>/<step>`).
+    expect(stepNamesIn(plain()).filter((n) => !own.includes(n))).toEqual([]);
     expect(process.exitCode ?? 0).toBe(0);
   });
 
   it('--dry-run prints each package step with "data vX → package vY" and what it would do, and runs nothing', async () => {
     installFake(dir, '@gnldev/queue', 'queueUpgrade', [{ name: 'fakeA/step1', versions: true }]);
     installFake(dir, '@gnldev/scheduler', 'schedulerUpgrade', [{ name: 'fakeB/step1' }]);
-    const storage = new InMemoryStorage();
-    await oldThread(storage);
+    const { storage, refused } = await oldStore();
     await run(['--dry-run'], storage);
     const out = plain();
     expect(out).toMatch(/pending[\s\S]*fakeA\/step1\s+does fakeA\/step1\s+data v1 → package v2\s+\{"would":"fakeA\/step1"\}/);
     expect(out).toMatch(/fakeB\/step1/);
     expect(out).toMatch(/Nothing was written/);
     expect(ranCount('fakeA/step1') + ranCount('fakeB/step1')).toBe(0);
-    expect(await toJournal(storage.runs).get('thread-records')).toBeUndefined();
+    expect(await refused(), 'a dry run upgraded nothing: the store is still refused').toBe(true);
   });
 
   it('a plain run runs the store steps then the packages\' steps; run again, nothing is left', async () => {
     installFake(dir, '@gnldev/queue', 'queueUpgrade', [{ name: 'fakeA/step1' }]);
     installFake(dir, '@gnldev/scheduler', 'schedulerUpgrade', [{ name: 'fakeB/step1' }]);
-    const storage = new InMemoryStorage();
-    await oldThread(storage);
+    const { storage, refused, reopen } = await oldStore();
     await run([], storage);
-    expect(plain()).toMatch(/ran[\s\S]*thread-records[\s\S]*fakeA\/step1[\s\S]*fakeB\/step1/);
+    expect(plain()).toMatch(/ran[\s\S]*legacy-threads[\s\S]*fakeA\/step1[\s\S]*fakeB\/step1/);
+    expect(await refused(), 'the store steps ran: the store is served').toBe(false);
     logged = [];
-    await run([], storage);
+    await run([], reopen()); // the command closed the store it was given
     expect(plain()).not.toMatch(/^ran/m);
     expect(ranCount('fakeA/step1')).toBe(1);
     expect(process.exitCode ?? 0).toBe(0);
@@ -211,15 +236,40 @@ describe('work in hand holds back only what is not safe beside the earlier versi
     expect(process.exitCode ?? 0).toBe(0);
   });
 
-  it('a store step still waits for it', async () => {
+  // CHANGELOG: "`gnl upgrade` runs the store's own steps, then reads the work in hand. ... the store's format steps (`FORMAT_STEPS`, every
+  // step of the upgrade from 0.18) run first, since they carry and decide nothing ... A 0.18 store is upgraded with or without work in hand,
+  // and loses none of it ... `--only` that leaves some of the store's own steps out holds the rest."
+  it('a store step no longer waits for it: the 0.18 store is upgraded with work in hand, and an online package step runs after it', async () => {
     installFake(dir, '@gnldev/queue', 'queueUpgrade', [{ name: 'fakeA/step1' }]);
-    const storage = new InMemoryStorage();
-    await oldThread(storage);
+    const { storage, refused } = await oldStore();
+    expect(await refused(), 'the 0.18 store is refused before the upgrade').toBe(true);
     blocked();
     await run([], storage);
-    expect(ranCount('fakeA/step1')).toBe(0);
-    expect(plain()).toMatch(/Not upgraded further/);
+    expect(await refused(), 'the store steps ran although work was in hand').toBe(false);
+    expect(ranCount('fakeA/step1')).toBe(1);
+    expect(plain()).toMatch(/ran[\s\S]*legacy-threads/);
+    expect(process.exitCode ?? 0).toBe(0);
+  });
+
+  it('with only the store\'s own steps to run, the store is upgraded, then the work in hand is asked and blocks the rest (exit 2, "further")', async () => {
+    const { storage, refused } = await oldStore();
+    blocked();
+    await run([], storage);
+    expect(await refused(), 'the store steps ran first').toBe(false);
+    expect(settle).toHaveBeenCalledTimes(1);
+    expect(plain()).toMatch(/Not upgraded further: work in hand blocks it/);
     expect(process.exitCode).toBe(2);
+  });
+
+  it('--only that leaves the store\'s other steps out holds the rest: the work in hand cannot be read yet (exit 2), the other steps stay pending', async () => {
+    const { storage, reopen } = await oldStore();
+    settle.mockImplementation(async () => { throw Object.assign(new Error('the store has not been upgraded'), { name: 'StoreUpgradeRequiredError' }); });
+    await run(['--only', 'legacy-rename'], storage);
+    expect(plain()).toMatch(/Not upgraded further: what this store has in hand cannot be read until the store's own steps have all run/);
+    expect(process.exitCode).toBe(2);
+    const left = (await reopen().upgrade!({ dryRun: true })).steps.filter((x) => x.pending).map((x) => x.name);
+    expect(left, 'only the named step ran: the rest of the store\'s steps are still pending').toContain('legacy-threads');
+    expect(left).not.toContain('legacy-rename');
   });
 
   it('an afterOlderGone step named with --only still waits for it', async () => {

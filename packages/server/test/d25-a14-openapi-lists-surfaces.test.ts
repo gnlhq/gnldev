@@ -15,7 +15,7 @@ const model: any = { specificationVersion: 'v2', provider: 'm', modelId: 'm', su
 const stub = (path: string): StreamSurface => ({ path, decode: () => ({ prompt: 'x' }), encode: () => new Response('') });
 
 async function schema(surfaces: StreamSurface[]) {
-  const api = createRestApi({ storage: new InMemoryStorage(), memory: false, agents: { a: { model }, b: { model } } } as never, { surfaces, protectionsBanner: false } as never);
+  const api = createRestApi({ storage: new InMemoryStorage(), memory: false, agents: { a: { model }, b: { model } } } as never, { allowOpenAccess: true, surfaces, protectionsBanner: false } as never);
   const res = await api(new Request('http://x/openapi.json'));
   expect(res.status).toBe(200);
   return (await res.json()) as { paths: Record<string, Record<string, unknown>> };

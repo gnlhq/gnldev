@@ -1,8 +1,15 @@
 import type { Journal } from './journal.js';
 import type { Storage } from './storage.js';
+import { workingMemoryScope } from './storage.js';
 import { assertThreadId } from './journal.js';
-import { serialize, deserialize } from './serialize.js';
-import { threadOwnerKey } from './thread-owner.js';
+import { memoryScopeOf } from './store-scope.js';
+import type { MessageInput, MessageRow, MessagesOps } from './store/messages/types.js';
+import type { MemoryOps, TriggeringRun } from './store/memory/types.js';
+import { newHoldId } from './liveness.js';
+import { procStampFor } from './process-liveness.js';
+import { usageAndCostFromModelValue } from './cost.js';
+import { effectivePricingTable } from './pricing.js';
+import { moneyOfUsd } from './store/steps/rules.js';
 
 // Conversation (thread) + working memory. Journal-backed → durable & replayable by construction.
 // (Rich memory like semantic recall / observational memory lives in a separate @gnldev/memory package in the future.)
@@ -139,6 +146,13 @@ export interface Memory {
   /** The resource (user) id a thread belongs to (optional; enables rich memory). */
   getThreadResource?(threadId: string): Promise<string | undefined>;
   /**
+   * Open a thread as `resourceId`'s, first write wins (optional). The engine calls it before it writes a turn into a
+   * memory that is not kept on the run's own store (`createGnl({ storage, memory: memoryPreset(otherStorage) })`), with
+   * the owner the run's store records for the thread, so that memory's thread names its owner and that person's
+   * erasure (`eraseSubject(storage, id, { memory: otherStorage })`) finds it. A thread that exists keeps its owner.
+   */
+  createThread?(input: { id: string; resourceId: string }): Promise<unknown>;
+  /**
    * ONE resource's threads (optional).
    *
    * Takes an OBJECT, and that detail is the whole reason this is declared here. @gnldev/studio wrote
@@ -182,6 +196,22 @@ export interface Memory {
    */
   truncateMessagesAfter?(threadId: string, afterIndex: number): Promise<number | null>;
   /**
+   * A thread's messages NEWEST FIRST, a page at a time (optional). `before`: only the messages numbered below it (the
+   * previous page's `nextBefore`; none: from the newest); `limit`: the page's size (default 50, a positive whole
+   * number). Each item is the message whole with its number (`seq`, from 1), its role and when it was stored (`ts`,
+   * epoch ms). `nextBefore` is absent on the last page; no total. A thread that does not exist answers `{ items: [] }`.
+   * Studio's message view pages with it when present. The built-in `AgentMemory` has it; a memory without it works as
+   * before (its `getMessages` is read whole).
+   */
+  getMessagesPage?(threadId: string, opts?: { before?: number; limit?: number }): Promise<{ items: Array<{ seq: number; role: string; message: unknown; ts: number }>; nextBefore?: number }>;
+  /**
+   * Truncate a thread AFTER the message numbered `afterSeq` (optional): that message is kept, every later one goes;
+   * `0` clears the thread; a number at or past the last message removes nothing. Not a whole number from 0: a
+   * `TypeError`. Returns the number of messages deleted, or `null` when the store under the memory cannot delete
+   * messages. Used alone when present (Studio's cut after a message of its paged view); the built-in `AgentMemory` has it.
+   */
+  truncateMessagesAfterSeq?(threadId: string, afterSeq: number): Promise<number | null>;
+  /**
    * Rich path (optional — provided by @gnldev/memory's AgentMemory): composes recall + working memory +
    * observational memory + the WM tool in ONE call. If defined, runDurable/streamDurable use this
    * instead of `getMessages`/`getWorkingMemory`. `provenance` (optional, additive) is the memory-side
@@ -192,7 +222,7 @@ export interface Memory {
    */
   loadContext?(
     threadId: string,
-    opts: { query?: string; resourceId?: string; incoming?: any[]; titleIncoming?: any[] },
+    opts: { query?: string; resourceId?: string; incoming?: any[]; titleIncoming?: any[]; runId?: string; requestRootId?: string },
   ): Promise<{ messages?: any[]; system?: string; tools?: Record<string, any>; provenance?: MemoryContextProvenance }>;
   /**
    * This memory, configured the same, over an organization's view of its storage — OPTIONAL; what lets
@@ -222,7 +252,7 @@ export interface Memory {
  */
 /**
  * The thread id becomes a journal key segment (`mem:<threadId>:messages`), and the journal's key
- * schema gives `:model:` / `:tool:` structural meaning: `parseJournalKey` reads `<x>:model:<y>` as a
+ * schema gives `:model:` / `:tool:` structural meaning: `RECORD_KEY_RE` reads `<x>:model:<y>` as a
  * run named `<x>`. So a thread literally NAMED 'model' produces `mem:model:messages`, which the run
  * index reads as a run called 'mem' — and the next retention sweep deletes the ENTIRE `mem:` keyspace,
  * every thread of every user. Audit-measured: an unrelated user's messages went 1 → 0. A ':' inside
@@ -242,30 +272,8 @@ export interface Memory {
  * dedup state was reported orphaned, with `unrecognisedKeys` empty, so nothing on the report hinted
  * that a key had been skipped.
  */
-export const MEM_LEAVES = ['messages', 'working'] as const;
+export const MEM_LEAVES = ['working'] as const;
 export type MemLeaf = (typeof MEM_LEAVES)[number];
-
-/**
- * Observational memory's journal records for a thread (`@gnldev/memory`): `om:<threadId>:<leaf>` for
- * its counters, and `om:<threadId>:proc:<step>` for the memoized observer, reflector and embedding
- * steps — those hold the model's summary of the conversation. Listed here, beside `MEM_LEAVES`, so
- * `purgeThread` erases them with the thread; `@gnldev/memory` builds its keys from this list.
- */
-export const OM_LEAVES = ['observedSeq', 'observeSeq', 'reflectSeq'] as const;
-export type OmLeaf = (typeof OM_LEAVES)[number];
-
-/**
- * SemanticMemory's (`@gnldev/rag`) journal log for a thread: `sem:<threadId>:log`. Built here, beside
- * `MEM_LEAVES` and `OM_LEAVES`, so the code that erases and sweeps a thread reads the same key the
- * memory writes — rag's SemanticMemory builds its key with this function. The thread id is checked the
- * way `memKey` checks it: `sem:model:log` would parse as a run called 'sem'.
- */
-export const SEMANTIC_LOG_PREFIX = 'sem:';
-export const SEMANTIC_LOG_SUFFIX = ':log';
-export function semanticLogKey(threadId: string): string {
-  assertThreadId(threadId);
-  return `${SEMANTIC_LOG_PREFIX}${threadId}${SEMANTIC_LOG_SUFFIX}`;
-}
 
 /**
  * The `metadata.source` of an observational-memory vector (`@gnldev/memory`, `omVectors.store`). A
@@ -276,8 +284,22 @@ export function semanticLogKey(threadId: string): string {
  */
 export const OM_VECTOR_SOURCE = 'observational-memory';
 
+/**
+ * An observation's embedding, memoized once per observation (IN5): the thread-owned `steps` row
+ * `proc:vec:<level>:<seq>` of the thread on the given's store (never a run's record: observational memory's
+ * steps belong to the thread, and no pseudo-run is born for them). `compute` runs only while no row holds one;
+ * two writers racing both get the first stored embedding. A thread that is not `live` (deleted, being deleted,
+ * an unfinished copy) is refused with `ThreadMissingError` and nothing is stored.
+ */
+export async function observationEmbedding(
+  given: unknown, threadId: string, level: 0 | 1, seq: number, compute: () => Promise<readonly number[]>,
+): Promise<number[]> {
+  const s = await memoryScopeOf(given, 'observationEmbedding');
+  return s.store.memory.observationEmbedding({ ...s.at, threadId, level, seq, compute });
+}
+
 export function memKey(threadId: string, leaf: MemLeaf): string {
-  // The rule itself lives beside parseJournalKey, which is what makes it a rule — and it is shared,
+  // The rule itself lives beside RECORD_KEY_RE, which is what makes it a rule — and it is shared,
   // because this was NOT the only door. `mem:` was guarded here while `xthr:` was not, so a
   // deployment using threadId purely for idempotency (no BasicMemory, so this function never runs)
   // reached the same collision through the dedup keyspace. Measured: one poisoned id wiped every
@@ -289,305 +311,196 @@ export function memKey(threadId: string, leaf: MemLeaf): string {
   return `mem:${threadId}:${leaf}`;
 }
 
-/** Per journal object, per key: the tail of the in-process queue of appends. See `appendToJournalLog`. */
-const logQueues = new WeakMap<object, Map<string, Promise<void>>>();
-
 /**
- * How a journal log is stored: a list of parts, each one append's entries ALREADY serialised.
- *
- * Why strings: the cross-process half of `appendToJournalLog` is a compare-and-set, and a journal's
- * compare is "is the stored value the serialised form of `expected`?". With the entries stored as
- * values, `expected` was the log as READ — deserialised — and serialising it again had to produce the
- * stored bytes exactly. superjson does not promise that: an `Error` comes back with `cause:
- * undefined` the second time. The compare then lost on every round, the loop never yielded, and the
- * process froze (measured: `timeout 40` exit 124 on SQLite). Strings and numbers survive every
- * adapter's round trip unchanged, so the compare now holds by construction, whatever a message holds.
- *
- * It is also the cheaper shape: an append no longer rebuilds every earlier message as objects just
- * to write them back — the earlier parts pass through as strings, and only a read decodes them.
- *
- * `gnlLog` marks the shape (a 0.9.0 log is a bare array, read as one part — see `readJournalLog`).
- *
- * `appendedAt[i]` is when part `i` was appended (epoch ms; `null` for a part written before this field —
- * a 0.9.0 log, or an earlier 0.10 append). It is what dates a message that carries no timestamp of its
- * own — every message an agent turn stores (the AI SDK message has no time field), so without it the
- * thread sweep could never age a real conversation (`sweepThreads`, `keptNoTs`).
- *
- * `batches[i]` names the append that wrote part `i` (`null` when it was not named): what
- * `retractFromJournalLog` takes back.
+ * A memory whose messages ARE the store's `messages` of its journal's store (design §3b, C11: the journal-kept
+ * memories `BasicMemory` and `@gnldev/rag`'s `SemanticMemory` write `messages` through P1 and P2). A run on the same
+ * store appends such a memory's turn itself: the user's half by the write-ahead (`messages.writeAhead`) and the
+ * produced half in the completion's own transaction (`endings.completeRun`'s `thread`), so a half lands once, a
+ * fenced attempt writes nothing, and a completion racing the thread's purge is refused whole. `rows` turns the SDK
+ * messages into the stored rows (an embedding computed here, before any transaction). @internal
  */
-interface JournalLogValue { gnlLog: 1; parts: string[]; appendedAt?: Array<number | null>; batches?: Array<string | null> }
-
-function isLogValue(v: unknown): v is JournalLogValue {
-  return typeof v === 'object' && v !== null && (v as JournalLogValue).gnlLog === 1 && Array.isArray((v as JournalLogValue).parts);
+export const STORE_KEPT: unique symbol = Symbol.for('@gnldev/durable.storeKeptMemory') as never;
+/** @internal */
+export interface StoreKept {
+  readonly journal: Journal;
+  rows(messages: readonly any[]): Promise<MessageInput[]>;
+}
+/** @internal The store-kept side of a memory, when it has one. */
+export function storeKeptOf(memory: Memory | undefined): StoreKept | undefined {
+  return (memory as { [STORE_KEPT]?: StoreKept } | undefined)?.[STORE_KEPT];
 }
 
 /**
- * A compare that cannot succeed. A lost compare normally means another writer's append landed, and the
- * retry then sees a longer log — that is progress, and it is never bounded: any number of concurrent
- * writers all finish. This error is for the other case, a compare that loses while the log stays exactly
- * as read: nobody else wrote, so the store's `putIfMatch` does not match the value its own `get` just
- * returned (a custom adapter comparing by reference, say). Retrying cannot help there.
+ * A journal-kept memory's messages in the store of its journal (`BasicMemory`, `@gnldev/rag`'s `SemanticMemory`): the
+ * thread's rows in order, a plain append (`batchKey` first wins), and the take-back of one batch. @internal
  */
-export class JournalLogContentionError extends Error {
-  constructor(readonly key: string, readonly attempts: number) {
-    super(
-      `@gnldev/durable: the append to '${key}' was not written: the journal's putIfMatch refused the value its get had just ` +
-      `returned ${attempts} times, while no other writer changed it. putIfMatch must compare the stored value's ` +
-      'serialized form, not object identity (see JOURNAL_GUARANTEES in journal.ts). Nothing was lost. Fix the store\'s putIfMatch ' +
-      'and run it through the store conformance kit (`@gnldev/durable/testing`), which checks exactly this.',
-    );
-    this.name = 'JournalLogContentionError';
-  }
+export interface KeptMessages {
+  read(threadId: string): Promise<MessageRow[]>;
+  append(threadId: string, rows: readonly MessageInput[], batchKey?: string): Promise<void>;
+  retract(threadId: string, batchKey: string): Promise<void>;
+}
+/** @internal */
+export function keptMessages(journal: Journal, who: string): KeptMessages {
+  return {
+    async read(threadId) {
+      assertThreadId(threadId);
+      const s = await memoryScopeOf(journal, `${who}.getMessages`);
+      return s.store.messages.readMessages({ ...s.at, threadId });
+    },
+    async append(threadId, rows, batchKey) {
+      assertThreadId(threadId);
+      const s = await memoryScopeOf(journal, `${who}.append`);
+      await s.store.messages.append({ ...s.at, threadId, messages: rows, ...(batchKey !== undefined ? { batchKey } : {}) });
+    },
+    async retract(threadId, batchKey) {
+      assertThreadId(threadId);
+      const s = await memoryScopeOf(journal, `${who}.retract`);
+      await s.store.messages.retractBatch({ ...s.at, threadId, batchKey });
+    },
+  };
 }
 
 /**
- * How many lost compares IN A ROW, with the log unchanged in between, end an append with
- * `JournalLogContentionError`. Not a bound on writers: a round lost to another writer's append changes
- * the log and resets the count, so 500 concurrent writers all finish.
+ * A journal-kept memory's working memory of a THREAD in the store of its journal (`BasicMemory`, `@gnldev/rag`'s
+ * `SemanticMemory`): the store's `working_memory` row of the thread's scope (`thread:<id>`), the row `AgentMemory`
+ * reads and writes for a thread too (0.18 kept it as one journal value per thread, `mem:<thread>:working`; the upgrade
+ * moves it). Writing needs the thread `live` in the store (a run's admission opens it), as `AgentMemory`'s does: a thread
+ * the store does not hold is refused with `ThreadMissingError` and nothing is written. @internal
  */
-export const JOURNAL_LOG_MAX_ATTEMPTS = 8;
-
-/**
- * Reads a log written by `appendToJournalLog`, in append order. Also reads a 0.9.0 log (a bare array).
- * Every reader of such a key goes through here — memory classes and the thread sweep alike — so the
- * stored shape is known in one place.
- */
-export async function readJournalLog<T = unknown>(journal: Pick<Journal, 'get'>, key: string): Promise<T[]> {
-  return decodeLog<T>(await journal.get<unknown>(key));
+export interface KeptWorkingMemory {
+  get(threadId: string): Promise<string | undefined>;
+  set(threadId: string, value: string): Promise<void>;
+}
+/** @internal */
+export function keptWorkingMemory(journal: Journal, who: string): KeptWorkingMemory {
+  return {
+    async get(threadId) {
+      assertThreadId(threadId);
+      const s = await memoryScopeOf(journal, `${who}.getWorkingMemory`);
+      const data = await s.store.memory.getWorkingMemory({ ...s.at, key: workingMemoryScope.thread(threadId) });
+      if (data === undefined || data === null) return undefined;
+      return typeof data === 'string' ? data : JSON.stringify(data);
+    },
+    async set(threadId, value) {
+      assertThreadId(threadId);
+      const s = await memoryScopeOf(journal, `${who}.setWorkingMemory`);
+      await s.store.memory.setWorkingMemory({ ...s.at, key: workingMemoryScope.thread(threadId), data: value });
+    },
+  };
 }
 
-/** Like `readJournalLog`, each entry with the time its append was written, when the log recorded one. */
-export async function readJournalLogDated<T = unknown>(journal: Pick<Journal, 'get'>, key: string): Promise<Array<{ entry: T; appendedAt?: number }>> {
-  const stored = await journal.get<unknown>(key);
-  if (!isLogValue(stored)) return decodeLog<T>(stored).map((entry) => ({ entry }));
-  const out: Array<{ entry: T; appendedAt?: number }> = [];
-  stored.parts.forEach((part, i) => {
-    const at = stored.appendedAt?.[i];
-    for (const entry of deserialize<T[]>(part)) out.push(typeof at === 'number' && Number.isFinite(at) ? { entry, appendedAt: at } : { entry });
+/**
+ * The conversation tables of the given's store scope (its organization, its person binding), for a memory whose
+ * threads, messages, working memory and observations ARE the store's (`@gnldev/memory`'s `AgentMemory`, design §3b):
+ * the domains, and the `via` and organization every call spreads. A given with no store port is refused by name
+ * (`StorePortMissingError`). @internal
+ */
+export interface ConversationStore {
+  readonly memory: MemoryOps;
+  readonly messages: MessagesOps;
+  readonly at: { readonly via: unknown; readonly orgId?: string };
+}
+/** @internal */
+export async function conversationStoreOf(given: unknown, where: string): Promise<ConversationStore> {
+  const s = await memoryScopeOf(given, where);
+  return { memory: s.store.memory, messages: s.store.messages, at: s.at };
+}
+
+/** What one observer or reflector step came to (§3b P5 step 2, P6). @internal */
+export type BuilderStepOutcome<R> =
+  /** The step's answer: this call's, or the one an earlier call stored (then its block is THAT answer's). */
+  | { readonly outcome: 'answer'; readonly record: R }
+  /** The thread's counter moved, the thread is not `live`, or another call's answer won: read again. */
+  | { readonly outcome: 'moved' }
+  /** No call: the triggering run's limit is reached, it is canceled, or it is gone (MB20, MB22). The positions stay. */
+  | { readonly outcome: 'skipped' };
+
+/**
+ * One call of a thread's observer (`observe:<n>`) or reflector (`reflect:<m>`) as the THREAD's step on its store — never
+ * under a pseudo-run, which the run-id grammar refuses. A step whose answer is already stored hands it back and checks
+ * nothing (MB20). Otherwise THE LIMIT CHECK when a triggering run is given (its limits and its request's totals; a
+ * canceled or deleted run makes no call, MB22), before the claim; then the claim (an answer stored meanwhile is handed
+ * back with no call), the model call, and the answer as a FACT: the call's spend counted on the triggering run
+ * and its request (an ended run's also on the organization's usage and the day's stats; a deleted run's on its
+ * request's root), a call whose answer was not stored counted once through its late-report row. `call` returns the
+ * record to store and the model's result (its usage and model priced by the store's price table). @internal
+ */
+export async function builderStep<R extends object>(given: unknown, p: {
+  readonly threadId: string;
+  readonly builder: 'observe' | 'reflect';
+  readonly n: number;
+  readonly trigger?: TriggeringRun;
+  readonly call: () => Promise<{ readonly record: R; readonly result: unknown }>;
+}): Promise<BuilderStepOutcome<R>> {
+  assertThreadId(p.threadId);
+  const s = await memoryScopeOf(given, `memory.${p.builder}`);
+  const m = s.store.memory;
+  const ref = { ...s.at, threadId: p.threadId, builder: p.builder, n: p.n } as const;
+  // MB20: an answer already stored is used as it is — no limit is checked for a call that is not made.
+  const stored = await m.builderStepAnswer(ref);
+  if (stored) return { outcome: 'answer', record: stored.record as R };
+  if (p.trigger && (await m.builderLimit({ ...s.at, trigger: p.trigger })) !== 'ok') return { outcome: 'skipped' };
+  const holdId = newHoldId();
+  const proc = (procStampFor(given) as { proc?: string }).proc;
+  const claim = await m.claimBuilderStep({ ...ref, holdId, ...(proc !== undefined ? { processId: proc } : {}), ...(p.trigger ? { trigger: p.trigger } : {}) });
+  if (claim.outcome === 'answered') return { outcome: 'answer', record: claim.record as R };
+  if (claim.outcome === 'moved') return { outcome: 'moved' };
+  if (claim.outcome === 'canceled') return { outcome: 'skipped' };
+  const { record, result } = await p.call();
+  const u = usageAndCostFromModelValue(result, { pricing: await effectivePricingTable(given as Journal) });
+  const whole = (x: number) => (Number.isFinite(x) && x > 0 ? Math.trunc(x) : 0);
+  const spend = u ? { inputTokens: whole(u.inputTokens), outputTokens: whole(u.outputTokens), totalTokens: whole(u.totalTokens), costUsd: moneyOfUsd(u.costUsd), model: u.modelId } : undefined;
+  const a = await m.answerBuilderStep({
+    ...ref, holdId, claimNo: claim.attempts, incarnation: claim.incarnation, record,
+    ...(spend ? { spend } : {}), ...(p.trigger ? { trigger: p.trigger } : {}),
   });
-  return out;
+  if (a.outcome === 'won' || a.outcome === 'own' || (a.outcome === 'run-deleted' && a.stored)) return { outcome: 'answer', record };
+  return { outcome: 'moved' };
 }
 
-function decodeLog<T>(stored: unknown): T[] {
-  if (stored === undefined || stored === null) return [];
-  if (Array.isArray(stored)) return stored as T[]; // 0.9.0: the entries themselves
-  if (!isLogValue(stored)) return [];
-  const out: T[] = [];
-  for (const part of stored.parts) out.push(...deserialize<T[]>(part));
-  return out;
-}
-
-/**
- * Appends `entries` to the log stored at `key`, losing nothing to a concurrent append, and always
- * finishing: it either writes or throws.
- *
- * A journal holds a thread's log as ONE value, so an append is read → extend → write, and two
- * appends that both read before either writes erase one of them. Measured: 10 concurrent appends to
- * one thread kept 1; two processes × 50 kept 2 of 100. The guarantee is built from what a `Journal`
- * offers:
- *
- *   - an in-process queue per journal and key, so appends from one process never contend at all;
- *   - a compare-and-set write — `putIfAbsent` for the first entry, `putIfMatch` after — retried on a
- *     lost race with the fresh value, so a second PROCESS cannot erase a write either. The compared
- *     value is strings only (see `JournalLogValue`), so a lost compare means another writer won and the
- *     retry reads a longer log; retries back off with jitter and are not counted. Only compares lost
- *     while the log stayed as read are counted, and `JOURNAL_LOG_MAX_ATTEMPTS` of those in a row end
- *     in `JournalLogContentionError` (a store whose compare cannot match).
- *
- */
-export async function appendToJournalLog(journal: Journal, key: string, entries: readonly unknown[], batchKey?: string): Promise<void> {
-  const part = serialize(entries); // once, outside the retry loop
-  return queuedOnLog(journal, key, () => casAppend(journal, key, part, batchKey ?? null));
+/** A `BasicMemory` row: the message whole as its content, its role, its text when the content is a text (the upgrade's rule). */
+function basicRow(m: any): MessageInput {
+  const role = typeof m?.role === 'string' && m.role !== '' ? m.role : 'user';
+  return { role, content: m ?? null, ...(typeof m?.content === 'string' ? { text: m.content } : {}), ...(m?.metadata !== undefined && m?.metadata !== null ? { metadata: m.metadata } : {}) };
 }
 
 /**
- * Takes back the parts appended under `batchKey` (`appendToJournalLog`'s fourth argument), with the same
- * per-key queue and compare-and-set as an append, so neither loses the other's write. Returns how many
- * entries went. A log emptied by it stays as an empty log: deleting the key could not be compared, and an
- * append landing in between would be deleted with it.
+ * Memory over the store of its journal: a thread's messages are the store's `messages` rows, its working memory the
+ * store's `working_memory` row of the thread (0.18 kept them as journal values per thread, `mem:<thread>:messages` and
+ * `mem:<thread>:working`; the upgrade moves them). Give it the SAME journal as the run, so
+ * the run appends its turns in its own transactions (`STORE_KEPT`).
  */
-export async function retractFromJournalLog(journal: Journal, key: string, batchKey: string): Promise<number> {
-  return queuedOnLog(journal, key, async () => {
-    for (let attempt = 0; ; attempt++) {
-      const current = await journal.get<unknown>(key);
-      if (!isLogValue(current) || !current.batches?.includes(batchKey)) return 0;
-      const keep = current.parts.map((_, i) => current.batches?.[i] !== batchKey);
-      const removed = current.parts.reduce((n, part, i) => n + (keep[i] ? 0 : deserialize<unknown[]>(part).length), 0);
-      const next: JournalLogValue = {
-        gnlLog: 1,
-        parts: current.parts.filter((_, i) => keep[i]),
-        appendedAt: priorTimes(current).filter((_, i) => keep[i]),
-        batches: priorBatches(current).filter((_, i) => keep[i]),
-      };
-      if (await journal.putIfMatch(key, current, next)) return removed;
-      if (attempt + 1 >= JOURNAL_LOG_MAX_ATTEMPTS) throw new JournalLogContentionError(key, attempt + 1);
-      await backoff(attempt + 1);
-    }
-  });
-}
-
-/** One in-process queue per journal and key: appends and retractions from one process never contend. */
-function queuedOnLog<T>(journal: Journal, key: string, fn: () => Promise<T>): Promise<T> {
-  let queues = logQueues.get(journal);
-  if (!queues) { queues = new Map(); logQueues.set(journal, queues); }
-  const prior = queues.get(key) ?? Promise.resolve();
-  const run = prior.then(fn);
-  const tail = run.then(() => undefined, () => undefined); // a failed write must not stall the next one
-  queues.set(key, tail);
-  void tail.finally(() => { if (queues!.get(key) === tail) queues!.delete(key); });
-  return run;
-}
-
-/** Full jitter, capped: lost rounds spread the writers out instead of having them all re-read at once. */
-const backoff = (lost: number) => new Promise<void>((r) => setTimeout(r, Math.floor(Math.random() * Math.min(1000, 2 ** Math.min(lost, 10)))));
-
-async function casAppend(journal: Journal, key: string, part: string, batch: string | null): Promise<void> {
-  let lost = 0;
-  let unchanged = 0;
-  let lastLost: number | undefined;
-  for (;;) {
-    const current = await journal.get<unknown>(key);
-    const next: JournalLogValue = { gnlLog: 1, parts: [...priorParts(current), part], appendedAt: [...priorTimes(current), Date.now()] };
-    // Only a log that names an append carries the field: an unnamed one is stored as it always was.
-    const batches = priorBatches(current);
-    if (batch !== null || batches.some((b) => b !== null)) next.batches = [...batches, batch];
-    // A 0.9.0 log is the entries themselves, compared through `asStored` — see there.
-    const won = current === undefined
-      ? await journal.putIfAbsent(key, next)
-      : await journal.putIfMatch(key, Array.isArray(current) ? asStored(current) : current, next);
-    if (won) return;
-    const seen = sizeOf(current);
-    unchanged = seen === lastLost ? unchanged + 1 : 1;
-    lastLost = seen;
-    // A 0.9.0 log holding something `asStored` does not restore can never be compared. Refusing every
-    // append to it would block the thread for good, so — and only there — the upgrade is the plain put
-    // 0.9.0 itself did, after a re-read shows the log as read (warned: two first appends racing on such
-    // a log can still lose one).
-    if (Array.isArray(current) && unchanged >= 2 && (await upgradedUncomparable(journal, key, current, next))) return;
-    if (unchanged >= JOURNAL_LOG_MAX_ATTEMPTS) throw new JournalLogContentionError(key, unchanged);
-    await backoff(++lost);
-  }
-}
-
-const uncomparableWarned = new WeakSet<object>();
-
-async function upgradedUncomparable(journal: Journal, key: string, read: unknown[], next: JournalLogValue): Promise<boolean> {
-  const again = await journal.get<unknown>(key);
-  if (!Array.isArray(again) || serialize(again) !== serialize(read)) return false; // someone did write: retry normally
-  if (!uncomparableWarned.has(journal)) {
-    uncomparableWarned.add(journal);
-    console.warn(
-      `@gnldev/durable: the 0.9.0 log at '${key}' holds a value its journal cannot compare after a round trip, so its ` +
-      'first append was written without a compare. Two processes making that first append at the same moment can ' +
-      'lose one of the two; every later append is compared.',
-    );
-  }
-  await journal.put(key, next);
-  return true;
-}
-
-/**
- * How long the log is — the progress signal. A log only grows (an append adds a part; a 0.9.0 array is
- * upgraded to one part plus the new one), so a lost compare followed by the same length means nobody
- * wrote. Cheap on purpose: it is read on every lost round, and with hundreds of writers there are many.
- */
-function sizeOf(current: unknown): number {
-  if (current === undefined || current === null) return -1;
-  if (Array.isArray(current)) return -2 - current.length;
-  return isLogValue(current) ? current.parts.length : -1;
-}
-
-/** `appendedAt` aligned with `priorParts`: `null` where a part's time was never recorded. */
-function priorTimes(current: unknown): Array<number | null> {
-  if (current === undefined || current === null) return [];
-  if (Array.isArray(current)) return current.length ? [null] : [];
-  return isLogValue(current) ? current.parts.map((_, i) => current.appendedAt?.[i] ?? null) : [];
-}
-
-/** `batches` aligned with `priorParts`: `null` where a part's append was not named. */
-function priorBatches(current: unknown): Array<string | null> {
-  if (current === undefined || current === null) return [];
-  if (Array.isArray(current)) return current.length ? [null] : [];
-  return isLogValue(current) ? current.parts.map((_, i) => current.batches?.[i] ?? null) : [];
-}
-
-function priorParts(current: unknown): string[] {
-  if (current === undefined || current === null) return [];
-  if (Array.isArray(current)) return current.length ? [serialize(current)] : []; // a 0.9.0 log becomes one part
-  return isLogValue(current) ? current.parts : [];
-}
-
-/**
- * A 0.9.0 log as it was STORED, so `putIfMatch` can compare it. That log is the entries themselves,
- * and the compare is "is the stored value the serialised form of `expected`?". Read back, an `Error`
- * gains an own `cause: undefined` that the original did not have (superjson restores the field it
- * found absent), so `serialize(read)` is not the stored text and the compare lost on every round.
- * Dropping that added field restores the stored form; the compare then decides, as for any other
- * append, and the first append to such a log is no longer a plain put (measured before: two
- * connections first-appending to one such log lost one append in 20 of 20 rounds).
- *
- * A copy: the value read is not changed. Everything else superjson stores round-trips as it is.
- */
-function asStored(value: unknown, seen = new Map<object, unknown>()): unknown {
-  if (value === null || typeof value !== 'object') return value;
-  if (seen.has(value)) return seen.get(value);
-  if (value instanceof Error) {
-    const copy = Object.create(Object.getPrototypeOf(value)) as Error & Record<string, unknown>;
-    seen.set(value, copy);
-    for (const k of Object.getOwnPropertyNames(value)) {
-      if (k === 'cause' && (value as { cause?: unknown }).cause === undefined) continue;
-      const d = Object.getOwnPropertyDescriptor(value, k)!;
-      Object.defineProperty(copy, k, 'value' in d ? { ...d, value: asStored(d.value, seen) } : d);
-    }
-    return copy;
-  }
-  if (Array.isArray(value)) {
-    const copy: unknown[] = [];
-    seen.set(value, copy);
-    for (const v of value) copy.push(asStored(v, seen));
-    return copy;
-  }
-  if (value instanceof Map) {
-    const copy = new Map();
-    seen.set(value, copy);
-    for (const [k, v] of value) copy.set(asStored(k, seen), asStored(v, seen));
-    return copy;
-  }
-  if (value instanceof Set) {
-    const copy = new Set();
-    seen.set(value, copy);
-    for (const v of value) copy.add(asStored(v, seen));
-    return copy;
-  }
-  if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null) return value;
-  const copy: Record<string, unknown> = {};
-  seen.set(value, copy);
-  for (const [k, v] of Object.entries(value)) copy[k] = asStored(v, seen);
-  return copy;
-}
-
 export class BasicMemory implements Memory {
-  constructor(private readonly journal: Journal) {}
+  readonly [STORE_KEPT]: StoreKept;
+  private readonly messages: KeptMessages;
+  private readonly working: KeptWorkingMemory;
+  constructor(private readonly journal: Journal) {
+    this[STORE_KEPT] = { journal, rows: async (messages) => messages.map(basicRow) };
+    this.messages = keptMessages(journal, 'BasicMemory');
+    this.working = keptWorkingMemory(journal, 'BasicMemory');
+  }
 
   async getMessages(threadId: string): Promise<any[]> {
-    return readJournalLog<any>(this.journal, memKey(threadId, 'messages'));
+    return (await this.messages.read(threadId)).map((r) => r.content);
   }
 
+  /** At the thread's end; `batchKey` names the append (first wins: the same key again writes nothing). */
   async append(threadId: string, messages: any[], batchKey?: string): Promise<void> {
-    await appendToJournalLog(this.journal, memKey(threadId, 'messages'), messages, batchKey);
+    await this.messages.append(threadId, messages.map(basicRow), batchKey);
   }
 
   async retract(threadId: string, batchKey: string): Promise<void> {
-    await retractFromJournalLog(this.journal, memKey(threadId, 'messages'), batchKey);
+    await this.messages.retract(threadId, batchKey);
   }
 
+  /** The thread's working memory: the store's `working_memory` row of its scope (`keptWorkingMemory`). */
   async getWorkingMemory(threadId: string): Promise<string | undefined> {
-    return this.journal.get<string>(memKey(threadId, 'working'));
+    return this.working.get(threadId);
   }
 
+  /** Needs the thread `live` in the store (a run on it opened it); otherwise `ThreadMissingError`, nothing written. */
   async setWorkingMemory(threadId: string, value: string): Promise<void> {
-    await this.journal.put(memKey(threadId, 'working'), value);
+    await this.working.set(threadId, value);
   }
 
   /**
@@ -600,19 +513,13 @@ export class BasicMemory implements Memory {
     return (await this.listAllThreads()).filter((t) => t.resourceId === opts.resourceId);
   }
 
-  /** Every thread in this journal (the operator's view), newest first. */
+  /** Every thread of this journal's store scope (the operator's view), newest first. */
   async listAllThreads(): Promise<BasicThread[]> {
-    const suffix = ':messages';
-    const ids = (await this.journal.listKeys('mem:')).filter((k) => k.endsWith(suffix)).map((k) => k.slice('mem:'.length, -suffix.length));
-    const out = await Promise.all(ids.map(async (id): Promise<BasicThread> => {
-      const owner = await this.journal.get<{ resourceId?: unknown; at?: unknown }>(threadOwnerKey(id));
-      return {
-        id,
-        ...(typeof owner?.resourceId === 'string' ? { resourceId: owner.resourceId } : {}),
-        createdAt: typeof owner?.at === 'number' ? owner.at : 0,
-      };
-    }));
-    return out.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+    // The thread's owner and start are its `threads` row in the store (B3, C8): the owner a run's admission wrote.
+    const s = await memoryScopeOf(this.journal, 'BasicMemory.listAllThreads');
+    const rows = await s.store.memory.listAllThreads({ ...s.at });
+    return rows.map((row): BasicThread => ({ id: row.id, ...(row.resourceId !== '' ? { resourceId: row.resourceId } : {}), createdAt: row.createdAt }))
+      .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
   }
 }
 

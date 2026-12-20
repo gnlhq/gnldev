@@ -12,6 +12,8 @@ import { z } from 'zod';
 import { InMemoryJournal } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { compensateRun } from '../src/compensation.js';
+import { scopeOf } from '../src/store-scope.js';
+import { windowOnStore } from './store-window-rows.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 const model = () => createMockModel(async ({ prompt }: any) =>
@@ -30,8 +32,16 @@ function charge(seen: { body: string[]; recover: string[] }, opts: { idempotency
   return t;
 }
 
-const toolRecords = async (journal: InMemoryJournal) =>
-  (await journal.listKeys!('')).filter((k) => k.includes(':tool:') || k.startsWith('xreq:')).map((k) => k);
+/** The call's authoritative record on the store: a call-mode call's own row, or the window row an args-mode call's row points at. */
+const authoritativeRecords = async (journal: InMemoryJournal, runId: string) => {
+  const s = await scopeOf(journal, 'test');
+  const rows = await s.store.toolCalls.listRunCalls({ ...s.at, runId } as never);
+  const out: Array<{ idempotencyKey: string | null }> = [];
+  for (const r of rows) {
+    if (r.source) { const w = await windowOnStore(journal, r.source); if (w) out.push(w); } else out.push(r);
+  }
+  return out;
+};
 
 describe("a call's idempotency key is decided once", () => {
   for (const mode of ['call', 'args'] as const) {
@@ -41,10 +51,9 @@ describe("a call's idempotency key is decided once", () => {
       const tools = { charge: charge(seen, mode === 'args' ? { idempotency: 'args' } : {}) };
       await runDurable({ runId: 'r1', journal, model: model(), tools, prompt: 'go', stopWhen: stepCountIs(4) }).catch(() => undefined);
       expect(seen.body).toHaveLength(1);
-      const recs = await Promise.all((await toolRecords(journal)).map(async (k) => [k, await journal.get<any>(k)] as const));
-      const authoritative = recs.filter(([, v]) => v && v.mirrorOf === undefined && v.status !== undefined);
+      const authoritative = await authoritativeRecords(journal, 'r1');
       expect(authoritative.length, 'one authoritative record for the call').toBe(1);
-      expect(authoritative[0]![1].idempotencyKey, 'the call record holds its key').toBe(seen.body[0]);
+      expect(authoritative[0]!.idempotencyKey, 'the call record holds its key').toBe(seen.body[0]);
       await compensateRun('r1', { journal, tools });
       expect(seen.recover, 'compensateRun asked the provider about the key the body carried').toEqual([seen.body[0]]);
     });

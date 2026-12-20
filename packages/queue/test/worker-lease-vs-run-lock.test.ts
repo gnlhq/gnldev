@@ -17,6 +17,8 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage, createGnl, acquireRunLock } from '@gnldev/durable';
 import { createWorker, enqueue } from '../src/index.js';
+import { listAllJobs as listJobs } from './fixtures/k5-list-all.js';
+import { storeOf, holdKindsOf } from './fixtures/queue-store-view.js';
 
 describe('worker lease × run lock', () => {
   it("a handler may take a run lock on its OWN ctx.runId — the documented usage the worker used to refuse", async () => {
@@ -36,19 +38,21 @@ describe('worker lease × run lock', () => {
     await worker.runOnce();
 
     expect(ran).toBe(1); // was 0: RunBusyError, atLockAcquisition, from the worker's own lease
-    expect(await storage.work!.get(`qdone:${id}`)).toBeTruthy();
-    expect(await storage.work!.get(`qfail:${id}`)).toBeUndefined();
+    const jobs = await listJobs(storage.work!);
+    expect(jobs.map((j) => [j.id, j.status])).toEqual([[id, 'done']]); // done, not a dead letter
   });
 
-  it('the lease is a separate key, and still under the run prefix so one purge reaches both', async () => {
+  it('the lease is a separate hold of the run, and goes with the job — a run lock is another row', async () => {
     const storage = new InMemoryStorage();
-    const worker = createWorker(storage, { t: async () => {} });
+    let during: string[] = [];
+    const worker = createWorker(storage, { t: async () => { during = await holdKindsOf(storage.work!, 'job:j'); } });
     await enqueue(storage.work!, 't', {}, { id: 'j' });
     await worker.runOnce();
-    // Under `job:j:` rather than a namespace of its own: that prefix is what purgeRun/sweepRuns
-    // delete by, and an orphan lock record per job is a leak that grows with throughput.
-    expect(await storage.runs.get('job:j:lease:lock')).toBeTruthy();
-    expect(await storage.runs.get('job:j:lock')).toBeUndefined(); // the RUN's key, untouched by the worker
+    // While the handler ran, the run held a `lease` row and no `lock` row: a run's lock is the store's own other kind of hold.
+    expect(during).toEqual(['lease']);
+    // The lease went with the job's end: no orphan lease per job is left to grow with throughput.
+    expect(await holdKindsOf(storage.work!, 'job:j')).toEqual([]);
+    expect((await listJobs(storage.work!))[0]!.status).toBe('done');
   });
 
   it('two workers still cannot run one job at once — the lease did not stop being exclusive', async () => {
@@ -78,11 +82,13 @@ describe('worker lease × run lock', () => {
     const worker = createWorker(storage, { t: async () => { ran++; } }, { heartbeat: false, ttlMs: 30 });
     await enqueue(storage.work!, 't', {}, { id: 'j' });
 
-    const lease = await acquireRunLock(storage.runs, 'job:j:lease', 'rival-worker', 60_000);
+    const q = (await storeOf(storage.work!)).queue;
+    const rival = (await q.takeJob({ owner: 'rival-worker', leaseMs: 60_000 })).job; // a real take: the job's lease is the rival's
+    expect(rival?.jobId).toBe('j');
     await worker.runOnce();
     expect(ran).toBe(0); // the rival worker owns this job
 
-    await lease!.release();
+    expect(await q.endJob({ orgId: rival.orgId, ownerKey: rival.ownerKey, jobId: rival.jobId, runId: rival.runId, kind: rival.kind, token: rival.token, ending: { kind: 'release' } })).toBe('written');
     await new Promise((r) => setTimeout(r, 15));
     await acquireRunLock(storage.runs, 'job:j', 'somebody-elses-run', 60_000);
     await worker.runOnce();

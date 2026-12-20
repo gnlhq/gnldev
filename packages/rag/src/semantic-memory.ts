@@ -1,10 +1,13 @@
 // SemanticMemory — the semantic-recall version of @gnldev/durable's Memory. Embeds past messages and
-// stores them in the journal; when a new turn (query) arrives, retrieves relevant OLD messages via
-// vector search. Durable/replayable: the recall result falls into runDurable's input journaling
-// (frozen on resume); embeddings persist in the journal. (Most semantic-recall implementations don't come with these guarantees.)
+// stores them, with their embeddings, as the store's `messages` of its journal's store (0.18 kept one journal log per
+// thread, `sem:<thread>:log`; the upgrade moves it), and a thread's working memory as the store's `working_memory` row of
+// the thread (0.18: `mem:<thread>:working`); when a new turn (query) arrives, retrieves relevant OLD messages via
+// vector search. Durable/replayable: the recall result falls into runDurable's input journaling (frozen on resume). A
+// run on the same store writes this memory's turn itself (`STORE_KEPT`): the user's half by the write-ahead, the
+// produced half in the completion's own transaction, each embedded before the transaction.
 import { cosineSimilarity } from 'ai';
-import { matchFilter, memKey, semanticLogKey, appendToJournalLog, retractFromJournalLog, readJournalLog } from '@gnldev/durable';
-import type { Memory, Journal } from '@gnldev/durable';
+import { matchFilter, keptMessages, keptWorkingMemory, STORE_KEPT } from '@gnldev/durable';
+import type { Memory, Journal, KeptMessages, KeptWorkingMemory, StoreKept } from '@gnldev/durable';
 import type { Embed } from './vector-store.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { SEMANTIC_MEMORY_NAMES, SEMANTIC_GET_MESSAGES_NAMES } from './option-names.js';
@@ -58,6 +61,9 @@ function messageText(m: any): string | undefined {
 const hasNorm = (v?: number[]): v is number[] => !!v && v.some((x) => x !== 0);
 
 export class SemanticMemory implements Memory {
+  readonly [STORE_KEPT]: StoreKept;
+  private readonly messages: KeptMessages;
+  private readonly working: KeptWorkingMemory;
   private journal: Journal;
   private embed: Embed;
   private recentN: number;
@@ -69,15 +75,29 @@ export class SemanticMemory implements Memory {
     this.embed = opts.embed;
     this.recentN = opts.recentN ?? 6;
     this.topK = opts.topK ?? 3;
+    this.messages = keptMessages(this.journal, 'SemanticMemory');
+    this.working = keptWorkingMemory(this.journal, 'SemanticMemory');
+    this[STORE_KEPT] = { journal: this.journal, rows: (messages) => this.rows(messages) };
   }
 
-  private key(threadId: string) {
-    // Built by @gnldev/durable (`semanticLogKey`), which checks the thread id and is the one place the
-    // code that erases and sweeps a thread reads this key from.
-    return semanticLogKey(threadId);
-  }
+  /** The thread's messages in order, each with its text, embedding and metadata. */
   private async load(threadId: string): Promise<LogEntry[]> {
-    return readJournalLog<LogEntry>(this.journal, this.key(threadId));
+    return (await this.messages.read(threadId)).map((r) => ({
+      message: r.content, ...(r.text !== undefined ? { text: r.text } : {}), ...(r.embedding !== undefined ? { embedding: r.embedding } : {}),
+      ...(r.metadata !== undefined && r.metadata !== null ? { metadata: r.metadata as Record<string, unknown> } : {}),
+    }));
+  }
+
+  /** The stored rows of `messages`: each embedded here, before any transaction (a remote embedder never holds the thread's lock). */
+  private async rows(messages: readonly any[]) {
+    const out = [];
+    for (const message of messages) {
+      const text = messageText(message);
+      const embedding = text ? await this.embed(text) : undefined;
+      const role = typeof message?.role === 'string' && message.role !== '' ? message.role : 'user';
+      out.push({ role, content: message ?? null, ...(text !== undefined ? { text } : {}), ...(embedding !== undefined ? { embedding } : {}), ...(message?.metadata !== undefined && message?.metadata !== null ? { metadata: message.metadata } : {}) });
+    }
+    return out;
   }
 
   async getMessages(threadId: string, opts?: SemanticGetMessagesOptions): Promise<any[]> {
@@ -116,38 +136,23 @@ export class SemanticMemory implements Memory {
     return [...recalled, ...recent.map((e) => e.message)];
   }
 
-  /**
-   * Embeds first, then appends through `appendToJournalLog` (@gnldev/durable). This loaded the log,
-   * awaited every embedding, and wrote the log back, so concurrent turns on one thread erased each
-   * other — measured, 10 concurrent appends kept 1. Embedding outside the serialised write keeps the
-   * slow network call from holding up every other turn on the thread.
-   */
+  /** Embeds first, then appends at the thread's end in one store transaction; `batchKey` names it (first wins). */
   async append(threadId: string, messages: any[], batchKey?: string): Promise<void> {
-    const key = this.key(threadId);
-    const entries: LogEntry[] = [];
-    for (const message of messages) {
-      const text = messageText(message);
-      const embedding = text ? await this.embed(text) : undefined;
-      entries.push({ message, text, embedding, metadata: message?.metadata });
-    }
-    await appendToJournalLog(this.journal, key, entries, batchKey);
+    await this.messages.append(threadId, await this.rows(messages), batchKey);
   }
 
-  /** `Memory.retract`: the entries appended under `batchKey` (a deleted run's turn — see @gnldev/durable's erasure-fence.ts). */
+  /** `Memory.retract`: the rows appended under `batchKey` (a deleted run's turn — see @gnldev/durable's erasure-fence.ts). */
   async retract(threadId: string, batchKey: string): Promise<void> {
-    await retractFromJournalLog(this.journal, this.key(threadId), batchKey);
+    await this.messages.retract(threadId, batchKey);
   }
 
-  // Built by @gnldev/durable's own memKey rather than by hand. Writing the same string here looked
-  // harmless — it IS the same string — but the function is also where the thread id is checked, and
-  // spelling the key out skipped the check. Measured: setWorkingMemory('model', …) wrote
-  // `mem:model:working`, which parseJournalKey reads as a run called 'mem', and the next sweepRuns
-  // purged that "run" by prefix — two unrelated users' threads went from present to gone in one
-  // call. BasicMemory refused the same id.
+  // The thread's working memory is the store's row of the thread's scope (`keptWorkingMemory`, the same row BasicMemory
+  // and AgentMemory keep). The thread id is checked there (`assertThreadId`), as `memKey` checked it: a reserved id such
+  // as 'model' is refused, not written. Writing needs the thread `live` in the store (a run on it opened it).
   async getWorkingMemory(threadId: string): Promise<string | undefined> {
-    return this.journal.get<string>(memKey(threadId, 'working'));
+    return this.working.get(threadId);
   }
   async setWorkingMemory(threadId: string, value: string): Promise<void> {
-    await this.journal.put(memKey(threadId, 'working'), value);
+    await this.working.set(threadId, value);
   }
 }

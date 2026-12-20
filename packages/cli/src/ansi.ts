@@ -19,7 +19,7 @@ export const red = wrap('31');
 export const yellow = wrap('33');
 export const cyan = wrap('36');
 
-/** completed -> green, suspended -> yellow, failed -> red, running -> cyan, canceled -> dim (else uncolored). */
+/** completed -> green, suspended -> yellow, failed -> red, running -> cyan, canceled and pending -> dim (else uncolored). */
 export function colorStatus(status: string): string {
   if (status === 'suspended') return yellow(status);
   if (status === 'completed') return green(status);
@@ -32,6 +32,8 @@ export function colorStatus(status: string): string {
   // the vocabulary this renderer actually has. Both spellings: the durable RunStatus is 'canceled',
   // while the workflow engine's own status strings say 'cancelled', and both reach printTable.
   if (status === 'canceled' || status === 'cancelled') return dim(status);
+  // A run that has not started (`pending`) is not live yet: muted too.
+  if (status === 'pending') return dim(status);
   return status;
 }
 

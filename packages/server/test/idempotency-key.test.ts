@@ -25,10 +25,20 @@
 // The precedence is unchanged and was never the thing in question: whatever the BODY said wins, the
 // header only speaks when the body said nothing. A gateway stamps this header; the body is the
 // application's own decision.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, derivedRunId } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, derivedRunId, listRunsArray } from '@gnldev/durable';
+import { runOwnerOf, frozenRequestOf } from '../../durable/src/run-identity.js';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the journal read here and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
+/** The run's recorded request as the store reads it (its work key and owner), or undefined when no such run exists. */
+const recordOf = async (journal: InMemoryJournal, id: string) => {
+  const o = await runOwnerOf(journal as never, id);
+  return o.state === 'missing' ? undefined : (o as { record?: { workKey?: string } }).record;
+};
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const mkStream = (arr: any[]) => new ReadableStream({ start(c) { for (const p of arr) c.enqueue(p); c.close(); } });
@@ -56,7 +66,7 @@ function mkModel(): any {
 
 function mkApi() {
   const journal = new InMemoryJournal();
-  return { journal, api: createRestApi({ journal, agents: { a: { model: mkModel() } } }) };
+  return { journal, api: createRestApi({ journal, agents: { a: { model: mkModel() } } }, { allowOpenAccess: true }) };
 }
 
 const post = (api: any, path: string, body: unknown, headers: Record<string, string> = {}) =>
@@ -80,9 +90,9 @@ describe.each([
     const id = derivedRunId('agent:a', 'resource', who.resourceId, key);
     expect(res.headers.get('X-Gnl-Run-Id')).toBe(id);
     await drain(res);
-    expect(await journal.get<{ workKey?: string }>(`${id}:input`)).toMatchObject({ workKey: key });
+    expect(await recordOf(journal, id)).toMatchObject({ workKey: key });
     // The MOVE, stated as an assertion: the header's literal text is not a run id.
-    expect(await journal.get(`${key}:input`)).toBeUndefined();
+    expect(await recordOf(journal, key)).toBeUndefined();
   });
 
   it('body.runId wins over the header — an intermediary cannot redefine the run', async () => {
@@ -90,7 +100,7 @@ describe.each([
     const res = await post(api, path, { runId: 'body-wins', prompt: 'hi' }, { 'Idempotency-Key': 'header-loses' });
     expect(res.status).toBe(200);
     await drain(res);
-    expect(await journal.get('body-wins:input')).toBeDefined();
+    expect(await recordOf(journal, 'body-wins')).toBeDefined();
     // WHAT THIS LINE USED TO BE, and why it was worth nothing: `expect(journal.get('header-loses:input'))
     // .toBeUndefined()`. Since §8 the header is a workKey ALIAS — it is never used as a raw id by any
     // path, winning or losing — so `header-loses:input` is a key nothing in the codebase can write.
@@ -100,8 +110,7 @@ describe.each([
     // The honest question is "did this request start exactly ONE run, and was it the body's?" — that
     // is what precedence means here, and it fails if the header ever mints a second run under any
     // spelling, derived or raw.
-    const inputs = (await journal.listKeys('')).filter((k) => k.endsWith(':input'));
-    expect(inputs).toEqual(['body-wins:input']);
+    expect((await listRunsArray(journal as never)).map((r: { runId: string }) => r.runId)).toEqual(['body-wins']);
   });
 
   it('body.workKey wins over the header too — same rule, the other half of the pair', async () => {
@@ -109,8 +118,8 @@ describe.each([
     const res = await post(api, path, { ...who, workKey: 'body-key', prompt: 'hi' }, { 'Idempotency-Key': 'header-key' });
     expect(res.status).toBe(200);
     await drain(res);
-    expect(await journal.get(`${derivedRunId('agent:a', 'resource', who.resourceId, 'body-key')}:input`)).toBeDefined();
-    expect(await journal.get(`${derivedRunId('agent:a', 'resource', who.resourceId, 'header-key')}:input`)).toBeUndefined();
+    expect(await recordOf(journal, derivedRunId('agent:a', 'resource', who.resourceId, 'body-key'))).toBeDefined();
+    expect(await recordOf(journal, derivedRunId('agent:a', 'resource', who.resourceId, 'header-key'))).toBeUndefined();
   });
 
   it('a header with nobody named is refused, and the refusal says what is missing', async () => {
@@ -134,11 +143,13 @@ describe.each([
     const key = `replay-${path.includes('stream') ? 's' : 'r'}`;
     await drain(await post(api, path, { ...who, prompt: 'hi' }, { 'Idempotency-Key': key }));
     const id = derivedRunId('agent:a', 'resource', who.resourceId, key);
-    const frozen = await journal.get(`${id}:input`);
+    const frozen = await frozenRequestOf(journal, id);
+    expect(frozen, 'the first call froze a request, so "the same" compares something').toBeDefined();
     const second = await post(api, path, { ...who, prompt: 'hi' }, { 'Idempotency-Key': key });
     expect(second.headers.get('X-Gnl-Idempotency-Status')).toBe('replay');
     await drain(second);
     // Same frozen input record — the second call did not open a second run.
-    expect(await journal.get(`${id}:input`)).toEqual(frozen);
+    expect(await frozenRequestOf(journal, id)).toEqual(frozen);
+    expect((await listRunsArray(journal as never)).map((r: { runId: string }) => r.runId)).toEqual([id]);
   });
 });

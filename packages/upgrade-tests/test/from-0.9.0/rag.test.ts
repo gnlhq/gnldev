@@ -8,8 +8,9 @@ import * as S from '../../generate/shapes.mjs';
 import { itMigrates, openFixture, rawQuery } from '../support.js';
 
 interface Row { id: string; meta: Record<string, unknown> | null }
+/** The root's vector rows of the store (`gnl_vectors`, keyed by `vector_id`; the upgrade carried 0.9.0's ids and metadata as they were). */
 const rows = (path: string): Row[] =>
-  rawQuery<{ id: string; metadata: string | null }>(path, 'SELECT id, metadata FROM gnl_vectors ORDER BY id').map((r) => ({
+  rawQuery<{ id: string; metadata: string | null }>(path, "SELECT vector_id AS id, metadata FROM gnl_vectors WHERE org_id = '' ORDER BY vector_id").map((r) => ({
     id: r.id,
     meta: r.metadata ? (JSON.parse(r.metadata).json ?? null) : null,
   }));

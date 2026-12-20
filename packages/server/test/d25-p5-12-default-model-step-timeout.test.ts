@@ -3,7 +3,7 @@
 // Opt-out is explicit: timeouts: { modelStepMs: 0 }. A slow model that keeps streaming is never cut.
 // Clock is faked (setTimeout only) so 120 s costs nothing.
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
-import { InMemoryJournal, createGnl } from '@gnldev/durable';
+import { InMemoryJournal, createGnl, readBudget } from '@gnldev/durable';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
 
@@ -33,7 +33,11 @@ const outcome = (p: Promise<any>) => { const o: { v?: any; e?: any; done: boolea
 
 describe('12: default model-step time limit', () => {
   it('a frozen first byte, no timeouts configured: still pending at 119 s, StepTimeoutError after 120 s', async () => {
-    const gnl = createGnl({ journal: new InMemoryJournal(), agents: { a: { model: hangFirstByte() } } } as any);
+    // The store opens on first use, in real time (the fake clock advances timers, not that open): open it first, so
+    // the 119 s and 5 s below are the model's time only.
+    const journal = new InMemoryJournal();
+    await readBudget(journal);
+    const gnl = createGnl({ journal, agents: { a: { model: hangFirstByte() } } } as any);
     const o = outcome(gnl.run('a', { runId: 'p12-1', prompt: 'x' }));
     await vi.advanceTimersByTimeAsync(119_000);
     expect(o.done).toBe(false);                       // not cut early
@@ -42,7 +46,11 @@ describe('12: default model-step time limit', () => {
     expect(o.e?.name).toBe('StepTimeoutError');
   });
   it('REST /run inherits the default: the frozen call answers (not 200) once 120 s pass', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: hangFirstByte() } } }, { protectionsBanner: false } as any);
+    // The budget gate reads the store behind the journal; the store opens on first use, in real time (the fake clock
+    // advances timers, not that open). Open it first, so the 130 s below is the model's time only.
+    const journal = new InMemoryJournal();
+    await readBudget(journal);
+    const api = createRestApi({ journal, agents: { a: { model: hangFirstByte() } } }, { allowOpenAccess: true, protectionsBanner: false } as any);
     const o = outcome(call(api, '/agents/a/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId: 'p12-rest', prompt: 'x' }) }));
     await vi.advanceTimersByTimeAsync(130_000);
     expect(o.done).toBe(true);

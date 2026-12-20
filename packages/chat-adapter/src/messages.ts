@@ -14,8 +14,8 @@
 // instead of relying on reconstructState's simplified content. Files/sources ARE dropped for v1 (no
 // `file`/`source` UIMessage parts are produced) — a real limitation, called out here rather than papered
 // over.
-import { reconstructState, settleModelContent, runKeys } from '@gnldev/durable';
-import type { Interrupt, Journal, JournalEntry, JournalReader, ReconstructSeed } from '@gnldev/durable';
+import { reconstructState, settleModelContent, readRunInput } from '@gnldev/durable';
+import type { Interrupt, JournalEntry, JournalReader, ReconstructSeed } from '@gnldev/durable';
 import type { UIMessage } from 'ai';
 import { maskSentinelOutput } from './sentinel-mask.js';
 import { refuseUnknownNames, optionNames } from '@gnldev/options';
@@ -133,15 +133,15 @@ export function toUIMessages(entries: JournalEntry[], opts: ToUIMessagesOptions 
 /**
  * The conversation of ONE run as `useChat` messages, user bubble included — what a page reload needs.
  *
- * `toUIMessages(readRun(runId))` alone cannot show what the user wrote: that text lives in the run's
- * invisible `:input` record, which `readRun` does not return. This reads both from the journal and
+ * `toUIMessages(readRun(runId))` alone cannot show what the user wrote: that text is the run's
+ * frozen input, which `readRun` does not return. This reads both from the run's store and
  * hands the input to `toUIMessages` as its seed, so the caller does not have to know the record exists.
  * Ids are prefixed with `runId`, so the messages of several runs of one thread can be concatenated.
  */
-export async function readUIMessages(journal: Pick<JournalReader, 'readRun'> & Pick<Journal, 'get'>, runId: string): Promise<UIMessage[]> {
+export async function readUIMessages(journal: Pick<JournalReader, 'readRun'>, runId: string): Promise<UIMessage[]> {
   const [entries, input] = await Promise.all([
     journal.readRun(runId),
-    journal.get<ReconstructSeed>(runKeys.input(runId)),
+    readRunInput(journal, runId) as Promise<ReconstructSeed | undefined>,
   ]);
   return toUIMessages(entries, { runId, seed: input ?? undefined });
 }

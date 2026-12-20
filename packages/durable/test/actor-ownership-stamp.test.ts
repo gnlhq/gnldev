@@ -11,7 +11,15 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { createGnl, sealRequestContext } from '../src/registry.js';
+import { runOwnerOf } from '../src/run-identity.js';
 import { createMockModel, finalTextResult } from './mock.js';
+
+// PL135: the run's owner record (`<runId>:input`: `actor`, `resourceId`) is the store's `runs`/`run_details` row now;
+// `runOwnerOf` rebuilds it from the row (`run_details.actor`, `runs.subject_id`). The same facts, read there.
+const recordOf = async (journal: InMemoryJournal, runId: string) => {
+  const o = await runOwnerOf(journal as never, runId);
+  return (o.state === 'owned' ? o.record : undefined) as { actor?: string; resourceId?: string } | undefined;
+};
 
 const gnlOf = (journal: InMemoryJournal) =>
   createGnl({ journal, agents: { a: { model: createMockModel(async () => finalTextResult('ok')) } } });
@@ -24,7 +32,7 @@ describe('actor damgası', () => {
       prompt: 'x',
       context: sealRequestContext({}, { resourceId: 'ayse' }),
     });
-    const input = await journal.get<{ actor?: string; resourceId?: string }>('st-1:input');
+    const input = await recordOf(journal, 'st-1');
     expect(input?.actor).toBe('ayse');
     expect(input?.resourceId).toBe('ayse');
   });
@@ -34,7 +42,7 @@ describe('actor damgası', () => {
     // KİLİDİNİ kurmaz. İkisi bilerek ayrı: biri "kimin işi" bilgisi, diğeri bir yetki iddiası.
     const journal = new InMemoryJournal();
     await gnlOf(journal).run('a', { runId: 'st-2', prompt: 'x', resourceId: 'kendi-yazdim' });
-    const input = await journal.get<{ actor?: string; resourceId?: string }>('st-2:input');
+    const input = await recordOf(journal, 'st-2');
     expect(input?.resourceId).toBe('kendi-yazdim');
     expect(input?.actor).toBeUndefined();
   });
@@ -52,7 +60,7 @@ describe('actor damgası', () => {
       actor: 'saldirgan',                                        // çağıranın beyanı
       context: sealRequestContext({}, { resourceId: 'ayse' }),   // sunucunun doğruladığı
     });
-    const input = await journal.get<{ actor?: string }>('st-5:input');
+    const input = await recordOf(journal, 'st-5');
     expect(input?.actor).toBe('ayse');
   });
 
@@ -61,7 +69,7 @@ describe('actor damgası', () => {
     // kurmuyor. opts.actor'ü tamamen yok saymak onlarda sahipliği hiç kurulamaz hale getirirdi.
     const journal = new InMemoryJournal();
     await gnlOf(journal).run('a', { runId: 'st-6', prompt: 'x', actor: 'cli-kullanici' });
-    const input = await journal.get<{ actor?: string }>('st-6:input');
+    const input = await recordOf(journal, 'st-6');
     expect(input?.actor).toBe('cli-kullanici');
   });
 
@@ -70,7 +78,7 @@ describe('actor damgası', () => {
     // ateşlemez, davranış değişmez. Damga bir tercih değil, doğrulanmış kimliğin YAN ÜRÜNÜ.
     const journal = new InMemoryJournal();
     await gnlOf(journal).run('a', { runId: 'st-3', prompt: 'x' });
-    const input = await journal.get<{ actor?: string }>('st-3:input');
+    const input = await recordOf(journal, 'st-3');
     expect(input?.actor).toBeUndefined();
   });
 

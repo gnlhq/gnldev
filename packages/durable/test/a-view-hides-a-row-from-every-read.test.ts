@@ -1,13 +1,17 @@
-// A view that hides a row hides it from EVERY read (journal-view.ts). The audit's red tests (A3/D3) caught
-// `readRange`; these are the rule's siblings: the other reads by key the end user's view used to hand to
-// the raw journal, a range read over a prefix that mixes hidden and shown rows, an adapter's own method,
-// and a run-level read the end user's view never named. Postgres runs when GNL_PG_URL is set.
+// A view that hides a row hides it from EVERY read (journal-view.ts). The port has no key reads any more, so the
+// rule's siblings are the reads that remain: the counters by key, a run listing over runs that mix hidden and shown
+// ones (paged), an adapter's own method, and a run-level read the end user's view never named. Runs are seeded
+// through the store's own admission. Postgres runs when GNL_PG_URL is set, in a database of its own (other files' root runs
+// would fill its pages).
 import { describe, it, expect, afterAll } from 'vitest';
 import { InMemoryStorage, withRootScope, withSubjectJournal, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
-import { mysqlStores, mongoStores } from './real-backends.js';
+import { mysqlStores, mongoStores, freshPostgresDatabase } from './real-backends.js';
 import { JOURNAL_PORT } from '../src/journal-view.js';
+import { withOrg, toJournal } from '../src/index.js';
+import { user } from '../src/run-identity.js';
+import { seedRun, seedModelStep, modelRecord } from './store-seed.js';
 
 const ends: Array<() => Promise<unknown>> = [];
 afterAll(async () => { for (const e of ends.reverse()) await e(); });
@@ -19,7 +23,7 @@ const STORES: Array<[string, () => Promise<Storage>]> = [
 ];
 if (PG_URL) {
   STORES.push(['postgres (real)', async () => {
-    const s = new PostgresStorage({ connectionString: PG_URL });
+    const s = new PostgresStorage({ connectionString: await freshPostgresDatabase(PG_URL) });
     ends.push(() => s.close());
     return s;
   }]);
@@ -28,51 +32,48 @@ for (const [name, make] of [...mysqlStores(' (real)'), ...mongoStores(' (real)')
 const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
 describe.each(STORES)('a view hides a row from every read — %s', (_name, make) => {
-  it('an end user\'s view hides another person\'s run from getMany, getCounters and listOwnerRecords', async () => {
+  it('an end user\'s view hides another person\'s run from readRun, listRuns and getCounters', async () => {
     const s = await make(); await (s as { init?: () => Promise<void> }).init?.();
-    const j = s.runs as any;
+    const j = toJournal(s) as any;
     const run = `r-ayse-${unique()}`;
-    await j.put(`${run}:input`, { _v: 1, prompt: 'ayse secret', resourceId: 'u-ayse' });
-    await j.incrBy?.(`${run}:usage`, { tokens: 7 });
+    await seedModelStep(j, run, modelRecord(10), { caller: user('u-ayse') });
+    await j.incrBy(`${run}:usage`, { tokens: 7 });
     const mallory = withSubjectJournal(j, 'u-mallory') as any;
     const ayse = withSubjectJournal(j, 'u-ayse') as any;
-    if (j.getMany) {
-      expect(await mallory.getMany([`${run}:input`])).toEqual([undefined]);
-      expect((await ayse.getMany([`${run}:input`]))[0]).toMatchObject({ prompt: 'ayse secret' });
-    }
-    if (j.getCounters) {
-      expect(await mallory.getCounters(`${run}:usage`)).toBeUndefined();
-      expect(await ayse.getCounters(`${run}:usage`)).toEqual({ tokens: 7 });
-    }
-    // An owner record is a thread's, never a run's: an end user's view has no reading of it.
-    if (j.listOwnerRecords) expect(await mallory.listOwnerRecords('u-ayse')).toEqual([]);
+    // The rows exist (the owner reads them), so "nothing" for the stranger is the view's doing.
+    expect((await ayse.listRuns()).map((r: { runId: string }) => r.runId)).toContain(run);
+    expect((await ayse.readRun(run)).length).toBeGreaterThan(0);
+    expect(await ayse.getCounters(`${run}:usage`)).toEqual({ tokens: 7 });
+    expect(await mallory.readRun(run)).toEqual([]);
+    expect((await mallory.listRuns()).map((r: { runId: string }) => r.runId)).not.toContain(run);
+    expect(await mallory.getCounters(`${run}:usage`)).toBeUndefined();
   });
 
-  it('a range read over a prefix that mixes hidden and shown rows fills its page and pages on', async () => {
+  it('a run listing over runs that mix hidden and shown rows fills its page and pages on', async () => {
     const s = await make(); await (s as { init?: () => Promise<void> }).init?.();
-    const j = s.runs as any;
-    if (!j.readRange) return;
+    const j = toJournal(s) as any;
     const tag = `m${unique()}`;
-    // Under one prefix `o`: the root's runs `o<tag>…` and acme's rows `org:…` sort among them.
-    for (let i = 0; i < 5; i++) await j.put(`org:acme:${tag}:${i}`, { i, org: true });
-    for (let i = 0; i < 5; i++) await j.put(`o${tag}-${i}:x`, { i });
+    // The root's runs and an organization's sit in one store: the root's view lists only its own.
+    for (let i = 0; i < 5; i++) await seedRun(withOrg(j, 'acme'), `${tag}-acme-${i}`);
+    for (let i = 0; i < 5; i++) await seedRun(j, `${tag}-root-${i}`);
     const root = withRootScope(j) as any;
     const seen: string[] = [];
-    let after: string | undefined;
-    for (;;) {
-      const page = await root.readRange('o', { ...(after !== undefined ? { after } : {}), limit: 2 });
-      for (const [k] of page) seen.push(k);
-      if (page.length < 2) break;
-      after = page[page.length - 1][0];
+    let cursor: string | undefined;
+    for (let guard = 0; guard < 50; guard++) {
+      const page = await root.listRunsPaged({ limit: 2, ...(cursor !== undefined ? { cursor } : {}) });
+      expect(page.items.length).toBeLessThanOrEqual(2);
+      for (const r of page.items) seen.push(r.runId);
+      if (!page.nextCursor) break;
+      cursor = page.nextCursor;
     }
     const mine = seen.filter((k) => k.includes(tag));
-    expect(mine).toEqual([0, 1, 2, 3, 4].map((i) => `o${tag}-${i}:x`));
-    expect(seen.some((k) => k.startsWith('org:'))).toBe(false);
+    expect(mine.sort()).toEqual([0, 1, 2, 3, 4].map((i) => `${tag}-root-${i}`));
+    expect(seen.some((k) => k.startsWith('org:') || k.includes('-acme-'))).toBe(false);
   });
 
   it('an end user\'s view lists no other person\'s quiet run, and passes no method the port does not have', async () => {
     const s = await make(); await (s as { init?: () => Promise<void> }).init?.();
-    const j = s.runs as any;
+    const j = toJournal(s) as any;
     const mallory = withSubjectJournal(j, 'u-mallory') as any;
     const root = withRootScope(j) as any;
     expect(mallory.listStaleRuns).toBeUndefined();

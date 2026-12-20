@@ -16,7 +16,7 @@ let counting = false;
 beforeAll(async () => {
   if (!(process.env.GNL_PG_URL)) return;
   storage = new PostgresStorage({ connectionString: URL_ });
-  await storage.runs.get('warm');
+  await (storage.runs as any).countRuns({});
   await storeLiveness(storage.runs, { own: () => storage.processLiveness() });
   const oq = (pg as any).Client.prototype.query;
   (pg as any).Client.prototype.query = function (this: unknown, ...a: unknown[]) { if (counting) queries++; return oq.apply(this, a); };

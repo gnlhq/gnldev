@@ -2,8 +2,8 @@
 //
 // WHAT THIS IS: after a run completes, a learning pass MAY propose a `memory-lesson` — a short,
 // generalizable rule plus the MANDATORY mechanism sentence ("why it works"). A proposal is never
-// applied by itself: it sits as a `sugg:` record until a human approves it, and only then becomes a
-// `lesson:` record that future runs inject into the system prompt. Hermes-Agent's loop, with the
+// applied by itself: it sits as a `suggestions` row until a human approves it, and only then becomes a
+// lesson (`person_records`/`ext_records` namespace `lesson`) that future runs inject into the system prompt. Hermes-Agent's loop, with the
 // autonomy removed and the approval gate made structural.
 //
 // THE TWO SWITCHES (binding design decision): `generate` (may the system PROPOSE?) and `apply`
@@ -21,33 +21,34 @@
 // `promotion` block is present — no block, no cross-user leak, structurally. v1 ships the single
 // named strategy 'on-approval' (one cheap scan at each personal-lesson approval); 'batch'/'both'
 // are reserved and REFUSED at config time. Threshold: N = max(minUsers, ceil(activeUsers·ratio)).
-// An org suggestion is itself just a `sugg:` record — it too waits for a human (triple opt-in).
+// An org suggestion is itself just a suggestion row — it too waits for a human (triple opt-in).
 //
-// DETERMINISM CONTRACT with the run engine: the injected lesson block is FROZEN per runId at
-// `<runId>:cfg:lessons` (claim, first-wins — even when EMPTY). A retry of the same runId always
+// DETERMINISM CONTRACT with the run engine: the injected lesson block is FROZEN per runId in
+// `run_details.lessons` (first-wins — even when EMPTY). A retry of the same runId always
 // composes the same system prompt, so strictInput's raw-input fingerprint cannot be broken by a
 // lesson approved between attempt and retry. purgeRun sweeps the provenance with the run.
 //
-// Best-effort applies to the LEARNING pass: a model/journal hiccup there loses one proposal, never
+// Best-effort applies to the LEARNING pass: a model/store hiccup there loses one proposal, never
 // a run. Generation is memoized AT-MOST-ONCE per runId (claim BEFORE the model call — a crash may
 // lose a proposal; it can never double-propose noise). INJECTION is deliberately the opposite —
 // fail-CLOSED: prepareInjection throwing aborts the run BEFORE anything is journaled (a safe,
 // retryable refusal), because the alternative — silently injecting an empty block when the freeze
 // could not be read or written — would poison the runId's fingerprint contract on retry.
-import { runRecordKey } from './run-id-grammar.js';
 import { generateText } from 'ai';
 import { randomUUID } from 'node:crypto';
-import { claim as journalClaim, assertJournalGuarantees } from './journal.js';
 import { resolveModel } from './model-router.js';
 import { argsHash } from './hash.js';
-import { cosine, decodeVec, encodeVec, embedCached } from './semantic-dup.js';
+import { cosine, decodeVec, embedCached } from './semantic-dup.js';
 import type { Journal } from './journal.js';
 import type { ModelInput } from './types.js';
 import { refuseSuggestionsNames } from './option-names.js';
-import { deleteExactKey, isOwnLessonRest } from './model.js';
+import { scopeOf } from './store-scope.js';
+import { portOfGiven } from './store/link.js';
+import { StorePortMissingError } from './store/errors.js';
+import type { SuggestionMemo } from './store/system/types.js';
 
 export interface SuggestionsConfig {
-  /** May the system PROPOSE lessons after completed runs? Requires `model` and journal listKeys. */
+  /** May the system PROPOSE lessons after completed runs? Requires `model`. */
   generate: boolean;
   /** May APPROVED lessons be injected into future runs' system prompts? */
   apply: boolean;
@@ -129,10 +130,6 @@ export interface EvidenceQuality {
   sameSourceWarning: boolean;
 }
 
-export const suggKey = (id: string): string => `sugg:${id}`;
-export const personalLessonKey = (resourceId: string, suggId: string): string => `lesson:res:${resourceId}:${suggId}`;
-export const orgLessonKey = (suggId: string): string => `lesson:org:${suggId}`;
-export const lessonProvenanceKey = (runId: string): string => runRecordKey(runId, 'cfg', 'lessons');
 
 const DAY_MS = 86_400_000;
 const DEFAULT_MERGE_SIMILARITY = 0.85;
@@ -145,9 +142,9 @@ export const normalizeRule = (v: string): string => v.trim().normalize('NFKC').t
 
 export function validateSuggestionsConfig(cfg: SuggestionsConfig, journal: Journal): void {
   refuseSuggestionsNames(cfg);
-  // Lesson injection, proposal merge and promotion clustering enumerate records and write them by
-  // compare-and-set: a store without its guarantees is refused here, at configuration, naming them.
-  assertJournalGuarantees(journal, 'suggestions');
+  // Suggestions, lessons, the lessons freeze and the learning memo are the store's rows: a journal with no store
+  // port has none of them, and is refused here, at configuration (StorePortMissingError).
+  portOfGiven(journal, 'suggestions');
   if (typeof cfg.generate !== 'boolean' || typeof cfg.apply !== 'boolean') {
     throw new Error('@gnldev/durable: suggestions requires BOTH switches — `generate` and `apply` — as explicit booleans (the two-switch contract).');
   }
@@ -245,66 +242,47 @@ export interface SuggestionsApi {
 }
 
 /**
- * A person's footprint in the suggestion records, for erasure (`purgeResource`).
- *
- * `sugg:<id>` is keyed by id, not by person, so no person prefix reaches it — measured before this:
- * after erasing `alice`, her pending suggestion (rule text, evidence naming her runs and threads) was
- * still listable. A record is matched on the owner it stores, exactly, so `alice` never takes
- * `alice:evil`'s. Her personal record goes whole, with its decision side-key. On any other record
- * (org-scope promotions cite the people behind them) her evidence entries are cut out by CAS, and a
- * record left with no evidence goes: a promotion nobody supports any more is nobody's to keep.
- * Returns the rows deleted or rewritten. A journal without `listKeys` has nothing to enumerate: 0.
+ * A person's suggestions, for erasure (`purgeResource`), on the journal's store (§8 "erase a person's suggestions"):
+ * her personal suggestions go whole with their evidence; on any other suggestion (an organization's promotion cites the
+ * people behind it) her evidence goes, and the suggestion with it when none is left; her name as a decider is blanked.
+ * Her lessons (`person_records` namespace `lesson`) and their injection counters (`counters` namespace `suggstats`
+ * labelled with her) go too, in one transaction. Per suggestion one transaction, the row locked first, so a
+ * merge adding evidence meanwhile is either before (and erased) or after (and its own). Returns the rows deleted or
+ * blanked. A journal with no store port has no store rows: 0 (the contract `eraseSubject`'s store pass states).
  */
 export async function eraseSuggestionsOf(journal: Journal, resourceId: string): Promise<number> {
-  if (typeof journal.listKeys !== 'function') return 0;
-  let total = 0;
-  for (const k of await journal.listKeys('sugg:')) {
-    if (k.split(':').length !== 2) continue; // decision side-keys (sugg:<id>:decision) follow their record
-    // CAS retry: a concurrent merge may add evidence between the read and the write.
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const rec = await journal.get<SuggestionRecord>(k);
-      if (!rec || rec.v !== 1) break;
-      const theirs = rec.scope === 'personal' && rec.resourceId === resourceId;
-      const kept = rec.evidence.filter((e) => e.resourceId !== resourceId);
-      if (!theirs && kept.length === rec.evidence.length) break;
-      if (theirs || kept.length === 0) {
-        total += (await deleteExactKey(journal, `${k}:decision`)) + (await deleteExactKey(journal, k));
-        break;
-      }
-      if (await journal.putIfMatch(k, rec, { ...rec, evidence: kept })) { total += 1; break; }
-      if (attempt === 4) throw new Error(`@gnldev/durable: eraseSuggestionsOf('${resourceId}') — ${k} kept changing; the erasure is retried, not reported done`);
-    }
+  let s;
+  try {
+    s = await scopeOf(journal, 'eraseSuggestionsOf');
+  } catch (e) {
+    if (e instanceof StorePortMissingError) return 0;
+    throw e;
   }
-  return total;
+  const sys = s.store.system;
+  const r = await sys.eraseSuggestionsOf({ ...s.at, subjectId: resourceId });
+  const l = await sys.eraseLessonsOf({ ...s.at, subjectId: resourceId });
+  return r.evidence + r.suggestions + r.blanked + l.lessons + l.counters;
 }
+
+type LessonView = LessonRecord & { key: string; injected?: number };
+
+/** What a run's memo answers: the suggestion it found or merged into, or none (`pending` and `none` alike). */
+const memoAnswer = (m: SuggestionMemo): { id: string; merged: boolean } | null => (m.state === 'found' ? { id: m.suggId, merged: m.merged } : null);
 
 export function createSuggestions(journal: Journal, cfg: SuggestionsConfig): SuggestionsApi {
   refuseSuggestionsNames(cfg);
-  assertJournalGuarantees(journal, 'createSuggestions');
+  // The suggestions are the store's rows: a journal with no store port is refused here, not at the first run.
+  portOfGiven(journal, 'createSuggestions');
   const embedCfg = cfg.embed && cfg.embedModelId ? { embed: cfg.embed, embedModelId: cfg.embedModelId } : undefined;
   const minSim = cfg.minSimilarity ?? DEFAULT_MERGE_SIMILARITY;
   const maxInject = cfg.maxInject ?? DEFAULT_MAX_INJECT;
-  const nowOf = () => journal.now();
+  const scope = () => scopeOf(journal, 'suggestions');
 
-  async function readLessons(resourceId?: string): Promise<Array<LessonRecord & { key: string; injected?: number }>> {
-    const keys: string[] = [];
-    if (resourceId) {
-      // The prefix is not this person's boundary: `alice:evil`'s lessons sit under `lesson:res:alice:` too.
-      const pre = `lesson:res:${resourceId}:`;
-      keys.push(...(await journal.listKeys(pre).catch(() => [] as string[])).filter((k) => isOwnLessonRest(k.slice(pre.length))));
-    }
-    keys.push(...(await journal.listKeys('lesson:org:').catch(() => [] as string[])));
-    const out: Array<LessonRecord & { key: string; injected?: number }> = [];
-    for (const k of keys) {
-      const rec = await journal.get<LessonRecord>(k);
-      if (!rec || rec.v !== 1) continue;
-      // The injection counter's key carries the full LESSON KEY (`suggstats:lesson:res:...`) — the
-      // one identity prepareInjection has in hand at freeze time. Surfaced here so the counter has a
-      // reader (a written-only counter is dead weight); best-effort like its writer.
-      const counters = await journal.getCounters(`suggstats:${k}`).catch(() => undefined);
-      out.push({ ...rec, key: k, ...(counters?.injected !== undefined ? { injected: counters.injected } : {}) });
-    }
-    return out.sort((a, b) => b.at - a.at);
+  /** THE LESSON ORDER (the store's `lessons`): the person's, then the organization's, then `at` newest first. */
+  async function readLessons(resourceId?: string): Promise<LessonView[]> {
+    const s = await scope();
+    const rows = await s.store.system.lessons({ ...s.at, ...(resourceId ? { subjectId: resourceId } : {}) });
+    return rows as unknown as LessonView[];
   }
 
   function renderBlock(lessons: Array<LessonRecord & { key: string }>): string {
@@ -314,27 +292,24 @@ export function createSuggestions(journal: Journal, cfg: SuggestionsConfig): Sug
   }
 
   async function prepareInjection(runId: string, resourceId?: string): Promise<{ ids: string[]; text: string }> {
-    // apply:false skips the freeze entirely (no journal write per run). Known, accepted edge: a run
+    // apply:false skips the freeze entirely (no write per run). Known, accepted edge: a run
     // started under apply:false and RETRIED after the deployment flips apply on will compose a
     // different system prompt and 409 under strictInput — flipping the switch is a deployment
     // change, and "one runId = one request" treats it as new content by design.
     if (!cfg.apply) return { ids: [], text: '' };
-    const key = lessonProvenanceKey(runId);
-    const frozen = await journal.get<{ ids: string[]; text: string }>(key);
-    if (frozen !== undefined) return frozen;
-    const all = await readLessons(resourceId);
-    const chosen = all.slice(0, maxInject);
-    const value = { ids: chosen.map((l) => l.key), text: renderBlock(chosen) };
-    // First-wins, EMPTY INCLUDED: a lesson approved between attempt and retry must not change the
-    // retry's composed system prompt (strictInput's fingerprint would 409 an honest retry).
-    const won = await journalClaim(journal, key, value);
-    if (!won) {
-      const winner = await journal.get<{ ids: string[]; text: string }>(key);
-      if (winner !== undefined) return winner; // K4: the loser holds itself to the winner's freeze
-    } else if (value.ids.length) {
-      for (const id of value.ids) await journal.incrBy(`suggstats:${id}`, { injected: 1 }).catch(() => {});
-    }
-    return value;
+    const s = await scope();
+    // §8 "freeze a run's lessons": a frozen block is used as it is; else the lessons are chosen and ONE first-wins write
+    // freezes them, EMPTY INCLUDED (a lesson approved between attempt and retry must not change the retry's composed
+    // system prompt: strictInput's fingerprint would 409 an honest retry); the loser uses the winner's block, and only
+    // the winner counts the injections.
+    const frozen = await s.store.system.freezeLessons({
+      ...s.at, runId, ...(resourceId ? { subjectId: resourceId } : {}),
+      choose: async () => {
+        const chosen = (await readLessons(resourceId)).slice(0, maxInject);
+        return { ids: chosen.map((l) => l.key), text: renderBlock(chosen) };
+      },
+    });
+    return { ids: [...frozen.ids], text: frozen.text };
   }
 
   async function similarityMatch(rule: string, candidates: Array<{ rule: string; vecB64?: string; embedModelId?: string }>): Promise<number> {
@@ -357,22 +332,23 @@ export function createSuggestions(journal: Journal, cfg: SuggestionsConfig): Sug
   async function generateFor(input: { runId: string; resourceId?: string; threadId?: string; prompt?: string; output: string }): Promise<{ id: string; merged: boolean } | null> {
     if (!cfg.generate) return null;
     if (!input.resourceId) return null; // a personal lesson needs an owner — resourceless runs don't learn
-    const memoKey = runRecordKey(input.runId, 'sugg', 'gen');
-    const memo = await journal.get<{ suggId: string | null; merged?: boolean }>(memoKey);
-    if (memo !== undefined) return memo.suggId ? { id: memo.suggId, merged: memo.merged === true } : null;
-    // AT-MOST-ONCE: the claim lands BEFORE the model call. A crash mid-generation loses one proposal
-    // (acceptable — suggestions are advisory); the alternative double-proposes on every race.
-    const won = await journalClaim(journal, memoKey, { suggId: null, pending: true });
-    if (!won) {
-      const cur = await journal.get<{ suggId: string | null; merged?: boolean }>(memoKey);
-      return cur?.suggId ? { id: cur.suggId, merged: cur.merged === true } : null;
-    }
+    const s = await scope();
+    const sys = s.store.system;
+    const at = s.at;
+    const runId = input.runId;
+    // AT-MOST-ONCE (§8 "a run's suggestion memo"): the claim lands BEFORE the model call. A crash mid-generation loses one
+    // proposal (acceptable — suggestions are advisory); the alternative double-proposes on every race. Two processes
+    // for one run: one claims, the other reads the memo (`pending` until the winner writes it answers "none").
+    const claim = await sys.claimMemo({ ...at, runId });
+    if (claim.outcome === 'gone') return null; // no run: nothing to learn from
+    if (claim.outcome === 'memo') return memoAnswer(claim.memo);
+    const none = () => sys.writeMemo({ ...at, runId, memo: { state: 'none' } });
     try {
       const model = typeof cfg.model === 'string' ? await resolveModel(cfg.model) : cfg.model;
       const r = await generateText({ model: model as never, system: LEARN_SYSTEM, prompt: buildLearnPrompt(input) });
       const parsed = parseLearnJson(r.text ?? '');
       if (!parsed || !parsed.found || !parsed.rule || !parsed.mechanism || parsed.rule.length > RULE_MAX_CHARS) {
-        await journal.put(memoKey, { suggId: null });
+        await none();
         return null;
       }
       // Under-influence set: which suggestions' lessons were injected into THIS run? Tracked BOTH by
@@ -380,158 +356,88 @@ export function createSuggestions(journal: Journal, cfg: SuggestionsConfig): Sug
       // lesson echoed back by a user with no personal record would otherwise be born as a fresh,
       // untainted personal suggestion — the shadow slipping through the scope boundary (denetçi K6:
       // content-matched protections must not hang on record identity alone).
-      const frozen = await journal.get<{ ids: string[] }>(lessonProvenanceKey(input.runId));
+      const frozen = await sys.readFrozenLessons({ ...at, runId });
       const influencedBy = new Set<string>();
       const injectedRules: string[] = [];
-      for (const lk of frozen?.ids ?? []) {
-        const l = await journal.get<LessonRecord>(lk);
-        if (l?.fromSuggestion) { influencedBy.add(l.fromSuggestion); injectedRules.push(l.rule); }
+      if (frozen?.ids.length) {
+        const byKey = new Map((await readLessons(input.resourceId)).map((l) => [l.key, l]));
+        for (const lk of frozen.ids) {
+          const l = byKey.get(lk);
+          if (l?.fromSuggestion) { influencedBy.add(l.fromSuggestion); injectedRules.push(l.rule); }
+        }
       }
       const shadowed = injectedRules.length > 0 && (await ruleShadowed(parsed.rule, injectedRules));
-      const at = await nowOf();
-      // Merge scan: an existing similar suggestion (this resource, pending/approved) absorbs the
+      // Merge scan: an existing similar suggestion (this person's, pending/approved) absorbs the
       // evidence — the same lesson twice must be ONE rule with two evidences, not two rules.
-      const existing: Array<SuggestionRecord & { key: string }> = [];
-      for (const k of await journal.listKeys('sugg:').catch(() => [] as string[])) {
-        if (k.split(':').length !== 2) continue; // decision side-keys (sugg:<id>:decision) are not records
-        const rec = await journal.get<SuggestionRecord>(k);
-        if (rec && rec.v === 1 && rec.scope === 'personal' && rec.resourceId === input.resourceId && rec.status !== 'rejected') {
-          existing.push({ ...rec, key: k });
-        }
-      }
+      const existing = (await sys.listSuggestions({ ...at, scope: 'personal', resourceId: input.resourceId })).filter((x) => x.status !== 'rejected');
       const matchIdx = await similarityMatch(parsed.rule, existing);
+      const evidence = {
+        runId, subjectId: input.resourceId, ...(input.threadId ? { threadId: input.threadId } : {}),
+      };
       if (matchIdx >= 0) {
         const target = existing[matchIdx]!;
-        const entry: SuggestionEvidence = {
-          runId: input.runId,
-          resourceId: input.resourceId,
-          ...(input.threadId ? { threadId: input.threadId } : {}),
-          at,
-          ...(influencedBy.has(target.id) || shadowed ? { tainted: true } : {}),
-        };
-        // CAS append (3 attempts) — two concurrent merges must not eat each other's evidence.
-        for (let attempt = 0; attempt < 3; attempt++) {
-          const cur = await journal.get<SuggestionRecord>(target.key);
-          if (!cur) break;
-          if (cur.evidence.some((e) => e.runId === input.runId)) break; // this run already testified
-          const next = { ...cur, evidence: [...cur.evidence, entry] };
-          if (await journal.putIfMatch(target.key, cur, next)) break;
+        // One insert per (suggestion, run): two concurrent merges each keep their evidence, a second one of this run is
+        // `already`. A suggestion erased since the scan (`absent`) takes nothing: the rule is born as a new one below.
+        const added = await sys.addEvidence({ ...at, suggId: target.id, evidence: { ...evidence, ...(influencedBy.has(target.id) || shadowed ? { tainted: true } : {}) } });
+        if (added !== 'absent') {
+          await sys.writeMemo({ ...at, runId, memo: { state: 'found', suggId: target.id, merged: true } });
+          return { id: target.id, merged: true };
         }
-        await journal.put(memoKey, { suggId: target.id, merged: true });
-        return { id: target.id, merged: true };
       }
-      // New suggestion — born pending, vector best-effort.
+      // New suggestion — born pending with its first evidence (one transaction), vector best-effort.
       const id = randomUUID();
-      let vecB64: string | undefined;
+      let vector: Uint8Array | undefined;
       if (embedCfg) {
         const e = await embedCached(embedCfg, normalizeRule(parsed.rule));
-        if (e.vec) vecB64 = encodeVec(Array.from(e.vec));
+        if (e.vec) vector = new Uint8Array(new Float32Array(Array.from(e.vec)).buffer);
       }
-      const rec: SuggestionRecord = {
-        v: 1,
-        id,
-        type: 'memory-lesson',
-        scope: 'personal',
-        resourceId: input.resourceId,
-        status: 'pending',
-        rule: parsed.rule,
-        mechanism: parsed.mechanism,
-        ...(vecB64 ? { vecB64, embedModelId: embedCfg!.embedModelId } : {}),
-        evidence: [{ runId: input.runId, resourceId: input.resourceId, ...(input.threadId ? { threadId: input.threadId } : {}), at, ...(shadowed ? { tainted: true } : {}) }],
-        at,
-      };
-      await journal.put(suggKey(id), rec);
-      await journal.put(memoKey, { suggId: id, merged: false });
+      await sys.addSuggestion({
+        ...at, suggId: id, scope: 'personal', ownerSubjectId: input.resourceId, rule: parsed.rule, mechanism: parsed.mechanism,
+        ...(vector ? { vector, embedModelId: embedCfg!.embedModelId } : {}),
+        evidence: { ...evidence, ...(shadowed ? { tainted: true } : {}) },
+      });
+      await sys.writeMemo({ ...at, runId, memo: { state: 'found', suggId: id, merged: false } });
       return { id, merged: false };
     } catch {
-      await journal.put(memoKey, { suggId: null }).catch(() => {});
+      await none().catch(() => {});
       return null; // best-effort: the learning pass never fails a run
     }
   }
 
   async function list(filter?: { status?: SuggestionRecord['status']; scope?: SuggestionRecord['scope']; resourceId?: string }): Promise<Array<SuggestionRecord & { quality: EvidenceQuality }>> {
-    const out: Array<SuggestionRecord & { quality: EvidenceQuality }> = [];
-    for (const k of await journal.listKeys('sugg:').catch(() => [] as string[])) {
-      if (k.split(':').length !== 2) continue;
-      const rec = await journal.get<SuggestionRecord>(k);
-      if (!rec || rec.v !== 1) continue;
-      if (filter?.status && rec.status !== filter.status) continue;
-      if (filter?.scope && rec.scope !== filter.scope) continue;
-      if (filter?.resourceId && rec.resourceId !== filter.resourceId) continue;
-      out.push({ ...rec, quality: evidenceQualityOf(rec.evidence) });
-    }
-    return out.sort((a, b) => b.at - a.at);
+    const s = await scope();
+    const rows = await s.store.system.listSuggestions({
+      ...s.at, ...(filter?.status ? { status: filter.status } : {}), ...(filter?.scope ? { scope: filter.scope } : {}), ...(filter?.resourceId ? { resourceId: filter.resourceId } : {}),
+    });
+    // The store's order: `created_at` newest first, then the id.
+    return rows.map((rec) => ({ ...(rec as SuggestionRecord), quality: evidenceQualityOf(rec.evidence as SuggestionEvidence[]) }));
   }
 
   async function decide(id: string, opts: { approve: boolean; by?: string }): Promise<{ status: 'approved' | 'rejected'; alreadyDecided: boolean }> {
-    const key = suggKey(id);
-    const rec = await journal.get<SuggestionRecord>(key);
-    if (!rec || rec.v !== 1) throw new Error(`@gnldev/durable: suggestion '${id}' not found`);
-    const at = await nowOf();
-    // FIRST-DECISION-WINS via claim — two operators clicking at once must converge on one verdict.
-    // Winning the claim locks the DECISION, not its EFFECTS (denetçi bloker): the status flip and the
-    // lesson birth land AFTER the claim, so a transient failure in that window used to leave a
-    // decision corpse every later call bounced off as `alreadyDecided` — a permanently pending
-    // suggestion no call could ever unlock. Both paths therefore run the SAME idempotent effects
-    // repair below: verify what the winning decision implies, complete whatever is missing.
-    const won = await journalClaim(journal, `${key}:decision`, { approve: opts.approve, by: opts.by, at });
-    const decision = won
-      ? { approve: opts.approve, by: opts.by, at }
-      : await journal.get<{ approve: boolean; by?: string; at: number }>(`${key}:decision`);
-    if (!decision) {
-      // Lost the claim but cannot read the winner: a read failure must not masquerade as a verdict
-      // (reporting 'rejected' here would be inventing a decision that may well be 'approved').
-      throw new Error(`@gnldev/durable: suggestion '${id}' was decided concurrently but the winning decision could not be read — retry.`);
+    const s = await scope();
+    // THE FIRST DECISION WINS (§8 "decide a suggestion"): one conditional update, the lesson's birth (insert if absent) in
+    // the same transaction; a later call reads the standing decision (`alreadyDecided`) and repeats the birth harmlessly.
+    // An unknown id throws today's "not found".
+    const out = await s.store.system.decideSuggestion({ ...s.at, suggId: id, approve: opts.approve, ...(opts.by !== undefined ? { by: opts.by } : {}) });
+    if (out.status === 'approved' && cfg.promotion) {
+      // Promotion runs on every approving call (winner or not): its org suggestion's id is deterministic, so a repeat is a
+      // no-op, and a call that repeats after a crash completes it. Best-effort: promotion never fails an approval.
+      try {
+        const rec = await s.store.system.getSuggestion({ ...s.at, suggId: id });
+        if (rec && rec.scope === 'personal' && rec.resourceId) await promotionScan(rec as SuggestionRecord);
+      } catch { /* best-effort */ }
     }
-    await applyDecisionEffects(key, decision);
-    return { status: decision.approve ? 'approved' : 'rejected', alreadyDecided: !won };
-  }
-
-  /** Idempotent completion of a decision's effects — safe to run on every decide() call.
-   *  Status flip is CAS'd (3 attempts): a concurrent generateFor merge appending evidence (possibly
-   *  with a taint stamp) must never be eaten by a stale blind put (denetçi K3 — writeSemRecord's twin). */
-  async function applyDecisionEffects(key: string, decision: { approve: boolean; by?: string; at: number }): Promise<void> {
-    const status: SuggestionRecord['status'] = decision.approve ? 'approved' : 'rejected';
-    let rec: SuggestionRecord | undefined;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      rec = await journal.get<SuggestionRecord>(key);
-      if (!rec || rec.v !== 1) return;
-      if (rec.status === status) break; // flip already landed (this call or an earlier repair)
-      const next: SuggestionRecord = { ...rec, status, decidedAt: rec.decidedAt ?? decision.at, ...(decision.by && !rec.decidedBy ? { decidedBy: decision.by } : {}) };
-      if (await journal.putIfMatch(key, rec, next)) { rec = next; break; }
-    }
-    if (!decision.approve || !rec) return;
-    // Lesson birth — deterministic keys, so re-running is a no-op when the record already exists.
-    const quality = evidenceQualityOf(rec.evidence);
-    const lesson: LessonRecord = {
-      v: 1,
-      id: rec.id,
-      rule: rec.rule,
-      mechanism: rec.mechanism,
-      fromSuggestion: rec.id,
-      scope: rec.scope,
-      ...(rec.resourceId ? { resourceId: rec.resourceId } : {}),
-      at: decision.at,
-      effectiveEvidence: quality.effective,
-    };
-    if (rec.scope === 'personal' && rec.resourceId) {
-      const lk = personalLessonKey(rec.resourceId, rec.id);
-      if ((await journal.get(lk)) === undefined) await journal.put(lk, lesson);
-      // Promotion is claim-guarded on a deterministic org id — re-running the scan is idempotent.
-      if (cfg.promotion) await promotionScan(rec, decision.at).catch(() => {}); // best-effort — promotion must never fail an approval
-    } else if (rec.scope === 'org') {
-      const lk = orgLessonKey(rec.id);
-      if ((await journal.get(lk)) === undefined) await journal.put(lk, lesson);
-    }
+    return out;
   }
 
   /** 'on-approval': one scan at each personal approval. Similar approved lessons across DISTINCT
    *  resources ≥ N → an org-scope suggestion is born (pending — promotion never applies by itself). */
-  async function promotionScan(approved: SuggestionRecord, at: number): Promise<void> {
-    const all: Array<LessonRecord & { key: string }> = [];
-    for (const k of await journal.listKeys('lesson:res:').catch(() => [] as string[])) {
-      const rec = await journal.get<LessonRecord>(k);
-      if (rec && rec.v === 1) all.push({ ...rec, key: k });
+  async function promotionScan(approved: SuggestionRecord): Promise<void> {
+    const s = await scope();
+    const sys = s.store.system;
+    const all: Array<LessonRecord & { subjectId: string }> = [];
+    for (const r of await sys.listPersonRecords<LessonRecord>({ ...s.at, namespace: 'lesson' })) {
+      if (r.value && r.value.v === 1) all.push({ ...r.value, subjectId: r.subjectId });
     }
     const activeResources = new Set(all.map((l) => l.resourceId ?? '')).size;
     const minUsers = cfg.promotion?.threshold?.minUsers ?? 3;
@@ -539,7 +445,7 @@ export function createSuggestions(journal: Journal, cfg: SuggestionsConfig): Sug
     const needed = Math.max(minUsers, Math.ceil(activeResources * ratio));
     // Cluster around the just-approved rule; a lesson with ZERO effective evidence never counts
     // (under-influence discipline carried into promotion).
-    const supporters = new Map<string, LessonRecord & { key: string }>();
+    const supporters = new Map<string, LessonRecord>();
     for (const l of all) {
       if (l.effectiveEvidence < 1 || !l.resourceId) continue;
       const idx = await similarityMatch(approved.rule, [{ rule: l.rule, vecB64: undefined }]);
@@ -548,20 +454,15 @@ export function createSuggestions(journal: Journal, cfg: SuggestionsConfig): Sug
     }
     if (supporters.size < needed) return;
     // Deterministic id from the normalized rule → the same cluster can never spawn two org
-    // suggestions, and a REJECTED org suggestion is not re-asked (the claim finds the corpse).
-    const orgId = `org-${argsHash({ rule: normalizeRule(approved.rule) })}`;
-    const rec: SuggestionRecord = {
-      v: 1,
-      id: orgId,
-      type: 'memory-lesson',
-      scope: 'org',
-      status: 'pending',
-      rule: approved.rule,
-      mechanism: approved.mechanism,
-      evidence: [...supporters.values()].map((l) => ({ runId: l.fromSuggestion, sourceSuggestionId: l.fromSuggestion, resourceId: l.resourceId, at: l.at })),
-      at,
-    };
-    await journalClaim(journal, suggKey(orgId), rec);
+    // suggestions, and a REJECTED org suggestion is not re-asked (the insert finds the row).
+    const orgSuggId = `org-${argsHash({ rule: normalizeRule(approved.rule) })}`;
+    const cites = [...supporters.values()].map((l) => ({ sourceSuggestionId: l.fromSuggestion, subjectId: l.resourceId! }));
+    // Born with its first citation in one transaction; the others are added one by one (each once per supporting
+    // suggestion). An org suggestion already there takes the missing citations only while it is pending, so a scan cut
+    // short by a crash is completed by the next approval's scan; a decided one is left as it stands.
+    const born = await sys.addSuggestion({ ...s.at, suggId: orgSuggId, scope: 'org', rule: approved.rule, mechanism: approved.mechanism, evidence: cites[0]! });
+    if (born === 'existed' && (await sys.getSuggestion({ ...s.at, suggId: orgSuggId }))?.status !== 'pending') return;
+    for (const c of cites.slice(born === 'inserted' ? 1 : 0)) await sys.addEvidence({ ...s.at, suggId: orgSuggId, evidence: c });
   }
 
   /** Content-level shadow test: is this rule the echo of a lesson injected into the same run?

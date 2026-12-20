@@ -10,18 +10,27 @@
 // `500 Internal Server Error` ve BOŞ gövde alıyordu; gerçek cümle yalnız sunucunun stderr'ine
 // düşüyordu. Ret doğruydu, okunamıyordu. Okunamayan bir ret öğretmez; tekrar denenir.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, stampFormat, RunActorMismatchError, runKeys } from '@gnldev/durable';
+import { InMemoryJournal, RunActorMismatchError } from '@gnldev/durable';
+import { scopeOf } from '../../durable/dist/store-scope.js';
+import { admitIn, STAFF } from '../../durable/dist/run-identity.js';
+import { answeredAndRun } from './answers-of.js';
 import { createStudioApi } from '../src/server.js';
 
 const drive = (api: unknown) => api as (r: Request) => Promise<Response>;
 
+/**
+ * A run parked on a question (an approval) as the engine leaves it, written through the store: admitted (carrying the
+ * ownership stamp `actor` when one is given, in the frozen request) and its call `call-1` asked a person.
+ */
 async function seedSuspend(journal: InMemoryJournal, runId: string, actor?: string) {
-  const sentinel = { __gnl_suspend: { toolCallId: 'call-1', toolName: 'createOrder', args: { sku: 'A-1' }, reason: 'needs a human', kind: 'confirm' } };
-  await journal.put(`${runId}:tool:call-1`, stampFormat({ status: 'suspended', output: sentinel, toolName: 'createOrder' }));
-  // `:input` ŞART: runVisible bu kaydın varlığına bakıyor, yoksa uç 404 döner (ilk yazışta atlanmıştı).
-  // `actor` alanı motorun sahiplik damgasının yaşadığı yer — burada da onu taşıyoruz ki fixture
-  // gerçek bir damgalı koşumun şeklini temsil etsin.
-  await journal.put(`${runId}:input`, stampFormat({ at: Date.now(), prompt: 'x', ...(actor ? { actor } : {}) }));
+  const s = await scopeOf(journal, 'test');
+  const epoch = (await admitIn(journal, { runId, caller: STAFF, kind: 'agent', newRun: true, ...(actor ? { details: { actor } } : {}) })).attemptEpoch;
+  const call = { callId: `c-${runId}-call-1`, toolCallId: 'call-1', toolName: 'createOrder', callAddress: `${runId}:tool:call-1`, argsHash: '0000000000000007', sideEffect: true };
+  const asked = await s.store.toolCalls.askPerson({
+    ...s.at, runId, attemptEpoch: epoch, call, pass: 'before-claim', kind: 'confirm', needs: 'confirm', questionId: 'call-1',
+    prompt: { title: 'needs a human' }, sentinel: { __gnl_suspend: { toolCallId: 'call-1', toolName: 'createOrder', args: { sku: 'A-1' }, reason: 'needs a human', kind: 'confirm', needs: 'confirm' } }, denialReason: 'Confirmation denied.',
+  } as never);
+  if (asked.outcome !== 'asked') throw new Error(`the question was not asked: ${JSON.stringify(asked)}`);
 }
 
 describe('resume: sahiplik kilidinin Studio tarafı', () => {
@@ -30,6 +39,7 @@ describe('resume: sahiplik kilidinin Studio tarafı', () => {
     await seedSuspend(journal, 'r-1');
     let seen: { orgId?: string; actor?: string } | undefined;
     const api = drive(createStudioApi({
+      allowOpenAccess: true,
       reader: journal,
       resume: async (_runId, _approvals, ctx) => { seen = ctx; return { text: 'ok' }; },
     }));
@@ -58,6 +68,7 @@ describe('resume: sahiplik kilidinin Studio tarafı', () => {
     await seedSuspend(journal, 'r-4', 'ayse');
     let seen: { actor?: string } | undefined;
     const api = drive(createStudioApi({
+      allowOpenAccess: true,
       reader: journal,
       resume: async (_r, _a, ctx) => { seen = ctx; return { text: 'ok' }; },
     }));
@@ -77,6 +88,7 @@ describe('resume: sahiplik kilidinin Studio tarafı', () => {
     const journal = new InMemoryJournal();
     await seedSuspend(journal, 'r-2', 'ayse');
     const api = drive(createStudioApi({
+      allowOpenAccess: true,
       reader: journal,
       resume: async () => {
         throw new RunActorMismatchError(
@@ -102,10 +114,9 @@ describe('resume: sahiplik kilidinin Studio tarafı', () => {
     // söylerdi. Motorun yaptığını yanlış anlatan bir denetim kaydı, kayıt yokluğundan daha kötüdür:
     // yanlış tanıktır.
     const journal = new InMemoryJournal();
-    await seedSuspend(journal, 'r-5');
-    await journal.put(runKeys.approval('r-5', 'call-1'), { v: 1, decision: true, at: Date.now() });
-    await journal.put(runKeys.tool('r-5', 'call-1'), { status: 'succeeded' }); // iş çoktan oldu
-    const api = drive(createStudioApi({ reader: journal, resume: async () => ({ text: 'ok' }) }));
+    // The recorded yes and the work already done, both the store's: the question answered `true`, the call ran and succeeded.
+    await answeredAndRun(journal, 'r-5', 'call-1', true, { ran: true });
+    const api = drive(createStudioApi({ allowOpenAccess: true, reader: journal, resume: async () => ({ text: 'ok' }) }));
     await api(new Request('http://s/runs/r-5/resume', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ approvals: { 'call-1': false } }), // istenen: ret
@@ -123,6 +134,7 @@ describe('resume: sahiplik kilidinin Studio tarafı', () => {
     const journal = new InMemoryJournal();
     await seedSuspend(journal, 'r-3');
     const api = drive(createStudioApi({
+      allowOpenAccess: true,
       reader: journal,
       resume: async () => { throw new Error('replay entry-point mismatch: expected generate, found stream'); },
     }));

@@ -1,27 +1,35 @@
 // Governance endpoints: /approvals (approval inbox), /audit (audit log), /organizations (org counters + budget).
 import { describe, it, expect, vi } from 'vitest';
-import { InMemoryJournal, InMemoryStorage, toJournal, recordRunMetrics, withOrg } from '@gnldev/durable';
+import { InMemoryJournal, InMemoryStorage, toJournal, recordProcessorReport, BasicMemory, scoreRunMemoized, runOwnerOf, withOrg, readOwnBudget, writeBudget } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
+import { scopeOf } from '../../durable/src/store-scope.js';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
 
-/** Seeds a suspended run: the model produced a tool-call, the tool is waiting on the suspended sentinel. */
+// ONE copy of durable: the journal this file makes, the helper that seeds it and the code under test that reads it
+// must share one store link (a second copy refuses the first copy's journal by design), so `@gnldev/durable` is the
+// source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
+
+/**
+ * Seeds a suspended run through the store: the model produced a tool-call and the call asked a person (the engine's gate
+ * 'before-claim'), so the run is admitted, has its model step and one open approval question carrying the sentinel's
+ * `args` and `reason`. The run list, /approvals and the purge read the store; the old `<run>:input/:model:0/:tool:` keys are not read.
+ */
 async function seedSuspended(journal: InMemoryJournal, runId = 'sus-1') {
-  // `:input` is what persistInput writes on every run()/stream(), and what the per-run endpoints now
-  // use to decide whether the caller can see this run at all. A suspended run always has it; leaving it
-  // out described a run that cannot exist.
-  // `_v` because stampFormat puts it there: `:input` is a VERSIONED record, written by the journal
-  // rather than by a caller's payload, and that stamp is how runIdOfKey tells the two apart. The
-  // purge route asks the same question now, so a fixture without it describes a run the engine does
-  // not produce.
-  await journal.put(`${runId}:input`, { _v: 2, prompt: 'charge the card' });
-  await journal.put(`${runId}:model:0`, {
+  const epoch = await seedModelStep(journal, runId, {
     content: [{ type: 'tool-call', toolCallId: 'call-1', toolName: 'chargeCard', input: '{"amount":99}' }],
     finishReason: 'tool-calls',
-  });
-  await journal.put(`${runId}:tool:call-1`, {
-    status: 'suspended',
-    output: { __gnl_suspend: { toolCallId: 'call-1', toolName: 'chargeCard', args: { amount: 99 }, reason: 'high amount' } },
-  });
+  }, { end: 'none' });
+  const s = await scopeOf(journal, 'seedSuspended');
+  const call = { callId: `c-${runId}-call-1`, toolCallId: 'call-1', toolName: 'chargeCard', callAddress: `${runId}:tool:call-1`, argsHash: '0000000000000007', sideEffect: false };
+  await s.store.toolCalls.askPerson({
+    ...s.at, runId, attemptEpoch: epoch, call, pass: 'before-claim', kind: 'confirm', needs: 'confirm', questionId: 'call-1',
+    prompt: { title: 'high amount' },
+    sentinel: { __gnl_suspend: { toolCallId: 'call-1', toolName: 'chargeCard', args: { amount: 99 }, reason: 'high amount', kind: 'confirm' } },
+    denialReason: 'Confirmation denied.',
+  } as never);
 }
 
 // A run these endpoints can SEE. They now refuse an id that is not present in Studio's reader
@@ -30,7 +38,7 @@ async function seedSuspended(journal: InMemoryJournal, runId = 'sus-1') {
 // run that could actually exist; the previous empty journal described a call on a run nobody made.
 async function seeded(): Promise<InMemoryJournal> {
   const j = new InMemoryJournal();
-  for (const id of ['r1', 'run-1', 'r', 'abc', 'x', 'sus-1', 'sus-2']) await j.put(`${id}:input`, { prompt: 'seed' });
+  for (const id of ['r1', 'run-1', 'r', 'abc', 'x', 'sus-1', 'sus-2']) await seedModelStep(j, id, { content: [{ type: 'text', text: 'seed' }], finishReason: 'stop' });
   return j;
 }
 
@@ -38,7 +46,7 @@ describe('governance: /approvals', () => {
   it('lists suspended runs\' pending approvals with args/reason', async () => {
     const journal = new InMemoryJournal();
     await seedSuspended(journal);
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await (await call(app, '/approvals')).json();
     expect(res.items).toHaveLength(1);
     expect(res.items[0]).toMatchObject({
@@ -49,7 +57,7 @@ describe('governance: /approvals', () => {
 
   it('capabilities reports the governance flags', async () => {
     const journal = new InMemoryJournal();
-    const app = createStudioApi({ reader: journal, resume: async () => ({}), org: {} });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, resume: async () => ({}), org: {} });
     const caps = await (await call(app, '/capabilities')).json();
     expect(caps.approvals).toBe(true);
     expect(caps.audit).toBe(true);
@@ -61,7 +69,7 @@ describe('governance: /audit', () => {
   it('a resume decision lands in the audit log (approve + actor header)', async () => {
     const journal = new InMemoryJournal();
     await seedSuspended(journal);
-    const app = createStudioApi({ reader: journal, resume: async () => ({ text: 'continue' }) });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, resume: async () => ({ text: 'continue' }) });
 
     const res = await call(app, '/runs/sus-1/resume', {
       method: 'POST',
@@ -82,7 +90,7 @@ describe('governance: /audit', () => {
   it('a rejection is recorded as "deny"', async () => {
     const journal = new InMemoryJournal();
     await seedSuspended(journal, 'sus-2');
-    const app = createStudioApi({ reader: journal, resume: async () => ({}) });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, resume: async () => ({}) });
     await call(app, '/runs/sus-2/resume', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -99,11 +107,13 @@ describe('governance: DELETE /runs/:id (GDPR purge)', () => {
     const journal = new InMemoryJournal();
     await seedSuspended(journal, 'del-1');
     await seedSuspended(journal, 'del-10'); // a prefix neighbor — must NOT be touched
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     const res = await call(app, '/runs/del-1', { method: 'DELETE', headers: { 'x-gnl-actor': 'dpo@acme.co' } });
     expect(res.status).toBe(200);
-    expect((await res.json()).deleted).toBeGreaterThanOrEqual(2);
+    expect((await res.json()).deleted).toBe(1); // the purge reports the number of RUNS it deleted
+    expect(await journal.readRun('del-1')).toEqual([]); // the run and its records no longer read back
+    expect((await journal.readRun('del-10')).length).toBeGreaterThan(0);
 
     const runs = await (await call(app, '/runs')).json();
     const ids = runs.map((r: any) => r.runId);
@@ -125,27 +135,33 @@ describe('governance: DELETE /runs/:id refuses a row that no run wrote', () => {
     // 409 rather than 404 on purpose: the row really is there and the operator can see it listed.
     // Answering "not found" about something on their screen is its own kind of lie.
     const journal = new InMemoryJournal();
-    await journal.put('mem:alice:messages', [{ role: 'user', content: 'ALICE' }]);
-    await journal.put('mem:bob:messages', [{ role: 'user', content: 'BOB' }]);
-    await journal.put('mem:model:working', 'the poison');
-    const app = createStudioApi({ reader: journal });
+    // Threads on the store (the memory the engine keeps): two people's conversations, and a thread named `model`.
+    const memory = new BasicMemory(journal as never);
+    await memory.append('alice', [{ role: 'user', content: 'ALICE' }]);
+    await memory.append('bob', [{ role: 'user', content: 'BOB' }]);
+    // A thread named `model` (the old poison) is refused at write now ("would collide with the journal's key schema"), so it
+    // cannot make a ghost run row; a thread whose id IS the purged id stands in for it.
+    await memory.append('mem', [{ role: 'user', content: 'MEM' }]);
+    expect((await memory.getMessages('alice')).length, 'the threads are on the store before the purge').toBe(1);
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
-    // It really does list as a run — that is what makes the button reachable.
+    // The store admitted no run under `mem`: a memory-only id is not a run, so it is not listed either.
     const listed = await (await call(app, '/runs')).json();
-    expect(listed.map((r: any) => r.runId)).toContain('mem');
+    expect(listed.map((r: any) => r.runId)).not.toContain('mem');
 
     const res = await call(app, '/runs/mem', { method: 'DELETE', headers: { 'x-gnl-actor': 'dpo@acme.co' } });
     expect(res.status).toBe(409);
     expect((await res.json()).code).toBe('run_not_a_run');
 
-    expect(await journal.get('mem:alice:messages')).toEqual([{ role: 'user', content: 'ALICE' }]);
-    expect(await journal.get('mem:bob:messages')).toEqual([{ role: 'user', content: 'BOB' }]);
+    expect((await memory.getMessages('alice')).map((m: any) => m.content)).toEqual(['ALICE']);
+    expect((await memory.getMessages('bob')).map((m: any) => m.content)).toEqual(['BOB']);
+    expect((await memory.getMessages('mem')).map((m: any) => m.content)).toEqual(['MEM']);
   });
 
   it('CONTROL: a real run still purges — the guard must not lock the operator out', async () => {
     const journal = new InMemoryJournal();
     await seedSuspended(journal, 'real-1');
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await call(app, '/runs/real-1', { method: 'DELETE', headers: { 'x-gnl-actor': 'dpo@acme.co' } });
     expect(res.status).toBe(200);
   });
@@ -154,9 +170,11 @@ describe('governance: DELETE /runs/:id refuses a row that no run wrote', () => {
 describe('governance: /runs/:id/scores', () => {
   it('returns the memoized runtime scores (registry/scoreRun key scheme)', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('sc-run:proc:eval:len', { v: { score: 11 } });
-    await journal.put('sc-run:proc:eval:judge', { v: { score: 0.9, reason: 'good' } });
-    const app = createStudioApi({ reader: journal });
+    await seedModelStep(journal, 'sc-run', { content: [{ type: 'text', text: 'ok' }], finishReason: 'stop' });
+    // The scores `scoreRun` memoizes on the store, one per scorer name.
+    await scoreRunMemoized(journal as never, 'sc-run', { name: 'len', score: () => ({ score: 11 }) }, { output: 'ok' } as never);
+    await scoreRunMemoized(journal as never, 'sc-run', { name: 'judge', score: () => ({ score: 0.9, reason: 'good' }) }, { output: 'ok' } as never);
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await (await call(app, '/runs/sc-run/scores')).json();
     expect(res.scores.len).toEqual({ score: 11 });
     expect(res.scores.judge).toEqual({ score: 0.9, reason: 'good' });
@@ -164,31 +182,33 @@ describe('governance: /runs/:id/scores', () => {
 });
 
 describe('governance: /runs/:id/processors (compliance reports)', () => {
-  it('returns findings written via recordProcessorReport (@gnldev/durable procreport key scheme)', async () => {
+  it('returns findings written via recordProcessorReport (the processor reports of a run, on the store)', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('proc-run:procreport:pii-redactor:input', { v: { name: 'pii-redactor', phase: 'input', findings: { redactedCount: 2, types: ['email'] }, ts: 1 } });
-    await journal.put('proc-run:procreport:prompt-injection:input', { v: { name: 'prompt-injection', phase: 'input', findings: { matched: ['ignore previous'] }, ts: 2 } });
-    const app = createStudioApi({ reader: journal });
+    await seedModelStep(journal, 'proc-run', { content: [{ type: 'text', text: 'ok' }], finishReason: 'stop' });
+    const ctx = { journal, runId: 'proc-run' } as never;
+    await recordProcessorReport(ctx, 'pii-redactor', 'input', { redactedCount: 2, types: ['email'] });
+    await recordProcessorReport(ctx, 'prompt-injection', 'input', { matched: ['ignore previous'] });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await (await call(app, '/runs/proc-run/processors')).json();
     expect(res.reports).toHaveLength(2);
     expect(res.reports.map((r: any) => r.name).sort()).toEqual(['pii-redactor', 'prompt-injection']);
   });
 
   it('an empty list if there is no record (not 500)', async () => {
-    const app = createStudioApi({ reader: await seeded() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: await seeded() });
     const res = await (await call(app, '/runs/no-such-run/processors')).json();
     expect(res.reports).toEqual([]);
   });
 
   it('returns an empty list if the journal is not writable/listKeys (same pattern as scores/scheduler)', async () => {
     const bareReader = { listRuns: async () => [], readRun: async () => undefined };
-    const app = createStudioApi({ reader: bareReader as any });
+    const app = createStudioApi({ allowOpenAccess: true, reader: bareReader as any });
     const res = await (await call(app, '/runs/x/processors')).json();
     expect(res.reports).toEqual([]);
   });
 
   it('capabilities.processors is on for a writable+listKeys journal', async () => {
-    const app = createStudioApi({ reader: await seeded() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: await seeded() });
     const caps = await (await call(app, '/capabilities')).json();
     expect(caps.processors).toBe(true);
   });
@@ -196,11 +216,11 @@ describe('governance: /runs/:id/processors (compliance reports)', () => {
 
 describe('governance: /organizations (counters + budget)', () => {
   async function seedOrgRun(journal: InMemoryJournal, org: string, runId: string) {
-    await journal.put(`org:${org}:${runId}:model:0`, {
+    await seedModelStep(withOrg(journal, org), runId, {
       content: [{ type: 'text', text: 'ok' }],
       finishReason: 'stop',
       usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
-    });
+    }, { spend: { inputTokens: 100, outputTokens: 50 } });
   }
 
   it('lists organizations with usage counters; computes budget overrun + webhook fires ONCE', async () => {
@@ -213,6 +233,7 @@ describe('governance: /organizations (counters + budget)', () => {
     globalThis.fetch = (async (_url: any, init: any) => { hooks.push(JSON.parse(init.body)); return { ok: true }; }) as any;
     try {
       const app = createStudioApi({
+        allowOpenAccess: true,
         reader: journal,
         budgets: { default: { tokenLimit: 200 } }, // acme: 300 tokens → exceeds; globex: 150 → doesn't
         alerts: { webhook: 'http://alarm.local/hook' },
@@ -236,7 +257,7 @@ describe('governance: /organizations (counters + budget)', () => {
   it('a label saved via POST /organizations is returned in the GET /organizations response (bug: it used to never be read)', async () => {
     const journal = new InMemoryJournal();
     await seedOrgRun(journal, 'acme', 'r1');
-    const app = createStudioApi({ reader: journal, org: {} }); // POST /organizations requires multi-org
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, org: {} }); // POST /organizations requires multi-org
     const create = await call(app, '/organizations', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -255,13 +276,13 @@ describe('governance: /organizations (counters + budget)', () => {
     expect(globex.label).toBeUndefined();
   });
 
-  it('budget.inherited: true if the organization has no own __budget__ doc (inherited from default); false if it has its own doc', async () => {
+  it('budget.inherited: true if the organization has no own budget settings (inherited from default); false if it has its own', async () => {
     const journal = new InMemoryJournal();
     await seedOrgRun(journal, 'acme', 'r1');
     await seedOrgRun(journal, 'globex', 'r1');
-    await journal.put('__budget__:default', { tokenLimit: 1000 });
-    await journal.put('__budget__:acme', { tokenLimit: 500 }); // acme manages its own budget
-    const app = createStudioApi({ reader: journal });
+    await writeBudget(journal, 'default', { tokenLimit: 1000 });
+    await writeBudget(journal, 'acme', { tokenLimit: 500 }); // acme manages its own budget
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     const res = await (await call(app, '/organizations')).json();
     const acme = res.organizations.find((o: any) => o.id === 'acme');
@@ -272,8 +293,8 @@ describe('governance: /organizations (counters + budget)', () => {
 });
 
 describe('governance: /organizations (CRUD + audit)', () => {
-  async function seedOrgRun(journal: Pick<InMemoryJournal, 'put'>, org: string, runId: string) {
-    await journal.put(`org:${org}:${runId}:model:0`, {
+  async function seedOrgRun(journal: InMemoryJournal, org: string, runId: string) {
+    await seedModelStep(withOrg(journal, org), runId, {
       content: [{ type: 'text', text: 'ok' }],
       finishReason: 'stop',
       usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
@@ -282,7 +303,7 @@ describe('governance: /organizations (CRUD + audit)', () => {
 
   it('POST /organizations registers it; GET /organizations sees the same record', async () => {
     const journal = new InMemoryJournal();
-    const app = createStudioApi({ reader: journal, org: {} });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, org: {} });
     const H = { 'content-type': 'application/json' };
 
     const created = await (await call(app, '/organizations', { method: 'POST', headers: H, body: JSON.stringify({ id: 'acme' }) })).json();
@@ -296,18 +317,19 @@ describe('governance: /organizations (CRUD + audit)', () => {
     const journal = toJournal(storage.runs);
     await seedOrgRun(journal, 'acme', 'r1');
     // DELETE requires multi-org, and the storage it erases the organization from (`userErasure`).
-    const app = createStudioApi({ reader: journal, org: {}, userErasure: { storage } });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, org: {}, userErasure: { storage } });
 
     const put = await call(app, '/organizations/acme/budget', {
       method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tokenLimit: 50 }),
     });
     expect(put.status).toBe(200);
-    expect(await journal.get('__budget__:acme')).toMatchObject({ tokenLimit: 50 });
+    expect(await readOwnBudget(journal, 'acme')).toMatchObject({ tokenLimit: 50 });
 
+    expect((await runOwnerOf(withOrg(journal, 'acme') as never, 'r1')).state, 'the organization\'s run is on the store before the delete').toBe('owned');
     const del = await call(app, '/organizations/acme', { method: 'DELETE' });
     expect(del.status).toBe(200);
-    expect(await journal.get('org:acme:r1:model:0')).toBeUndefined();
-    expect(await journal.get('__budget__:acme')).toBeUndefined();
+    expect((await runOwnerOf(withOrg(journal, 'acme') as never, 'r1')).state, 'the organization\'s run is gone').toBe('missing');
+    expect(await readOwnBudget(journal, 'acme')).toBeUndefined();
 
     // org.* action names land in audit.
     const audit = await (await call(app, '/audit')).json();
@@ -321,7 +343,7 @@ describe('governance: /organizations (CRUD + audit)', () => {
     // For org.create/org.delete/org.budget, the relevant org IS the target → org=target should hold.
     const storage = new InMemoryStorage();
     const journal = toJournal(storage.runs);
-    const app = createStudioApi({ reader: journal, org: {}, userErasure: { storage } });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, org: {}, userErasure: { storage } });
 
     await call(app, '/organizations', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: 'blk1' }),
@@ -339,11 +361,11 @@ describe('governance: /organizations (CRUD + audit)', () => {
   });
 
   it('a deleted organization (no runs, only registered) does NOT remain in the GET /organizations list (tombstone filter)', async () => {
-    // Regression: "0 records deleted but it stays on screen". Delete writes null to __org__:id (tombstone),
-    // but the old GET still listed it via listKeys → the org came back.
+    // Regression: "0 records deleted but it stays on screen". The delete clears the organization's registration on the store,
+    // but a listing that did not filter on it still listed the org → it came back.
     const storage = new InMemoryStorage();
     const journal = toJournal(storage.runs);
-    const app = createStudioApi({ reader: journal, org: {}, userErasure: { storage } });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, org: {}, userErasure: { storage } });
 
     const create = await call(app, '/organizations', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: 'blk1' }),
@@ -361,7 +383,7 @@ describe('governance: /organizations (CRUD + audit)', () => {
 
   it('capabilities: organizations/orgManage flag names (old tenants/tenantManage REMOVED)', async () => {
     const journal = new InMemoryJournal();
-    const app = createStudioApi({ reader: journal, org: {} });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, org: {} });
     const caps = await (await call(app, '/capabilities')).json();
     expect(caps.organizations).toBe(true);
     expect(caps.orgManage).toBe(true);
@@ -381,11 +403,10 @@ describe('governance: /organizations (perf — materialized fast path, API-02)',
     const view = withOrg(journal, 'acme');
     // Seed a model step (so readRun/getRunCost WOULD see it if the scan path ran) then record it into
     // the materialized per-org counters — the same way registry.ts's post-run hook does in production.
-    await view.put('r1:model:0', { usage: { inputTokens: 60, outputTokens: 40, totalTokens: 100 } });
-    await recordRunMetrics(view, view, 'r1');
+    await seedModelStep(view, 'r1', { usage: { inputTokens: 60, outputTokens: 40, totalTokens: 100 } }, { spend: { inputTokens: 60, outputTokens: 40 } });
 
     const readRunSpy = vi.spyOn(journal, 'readRun');
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await (await call(app, '/organizations')).json();
 
     const acme = res.organizations.find((o: any) => o.id === 'acme');
@@ -394,33 +415,34 @@ describe('governance: /organizations (perf — materialized fast path, API-02)',
     expect(readRunSpy).not.toHaveBeenCalled();
   });
 
-  it('no materialized counters (plain journal.put, no recordRunMetrics): legacy scan path gives the SAME result as before', async () => {
+  it('no materialized counters (runs still open, nothing settled into the daily stats): legacy scan path gives the SAME result as before', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('org:acme:r1:model:0', {
+    await seedModelStep(withOrg(journal, 'acme'), 'r1', {
       content: [{ type: 'text', text: 'ok' }],
       finishReason: 'stop',
       usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-    });
-    await journal.put('org:acme:r2:model:0', {
+    }, { end: 'open' });
+    await seedModelStep(withOrg(journal, 'acme'), 'r2', {
       content: [{ type: 'text', text: 'ok' }],
       finishReason: 'stop',
       usage: { inputTokens: 20, outputTokens: 10, totalTokens: 30 },
-    });
+    }, { end: 'open' });
 
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await (await call(app, '/organizations')).json();
     const acme = res.organizations.find((o: any) => o.id === 'acme');
     expect(acme).toMatchObject({ id: 'acme', runs: 2, tokens: 45, source: 'scan' });
   });
 
-  it('org-scoped view has no countRunsByStatus (withOrg deliberately omits it) — GET /organizations does not crash', async () => {
+  it('org-scoped view counts its own runs by status (CHANGELOG: "`withOrg(journal, o)` … now answer `countRunsByStatus`, counted by the store in the organization only") — GET /organizations does not crash', async () => {
     const journal = new InMemoryJournal();
     const view = withOrg(journal, 'acme');
-    await view.put('r1:model:0', { usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } });
-    await recordRunMetrics(view, view, 'r1');
-    expect((view as any).countRunsByStatus).toBeUndefined(); // sanity: confirms the trap this test guards against
+    await seedModelStep(view, 'r1', { usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } }, { spend: { inputTokens: 1, outputTokens: 1 } });
+    // The organization's view answers the count, in the organization only (it used to omit it, the trap this test guards against).
+    expect(typeof (view as any).countRunsByStatus).toBe('function');
+    expect(Object.values(await (view as any).countRunsByStatus() as Record<string, number>).reduce((a, b) => a + b, 0), 'the view counts the one run it holds').toBe(1);
 
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await call(app, '/organizations');
     expect(res.status).toBe(200);
     const body = await res.json();

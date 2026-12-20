@@ -2,7 +2,7 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import {
-  DEFAULT_PRICING, priceFor, costOf, PRICING_KEY, readPricing, effectivePricingTable,
+  DEFAULT_PRICING, priceFor, costOf, writePricing, readPricing, effectivePricingTable,
   type PricingDoc,
 } from '../src/pricing.js';
 import { getRunCost } from '../src/cost.js';
@@ -53,7 +53,7 @@ describe('readPricing / effectivePricingTable — journal-backed versioned prici
       models: { 'gpt-4o-mini': { inputPer1M: 0.1, outputPer1M: 0.4 } },
       updatedAt: Date.now(),
     };
-    await j.put(PRICING_KEY, doc);
+    await writePricing(j, doc);
 
     expect(await readPricing(j)).toEqual(doc);
     const table = await effectivePricingTable(j);
@@ -70,7 +70,7 @@ describe('readPricing / effectivePricingTable — journal-backed versioned prici
 
   it('replace: true restores the whole-table semantics', async () => {
     const j = new InMemoryJournal();
-    await j.put(PRICING_KEY, {
+    await writePricing(j, {
       version: 1,
       replace: true,
       models: { 'gpt-4o-mini': { inputPer1M: 0.1, outputPer1M: 0.4 } },
@@ -90,7 +90,7 @@ describe('readPricing / effectivePricingTable — journal-backed versioned prici
     await runDurable({ runId: 'p1', journal: j, model, prompt: 'x' });
 
     // Custom/current pricing in the journal: gpt-4o-mini → in 1.0 out 2.0 /1M
-    await j.put(PRICING_KEY, {
+    await writePricing(j, {
       version: 1,
       models: { 'gpt-4o-mini': { inputPer1M: 1, outputPer1M: 2 } },
     } satisfies PricingDoc);

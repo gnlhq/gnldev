@@ -15,6 +15,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { InMemoryJournal, serverIdentityOf } from '@gnldev/durable';
 import { createMcpServer, serveMcp, type McpServerOptions } from '../src/server.js';
 import { usersByToken, subject, bearerOf } from './principals.js';
+import { dumpStoreTables } from '../../memory/test/store-rows.js';
 
 const tenantOf: McpServerOptions['identify'] = usersByToken({ 'acme-key': 'acme-ltd', 'other-key': 'other-co' });
 const acme = { authInfo: { token: 'acme-key' } };
@@ -332,7 +333,8 @@ describe('the gates do not damage each other', () => {
     });
     return { s, ran, journal };
   };
-  const keys = async (j: InMemoryJournal) => (await j.listKeys('')).filter((k: string) => !k.startsWith('__')).length;
+  // Every row of every table of the store the journal lives in (the store's own meta table is not a call record).
+  const keys = async (j: InMemoryJournal) => (await dumpStoreTables(j)).filter(([t]) => !t.startsWith('gnl_meta#'));
 
   it('a rate-limited call leaves NO journal record, so the retry is not poisoned', async () => {
     // The dangerous version of this: the refusal writes a claim, the caller waits for the window, and
@@ -343,9 +345,10 @@ describe('the gates do not damage each other', () => {
       const { s, ran, journal } = build({ maxCalls: 1, windowMs: 1_000 });
       await s.callTool({ name: 'ok_tool', arguments: { n: 1 }, idempotencyKey: 'k1', caller: acme });
       const before = await keys(journal);
+      expect(before.length, 'the first call left records, so "nothing added" below is not vacuous').toBeGreaterThan(0);
       const blocked: any = await s.callTool({ name: 'ok_tool', arguments: { n: 2 }, idempotencyKey: 'k2', caller: acme });
       expect(blocked.isError).toBe(true);
-      expect(await keys(journal), 'a refused call must journal nothing').toBe(before);
+      expect(await keys(journal), 'a refused call must journal nothing').toEqual(before);
       vi.advanceTimersByTime(1_001);
       const retry: any = await s.callTool({ name: 'ok_tool', arguments: { n: 2 }, idempotencyKey: 'k2', caller: acme });
       expect(retry?.isError, 'the same key must still be usable').toBeUndefined();

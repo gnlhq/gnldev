@@ -27,8 +27,10 @@ import { InMemoryJournal } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { readIncidents } from '../src/incidents.js';
 import { createBatch } from '../src/batch.js';
-import { writeXid } from '../src/xid.js';
-import { semKey } from '../src/semantic-dup.js';
+import { durableTool } from '../src/durable-tool.js';
+import { scopeOf } from '../src/store-scope.js';
+import { engineOf } from '../src/store/port.js';
+import { sideRecordsOnStore } from './store-side-rows.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 const model = (toolName: string, callId: string, args: unknown) =>
@@ -52,11 +54,38 @@ const semLimits = (modelId: string) => ({
 /** Reads the suspend question's text out of the journal (it lives on the sentinel, not the incident). */
 async function suspendReason(journal: InMemoryJournal, runId: string): Promise<string> {
   let reason = '';
-  for (const k of (await journal.listKeys('')).filter((x) => x.includes(runId))) {
-    const r = (await journal.get<any>(k))?.output?.__gnl_suspend?.reason;
+  for (const e of await journal.readRun(runId)) {
+    const r = (e.value as any)?.output?.__gnl_suspend?.reason;
     if (typeof r === 'string') reason = r;
   }
   return reason;
+}
+
+/**
+ * Work another channel did: the call that DID the work through the engine (`pay` as `acct-1` on `chat`), which leaves the
+ * cross-channel id as a store row (`writeXid` is removed; the id is the call's side row).
+ */
+async function doneOnChannel(journal: InMemoryJournal, keys: string[], item: { ref: string; amount: number }, runId: string, toolCallId: string) {
+  const ctx = { journal, runId, channel: 'chat', identity: { kind: 'user', id: 'acct-1', runId } } as never;
+  const tool = { description: 'pay', sideEffect: true, recover: async () => ({ done: false as const }), semanticIdentity: { keys }, effectClass: 'transactional' as const, execute: async () => ({ paid: true }) };
+  await durableTool(tool as never, ctx, 'pay').execute!(item as never, { toolCallId } as never);
+}
+
+/**
+ * What a PRE-FIX build left: a semantic row whose identity collapsed to '' (written by hand; today's engine refuses to write one).
+ * Every committed semantic row of the thread becomes the collapsed one, canonical 'act: ' and its vector included.
+ */
+async function collapseSemRows(journal: InMemoryJournal, canonical: string, vecB64: string): Promise<number> {
+  const sc = await scopeOf(journal, 'test');
+  const e = engineOf(sc.store);
+  const orgId = sc.at.orgId ?? '';
+  if (e.family === 'sql') {
+    const d = e.dialect;
+    const r = await e.query(`UPDATE ${d.table('call_claims')} SET ${d.id('identity')} = $1, ${d.id('canonical')} = $2, ${d.id('embedding')} = $3 WHERE ${d.id('org_id')} = $4 AND ${d.id('kind')} = 'sem'`, [JSON.stringify({ userID: '' }), canonical, JSON.stringify(vecB64), orgId]);
+    return r.rowCount ?? 0;
+  }
+  const r = await (e as any).coll('call_claims').updateMany({ org_id: orgId, kind: 'sem' }, { $set: { identity: { userID: '' }, canonical, embedding: vecB64 } });
+  return r.modifiedCount ?? 0;
 }
 
 describe('a broken identity declaration must not reach the XID layer', () => {
@@ -112,17 +141,20 @@ describe('a broken identity declaration must not reach the XID layer', () => {
 describe("a broken identity declaration must not decorate a confirm question", () => {
   it('a record written by a PRE-FIX build is no longer read back into the question', async () => {
     const journal = new InMemoryJournal();
-    // Exactly what the old code path would have stored: an identity that collapsed to ''.
+    // A real approved call leaves the thread's semantic row; then it is rewritten as the old code stored it: an identity that collapsed to ''.
+    const tools = { act: { sideEffect: true, confirm: true, semanticIdentity: { keys: ['userID'] }, execute: async () => ({ ok: 1 }) } };
+    const go = (runId: string, args: unknown, cid: string, approvals?: unknown) =>
+      runDurable({ runId, journal, stopWhen: stepCountIs(6), prompt: 'x', threadId: 't',
+        limits: semLimits('up-model'), tools, model: model('act', cid, args), ...(approvals ? { approvals } : {}) } as any);
+    await go('old', { userID: 'u-7' }, 'c0');
+    await go('old', { userID: 'u-7' }, 'c0', { c0: true });
     const canonical = 'act: ';
     const [vec] = await fakeEmbed([canonical]);
-    await journal.put(semKey('t', 'act', 'OLDHASH'), {
-      v: 1, toolName: 'act', argsHash: 'OLDHASH', embedModelId: 'up-model', templateVersion: '1',
-      canonical, vecB64: Buffer.from(new Float32Array(vec!).buffer).toString('base64'),
-      identity: { userID: '' }, amounts: {}, discriminators: {}, firstToolCallId: 'old-call', at: Date.now(),
-    });
-    const tools = { act: { sideEffect: true, confirm: true, semanticIdentity: { keys: ['userID'] }, execute: async () => ({ ok: 1 }) } };
-    await runDurable({ runId: 'up1', journal, stopWhen: stepCountIs(6), prompt: 'x', threadId: 't',
-      limits: semLimits('up-model'), tools, model: model('act', 'c1', { userId: 'u-99' }) } as any);
+    const vecB64 = Buffer.from(new Float32Array(vec!).buffer).toString('base64');
+    expect(await sideRecordsOnStore(journal, 'sem', 'thread', 't', 'act'), 'the thread held a semantic record before it was collapsed').toHaveLength(1);
+    expect(await collapseSemRows(journal, canonical, vecB64)).toBe(1);
+    expect((await sideRecordsOnStore(journal, 'sem', 'thread', 't', 'act'))[0].identity).toEqual({ userID: '' });
+    await go('up1', { userId: 'u-99' }, 'c1');
 
     const reason = await suspendReason(journal, 'up1');
     expect(reason).toContain('requires explicit confirmation');
@@ -169,7 +201,8 @@ describe('a broken identity declaration must not poison a batch preflight', () =
   it('a misspelled key used to classify EVERY item as "already done in another channel" (fresh 0 of 3)', async () => {
     const journal = new InMemoryJournal();
     // One cross-channel record, itself written under the broken declaration.
-    await writeXid(journal, { resourceId: 'acct-1', toolName: 'pay', identity: { reference: '' }, amounts: {}, channel: 'chat' }, 'other-run', 'old-call');
+    await doneOnChannel(journal, ['ref'], { ref: 'F-9', amount: 5 }, 'other-run', 'old-call');
+    expect(await sideRecordsOnStore(journal, 'xid', 'subject', 'acct-1', 'pay'), 'the other channel left its cross-channel id').toHaveLength(1);
     const p = await createBatch(journal, cfg(['reference']) as any).preflight('bx', three);
     expect(p.fresh).toBe(3);
     expect(p.xidHits).toHaveLength(0);
@@ -184,7 +217,7 @@ describe('a broken identity declaration must not poison a batch preflight', () =
 
   it('CONTROL: a sound declaration still reports the real cross-channel hit, and only that one', async () => {
     const journal = new InMemoryJournal();
-    await writeXid(journal, { resourceId: 'acct-1', toolName: 'pay', identity: { ref: 'f-2' }, amounts: {}, channel: 'chat' }, 'other-run', 'old-call');
+    await doneOnChannel(journal, ['ref'], { ref: 'F-2', amount: 20 }, 'other-run', 'old-call');
     const p = await createBatch(journal, cfg(['ref']) as any).preflight('bo', three);
     expect(p.xidHits.map((h) => h.itemKey)).toEqual(['F-2']);
     expect(p.fresh).toBe(2);

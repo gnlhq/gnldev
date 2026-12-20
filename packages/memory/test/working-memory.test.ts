@@ -1,8 +1,9 @@
 // Track 2: deepMerge (null=delete) + updateWorkingMemory tool round-trip (journaled exactly-once) + system + readOnly.
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
-import { InMemoryStorage, runDurable, workingMemoryScope } from '@gnldev/durable';
+import { InMemoryStorage, runDurable } from '@gnldev/durable';
 import { AgentMemory, deepMerge } from '../src/index.js';
+import { convOf, threadWmOnStore } from './store-rows.js';
 
 describe('Track 2 deepMerge', () => {
   it('merges recursively, null deletes, array is replaced', () => {
@@ -35,7 +36,7 @@ describe('Track 2 working memory tool', () => {
     const storage = new InMemoryStorage();
     const mem = new AgentMemory({ storage, workingMemory: { schema } });
     await runDurable({ runId: 'r1', journal: storage.runs, model: wmModel(), memory: mem, threadId: 'th', prompt: 'save' });
-    expect(await storage.memory.getWorkingMemory(workingMemoryScope.thread('th'))).toEqual({ name: 'Ada' });
+    expect(await threadWmOnStore(storage, 'th')).toEqual({ name: 'Ada' });
 
     let seenSystem = '';
     await runDurable({ runId: 'r2', journal: storage.runs, model: wmModel((s) => (seenSystem = s)), memory: mem, threadId: 'th', prompt: 'again' });
@@ -47,14 +48,15 @@ describe('Track 2 working memory tool', () => {
     const storage = new InMemoryStorage();
     const mem = new AgentMemory({ storage, workingMemory: { schema } });
     await runDurable({ runId: 'r', journal: storage.runs, model: wmModel(), memory: mem, threadId: 'th', prompt: 'save' });
-    expect(await storage.memory.getWorkingMemory(workingMemoryScope.thread('th'))).toEqual({ name: 'Ada' });
+    expect(await threadWmOnStore(storage, 'th')).toEqual({ name: 'Ada' });
     await runDurable({ runId: 'r', journal: storage.runs, model: wmModel(), memory: mem, threadId: 'th', prompt: 'save' });
-    expect(await storage.memory.getWorkingMemory(workingMemoryScope.thread('th'))).toEqual({ name: 'Ada' });
+    expect(await threadWmOnStore(storage, 'th')).toEqual({ name: 'Ada' });
   });
 
   it('readOnly: the tool is not registered but WM is injected into system', async () => {
     const storage = new InMemoryStorage();
     const mem = new AgentMemory({ storage, workingMemory: { schema, readOnly: true } });
+    await mem.createThread({ id: 'th', resourceId: '' });
     await mem.applyWorkingMemoryUpdate('th', { name: 'Eve' });
     const ctx = await mem.loadContext('th', {});
     expect(ctx.tools).toBeUndefined();
@@ -67,20 +69,22 @@ describe('Track 2 working memory mutex', () => {
   it('two concurrent updates to the SAME scope both land (merged, no lost update)', async () => {
     const storage = new InMemoryStorage();
     const mem = new AgentMemory({ storage, workingMemory: { schema } });
+    await mem.createThread({ id: 'th', resourceId: '' }); // a thread-scoped update on a thread with no record is refused (ThreadMissingError)
     // Without the lock this races: both read {} before either writes → one update is lost.
     await Promise.all([
       mem.applyWorkingMemoryUpdate('th', { name: 'Ada' }),
       mem.applyWorkingMemoryUpdate('th', { tier: 'gold' }),
     ]);
-    expect(await storage.memory.getWorkingMemory(workingMemoryScope.thread('th'))).toEqual({ name: 'Ada', tier: 'gold' });
+    expect(await threadWmOnStore(storage, 'th')).toEqual({ name: 'Ada', tier: 'gold' });
   });
 
   it('sequential updates still apply in order (unchanged behavior)', async () => {
     const storage = new InMemoryStorage();
     const mem = new AgentMemory({ storage, workingMemory: { schema } });
+    await mem.createThread({ id: 'th', resourceId: '' });
     await mem.applyWorkingMemoryUpdate('th', { name: 'Ada' });
     await mem.applyWorkingMemoryUpdate('th', { tier: 'gold' });
-    expect(await storage.memory.getWorkingMemory(workingMemoryScope.thread('th'))).toEqual({ name: 'Ada', tier: 'gold' });
+    expect(await threadWmOnStore(storage, 'th')).toEqual({ name: 'Ada', tier: 'gold' });
   });
 
   it('different scopeIds do not serialize each other', async () => {
@@ -88,10 +92,15 @@ describe('Track 2 working memory mutex', () => {
     const mem = new AgentMemory({ storage, workingMemory: { schema } });
     let releaseSlow!: () => void;
     const slowGate = new Promise<void>((r) => (releaseSlow = r));
-    const origGet = storage.memory.getWorkingMemory.bind(storage.memory);
-    (storage.memory as any).getWorkingMemory = async (scopeId: string) => {
-      if (scopeId === workingMemoryScope.thread('slow')) await slowGate;
-      return origGet(scopeId);
+    await mem.createThread({ id: 'slow', resourceId: '' });
+    await mem.createThread({ id: 'fast', resourceId: '' });
+    // The WM lives in the store now: hold the slow thread's update inside the store's own merge.
+    const c = await convOf(storage);
+    let slowHeld = false;
+    const origUpdate = c.memory.updateWorkingMemory.bind(c.memory);
+    (c.memory as any).updateWorkingMemory = async (i: any) => {
+      if (i.scope?.id === 'slow') { slowHeld = true; await slowGate; }
+      return origUpdate(i);
     };
 
     const slowPromise = mem.applyWorkingMemoryUpdate('slow', { name: 'Slow' });
@@ -102,10 +111,11 @@ describe('Track 2 working memory mutex', () => {
     // until releaseSlow() is called below, and the test would time out.
     await fastPromise;
     expect(fastDone).toBe(true);
+    expect(slowHeld).toBe(true); // the slow update really was held inside the store while the fast one finished
 
     releaseSlow();
     await slowPromise;
-    expect(await storage.memory.getWorkingMemory(workingMemoryScope.thread('fast'))).toEqual({ name: 'Fast' });
-    expect(await storage.memory.getWorkingMemory(workingMemoryScope.thread('slow'))).toEqual({ name: 'Slow' });
+    expect(await threadWmOnStore(storage, 'fast')).toEqual({ name: 'Fast' });
+    expect(await threadWmOnStore(storage, 'slow')).toEqual({ name: 'Slow' });
   });
 });

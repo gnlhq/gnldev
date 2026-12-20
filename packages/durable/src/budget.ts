@@ -1,59 +1,29 @@
-// Data-driven budget/quota: limits live in the journal (editable from Studio, the policy.ts pattern),
+// Data-driven budget/quota: limits live in the store (editable from Studio, the policy.ts pattern),
 // hosts (@gnldev/server) read them LIVE via checkBudget on the write path and return 402 on overrun → a
 // limit change does not require a deploy. Usage is computed post-hoc/exactly from journaled usage (cost.ts).
-import { runRecordKey } from './run-id-grammar.js';
 import type { Journal, JournalReader, RunSummary } from './journal.js';
 import { claim, listRunsArray, asReaderJournal, operatorJournal, type OperatorJournal } from './journal.js';
 import { OPEN_RUN_STATUSES } from './run-cursor.js';
 import { getRunCost, type RunCost } from './cost.js';
 import { effectivePricingTable, type ModelPricing } from './pricing.js';
-import { withOrg } from './organization.js';
+import { orgScopeOf, rootScopeParentOf, withOrg } from './organization.js';
+import { scopeOf, type StoreScope } from './store-scope.js';
+import { StoreViewRefusedError } from './store/errors.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { ASSERT_BUDGET_NAMES, BUDGET_LIMIT_NAMES } from './option-names.js';
 
-/** Journal key prefix for budget documents: `__budget__:<orgId>` + `__budget__:default`. */
-export const BUDGET_PRE = '__budget__:';
-
 /**
- * 1.1: Per-organization INCREMENTAL usage counter — a running-total document. Organization isolation
- * is INHERITED from journal SCOPING (just like the run/model/tool keys): in the root journal it lives
- * directly as `__usage__`, in the organization view (withOrg) it physically lives as
- * `org:<orgId>:__usage__` → there's NO NEED to add orgId to the key text,
- * it reads/writes the organization-view already set up by `getOrgUsage` (recordRunUsage is also
- * called from that same view — see run.ts).
- */
-export const USAGE_KEY = '__usage__';
-
-/**
- * H8a combined counter READ: atomic counters (written via incrBy) + the legacy USAGE_KEY value.
- * Migration story: the accumulation from the old deployment stays in legacy, new increments go to
- * counters; total = the sum of the two (clamped to 0 against negative drift). If neither exists, undefined.
+ * THE ORGANIZATION'S USAGE COUNTER: the store's `org_usage` row (B5-S2), written by every run's ending in its own
+ * transaction (the ending's counts, once per run). `undefined` when the organization has none yet.
  */
 async function readUsageCounter(view: Partial<Journal>): Promise<OrganizationUsage | undefined> {
-  const legacy = typeof view.get === 'function' ? await view.get<OrganizationUsage>(USAGE_KEY) : undefined;
-  const ctr = await (view as Pick<Journal, 'getCounters'>).getCounters(USAGE_KEY); // a guarantee of every journal (JOURNAL_GUARANTEES)
-  if (!legacy && !ctr) return undefined;
-  const sum = (a?: number, b?: number) => Math.max(0, (a ?? 0) + (b ?? 0));
-  return {
-    runs: sum(legacy?.runs, ctr?.runs),
-    tokens: sum(legacy?.tokens, ctr?.tokens),
-    costUsd: sum(legacy?.costUsd, ctr?.costUsd),
-  };
-}
-
-/** H8a combined counter WRITE (delta): `incrBy`, ENGINE-INTERNAL ATOMIC (lost updates are impossible, no hot-row read-modify-write). */
-async function addUsage(journal: Pick<Journal, 'incrBy'>, delta: OrganizationUsage): Promise<void> {
-  await journal.incrBy(USAGE_KEY, { runs: delta.runs, tokens: delta.tokens, costUsd: delta.costUsd });
-}
-
-
-/**
- * The idempotency marker that flags a run as having been added to the counter. Written with the
- * `${runId}:` prefix → is AUTOMATICALLY caught by `purgeRun`'s `${runId}:*` deletion (the marker
- * goes away too when the run is deleted).
- */
-export function usageCountedKey(runId: string): string {
-  return runRecordKey(runId, 'usage-counted');
+  const s = await scopeOf(view, 'getOrgUsage');
+  // The raw root journal's usage is every organization's with the root's, as its run list is (today's root journal
+  // listed and priced the organizations' runs too); the root scope (`withRootScope`) and an organization read their own.
+  const raw = s.at.orgId === '' && orgScopeOf(view) === undefined && rootScopeParentOf(view) === undefined;
+  const row = await s.store.metrics.readOrgUsage(raw ? { via: s.at.via, across: true } : { ...s.at });
+  if (!row) return undefined;
+  return { runs: row.runs, tokens: row.totalTokens, costUsd: Number(row.costUsd) };
 }
 
 export interface BudgetLimit {
@@ -77,9 +47,9 @@ export interface BudgetCheck {
 
 /**
  * Usage cost cache (optional, SAFETY NET): a completed run's cost doesn't change (journal is
- * append-only), so it's memoized under the `<orgId>:<runId>` key. As of 1.1 this cache is used ONLY on
- * the FULL-SCAN paths (lazy backfill when there's no counter) — it never enters the hot path while a
- * counter exists. Suspended runs are ALWAYS recomputed (not yet final).
+ * append-only), so it's memoized under the `<orgId>:<runId>` key. It is used ONLY on the full-scan path
+ * (the organization has no `org_usage` row yet) — never while the row exists. Open runs are ALWAYS
+ * recomputed (not yet final).
  */
 export type UsageCostCache = Map<string, RunCost>;
 
@@ -155,24 +125,17 @@ async function openRunsAndCount(source: Partial<JournalReader>): Promise<{ open:
 
 /**
  * Total usage for an organization (or the orgless root scope).
- * 1.1: reads the incremental counter (`__usage__`) FIRST — if present, no FULL SCAN happens (O(1)).
- * The counter holds only the total of COMPLETED runs (`recordRunUsage` is only called when a run
- * finishes); the LIVE usage of still-suspended runs is computed separately (only for them) and added
- * to the total.
- * If the counter is MISSING (old data / first use): it computes via the existing full scan AND does a
- * lazy backfill — it writes + marks the counter ONLY for COMPLETED runs (suspended ones are not
- * marked → when they finish, `recordRunUsage` adds them the normal way, no double counting).
+ * Reads the store's `org_usage` row FIRST: every run's ending adds what the run spent, once per run, in the
+ * ending's own transaction. A deletion subtracts nothing (design B21): what was spent stays spent. The live
+ * spend of the runs not yet ended (running, suspended) is priced separately (only for them) and added.
+ * With no row yet (an organization no ending has reached), it prices every run by a full scan and writes nothing.
  *
- * AUDIT (scale finding, budget.ts:~159-171): even WHEN the counter exists, `listAllRuns` (a full page
- * scan) was being done on every call just to find suspended-run cost — in an organization with 100k
- * runs of history that's O(N) per run start. The `strictSuspendedCost` parameter separates this out:
- * `true` (DEFAULT, this function's old/only behavior — backward compatible): even when the counter
- *     exists, a full scan is done to find suspended runs, their live costs are added to the total.
- * Code calling `getOrgUsage` directly (e.g. Studio/reporting) gets the same result UNCHANGED.
- * `false`: when the counter exists, the full scan is SKIPPED ENTIRELY — the returned usage is
- * ONLY the total of COMPLETED runs (from the counter); the not-yet-finished cost of suspended runs
- *     is NOT included (a documented approximation — once finished, `recordRunUsage` adds it the normal
- *     way, delayed but exact). `checkBudget`/`assertBudget` use this as the default (see there).
+ * `strictSuspendedCost`:
+ * `true` (DEFAULT): when the row exists, the open runs are listed (the `gnl_runs_open` index) and their live
+ *     cost is added to the total.
+ * `false`: when the row exists, the listing is SKIPPED ENTIRELY — the returned usage is ONLY what the endings
+ *     counted; the spend of runs not yet ended is NOT included (a documented approximation — their endings add
+ *     it, delayed but exact).
  */
 export async function getOrgUsage(
   reader: JournalReader & Partial<Journal>,
@@ -200,11 +163,11 @@ export async function getOrgUsage(
   const pricing = async (): Promise<Record<string, ModelPricing>> =>
     (cachedPricing ??= await effectivePricingTable(view as never));
 
-  const counted = await readUsageCounter(view); // H8a: sum of counters + legacy
+  const counted = await readUsageCounter(view);
   if (counted) {
     if (!strictSuspendedCost) {
-      // Fast path: the counter ALONE is considered sufficient → listAllRuns is NEVER entered (O(1)).
-      // The live cost of suspended runs is IGNORED this round (recordRunUsage adds it once finished).
+      // Fast path: the endings' count ALONE → listAllRuns is NEVER entered (O(1)).
+      // The live cost of runs not yet ended is IGNORED this round (their endings add it).
       return { runs: counted.runs, tokens: counted.tokens, costUsd: counted.costUsd };
     }
     const read = await openRunsAndCount(view);
@@ -212,7 +175,8 @@ export async function getOrgUsage(
     let extraTokens = 0;
     let extraCostUsd = 0;
     for (const r of runs) {
-      if (r.status === 'completed') continue; // already included in the counter
+      // Every ENDED run is in the counter (its ending counted it); an open one (running, suspended) is priced live.
+      if (r.status !== 'running' && r.status !== 'suspended') continue;
       const rc = await getRunCost(view, r.runId, { pricing: await pricing() }); // suspended: always live (not final)
       extraTokens += rc.totalTokens;
       extraCostUsd += rc.costUsd;
@@ -220,13 +184,10 @@ export async function getOrgUsage(
     return { runs: read ? read.total : runs.length, tokens: counted.tokens + extraTokens, costUsd: counted.costUsd + extraCostUsd };
   }
 
-  // No counter → full-scan fallback (old behavior, same result).
+  // No `org_usage` row yet → full-scan fallback; nothing is written (the row is the endings' alone).
   const runs = await listAllRuns(view);
   let tokens = 0;
   let costUsd = 0;
-  let backfillRuns = 0;
-  let backfillTokens = 0;
-  let backfillCostUsd = 0;
   for (const r of runs) {
     const cacheKey = `${orgId ?? ''}:${r.runId}`;
     const completed = r.status === 'completed';
@@ -237,60 +198,59 @@ export async function getOrgUsage(
     }
     tokens += rc.totalTokens;
     costUsd += rc.costUsd;
-    if (completed) {
-      backfillRuns++;
-      backfillTokens += rc.totalTokens;
-      backfillCostUsd += rc.costUsd;
-    }
-  }
-  // Lazy backfill: populate the counter + mark only completed runs (best-effort; skip if view isn't writable).
-  if (typeof view.get === 'function' && typeof view.put === 'function') {
-    for (const r of runs) {
-      if (r.status !== 'completed') continue;
-      const marker = usageCountedKey(r.runId);
-      if ((await view.get(marker)) === undefined) await view.put(marker, true);
-    }
-    await view.put(USAGE_KEY, { runs: backfillRuns, tokens: backfillTokens, costUsd: backfillCostUsd });
   }
   return { runs: runs.length, tokens, costUsd };
 }
 
 /**
- * 1.1: ADD the cost to the counter once a run COMPLETES (no interrupts). Called from the run-finish
- * path of `runDurable`/`streamDurable` (same pattern as memAppended). Exactly-once: if the
- * `${runId}:usage-counted` marker EXISTS, it's a no-op (resume/replay doesn't double count). The
- * marker is placed AFTER the incremented total is WRITTEN — if a crash happens BETWEEN the put and
- * the marker, there is a narrow window where the increment could be lost; this is the SAME accepted
- * boundary as the existing memory-append idempotency (`runKeys.memAppended`).
- * `journal` is used AS GIVEN (root OR scoped via `withOrg`) → there's no need to separately know the
- * orgId, isolation is inherited from journal scoping (`getOrgUsage` reads the same scoping).
- * Best-effort: silently skipped if the journal doesn't support `get`/`put`/`readRun` (the counter is optional).
+ * Read the budget limit from the store behind the journal (from the ROOT journal — the budget is managed by the
+ * operator, it cannot be written/read from within the organization view, which answers `undefined`): the
+ * organization's own limits (`org_settings`) first, the platform default (`store_facts` `budget_default`) if absent.
+ * A journal with no port is refused (StorePortMissingError).
  */
-export async function recordRunUsage(journalArg: OperatorJournal, runId: string): Promise<void> {
-  const journal = operatorJournal(journalArg);
-  if (typeof journal.get !== 'function' || typeof journal.put !== 'function') return;
-  if (typeof journal.readRun !== 'function') return;
-  const marker = usageCountedKey(runId);
-  // H8a ordering fix: MARKER FIRST (atomic claim) — the old order (write counter → write marker) would
-  // DOUBLE COUNT on retry if it crashed BETWEEN the two writes. Now: whoever doesn't win the marker
-  // never counts; a crash AFTER the marker = an undercount (the safe side for budget — never overbills).
-  if (!(await claim(journal as Journal, marker, true))) return; // already counted / lost the race
-  const cost = await getRunCost(journal as JournalReader, runId);
-  await addUsage(journal, { runs: 1, tokens: cost.totalTokens, costUsd: cost.costUsd });
+export async function readBudget(journal: Partial<Journal>, orgId?: string): Promise<BudgetLimit | undefined> {
+  const s = await scopeOf(journal, 'readBudget');
+  if (!isRootScope(s)) return undefined;
+  return s.store.owners.readBudget({ via: s.at.via, ...(orgId ? { orgId } : {}) });
 }
 
 /**
- * Read the budget limit from the journal (from the ROOT journal — the budget is managed by the
- * operator, it cannot be written/read from within the organization view): `__budget__:<id>` first,
- * `__budget__:default` if absent.
+ * The organization's OWN limits, without the default: `undefined` when it has none (or from an organization view).
+ * @internal — plumbing for Studio's organization list ("inherited" flag), not a host API.
  */
-export async function readBudget(journal: Partial<Journal>, orgId?: string): Promise<BudgetLimit | undefined> {
-  if (typeof journal.get !== 'function') return undefined;
-  const own = orgId ? await journal.get<BudgetLimit>(BUDGET_PRE + orgId) : undefined;
-  if (own && (own.usdLimit != null || own.tokenLimit != null)) return own;
-  const def = await journal.get<BudgetLimit>(BUDGET_PRE + 'default');
-  return def && (def.usdLimit != null || def.tokenLimit != null) ? def : undefined;
+export async function readOwnBudget(journal: Partial<Journal>, orgId: string): Promise<BudgetLimit | undefined> {
+  const s = await scopeOf(journal, 'readOwnBudget');
+  if (!isRootScope(s)) return undefined;
+  return s.store.owners.readOwnBudget({ via: s.at.via, orgId });
 }
+
+/**
+ * Sets (or, with no limit given, clears) an organization's budget, or the platform default's with `orgId` `'default'`;
+ * returns the limits as stored (what is enforced; `null`: none). Written through the ROOT journal only: an
+ * organization view is refused, as it never reached the budget.
+ * @internal — Studio's `PUT /organizations/:id/budget`, not a host API.
+ */
+export async function writeBudget(
+  journal: Partial<Journal>, orgId: string, limits: { usdLimit?: number | null; tokenLimit?: number | null },
+): Promise<BudgetLimit | null> {
+  const s = await scopeOf(journal, 'writeBudget');
+  if (!isRootScope(s)) throw new StoreViewRefusedError('writeBudget', 'an organization view', 'the budget is managed by the operator, through the root journal.');
+  return s.store.owners.setBudget({ via: s.at.via, orgId, usdLimit: limits.usdLimit, tokenLimit: limits.tokenLimit });
+}
+
+/**
+ * The organization purge's last step for the budget: clears the organization's own limits (1 when it had any, else 0:
+ * what the purge counts as deleted). @internal — `executePlan`'s `org-records` step.
+ */
+export async function clearOrganizationBudget(journal: Partial<Journal>, orgId: string): Promise<number> {
+  const had = await readOwnBudget(journal, orgId);
+  if (!had) return 0;
+  await writeBudget(journal, orgId, {});
+  return 1;
+}
+
+/** An unbound port is the root scope: its `at` names organization `''`; an organization view's names none. */
+const isRootScope = (s: StoreScope): s is StoreScope & { at: { via: unknown; orgId: string } } => s.at.orgId !== undefined;
 
 /** Plain overrun check. */
 export function isBudgetExceeded(usage: OrganizationUsage, limit?: BudgetLimit): boolean {
@@ -301,15 +261,14 @@ export function isBudgetExceeded(usage: OrganizationUsage, limit?: BudgetLimit):
 }
 
 /**
- * Write-path budget gate: effective limit = journal (`__budget__:*`) > `fallback` (host config).
+ * Write-path budget gate: effective limit = the store's budget settings (`readBudget`) > `fallback` (host config).
  * If there's no limit, usage is NOT COMPUTED (a zero-cost early exit) → a budget-less setup isn't slowed down.
  *
- * (concurrent/in-flight bypass): the `__usage__` counter accrues ONLY on completion
- * (`recordRunUsage`), so gating against the counter alone lets N concurrent runs each pass the check
- * (completed total = $0) and collectively blow past the cap before any completes. The gate must see
- * the LIVE cost of still-suspended/in-flight runs — so `strictSuspendedCost` here now DEFAULTS to
- * `true`: when the counter exists it is topped up with the live cost of every non-completed run (via
- * `getOrgUsage`'s scan). This is the ONLY-STRICTER / fail-safe direction for a budget (it can reject
+ * (concurrent/in-flight bypass): `org_usage` accrues ONLY at a run's ending, so gating against it alone
+ * lets N concurrent runs each pass the check (counted total = $0) and collectively blow past the cap
+ * before any ends. The gate must see the LIVE cost of the runs not yet ended — so `strictSuspendedCost`
+ * here DEFAULTS to `true`: the row is topped up with the live cost of every open run (via
+ * `getOrgUsage`'s listing). This is the ONLY-STRICTER / fail-safe direction for a budget (it can reject
  * earlier, never later).
  *
  * PERF TRADE-OFF (was the reason for the old `false` default): this scans runs on the write path —

@@ -1,49 +1,50 @@
-// The ownership trace (`resthr:<person>:<thread>`) is what lets an erasure request reach a thread
-// whose runs retention already deleted. Its two halves are pure ADAPTER behaviour — a prefix scan
-// and a prefix delete — so they are measured on every storage rather than argued from one.
+// Erasure reaches a thread whose runs retention already deleted. 0.18 found it through an ownership trace
+// (`resthr:<person>:<thread>`) that `purgeRun` left; nothing writes one any more, and the store's `threads` rows carry the
+// owner for as long as the thread exists, so the thread is found by the owner column. This measures that on every storage
+// rather than arguing it from one.
 //
-// The neighbour row is the point of the matrix. `resthr:p-1:` and `resthr:p-1X:` differ by one
-// character at the boundary, which is exactly the shape a range scan gets wrong: erasing one person
-// must not touch the next one along. A backend that implements listKeys as `LIKE prefix || '%'`
-// without escaping, or as a range with the wrong upper bound, passes every single-tenant test and
-// fails this one.
+// The neighbour is the point of the matrix. `p-1` and `p-1X` differ by one character at the boundary, which is the shape a
+// prefix match gets wrong: erasing one person must not touch the next one along, whose thread id even EXTENDS the purged
+// one's (`th:a` / `th:a:b`).
 import { describe, it, expect } from 'vitest';
-import { newDb } from 'pg-mem';
-import { InMemoryStorage, toJournal } from '../src/index.js';
+import { InMemoryStorage } from '../src/in-memory-storage.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
+import type { Storage } from '../src/storage.js';
+import { toJournal } from '../src/index.js';
 import { purgeResource } from '../src/retention.js';
+import { freshPostgresDatabase } from './real-backends.js';
+import { threadRowsOnStore } from './store-side-rows.js';
 
-const backends: [string, () => Promise<any>][] = [
-  ['InMemoryStorage', async () => toJournal(new InMemoryStorage().runs)],
-  ['PostgresStorage(pg-mem)', async () => { const { Pool } = newDb().adapters.createPg(); const s = new PostgresStorage({ pool: new Pool() }); await (s as any).init?.(); return toJournal(s.runs); }],
+const PG_URL = process.env.GNL_PG_URL;
+const backends: [string, () => Promise<Storage>][] = [
+  ['InMemoryStorage', async () => new InMemoryStorage()],
+  ['SqliteStorage', async () => new SqliteStorage(':memory:')],
+  ...(PG_URL ? [['PostgresStorage (real)', async () => new PostgresStorage({ connectionString: await freshPostgresDatabase(PG_URL) }) as Storage] as [string, () => Promise<Storage>]] : []),
 ];
-try {
-  const probe = new SqliteStorage();
-  (probe as any).close?.();
-  backends.splice(1, 0, ['SqliteStorage', async () => { const s = new SqliteStorage(':memory:'); await (s as any).init?.(); return toJournal(s.runs); }]);
-} catch {
-  // node:sqlite unavailable → the row is skipped, visibly, rather than silently shrinking the matrix.
-}
 
 for (const [name, make] of backends) {
-  describe(`erasure through the ownership trace — ${name}`, () => {
-    it('follows the trace to the thread, erases the trace too, and stops at the next person', async () => {
-      const j = await make();
-      // A threadId containing ':' — the key is `resthr:<person>:<thread>` and everything after the
-      // person's boundary is the threadId, colons and all.
-      await j.put('resthr:p-1:th:a', { at: 1 });
-      await j.put('xthr:th:a:sem-pay-h1', { v: 1, canonical: 'pay: iban-tr55' });
+  describe(`erasure through the thread's owner row — ${name}`, () => {
+    it('follows the owner to the thread (no run left), erases its messages too, and stops at the next person', async () => {
+      const storage = await make();
+      await storage.init?.();
+      const m = storage.memory!;
+      // A threadId containing ':' — everything after the person's boundary is the threadId, colons and all. No run was ever
+      // admitted on either thread: the rows are what the person's erasure has to find.
+      await m.upsertThread({ id: 'th:a', resourceId: 'p-1' });
+      await m.appendMessages('th:a', [{ role: 'user', message: { role: 'user', content: 'pay: iban-tr55' } }] as never);
       // The neighbour whose id EXTENDS the purged one.
-      await j.put('resthr:p-1X:other', { at: 1 });
-      await j.put('xthr:other:sem-pay-h2', { v: 1, canonical: 'pay: someone-else' });
+      await m.upsertThread({ id: 'th:a:b', resourceId: 'p-1X' });
+      await m.appendMessages('th:a:b', [{ role: 'user', message: { role: 'user', content: 'pay: someone-else' } }] as never);
+      const journal = toJournal(storage.runs);
+      expect(await threadRowsOnStore(journal), 'both threads were seeded').toEqual(['p-1:th:a', 'p-1X:th:a:b']);
+      expect((await m.getMessages('th:a')).items.length, 'her message was seeded').toBe(1);
 
-      await purgeResource(j, 'p-1');
+      await purgeResource(journal, 'p-1');
 
-      expect(await j.listKeys('xthr:th:a:'), "the person's own argument survived their erasure request").toEqual([]);
-      expect(await j.listKeys('resthr:p-1:'), 'the trace names a person and must not outlive them').toEqual([]);
-      expect((await j.listKeys('resthr:p-1X:')).length, 'erasing one person swept the next one along').toBe(1);
-      expect((await j.listKeys('xthr:other:')).length).toBe(1);
+      expect(await threadRowsOnStore(journal), "the person's own thread survived their erasure request; the next person's thread must stay").toEqual(['p-1X:th:a:b']);
+      expect((await m.getMessages('th:a')).items, "the person's own message survived their erasure request").toEqual([]);
+      expect((await m.getMessages('th:a:b')).items.length, 'erasing one person swept the next one along').toBe(1);
     });
   });
 }

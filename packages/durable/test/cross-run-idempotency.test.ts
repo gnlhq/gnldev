@@ -6,6 +6,8 @@ import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { durableTool } from '../src/durable-tool.js';
 import { withOrg } from '../src/organization.js';
+import { purgeCrossRunClaims } from '../src/retention.js';
+import { windowCountOnStore } from './store-window-rows.js';
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -129,7 +131,7 @@ describe('cross-run idempotency — PARALLEL race across TWO DIFFERENT runs', ()
   });
 });
 
-describe('cross-run idempotency — cleanup via deletePrefix("xrun:")', () => {
+describe('cross-run idempotency — cleanup via purgeCrossRunClaims', () => {
   it('after purging the cross-run namespace, the SAME arguments execute again', async () => {
     const journal = new InMemoryJournal();
     let calls = 0;
@@ -147,11 +149,37 @@ describe('cross-run idempotency — cleanup via deletePrefix("xrun:")', () => {
     const o1 = await makeTool('run-C1').execute!({ orderId: 'Y' }, { toolCallId: 'c1' });
     expect(calls).toBe(1);
 
-    const deleted = await journal.deletePrefix('xrun:');
+    // The cleanup is the store's published removal of the cross-run window (the claims are rows of the store, not journal keys).
+    const { deleted } = await purgeCrossRunClaims(journal);
     expect(deleted).toBeGreaterThan(0); // documents the purge path from types.ts's TSDoc
 
     const o2 = await makeTool('run-C2').execute!({ orderId: 'Y' }, { toolCallId: 'c2' });
     expect(calls).toBe(2); // record was purged → re-executed
     expect(o2).not.toEqual(o1);
+  });
+});
+
+describe('cross-run idempotency — the 0.18 cleanup path is gone, the claim stays', () => {
+  // CHANGELOG (K34): "No handle, journal or view can be read or written by key ... on `Journal` ... `deletePrefix`, `applyBatch` ..."
+  // are removed. The prefix cleanup `journal.deletePrefix('xrun:')` (once refused with CrossRunPrefixDeleteError) cannot be asked at all now:
+  // no key-based delete reaches a cross-run claim, and the one way to delete the window is `purgeCrossRunClaims`.
+  it("a journal has no prefix delete (root and organization), and the claim is not lost: only purgeCrossRunClaims removes it", async () => {
+    const journal = new InMemoryJournal();
+    let calls = 0;
+    const makeTool = (runId: string) =>
+      durableTool({ idempotency: 'args' as const, idempotencyWindow: 'cross-run' as const, execute: async () => { calls++; return { charged: 10 }; } }, { journal, runId }, 'charge');
+    await makeTool('run-D1').execute!({ orderId: 'Z' }, { toolCallId: 'c1' });
+    expect(await windowCountOnStore(journal, { scopeKind: 'org', toolName: 'charge' })).toBe(1);
+
+    for (const j of [journal, withOrg(journal, 'acme')] as any[]) {
+      expect(j.deletePrefix, 'a key-based delete would reach the claim').toBeUndefined();
+      expect(j.applyBatch, 'a key-based batch would reach the claim').toBeUndefined();
+    }
+
+    expect(await windowCountOnStore(journal, { scopeKind: 'org', toolName: 'charge' }), 'the record is still there').toBe(1);
+    await makeTool('run-D2').execute!({ orderId: 'Z' }, { toolCallId: 'c2' });
+    expect(calls, 'the claim was lost').toBe(1);
+    expect((await purgeCrossRunClaims(journal)).deleted, 'the published removal deletes it').toBe(1);
+    expect(await windowCountOnStore(journal, { scopeKind: 'org', toolName: 'charge' })).toBe(0);
   });
 });

@@ -1,9 +1,15 @@
 // Lab experiments kept under `<runId>:derived:` change nothing the run views show and are not listed to
 // another organization by naming the run; old or broken `:memctx` shapes do not break the memory-context route.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, withOrg, completeRunOnStore } from '@gnldev/durable';
+import { scopeOf } from '../../durable/src/store-scope.js';
+import { seedModelStep } from '../../durable/test/store-seed.js';
 import { createStudioApi, type StudioLab } from '../src/server.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the journal this file makes, the helper that admits on it and the server that reads it must all
+// share one store link, so `@gnldev/durable` is the source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const authProvider = {
   authenticate: (req: Request) => {
@@ -19,13 +25,19 @@ const AS = { acme: { authorization: 'Bearer acme' }, globex: { authorization: 'B
 // Diagnostics, printed with GNL_TEST_VERBOSE=1.
 const log = (...a: unknown[]) => void (process.env.GNL_TEST_VERBOSE && process.stdout.write(`AUDIT ${a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ')}\n`));
 
+/** A completed run of `org` on the store: admitted for `support`, its model step answered, its input frozen (with `memoryLayout` when given), then ended. */
+async function seedRun(journal: InMemoryJournal, org: string, runId: string, memoryLayout?: unknown): Promise<void> {
+  const scoped = withOrg(journal, org);
+  const epoch = await seedModelStep(scoped, runId, { content: [{ type: 'text', text: 'ok' }], finishReason: 'stop', usage: { inputTokens: 10, outputTokens: 1, totalTokens: 11 } },
+    { end: 'open', entityName: 'support' });
+  const s = await scopeOf(scoped, 'seedRun');
+  expect(await s.store.messages.freezeInput({ ...s.at, runId, attemptEpoch: epoch, freeze: { input: { prompt: 'hi' }, origin: 'host', ...(memoryLayout !== undefined ? { memoryLayout } : {}) } } as never)).toBe('frozen');
+  await completeRunOnStore(scoped, runId, epoch);
+}
+
 async function seeded() {
   const j = new InMemoryJournal();
-  for (const [org, run] of [['acme', 'r-acme'], ['globex', 'r-globex']] as const) {
-    await j.put(`org:${org}:${run}:input`, { prompt: 'hi', agent: 'support', at: 1 });
-    await j.put(`org:${org}:${run}:model:0`, { content: [{ type: 'text', text: 'ok' }], finishReason: 'stop', usage: { inputTokens: { total: 10 }, outputTokens: { total: 1 } } });
-    await j.put(`org:${org}:${run}:outcome`, { status: 'completed', at: 3 });
-  }
+  for (const [org, run] of [['acme', 'r-acme'], ['globex', 'r-globex']] as const) await seedRun(j, org, run);
   return j;
 }
 const lab: StudioLab = {
@@ -84,8 +96,8 @@ describe('kept experiments under the run do not change what the run views show',
     };
     const app = createStudioApi({ reader: j, auth: authProvider as any, lab });
     for (const [name, rec] of Object.entries(shapes)) {
-      await j.put(`org:acme:r-acme:memctx`, rec);
-      const r = await call(app, '/runs/r-acme/memory-context', { headers: AS.acme });
+      await seedRun(j, 'acme', `r-${name}`, rec); // a run whose frozen input carries this shape of record
+      const r = await call(app, `/runs/r-${name}/memory-context`, { headers: AS.acme });
       const body = await r.json();
       log('memctx-route', name, r.status, JSON.stringify(body).slice(0, 200));
       expect(r.status).toBe(200);
