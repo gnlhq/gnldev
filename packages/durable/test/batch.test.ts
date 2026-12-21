@@ -11,10 +11,21 @@
 // 6) classification comes from the OUTPUT SHAPE (a skip's terminal status is 'denied' — reading the
 //    status instead of the shape is how the two get confused)
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, runKeys, claim } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
+import { resolveApprovals } from '../src/run.js';
 import { createBatch } from '../src/batch.js';
-import { writeXid } from '../src/xid.js';
+import { durableTool } from '../src/durable-tool.js';
+import { runOwnerOf } from '../src/run-identity.js';
 import { readIncidents } from '../src/incidents.js';
+
+/**
+ * Work another channel did: the call that DID the work through the engine (`pay` as `acct-1` on `channel`), which leaves the
+ * cross-channel id as a store row (`writeXid` is removed; the id is the call's side row).
+ */
+async function doneOnChannel(journal: InMemoryJournal, channel: string, runId: string, item: { ref: string; amount: number }, toolCallId: string) {
+  const ctx = { journal, runId, channel, identity: { kind: 'user', id: 'acct-1', runId } } as never;
+  await durableTool(payTool({ n: 0 }) as never, ctx, 'pay').execute!(item as never, { toolCallId } as never);
+}
 
 function payTool(state: { n: number }) {
   return {
@@ -41,11 +52,12 @@ describe('batch — plan/token', () => {
     const p2 = await b.preflight('b1', list);
     expect(p1.token).toBe(p2.token);
     expect(p1.fresh).toBe(2);
-    expect((await journal.listKeys!('batch:')).length).toBe(0); // a pure read — nothing was written
+    for (const ref of ['F-1', 'F-2']) expect((await runOwnerOf(journal, `batch:b1:${ref}`)).state, 'a pure read — no item run was born').toBe('missing');
 
     const r1 = await b.run('b1', list, { planToken: p1.token });
     expect(r1.summary.done).toBe(2);
     expect(state.n).toBe(2);
+    for (const ref of ['F-1', 'F-2']) expect((await runOwnerOf(journal, `batch:b1:${ref}`)).state, 'the run writes what the preflight did not').toBe('owned');
 
     // a different list under the same batchId → the 409 family
     await expect(b.run('b1', items(['F-1', 10], ['F-9', 99]), { planToken: (await b.preflight('b1', items(['F-1', 10], ['F-9', 99]))).token }))
@@ -89,8 +101,8 @@ describe('batch — repeat policies', () => {
     expect(r2.summary.done).toBe(1); // F-3 ran; one suspension did not block the batch
     expect(state.n).toBe(2);
 
-    // A Studio-style decision: a plain boolean claim (the shape TASK-2 writes)
-    await claim(journal, runKeys.approval('batch:b2:F-1', 'item:F-1'), true);
+    // A Studio-style decision: recorded on the store, on the item's question, before the next run
+    await resolveApprovals(journal, 'batch:b2:F-1', { 'item:F-1': true });
     const r3 = await b.run('b2', l2, { planToken: p2.token });
     expect(state.n).toBe(3); // the deliberate repeat REALLY ran
     expect(r3.summary.done).toBe(1);
@@ -101,7 +113,7 @@ describe('batch — repeat policies', () => {
     const p4 = await b.preflight('b4', l4);
     const r4a = await b.run('b4', l4, { planToken: p4.token });
     expect(r4a.summary.suspended).toBe(1);
-    await claim(journal, runKeys.approval('batch:b4:F-1', 'item:F-1'), false);
+    await resolveApprovals(journal, 'batch:b4:F-1', { 'item:F-1': false });
     const r4b = await b.run('b4', l4, { planToken: p4.token });
     expect(r4b.summary.denied).toBe(1);
     expect(state.n).toBe(3); // it did not run
@@ -143,10 +155,10 @@ describe('batch — preflight classification details', () => {
     const state = { n: 0 };
     const b = createBatch(journal, CFG(state, 'suspend-item'));
     // An XID written from ANOTHER CHANNEL (chat)
-    await writeXid(journal, { resourceId: 'acct-1', toolName: 'pay', identity: { ref: 'f-7' }, amounts: { amount: 70 }, channel: 'chat' }, 'chat-run-1', 'tc-chat');
+    await doneOnChannel(journal, 'chat', 'chat-run-1', { ref: 'F-7', amount: 70 }, 'tc-chat');
     const l = items(['F-7', 70], ['F-8', 999], ['F-9', 1]);
     // A second XID for F-8: same identity, different amount
-    await writeXid(journal, { resourceId: 'acct-1', toolName: 'pay', identity: { ref: 'f-8' }, amounts: { amount: 80 }, channel: 'api' }, 'api-run-1', 'tc-api');
+    await doneOnChannel(journal, 'api', 'api-run-1', { ref: 'F-8', amount: 80 }, 'tc-api');
     const p = await b.preflight('x1', l);
     expect(p.xidHits.map((r) => r.itemKey)).toEqual(['F-7']);
     expect(p.xidHits[0]!.detail).toContain('via chat');

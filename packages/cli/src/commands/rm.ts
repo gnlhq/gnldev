@@ -13,23 +13,11 @@ import { yellow } from '../ansi.js';
 /** The actual purge (no confirmation here — that's the CLI wrapper's job so this stays testable/pure). */
 export async function purgeRunCore(config: GnlDevConfig, d: typeof Durable, runId: string): Promise<number> {
   const journal = getJournal(config, d);
-  const entries = await journal.readRun(runId);
-  if (entries.length === 0) throw new Error(`run not found: '${runId}'`);
-  // A row in the index is not proof a run wrote it. `parseJournalKey` claims any key with a
-  // `:model:`/`:tool:` SEGMENT, so a thread or organization named `model` mints a run row named
-  // after its own keyspace — and this command deletes by PREFIX, which is that whole keyspace.
-  // Measured: `mem` listed as `completed, 1 model step`, readRun returned a record (so the check
-  // above passes it), and the purge took two unrelated users' threads.
-  //
-  // Refused rather than confirmed-with-a-warning: the prompt would ask an operator to approve a
-  // deletion whose scope the screen cannot show them.
-  if (typeof d.isRealRun === 'function' && !(await d.isRealRun(journal, runId))) {
-    throw new Error(
-      `'${runId}' is a row in the run index that no run ever wrote — it has no '${runId}:input', ` +
-      `and deleting it would delete everything under '${runId}:', which is not a run's keyspace. ` +
-      `Run \`gnl doctor\` to see what sits there.`,
-    );
-  }
+  // A run is its row on the store (`isRealRun`: the row exists and its owner was recorded), not its journal
+  // records: a run that died before its first model step has none and is still a run to delete. A key that merely
+  // looks like a run record (a thread named `model`) mints no row, so it is refused here and the purge by prefix
+  // that would take unrelated threads never runs.
+  if (!(await d.isRealRun(journal, runId))) throw new Error(`run not found: '${runId}'`);
   return d.purgeRun(journal, runId);
 }
 

@@ -6,7 +6,9 @@ import { describe, it, expect } from 'vitest';
 import { generateText, streamText, stepCountIs, tool } from 'ai';
 import { z } from 'zod';
 import { echoModel, toolCallingModel, type ToolCallingModelOptions } from '../src/mock-model.js';
-import { InMemoryJournal } from '../src/index.js';
+// From the built package, the module graph the chat door's source loads: a journal made by the source build
+// has no port in the door's store layer (store/link.ts).
+import { InMemoryJournal } from '@gnldev/durable';
 import { createChatRoute } from '../../chat-adapter/src/index.js';
 
 function chargeTool(log: unknown[]) {
@@ -41,7 +43,7 @@ describe('toolCallingModel: called or streamed, the same script', () => {
   });
   it('through the chat door (streaming), the tool runs once', async () => {
     const log: unknown[] = [];
-    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { shop: { model: toolCallingModel() as any, tools: { chargeOrder: chargeTool(log) }, maxSteps: 4 } } } as any);
+    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { shop: { model: toolCallingModel() as any, tools: { chargeOrder: chargeTool(log) }, maxSteps: 4 } } } as any, { allowOpenAccess: true });
     const res = await app.request('/agents/shop/chat', { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ id: 'c1', messages: [{ id: 'm1', role: 'user', parts: [{ type: 'text', text: 'charge it' }] }] }) });
     const body = await res.text();

@@ -1,7 +1,8 @@
 // Track 4 — Observational memory. The Observer summarizes long history into OBSERVATIONS, the Reflector
 // compresses observations.
-// **Durable twist:** Observer/Reflector LLM calls are journaled via durableProcessorStep → when called
-// again with the SAME seq, the LLM does not run, the summary is identical (replayable compaction — most agent-memory implementations don't have this).
+// **Durable twist:** each Observer/Reflector LLM call is the THREAD's step on the store (`observe:<n>`, `reflect:<m>`)
+// → when called again for the SAME position, the LLM does not run and the summary is the stored one (replayable
+// compaction — most agent-memory implementations don't have this); its spend counts on the run whose load triggered it.
 // Current: pluggable real tokenizer (`countTokens` hook + `tokenThreshold`, default char/4 `approxTokens`;
 // see test/om-tokenizer), async buffering (test/om-async), token-tier model routing (`ModelByTokens`).
 // Future (SKIP): time-based/streaming markers, resource-scope OM.
@@ -47,7 +48,11 @@ export interface ObservationalMemoryConfig {
    * LLM calls (Observer/Reflector) are taken out of the request flow.
    */
   buffering?: boolean;
-  onCompact?: (threadId: string) => void | Promise<void>;
+  /**
+   * `trigger`: the run whose memory load found the threshold passed — hand it to `memory.compact(threadId, trigger)`
+   * so the observer's and reflector's spend counts on that run and its request (absent outside a run).
+   */
+  onCompact?: (threadId: string, trigger?: { runId: string; requestRootId?: string }) => void | Promise<void>;
   /**
    * D4-om opt-in vector-indexed OM retrieval — the honest follow-up the
    * P2 v1 keyword/substring `recallObservations` promised (see the module header above). When set, EVERY
@@ -199,21 +204,29 @@ function renderMessages(messages: any[]): string {
 
 /** Observer: summarize a block of messages into persistent observations. */
 export async function observe(model: any, messages: any[]): Promise<string> {
-  const { text } = await generateText({
+  return (await observeCall(model, messages)).text;
+}
+
+/** `observe` with the model's whole result (its usage and model, which the builder's spend is counted from). @internal */
+export async function observeCall(model: any, messages: any[]): Promise<{ text: string }> {
+  return generateText({
     model,
     system:
       'Summarize the following conversation messages into persistent, short OBSERVATIONS (names, preferences, status, open tasks). Write only the observations as bullet points.',
     prompt: renderMessages(messages),
   });
-  return text;
 }
 
 /** Reflector: compress observations into a single, higher-level, non-contradictory summary. */
 export async function reflect(model: any, observations: Observation[]): Promise<string> {
-  const { text } = await generateText({
+  return (await reflectCall(model, observations)).text;
+}
+
+/** `reflect` with the model's whole result. @internal */
+export async function reflectCall(model: any, observations: Observation[]): Promise<{ text: string }> {
+  return generateText({
     model,
     system: 'Compress the following observations into a single, higher-level, non-contradictory, and short summary.',
     prompt: observations.map((o) => o.text).join('\n'),
   });
-  return text;
 }

@@ -42,7 +42,7 @@ function server(onDecision?: (d: any) => void) {
         guard: async () => ({ action: 'require-approval' as const, reason: 'big amount' }),
       },
     },
-  } as never, { identify, protectionsBanner: false, ...(onDecision ? { onDecision } : {}) } as never);
+  } as never, { identify, allowOpenAccess: true, protectionsBanner: false, ...(onDecision ? { onDecision } : {}) } as never);
 }
 
 describe('the A2A door', () => {

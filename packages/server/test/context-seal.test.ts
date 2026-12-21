@@ -1,12 +1,16 @@
 // P1.7 (AUDIT-R2): a body-supplied `context.__gnl_orgId`/`__gnl_resourceId` spoof must NEVER
 // survive — @gnldev/server seals the AUTHENTICATED identity (principal) into context via sealRequestContext
 // BEFORE handing it to the registry, overwriting whatever the client tried to smuggle in.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, GNL_ORG_ID_KEY, GNL_RESOURCE_ID_KEY } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, GNL_ORG_ID_KEY, GNL_RESOURCE_ID_KEY, withOrg } from '@gnldev/durable';
+import { frozenRequestOf } from '../../durable/src/run-identity.js';
 import { roleAuth } from '@gnldev/auth';
 import { createRestApi } from '../src/index.js';
 import { asEndUsers } from './end-users.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the journal read here and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const mkStream = (arr: any[]) =>
@@ -42,8 +46,8 @@ function mkModel(text: string): any {
 }
 
 // Dynamic `system` captures the resolved request context (as seen by the registry) — since `system` is
-// persisted verbatim into the run's `:input` journal record, this doubles as an observation point:
-// whatever precedence actually won is visible via a plain journal read after the call.
+// persisted verbatim into the run's frozen request, this doubles as an observation point:
+// whatever precedence actually won is visible via a read of the store's frozen request after the call.
 function mkApi(journal: InMemoryJournal) {
   return createRestApi(
     {
@@ -81,10 +85,10 @@ describe('@gnldev/server: request-context identity sealing (P1.7)', () => {
     });
     expect(res.status).toBe(200);
 
-    // The run is scoped under org 'acme' (principal.orgId) → withOrg prefixes journal keys with `org:acme:`.
-    const input = await journal.get<{ system?: string }>('org:acme:spoof-run-1:input');
+    // The run is scoped under org 'acme' (principal.orgId): its frozen request is read in that organization's scope.
+    const input = await frozenRequestOf(withOrg(journal, 'acme'), 'spoof-run-1') as { input?: { system?: string } } | undefined;
     expect(input).toBeDefined();
-    const seen = JSON.parse(input!.system!);
+    const seen = JSON.parse(input!.input!.system!);
     expect(seen.org).toBe('acme'); // NOT 'evil-org'
     expect(seen.resourceId).toBe('alice'); // NOT 'evil-user'
   });
@@ -106,9 +110,9 @@ describe('@gnldev/server: request-context identity sealing (P1.7)', () => {
     // drain the SSE body so the stream actually completes and persists :input
     await res.text();
 
-    const input = await journal.get<{ system?: string }>('org:acme:spoof-run-2:input');
+    const input = await frozenRequestOf(withOrg(journal, 'acme'), 'spoof-run-2') as { input?: { system?: string } } | undefined;
     expect(input).toBeDefined();
-    const seen = JSON.parse(input!.system!);
+    const seen = JSON.parse(input!.input!.system!);
     expect(seen.org).toBe('acme');
     expect(seen.resourceId).toBe('alice');
   });
@@ -124,8 +128,8 @@ describe('@gnldev/server: request-context identity sealing (P1.7)', () => {
     });
     expect(res.status).toBe(200);
 
-    const input = await journal.get<{ system?: string }>('org:acme:no-spoof-run:input');
-    const seen = JSON.parse(input!.system!);
+    const input = await frozenRequestOf(withOrg(journal, 'acme'), 'no-spoof-run') as { input?: { system?: string } } | undefined;
+    const seen = JSON.parse(input!.input!.system!);
     expect(seen.org).toBe('acme');
     expect(seen.resourceId).toBe('alice');
   });
@@ -151,8 +155,8 @@ describe('@gnldev/server: request-context identity sealing (P1.7)', () => {
     });
     expect(res.status).toBe(200);
 
-    const input = await journal.get<{ system?: string }>('unscoped-spoof:input');
-    const seen = JSON.parse(input!.system!);
+    const input = await frozenRequestOf(journal, 'unscoped-spoof') as { input?: { system?: string } } | undefined;
+    const seen = JSON.parse(input!.input!.system!);
     expect(seen.plainOrg, 'the body invented an organization the server never resolved').toBeNull();
   });
 
@@ -171,8 +175,8 @@ describe('@gnldev/server: request-context identity sealing (P1.7)', () => {
     });
     expect(res.status).toBe(200);
 
-    const input = await journal.get<{ system?: string }>('org:acme:plain-org-spoof:input');
-    const seen = JSON.parse(input!.system!);
+    const input = await frozenRequestOf(withOrg(journal, 'acme'), 'plain-org-spoof') as { input?: { system?: string } } | undefined;
+    const seen = JSON.parse(input!.input!.system!);
     expect(seen.plainOrg, 'the body\'s `org` reached the agent').toBe('acme');
   });
 });

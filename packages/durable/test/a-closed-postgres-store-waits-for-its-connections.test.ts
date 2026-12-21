@@ -16,6 +16,8 @@ function fakePool() {
   let destroyed = false;
   client.connection = { stream: { destroy: () => { destroyed = true; client.emit('end'); } } };
   pool.query = async () => ({ rows: [], rowCount: 0 });
+  // The store refuses a pool that cannot `connect` at construction (CHANGELOG: a usable pool has `query` and `connect`).
+  pool.connect = async () => client;
   // Like pg-pool: resolves at once, the client's own end comes later.
   pool.end = async () => {};
   return { pool, client, answer: () => client.emit('end'), destroyed: () => destroyed };

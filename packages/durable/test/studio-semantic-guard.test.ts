@@ -3,10 +3,13 @@
 import { describe, it, expect } from 'vitest';
 import { stepCountIs } from 'ai';
 import { createStudioApi } from '../../studio/src/server.js';
-import { InMemoryJournal } from '../src/journal.js';
-import { runDurable } from '../src/run.js';
+// The durable that Studio's server runs on (`@gnldev/durable`, one module): the incidents it reads are the store's rows,
+// and a store's port is resolved only by the module that made the journal (store/link.ts), so the runs, the reads and
+// Studio share it (a `src` journal handed to the built Studio reads as a journal with no port: no incidents).
+import { InMemoryJournal, runDurable, readIncidents, recordIncident } from '@gnldev/durable';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 import { call } from './call.js';
+import { deleteSideRows } from './store-side-rows.js';
 
 const get = (api: any, p: string) => call(api, p).then((r: any) => r.json());
 
@@ -21,7 +24,7 @@ describe('studio /semantic-guard + suspendedAt', () => {
     await runDurable({ runId: 'sg1', journal, model: model('c1', { sku: 'A', n: 1 }), tools, threadId: 'th', limits, prompt: 'x', stopWhen: stepCountIs(6) } as any);
     await runDurable({ runId: 'sg2', journal, model: model('c2', { sku: 'A', n: 2 }), tools, threadId: 'th', limits, prompt: 'x', stopWhen: stepCountIs(6) } as any); // a semantic suspend
 
-    const api = createStudioApi({ reader: journal });
+    const api = createStudioApi({ allowOpenAccess: true, reader: journal });
     const sg = await get(api, '/semantic-guard');
     expect(sg.totals.suspend).toBe(1);
     expect(sg.byTool.createProduct.suspend).toBe(1);
@@ -53,7 +56,7 @@ describe('studio /semantic-guard + suspendedAt', () => {
       async listRuns() { return []; },
       async readRun() { return []; },
     };
-    const api = createStudioApi({ reader: plain });
+    const api = createStudioApi({ allowOpenAccess: true, reader: plain });
     const sg = await get(api, '/semantic-guard');
     expect(sg.unavailable).toContain('listKeys');
     expect(sg.totals).toEqual({ suspend: 0, warn: 0 });
@@ -82,7 +85,7 @@ describe('studio /semantic-guard + suspendedAt', () => {
     await runDurable({ runId: 'jv1', journal, model: model('c1', { sku: 'coupon code invalid' }), tools, threadId: 'thj', limits, prompt: 'x', stopWhen: stepCountIs(6) } as any);
     await runDurable({ runId: 'jv2', journal, model: model('c2', { sku: 'discount code not working' }), tools, threadId: 'thj', limits, prompt: 'x', stopWhen: stepCountIs(6) } as any);
 
-    const api = createStudioApi({ reader: journal });
+    const api = createStudioApi({ allowOpenAccess: true, reader: journal });
     const sg = await get(api, '/semantic-guard');
     expect(sg.totals.suspend).toBe(1); // the judge's question was COUNTED (the old filter could not see it)
     expect(sg.byOrigin).toEqual({ identity: 0, rule: 0, judge: 1 });
@@ -119,14 +122,19 @@ describe('studio /semantic-guard + suspendedAt', () => {
     await run('sr1', 'c1', 'coupon code invalid');
     await run('sr2', 'c2', 'discount code not working'); // judge asked; verdict cached under 'jm'
 
-    const [jk] = await journal.listKeys!('xthr:ths:semjudge-');
-    expect(jk).toBeTruthy();
-    const cached = await journal.get<any>(jk!);
-    await journal.put(jk!, { ...cached, judgeModelId: 'an-older-model' }); // the swap's leftover
-    for (const k of await journal.listKeys!('xthr:ths:dup-')) await journal.deletePrefix!(k);
+    // The cached verdict is the store's `semantic_pairs` row of kind 'judge', stamped with the judge model: the swap's
+    // leftover is that stamp aged by hand (through the built package's store, the one Studio and the runs share).
+    const sc = await (await import('../dist/store-scope.js')).scopeOf(journal, 'studio-semantic-guard');
+    const e = (await import('../dist/store/port.js')).engineOf(sc.store) as any;
+    const judgeRows = `FROM ${e.dialect.table('semantic_pairs')} WHERE org_id = $1 AND thread_id = $2 AND ${e.dialect.id('kind')} = 'judge'`;
+    const at = [sc.at.orgId ?? '', 'ths'];
+    expect((await e.query(`SELECT judge_model ${judgeRows}`, at)).rows.map((r: any) => e.dialect.readText(r.judge_model))).toEqual(['jm']);
+    expect((await e.query(`UPDATE ${e.dialect.table('semantic_pairs')} SET judge_model = $3 WHERE org_id = $1 AND thread_id = $2 AND ${e.dialect.id('kind')} = 'judge'`, [...at, 'an-older-model'])).rowCount).toBe(1);
+    // The thread's exact-hash markers are the store's side rows (B4 S2.2 (c): a call-mode call's): removed there.
+    await deleteSideRows(journal, { kinds: ['dup'], scopeKind: 'thread', scopeId: 'ths' }, { built: true });
 
     await run('sr3', 'c3', 'discount code not working'); // same pair → stale stamp → re-asked
-    const sg = await get(createStudioApi({ reader: journal }), '/semantic-guard');
+    const sg = await get(createStudioApi({ allowOpenAccess: true, reader: journal }), '/semantic-guard');
     expect(sg.judge.staleReplaced).toBe(1);
   });
 
@@ -150,7 +158,7 @@ describe('studio /semantic-guard + suspendedAt', () => {
     await run('bd2', 'c2', { sku: 'AC-12000', qty: 10 }); // asked — same sku, and sku is all it knows
     await run('bd2', 'c2', { sku: 'AC-12000', qty: 10 }, { c2: true }); // human: "different warehouse, run it"
 
-    const sg = await get(createStudioApi({ reader: journal }), '/semantic-guard');
+    const sg = await get(createStudioApi({ allowOpenAccess: true, reader: journal }), '/semantic-guard');
     expect(sg.byDeclaration).toEqual([{ toolName: 'createOrder', keys: ['sku'], suspend: 1, approved: 1, denied: 0 }]);
     expect(sg.precision).toMatchObject({ approved: 1, denied: 0 });
   });
@@ -175,7 +183,7 @@ describe('studio /semantic-guard + suspendedAt', () => {
     await run('cf2', 'c2', { sku: 'AC-12000', qty: 9 });             // confirm asks, now DECORATED
     await run('cf2', 'c2', { sku: 'AC-12000', qty: 9 }, { c2: false }); // human: really a duplicate
 
-    const sg = await get(createStudioApi({ reader: journal }), '/semantic-guard');
+    const sg = await get(createStudioApi({ allowOpenAccess: true, reader: journal }), '/semantic-guard');
     expect(sg.totals.suspend).toBe(1);
     expect(sg.byOrigin).toMatchObject({ identity: 1 });
     expect(sg.precision).toMatchObject({ approved: 0, denied: 1, rate: 1 });
@@ -197,7 +205,7 @@ describe('studio /semantic-guard + suspendedAt', () => {
       countToolResults(prompt) === 0 ? toolCallResult('createOrder', 'c1', { sku: 'FIRST-EVER' }) : finalTextResult('done'));
     await runDurable({ runId: 'cfo1', journal, model, tools, threadId: 'thn', limits, prompt: 'x', stopWhen: stepCountIs(6) } as any);
 
-    const sg = await get(createStudioApi({ reader: journal }), '/semantic-guard');
+    const sg = await get(createStudioApi({ allowOpenAccess: true, reader: journal }), '/semantic-guard');
     expect(sg.totals).toEqual({ suspend: 0, warn: 0 });
   });
 
@@ -218,14 +226,14 @@ describe('studio /semantic-guard + suspendedAt', () => {
     await run('od1', 'c1', { sku: 'AC-12000', qty: 18 });
     await run('od2', 'c2', { sku: 'AC-12000', qty: 10 });
     // Age the record into the shape an older build wrote: everything else, no identityKeys.
-    for (const k of await journal.listKeys!('od2:incident:')) {
-      const hit = await journal.get<any>(k); // stored wrapped as { v: incident }
-      if (hit?.v?.action !== 'suspend') continue;
-      const { identityKeys: _dropped, ...detail } = hit.v.detail;
-      await journal.put(k, { v: { ...hit.v, detail } });
+    // The incident is the store's row (one per call, source and action): written again by its key, it is replaced.
+    for (const hit of await readIncidents(journal, 'od2')) {
+      if (hit.action !== 'suspend') continue;
+      const { identityKeys: _dropped, ...detail } = hit.detail as Record<string, unknown>;
+      await recordIncident(journal, 'od2', { ...hit, detail });
     }
 
-    const sg = await get(createStudioApi({ reader: journal }), '/semantic-guard');
+    const sg = await get(createStudioApi({ allowOpenAccess: true, reader: journal }), '/semantic-guard');
     expect(sg.totals.suspend).toBe(1); // the question itself still counts everywhere else
     expect(sg.byDeclaration).toEqual([]);
   });

@@ -15,10 +15,13 @@
 // exactly as it was: 'running', never re-run silently. Postgres runs when GNL_PG_URL is set.
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { durableTool } from '../src/durable-tool.js';
-import { InMemoryStorage, RunBusyError, SideEffectRetryBlockedError, type Storage } from '../src/index.js';
+import { InMemoryStorage, RunBusyError, OutcomeUnknownError, declareInDoubtNotDone, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import type { DurableCtx, Journal } from '../src/journal.js';
+import { scopeOf } from '../src/store-scope.js';
+import { hookCalls } from './fixtures/hook-writes.js';
+import { readToolEntry } from './store-seed.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 const ends: Array<() => Promise<unknown>> = [];
@@ -55,37 +58,26 @@ const KEY = 'call-1';
 const serializationFailure = () => Object.assign(new Error('could not serialize access due to read/write dependencies among transactions'), { code: '40001' });
 
 /**
- * The run journal with ONE injected failure. `armWhen` sees every write and says when the trap is set
- * (a claim landed); `failOn` sees every call after that and picks the one that throws, once.
+ * ONE injected failure, hooked in place on the journal's store, set AFTER the call's claim landed: `after` names the
+ * store operations whose `taken` answer arms the trap (the call row's take, the window row's take), `failOn` picks the
+ * store operation that throws, once. (A wrapper around the journal is not a made object and has no store port.)
  */
-function faulty(journal: Journal, opts: {
-  armWhen: (op: string, key: string, value: unknown, result: unknown) => boolean;
-  failOn: (op: string, key: string, value: unknown) => boolean;
-}): { journal: Journal; injected: () => number } {
-  let armed = false;
+async function failOnceAfterClaim(journal: Journal, opts: {
+  failOn: (name: string, input: Record<string, unknown> | undefined) => boolean;
+  after?: readonly string[];
+}): Promise<{ journal: Journal; injected: () => number }> {
+  const arms = opts.after ?? ['toolCalls.takeClaim', 'toolCalls.takeWindow'];
+  let armed = arms.length === 0; // no claim to wait for: the trap is set at once
   let injected = 0;
-  const wrapped = new Proxy(journal as any, {
-    get(target, prop) {
-      const v = target[prop];
-      if (typeof v !== 'function') return v;
-      if (prop !== 'get' && prop !== 'put' && prop !== 'putIfAbsent' && prop !== 'putIfMatch') return v.bind(target);
-      return async (key: string, ...rest: unknown[]) => {
-        const value = prop === 'putIfMatch' ? rest[1] : rest[0];
-        if (armed && injected === 0 && opts.failOn(prop, key, value)) { injected++; throw serializationFailure(); }
-        const result = await v.call(target, key, ...rest);
-        if (!armed && opts.armWhen(prop, key, value, result)) armed = true;
-        return result;
-      };
-    },
-  });
-  return { journal: wrapped as Journal, injected: () => injected };
+  await hookCalls(journal, async (c, next) => {
+    if (c.source !== 'store') return next();
+    if (armed && injected === 0 && opts.failOn(c.name, c.input)) { injected++; throw serializationFailure(); }
+    const out = await next();
+    if (!armed && arms.includes(c.name) && (out as { outcome?: string } | undefined)?.outcome === 'taken') armed = true;
+    return out;
+  }, { scopeOf });
+  return { journal, injected: () => injected };
 }
-
-/** The tool's own record has just been claimed 'running' (fresh claim or takeover). */
-const claimedTool = (op: string, key: string, value: unknown, result: unknown) =>
-  (op === 'putIfAbsent' || op === 'putIfMatch') && result === true &&
-  (key.includes(':tool:') || key.startsWith('xrun:args-')) &&
-  (value as { status?: string } | undefined)?.status === 'running';
 
 function charge() {
   let executions = 0;
@@ -93,13 +85,15 @@ function charge() {
   return { tool, executions: () => executions };
 }
 
-const statusOf = async (journal: Journal, key: string) => ((await journal.get(key)) as { status?: string } | undefined)?.status;
+// A call's record as the store keeps it (`readRun`'s entry of the call), its status.
+const statusOf = async (journal: Journal, key: string) => ((await readToolEntry(journal as never, key.split(':tool:')[0]!, key)) as { status?: string } | undefined)?.status;
 
 describe.each(STORES)('a storage error between the claim and the body — %s', (_name, make) => {
   it('the duplicate-marker read fails after the claim: the error surfaces, the claim is given back, a retry runs it once', async () => {
     const storage = await make();
     const runId = 'r-dup';
-    const f = faulty(storage.runs, { armWhen: claimedTool, failOn: (op, key) => op === 'get' && key.includes('dup-charge-') });
+    // The duplicate marker's read on the store, after the claim.
+    const f = await failOnceAfterClaim(storage.runs, { failOn: (name) => name === 'toolCalls.readSide' });
     const { tool, executions } = charge();
     const call = (journal: Journal) => durableTool(tool as any, { journal, runId } as DurableCtx, 'charge').execute!({ amount: 20 }, { toolCallId: KEY } as any);
 
@@ -118,7 +112,10 @@ describe.each(STORES)('a storage error between the claim and the body — %s', (
 
   it('a cross-run claim whose owner write fails: after the claim would have expired, the retry runs it once (not "may have run")', async () => {
     const storage = await make();
-    const f = faulty(storage.runs, { armWhen: claimedTool, failOn: (op, key) => op === 'putIfAbsent' && key.includes('owner') });
+    // The cross-run owner is written WITH the window row's take, in one transaction: no step lies between a cross-run claim
+    // and its body, and an owner write cannot fail apart from the claim. The storage error lands on the take itself: the
+    // transaction is rolled back, so no 'running' claim is left behind to read as a crash that may have run.
+    const f = await failOnceAfterClaim(storage.runs, { after: [], failOn: (name) => name === 'toolCalls.takeWindow' });
     const { tool, executions } = charge();
     Object.assign(tool, { idempotencyWindow: 'cross-run', claimTtlMs: 30 });
     const call = (journal: Journal, runId: string, toolCallId: string) =>
@@ -135,27 +132,38 @@ describe.each(STORES)('a storage error between the claim and the body — %s', (
     expect(executions()).toBe(1);
   });
 
-  it('an approved retry of a FAILED side effect: the failure is put back as it was, so the gate still holds without the approval', async () => {
+  it('the deliberate re-run of a FAILED side effect ("not done" declared): a storage error before the body puts the failure back as it was, and the retry runs it once', async () => {
     const storage = await make();
     const runId = 'r-failed';
     const toolKey = `${runId}:tool:${KEY}`;
-    await storage.runs.put(toolKey, { status: 'failed', error: 'timeout', attempts: 1, sideEffect: true, toolName: 'charge', _v: 2 });
-    const before = await storage.runs.get(toolKey);
-    const f = faulty(storage.runs, { armWhen: claimedTool, failOn: (op, key) => op === 'put' && key.includes(':approval:') });
+    // The earlier attempt: a side effect that threw (the engine writes its failed record on the store).
+    let failing = true;
     const { tool, executions } = charge();
+    const body = tool.execute;
+    tool.execute = async (a: { amount: number }) => { if (failing) throw new Error('timeout'); return body(a); };
     const call = (journal: Journal, approvals?: Record<string, boolean>) =>
-      durableTool(tool as any, { journal, runId, approvals, limits: { approvalScope: 'attempt' } } as unknown as DurableCtx, 'charge')
+      durableTool(tool as any, { journal, runId, approvals } as unknown as DurableCtx, 'charge')
         .execute!({ amount: 5 }, { toolCallId: KEY } as any);
+    await expect(call(storage.runs)).rejects.toThrow(/timeout/);
+    failing = false;
+    // The earlier failure asks the outcome question — with or without an approval (R12: an approval is no answer).
+    await expect(call(storage.runs)).rejects.toBeInstanceOf(OutcomeUnknownError);
+    await expect(call(storage.runs, { [KEY]: true })).rejects.toBeInstanceOf(OutcomeUnknownError);
+    expect(executions()).toBe(0);
+    // Only the answer "it did not happen" lets the call run again.
+    const failed = (await readToolEntry(storage.runs, runId, toolKey)) as any;
+    expect(failed.status).toBe('failed');
+    expect(await declareInDoubtNotDone(storage.runs, { runId, key: toolKey, status: 'failed', attempts: failed.attempts ?? 1, record: failed }, { by: 'operator' })).toBe(true);
+    const before = await readToolEntry(storage.runs, runId, toolKey);
+    // The storage error lands on the duplicate marker the attempt claims after the call: between the claim and the body.
+    const f = await failOnceAfterClaim(storage.runs, { failOn: (name) => name === 'toolCalls.claimSide' });
 
-    await expect(call(f.journal, { [KEY]: true })).rejects.toThrow(/could not serialize access/);
+    await expect(call(f.journal)).rejects.toThrow(/could not serialize access/);
     expect(f.injected()).toBe(1);
     expect(executions()).toBe(0);
-    expect(await storage.runs.get(toolKey)).toEqual(before);
-    // Without the approval the earlier failure still blocks a silent re-run…
-    await expect(call(storage.runs)).rejects.toBeInstanceOf(SideEffectRetryBlockedError);
-    expect(executions()).toBe(0);
-    // …and with it the call runs once.
-    expect(await call(storage.runs, { [KEY]: true })).toEqual({ chargeId: 'ch_1', amount: 5 });
+    expect(await readToolEntry(storage.runs, runId, toolKey)).toEqual(before);
+    // The answer is still on the record, so the retry runs the call once.
+    expect(await call(storage.runs)).toEqual({ chargeId: 'ch_1', amount: 5 });
     expect(executions()).toBe(1);
   });
 
@@ -163,10 +171,8 @@ describe.each(STORES)('a storage error between the claim and the body — %s', (
     const storage = await make();
     const runId = 'r-lookup';
     const toolKey = `${runId}:tool:${KEY}`;
-    const f = faulty(storage.runs, {
-      armWhen: claimedTool,
-      failOn: (op, key, value) => (op === 'put' || op === 'putIfMatch') && key === toolKey && (value as { status?: string } | undefined)?.status === 'succeeded',
-    });
+    // The terminal write is the store's `endCall` of a success.
+    const f = await failOnceAfterClaim(storage.runs, { failOn: (name, input) => name === 'toolCalls.endCall' && (input?.ending as { state?: string } | undefined)?.state === 'succeeded' });
     const { tool, executions } = charge();
     let lookups = 0;
     Object.assign(tool, { lookup: async () => { lookups++; return { exists: true, output: { chargeId: 'ch_existing', amount: 3 } }; } });
@@ -208,11 +214,8 @@ describe.each(STORES)('a storage error between the claim and the body — %s', (
     const storage = await make();
     const runId = 'r-after';
     const toolKey = `${runId}:tool:${KEY}`;
-    const f = faulty(storage.runs, {
-      armWhen: claimedTool,
-      // The success is written by compare-and-set over the attempt's own claim (attempt.ts).
-      failOn: (op, key, value) => (op === 'put' || op === 'putIfMatch') && key === toolKey && (value as { status?: string } | undefined)?.status === 'succeeded',
-    });
+    // The success is the store's `endCall` over the attempt's own claim.
+    const f = await failOnceAfterClaim(storage.runs, { failOn: (name, input) => name === 'toolCalls.endCall' && (input?.ending as { state?: string } | undefined)?.state === 'succeeded' });
     const { tool, executions } = charge();
     const call = (journal: Journal) => durableTool(tool as any, { journal, runId } as DurableCtx, 'charge').execute!({ amount: 9 }, { toolCallId: KEY } as any);
 

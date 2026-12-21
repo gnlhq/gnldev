@@ -12,7 +12,7 @@ import { z } from 'zod';
 import { DetachedRuns, streamDurable } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { bindLiveness, unbindLiveness, sessionSignals } from '../src/process-liveness.js';
-import { execKey } from '../src/exec-record.js';
+import { execRowOf } from './fixtures/exec-store.js';
 import { streamingModel } from './detached/models.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -41,7 +41,7 @@ describe('a run whose session is gone when its call would start', () => {
     cleanup.push(() => runs.close?.());
     await runs.start({ runId: 'r1', launch: (s: AbortSignal) => streamDurable({ ...args('r1'), abortSignal: s }) } as any);
 
-    const rec = async () => (await journal.get(execKey(undefined, 'r1'))) as { status?: string } | undefined;
+    const rec = async () => { const r = await execRowOf(journal, 'r1'); return r === undefined ? undefined : { status: r.execStatus as string }; };
     for (let i = 0; i < 200 && (await rec())?.status === 'running'; i++) await sleep(25);
     expect((await rec())?.status, 'the execution is released').toBe('released');
     const so = async () => { const evs: any[] = []; const ac = new AbortController(); setTimeout(() => ac.abort(), 300); for await (const e of runs.follow({ runId: 'r1', signal: ac.signal })) evs.push(e); return evs; };
@@ -60,7 +60,7 @@ describe('a run whose session is gone when its call would start', () => {
     expect(prompts.at(-1)).toContain('done');
   }, 30_000);
 
-  it('a body told to stop after it started is not run again: the run waits for a person', async () => {
+  it('a body told to stop after it started is not run again: the run waits for the outcome answer', async () => {
     const GRACE = 600;
     const signals = sessionSignals(GRACE);
     let healthy = true;
@@ -85,15 +85,15 @@ describe('a run whose session is gone when its call would start', () => {
     cleanup.push(() => runs.close?.());
     await runs.start({ runId: 'r1', launch: (s: AbortSignal) => streamDurable({ ...args('r1'), abortSignal: s }) } as any);
 
-    const rec = async () => (await journal.get(execKey(undefined, 'r1'))) as { status?: string } | undefined;
+    const rec = async () => { const r = await execRowOf(journal, 'r1'); return r === undefined ? undefined : { status: r.execStatus as string }; };
     for (let i = 0; i < 200 && (await rec())?.status === 'running'; i++) await sleep(25);
     expect((await rec())?.status, 'the execution is released').toBe('released');
 
     healthy = true; signals.proven();
     expect(await runs.sweep()).toBe(1);
     const evs: any[] = [];
-    for await (const e of runs.follow({ runId: 'r1' })) { evs.push(e); if (e.kind === 'status' && e.data.state === 'waiting-approval') break; }
-    expect(evs.at(-1)).toMatchObject({ kind: 'status', data: { state: 'waiting-approval', error: { name: 'SideEffectRetryBlockedError' } } });
+    for await (const e of runs.follow({ runId: 'r1' })) { evs.push(e); if (e.kind === 'status' && e.data.state === 'waiting-outcome') break; }
+    expect(evs.at(-1)).toMatchObject({ kind: 'status', data: { state: 'waiting-outcome', error: { name: 'OutcomeUnknownError' } } });
     expect(execs, 'the effect may have happened: it does not run again by itself').toBe(1);
   }, 30_000);
 });

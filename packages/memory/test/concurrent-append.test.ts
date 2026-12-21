@@ -44,6 +44,7 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage } from '@gnldev/durable';
 import { AgentMemory } from '../src/index.js';
+import { messagesOnStore } from './store-rows.js';
 
 const user = (content: string) => ({ role: 'user', content });
 const callsTool = (id: string) => ({
@@ -67,7 +68,13 @@ function toolIds(messages: any[]): { called: string[]; answered: string[] } {
   return { called, answered };
 }
 
+/** The thread's messages as the STORE's `messages` rows hold them (what AgentMemory.append writes). */
 async function storedMessages(storage: InMemoryStorage, threadId: string) {
+  return (await messagesOnStore(storage, threadId)).map((r) => r.content as any);
+}
+
+/** The memory store's own (legacy) port, which keeps its own idempotency contract. */
+async function portMessages(storage: InMemoryStorage, threadId: string) {
   return (await storage.memory.getMessages(threadId, { limit: 1000 })).items.map((r) => r.message as any);
 }
 
@@ -75,7 +82,7 @@ describe('AgentMemory.append under concurrency', () => {
   it('keeps every message when two runs append to one thread at once', async () => {
     const storage = new InMemoryStorage();
     const mem = new AgentMemory({ storage });
-    await storage.memory.upsertThread({ id: 't', resourceId: 'u', createdAt: 1, updatedAt: 1 });
+    await mem.createThread({ id: 't', resourceId: 'u' });
     await mem.append('t', [user('first turn')]);
 
     // Both runs read the thread before either writes — the double-click.
@@ -91,7 +98,7 @@ describe('AgentMemory.append under concurrency', () => {
   it('never leaves a tool call without its result', async () => {
     const storage = new InMemoryStorage();
     const mem = new AgentMemory({ storage });
-    await storage.memory.upsertThread({ id: 't', resourceId: 'u', createdAt: 1, updatedAt: 1 });
+    await mem.createThread({ id: 't', resourceId: 'u' });
 
     // Two appends per turn, which is what a run actually does: the user message is written ahead
     // (run.ts:751) and the messages the model produced are appended when the step settles
@@ -120,11 +127,12 @@ describe('AgentMemory.append under concurrency', () => {
     // messages). Replay safety comes from the run-level marker in run.ts, not from this key.
     const storage = new InMemoryStorage();
     await storage.memory.upsertThread({ id: 't', resourceId: 'u', createdAt: 1, updatedAt: 1 });
-    const rows = [0, 1, 2].map((seq) => ({ threadId: 't', seq, role: 'user', text: `m${seq}`, ts: 1, message: user(`m${seq}`) }));
+    // Message seq starts at 1 (an explicit seq is an idempotent append).
+    const rows = [1, 2, 3].map((seq) => ({ threadId: 't', seq, role: 'user', text: `m${seq}`, ts: 1, message: user(`m${seq}`) }));
 
     await storage.memory.appendMessages('t', rows);
     await storage.memory.appendMessages('t', rows);
 
-    expect((await storedMessages(storage, 't')).length).toBe(3);
+    expect((await portMessages(storage, 't')).length).toBe(3);
   });
 });

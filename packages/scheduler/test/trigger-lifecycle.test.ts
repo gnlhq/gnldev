@@ -13,6 +13,7 @@ import {
   scheduleWorkflow, pollScheduler, listTriggers, unscheduleWorkflow, pauseTrigger, resumeTrigger,
   type WorkflowRunner,
 } from '../src/index.js';
+import { scopeOf } from '../../durable/dist/store-scope.js';
 
 let warn: ReturnType<typeof vi.spyOn>;
 beforeEach(() => { warn = vi.spyOn(console, 'warn').mockImplementation(() => {}); });
@@ -53,6 +54,10 @@ function gated(): WorkflowRunner & { executed: string[]; open: () => void; start
 
 const T0 = Date.UTC(2026, 0, 1);
 const MIN = 60_000;
+// A trigger is due by the STORE's clock, which a test cannot steer: the cells that need a slot to pass run in real time with a short period.
+const realSetTimeout = globalThis.setTimeout;
+const sleep = (ms: number) => new Promise<void>((r) => realSetTimeout(r, ms));
+const waitUntil = async (t: number) => { while (Date.now() < t) await sleep(Math.min(10, t - Date.now())); };
 const stores = [
   ['in-memory', () => new InMemoryJournal() as Journal],
   ['sqlite', () => toJournal(new SqliteStorage(':memory:').runs)],
@@ -92,12 +97,15 @@ describe.each(stores)('unscheduleWorkflow — %s', (_l, mk) => {
   it('scheduling the id again after removal is a new trigger, and its first run id is one no run used', async () => {
     const j = mk();
     const r = runner();
-    await scheduleWorkflow(j, { id: 'job', name: 'wf', every: MIN }, T0);
+    // Two occurrences are due on the store's clock and `catchup` fires them one per poll: two runs used, as before.
+    const now = Date.now();
+    await scheduleWorkflow(j, { id: 'job', name: 'wf', every: MIN, misfire: 'catchup' }, now - 2 * MIN - 1000);
     await pollScheduler(j, r, T0 + MIN);
     await pollScheduler(j, r, T0 + 2 * MIN);
+    expect(r.calls, 'setup: two runs used the ids').toEqual(['sched:job:0', 'sched:job:1']);
     await unscheduleWorkflow(j, { id: 'job' });
     // A DIFFERENT spec: a removed trigger is absent, so the default ifExists ('refuse') has nothing to refuse.
-    await scheduleWorkflow(j, { id: 'job', name: 'wf', every: 5 * MIN }, T0 + 3 * MIN);
+    await scheduleWorkflow(j, { id: 'job', name: 'wf', every: 5 * MIN }, now - 5 * MIN - 1000);
     await pollScheduler(j, r, T0 + 8 * MIN);
     expect(r.calls).toEqual(['sched:job:0', 'sched:job:1', 'sched:job:2']);
     expect((await listTriggers(j)).map((t) => [t.id, t.status, t.value])).toEqual([['job', 'pending', 5 * MIN]]);
@@ -134,30 +142,41 @@ describe.each(stores)('pauseTrigger / resumeTrigger — %s', (_l, mk) => {
   it('resume does not run the occurrences that fell inside the pause — not even with misfire: catchup', async () => {
     const j = mk();
     const r = runner();
-    await scheduleWorkflow(j, { id: 'c', name: 'wf', every: MIN, misfire: 'catchup' }, T0);
-    await pollScheduler(j, r, T0 + MIN); // fires slot T0+1m
+    // Real time, a short period (120 ms in place of a minute): ten slots really pass while paused.
+    const P = 120;
+    const base = Date.now() - P - 20;
+    await scheduleWorkflow(j, { id: 'c', name: 'wf', every: P, misfire: 'catchup' }, base);
+    await pollScheduler(j, r, 0); // fires slot base + P
     await pauseTrigger(j, { id: 'c' });
-    // 10 slots pass while paused.
-    expect(await resumeTrigger(j, { id: 'c' }, T0 + 11 * MIN + 30_000)).toBe(true);
+    await waitUntil(base + 11 * P + 30); // 10 slots pass while paused
+    const now = Date.now();
+    expect(await resumeTrigger(j, { id: 'c' }, now)).toBe(true);
     const [t] = await listTriggers(j);
-    expect(t).toMatchObject({ status: 'pending', nextRunAt: T0 + 12 * MIN, fireCount: 1 }); // on the grid, after now
-    for (let i = 0; i < 5; i++) await pollScheduler(j, r, T0 + 12 * MIN);
+    expect(t).toMatchObject({ status: 'pending', fireCount: 1 });
+    expect((t!.nextRunAt - base) % P, 'on the grid').toBe(0);
+    expect(t!.nextRunAt, 'after now').toBeGreaterThan(now);
+    expect(t!.nextRunAt, 'the first slot after now').toBeLessThanOrEqual(now + P);
+    await waitUntil(t!.nextRunAt + 5);
+    for (let i = 0; i < 5; i++) await pollScheduler(j, r, 0);
     expect(r.calls).toEqual(['sched:c:0', 'sched:c:1']);
   });
 
   it('paused while a fire is in flight: that fire is recorded once, and resume does not run it again', async () => {
     const j = mk();
     const g = gated();
-    await scheduleWorkflow(j, { id: 'f', name: 'wf', every: MIN }, T0);
-    const poll = pollScheduler(j, g, T0 + MIN, { lockTtlMs: 10 * MIN });
+    const P = 300;
+    const base = Date.now() - P - 20;
+    await scheduleWorkflow(j, { id: 'f', name: 'wf', every: P }, base);
+    const poll = pollScheduler(j, g, 0, { lockTtlMs: 10 * MIN });
     await g.started;
     expect(await pauseTrigger(j, { id: 'f' })).toBe(true);
     g.open();
     expect(await poll).toMatchObject({ fired: 1 });
     // The outcome landed under the pause: counter advanced, still paused.
     expect((await listTriggers(j))[0]).toMatchObject({ status: 'paused', fireCount: 1 });
-    await resumeTrigger(j, { id: 'f' }, T0 + 5 * MIN);
-    await pollScheduler(j, g, T0 + 6 * MIN);
+    await resumeTrigger(j, { id: 'f' }, Date.now());
+    await waitUntil((await listTriggers(j))[0]!.nextRunAt + 5);
+    await pollScheduler(j, g, 0);
     expect(g.executed).toEqual(['sched:f:0', 'sched:f:1']);
   });
 
@@ -199,20 +218,23 @@ describe.each(stores)('pauseTrigger / resumeTrigger — %s', (_l, mk) => {
 });
 
 describe('a crash during pause / remove', () => {
-  /** A journal whose next state write throws — the process stops before the transition lands. */
-  function crashing() {
-    const base = new InMemoryJournal() as Journal;
+  /**
+   * The process stops before the transition lands: the store's scheduler operation (one statement) throws once, before it runs.
+   * The store registry is the built package's (`@gnldev/durable`, which these tests import): one module copy.
+   */
+  async function crashing() {
+    const j = new InMemoryJournal() as Journal;
     const ctl = { armed: false };
-    const j = Object.create(base) as Journal;
-    const boom = () => { ctl.armed = false; throw new Error('crash'); };
-    j.put = async (k, v) => { if (ctl.armed && k.startsWith('sched:state:')) boom(); return base.put(k, v); };
-    j.putIfMatch = async (k, e, v) => { if (ctl.armed && k.startsWith('sched:state:')) boom(); return base.putIfMatch!(k, e, v); };
-    for (const m of ['get', 'putIfAbsent', 'listKeys', 'deletePrefix', 'applyBatch', 'incrBy', 'getCounters', 'now'] as const) (j as any)[m] = (base as any)[m].bind(base);
+    const sched = (await scopeOf(j, 'test')).store.scheduler as any;
+    for (const m of ['pauseTrigger', 'removeTrigger']) {
+      const real = sched[m].bind(sched);
+      sched[m] = async (...a: unknown[]) => { if (ctl.armed) { ctl.armed = false; throw new Error('crash'); } return real(...a); };
+    }
     return { j, ctl };
   }
 
   it('the trigger is unchanged after the crash, and the same call again completes it', async () => {
-    const { j, ctl } = crashing();
+    const { j, ctl } = await crashing();
     const r = runner();
     await scheduleWorkflow(j, { id: 'k', name: 'wf', every: MIN }, T0);
     ctl.armed = true;

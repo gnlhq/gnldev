@@ -14,8 +14,9 @@
 // Found by a reviewer who followed SideEffectRetryBlockedError's own advice and got double-charged.
 import { describe, it, expect } from 'vitest';
 import { durableTool } from '../src/durable-tool.js';
-import { InMemoryStorage, SideEffectRetryBlockedError } from '../src/index.js';
+import { InMemoryStorage, OutcomeUnknownError } from '../src/index.js';
 import type { DurableCtx } from '../src/journal.js';
+import { seedRun, seedRunningCall } from './store-seed.js';
 
 const KEY = 'call-1';
 
@@ -34,13 +35,9 @@ function crashedOnce(recover: any) {
 }
 
 async function stale(ctx: DurableCtx, runId: string) {
-  // A 'running' record older than the claim TTL: the signature of a process that died mid-tool.
-  await ctx.journal.put(`${runId}:tool:${KEY}`, {
-    status: 'running',
-    startedAt: Date.now() - 60_000,
-    toolName: 'chargeCard',
-    attempts: 1,
-  } as any);
+  // A claim older than its TTL that never ended: the signature of a process that died mid-tool (the store's row of the call).
+  const epoch = await seedRun(ctx.journal, runId);
+  await seedRunningCall(ctx.journal, runId, epoch, KEY, { toolName: 'chargeCard', claimTtlMs: 1_000, ageMs: 60_000 });
 }
 
 describe('recover() must not fail open on a shape it does not understand', () => {
@@ -55,7 +52,7 @@ describe('recover() must not fail open on a shape it does not understand', () =>
     const dt = durableTool(tool as any, ctx, 'chargeCard');
 
     await expect(dt.execute!({ amount: 20 }, { toolCallId: KEY })).rejects.toThrow(
-      SideEffectRetryBlockedError,
+      OutcomeUnknownError,
     );
     expect(calls()).toBe(0); // the card is NOT charged again
   });
@@ -98,7 +95,7 @@ describe('recover() must not fail open on a shape it does not understand', () =>
       const dt = durableTool(tool as any, ctx, 'chargeCard');
 
       await expect(dt.execute!({ amount: 20 }, { toolCallId: KEY })).rejects.toThrow(
-        SideEffectRetryBlockedError,
+        OutcomeUnknownError,
       );
       expect(calls(), `answer=${String(answer)}`).toBe(0);
     }

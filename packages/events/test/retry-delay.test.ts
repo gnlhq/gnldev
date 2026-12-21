@@ -6,11 +6,27 @@
 // `Math.min(base * 2 ** (attempts - 1), cap)`), with an events-sized base/cap: 60s → 1h, 8 attempts,
 // ~2h of tolerance for a broken downstream before anything is given up on.
 //
-// All timing here is VIRTUAL (vi.useFakeTimers + setSystemTime): the code reads Date.now(), so the
-// schedule can be asserted exactly instead of slept through.
+// B13: the store's times are the STORE'S clock, written inside the statement (design §1 THE TIME TYPE AND `STORE_NOW()`; events
+// POLL/RELEASE: "every `now` ... never a process's clock"), so a test's fake `Date.now()` does not reach them. The schedule is
+// asserted where the engine hands it over (the `retryDelayMs` each failure passes to the store, exact), and the passing of time is
+// the store's own fixture's way (events/fixture.ts `ageRows`): the stored times move back, `advance(work, ms)`.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { InMemoryStorage } from '@gnldev/durable';
+import { deliveryOf, eventsRowsOf, openedEventsOf } from './_store-view.js';
 import { emit, createConsumer, listDeadEvents, retryDeadEvent } from '../src/index.js';
+
+/** Time passes by `ms` for the store: every stored time of the deliveries is that much earlier. */
+const advance = (work: unknown, ms: number) =>
+  eventsRowsOf(work, 'UPDATE @event_deliveries SET next_at = next_at - $1, first_at = first_at - $1 WHERE next_at IS NOT NULL OR first_at IS NOT NULL', [ms]);
+
+/** The delays the engine hands the store, one per failure, in order. */
+async function delaysHandedOver(work: unknown): Promise<number[]> {
+  const ops = (await openedEventsOf(work)) as any;
+  const real = ops.fail.bind(ops);
+  const out: number[] = [];
+  vi.spyOn(ops, 'fail').mockImplementation(async (i: any) => { out.push(i.retryDelayMs); return real(i); });
+  return out;
+}
 
 describe('@gnldev/events — delay between retry attempts', () => {
   let warn: ReturnType<typeof vi.spyOn>;
@@ -18,17 +34,16 @@ describe('@gnldev/events — delay between retry attempts', () => {
   beforeEach(() => {
     warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    vi.useFakeTimers();
-    vi.setSystemTime(0);
   });
   afterEach(() => {
-    vi.useRealTimers();
     warn.mockRestore();
     error.mockRestore();
+    vi.restoreAllMocks();
   });
 
   it('a failed event is not re-handed to the handler until its delay elapses — and the bookmark stays frozen meanwhile', async () => {
     const work = new InMemoryStorage().work;
+    const handedOver = await delaysHandedOver(work);
     let calls = 0;
     const c = createConsumer(work, 'freeze', (p: any) => {
       if (p.id === 'e3') { calls++; throw new Error('boom'); }
@@ -42,37 +57,47 @@ describe('@gnldev/events — delay between retry attempts', () => {
     await c.poll();
     await c.poll();
     expect(calls).toBe(1);
-    // ...but the event is still RETRYABLE, so the persisted cursor may not move past it. Waiting is
-    // not giving up: if the bookmark advanced here, e3 would never be scanned again = silent loss.
-    expect(await work.get('evtcursor:freeze:A')).toBeUndefined();
-    expect(await work.get('evtack:freeze:A:e3')).toBeUndefined();
+    // ...but the event is still RETRYABLE, so its delivery row stays open. Waiting is not giving up: if the row closed
+    // here, e3 would never be delivered again = silent loss.
+    const e3 = await deliveryOf(work, 'freeze', 'A', 'e3');
+    expect(e3?.is_open).toBe(1);
+    expect(e3?.status).not.toBe('delivered');
 
-    vi.setSystemTime(59_999); // one millisecond short of the first delay
+    expect(handedOver).toEqual([60_000]); // the delay the engine asked the store for, exactly (the old test's 59_999 / 60_000 edge)
+    await advance(work, 55_000); // short of the first delay (60s)
     await c.poll();
     expect(calls).toBe(1);
 
-    vi.setSystemTime(60_000); // due
+    await advance(work, 5_000); // due
     await c.poll();
     expect(calls).toBe(2);
   });
 
   it('the attempt record carries n/firstAt/nextAt (not a bare count)', async () => {
     const work = new InMemoryStorage().work;
+    const delays = await delaysHandedOver(work);
     const c = createConsumer(work, 'shape', () => { throw new Error('boom'); }, { name: 'A' });
     await emit(work, 'shape', { id: 'p' }, { id: 'p' });
 
-    vi.setSystemTime(1_000);
     await c.poll();
-    expect(await work.get('evtatt:shape:A:p')).toEqual({ n: 1, firstAt: 1_000, nextAt: 61_000 });
+    const one = await deliveryOf(work, 'shape', 'A', 'p');
+    expect(one).toMatchObject({ attempts: 1 });
+    expect(delays).toEqual([60_000]);
+    expect(one!.next_at - one!.first_at).toBeGreaterThanOrEqual(60_000); // the wait runs from the failure, on the store's clock
+    expect(one!.next_at - one!.first_at).toBeLessThan(62_000);
 
-    vi.setSystemTime(61_000);
+    await advance(work, 61_000);
     await c.poll();
     // firstAt is the start of the failure streak (for "how long has this been broken"), not the last attempt.
-    expect(await work.get('evtatt:shape:A:p')).toEqual({ n: 2, firstAt: 1_000, nextAt: 61_000 + 120_000 });
+    const two = await deliveryOf(work, 'shape', 'A', 'p');
+    expect(two).toMatchObject({ attempts: 2, first_at: one!.first_at - 61_000 });
+    expect(delays).toEqual([60_000, 120_000]);
+    expect(two!.next_at - two!.first_at).toBeGreaterThanOrEqual(120_000);
   });
 
   it('default schedule: 8 attempts, exponential from 60s, capped at 1h → ~2h before quarantine', async () => {
     const work = new InMemoryStorage().work;
+    const handed = await delaysHandedOver(work);
     let calls = 0;
     const c = createConsumer(work, 'sched', () => { calls++; throw new Error('boom'); }, { name: 'A' });
     await emit(work, 'sched', { id: 'p' }, { id: 'p' });
@@ -82,19 +107,22 @@ describe('@gnldev/events — delay between retry attempts', () => {
 
     // 60s, 120s, 240s, 480s, 960s, 1920s, then the 1h CAP (3840s would be next without it).
     const delays = [60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000];
+    let elapsed = 0;
     for (const d of delays) {
       const before = calls;
-      vi.setSystemTime(Date.now() + d - 1);
+      await advance(work, d - 5_000);
       await c.poll();
-      expect(calls).toBe(before); // still one millisecond early
-      vi.setSystemTime(Date.now() + 1);
+      expect(calls).toBe(before); // still early
+      await advance(work, 5_000);
       await c.poll();
       expect(calls).toBe(before + 1);
+      elapsed += d;
     }
 
+    expect(handed.slice(0, 7)).toEqual(delays); // the schedule the engine asks the store for, exactly (the 8th failure quarantines; its delay is unused)
     expect(calls).toBe(8); // default maxAttempts
-    expect(Date.now()).toBe(7_380_000); // sum of the 7 waits
-    expect(Date.now()).toBeGreaterThan(2 * 3_600_000); // a downstream outage has ~2 hours, not ~1 second
+    expect(elapsed).toBe(7_380_000); // sum of the 7 waits
+    expect(elapsed).toBeGreaterThan(2 * 3_600_000); // a downstream outage has ~2 hours, not ~1 second
 
     const dead = await listDeadEvents(work, 'sched', 'A');
     expect(dead).toHaveLength(1);
@@ -102,13 +130,14 @@ describe('@gnldev/events — delay between retry attempts', () => {
     expect(dead[0]!.status).toBe('quarantined');
 
     // And it stays quarantined — the delay never expires into a 9th attempt.
-    vi.setSystemTime(Date.now() + 24 * 3_600_000);
+    await advance(work, 24 * 3_600_000);
     await c.poll();
     expect(calls).toBe(8);
   });
 
   it('retryDelayMs as a number → fixed spacing', async () => {
     const work = new InMemoryStorage().work;
+    const handed = await delaysHandedOver(work);
     let calls = 0;
     const c = createConsumer(work, 'fixed', () => { calls++; throw new Error('boom'); }, {
       name: 'A', retryDelayMs: 5_000, maxAttempts: 3,
@@ -116,22 +145,24 @@ describe('@gnldev/events — delay between retry attempts', () => {
     await emit(work, 'fixed', { id: 'p' }, { id: 'p' });
 
     await c.poll();
-    vi.setSystemTime(4_999);
+    await advance(work, 3_000);
     await c.poll();
     expect(calls).toBe(1);
-    vi.setSystemTime(5_000);
+    await advance(work, 2_000);
     await c.poll();
-    vi.setSystemTime(9_999);
+    await advance(work, 3_000);
     await c.poll();
     expect(calls).toBe(2); // fixed 5s, not doubled to 10s
-    vi.setSystemTime(10_000);
+    await advance(work, 2_000);
     await c.poll();
     expect(calls).toBe(3);
+    expect(handed.slice(0, 2)).toEqual([5_000, 5_000]);
     expect((await listDeadEvents(work, 'fixed', 'A'))[0]!.status).toBe('quarantined');
   });
 
   it('retryDelayMs as a function → the caller owns the schedule (attempt number is passed in)', async () => {
     const work = new InMemoryStorage().work;
+    const handed = await delaysHandedOver(work);
     const asked: number[] = [];
     let calls = 0;
     const c = createConsumer(work, 'fn', () => { calls++; throw new Error('boom'); }, {
@@ -142,16 +173,17 @@ describe('@gnldev/events — delay between retry attempts', () => {
 
     await c.poll();
     expect(asked).toEqual([1]); // "1 failure so far" → wait before attempt 2
-    vi.setSystemTime(1_000);
+    await advance(work, 1_000);
     await c.poll();
     expect(calls).toBe(2);
     expect(asked).toEqual([1, 2]);
-    vi.setSystemTime(1_999);
+    await advance(work, 500);
     await c.poll();
     expect(calls).toBe(2); // second wait is 2s, not 1s
-    vi.setSystemTime(3_000);
+    await advance(work, 1_500);
     await c.poll();
     expect(calls).toBe(3);
+    expect(handed.slice(0, 2)).toEqual([1_000, 2_000]);
   });
 
   it('retryDelayMs: 0 → back-to-back retries (the pre-backoff behavior, opt-in)', async () => {
@@ -178,7 +210,7 @@ describe('@gnldev/events — delay between retry attempts', () => {
     for (let i = 1; i <= 12; i++) {
       await c.poll();
       expect(calls).toBe(i);
-      vi.setSystemTime(Date.now() + 1_000);
+      await advance(work, 1_000);
     }
     expect(await listDeadEvents(work, 'inf', 'A')).toEqual([]);
     expect(error).not.toHaveBeenCalled();
@@ -195,7 +227,7 @@ describe('@gnldev/events — delay between retry attempts', () => {
     await emit(work, 'rel', { id: 'p' }, { id: 'p' });
 
     await c.poll();
-    vi.setSystemTime(1_000);
+    await advance(work, 1_000);
     await c.poll();
     expect(calls).toBe(2);
     expect((await listDeadEvents(work, 'rel', 'A'))[0]!.status).toBe('quarantined');
@@ -206,17 +238,20 @@ describe('@gnldev/events — delay between retry attempts', () => {
     expect(calls).toBe(3);
   });
 
-  it('tolerates a bare-number attempt counter written by an older build', async () => {
+  it('a stored attempt count with no delay recorded is honoured: due now, and the stored count is READ, not discarded', async () => {
     const work = new InMemoryStorage().work;
     let calls = 0;
     const c = createConsumer(work, 'legacy', () => { calls++; throw new Error('boom'); }, {
       name: 'A', maxAttempts: 5, retryDelayMs: 1_000,
     });
     await emit(work, 'legacy', { id: 'p' }, { id: 'p' });
-    await work.put('evtatt:legacy:A:p', 4); // pre-K3 shape: a bare count, no nextAt
-
-    await c.poll(); // no nextAt to honour → due now
+    await c.poll();
     expect(calls).toBe(1);
+    // B13: the pre-K3 bare count (`evtatt` = 4, no nextAt) is the delivery row at 4 attempts with no delay recorded
+    await eventsRowsOf(work, "UPDATE @event_deliveries SET attempts = 4, next_at = NULL WHERE topic = 'legacy' AND consumer = 'A'");
+
+    await c.poll(); // no next_at to honour → due now
+    expect(calls).toBe(2);
     const dead = await listDeadEvents(work, 'legacy', 'A');
     expect(dead[0]!.attempts).toBe(5); // 4 + this one → the old count was READ, not discarded
     expect(dead[0]!.status).toBe('quarantined');

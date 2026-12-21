@@ -48,7 +48,7 @@ const APP_TS = `// The GNL surface, with no server attached.
 // not reach in here.
 import { createGnl, toJournal } from '@gnldev/durable';
 import { roleAuth } from '@gnldev/auth';
-import type { CreateGnlConfig, RunLimits } from '@gnldev/durable';
+import type { CreateGnlConfig } from '@gnldev/durable';
 import { createRestApi } from '@gnldev/server';
 import { createStudioApp, createStudioRunner } from '@gnldev/studio';
 import { aiToolSchema } from '@gnldev/studio/ai';
@@ -58,9 +58,7 @@ import raw from '../gnl.config.js';
 // Widened to the declared type on purpose. gnl.config.ts is written with \`satisfies\`, so its inferred
 // Type is the literal you wrote — a config with a storage has no \`journal\` PROPERTY at all, and
 // Reading one is a compile error rather than \`undefined\`. The contract is the interface.
-// \`limits\` is the project file's own name (PROJECT_CONFIG_NAMES: the engine reads none of them, the doors do),
-// so it is on the config's declared type here, or \`config.limits\` below does not compile.
-const config: CreateGnlConfig & { limits?: RunLimits } = raw;
+const config: CreateGnlConfig = raw;
 const gnl = createGnl(config);
 
 // A config carries EITHER a storage or a journal, and \`gnl dev\` resolves it the same way: the reader
@@ -77,7 +75,7 @@ const reader = config.storage
 /** Auth from gnl.config's \`auth\`, each class falling back to the environment — the same resolution
  * \`gnl dev\` applies: GNL_ADMIN_TOKEN, GNL_VIEWER_TOKEN, GNL_CLIENT_TOKEN, and GNL_END_USER_SECRET for
  * end users holding a token of their own (see src/identity.ts when you have end users). With none of
- * them set the API is open, which NODE_ENV=production refuses. */
+ * them set, createRestApi refuses to start — in every environment, whatever NODE_ENV says. */
 type Classes = { admin?: object; viewer?: object; client?: object; endUsers?: object };
 const declared = ((raw as { auth?: Classes }).auth ?? {}) as Classes;
 const cred = (v?: string) => (v ? { token: v } : undefined);
@@ -104,8 +102,8 @@ export const app = createRestApi(config, {
   title: 'app',
   auth,
   surfaces: [chat],
-  // The per-run limits gnl.config declares (limits: { maxCostUsd: 0.5 }): the server-side bound; a request may only tighten them.
-  ...(config.limits ? { limits: config.limits } : {}),
+  // The per-run limits gnl.config declares (limits: { maxCostUsd: 0.5 }) are createGnl's own: every run of this
+  // instance gets them, and through this door a request may only tighten them.
   ...(process.env.APP_ORIGIN ? { cors: { origins: [process.env.APP_ORIGIN] } } : {}),
 });
 
@@ -147,8 +145,13 @@ yourApp.mount('/gnl', gnlApi);
 // Catch-all at '/' swallows everything mounted after it. Specific paths first.
 import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
-import { app as api, studio } from './app.js';
 import { drainOnSignal } from '@gnldev/durable';
+// Loaded here, not imported, so that a refusal to start (no GNL_ADMIN_TOKEN: \`.env\` in development, your host's
+// secrets when deployed) prints its one-line message and exits non-zero, with no stack trace.
+const { app: api, studio } = await import('./app.js').catch((e: unknown) => {
+  console.error(e instanceof Error && e.name === 'OpenAccessNotChosenError' ? e.message + ' In this project, set GNL_ADMIN_TOKEN in .env (gnl init wrote one) or in your host\\'s environment.' : e);
+  process.exit(1);
+});
 
 const server = new Hono();
 server.mount('/studio', studio);
@@ -189,8 +192,13 @@ if (req.url?.startsWith('/gnl')) {
     server: `// Bare node:http — no router, so the prefix is stripped by hand. Nothing else strips it for you.
 import { createServer } from 'node:http';
 import { toNodeHandler } from '@gnldev/server/node';
-import { app as api, studio } from './app.js';
 import { drainOnSignal } from '@gnldev/durable';
+// Loaded here, not imported, so that a refusal to start (no GNL_ADMIN_TOKEN: \`.env\` in development, your host's
+// secrets when deployed) prints its one-line message and exits non-zero, with no stack trace.
+const { app: api, studio } = await import('./app.js').catch((e: unknown) => {
+  console.error(e instanceof Error && e.name === 'OpenAccessNotChosenError' ? e.message + ' In this project, set GNL_ADMIN_TOKEN in .env (gnl init wrote one) or in your host\\'s environment.' : e);
+  process.exit(1);
+});
 
 const studioNode = toNodeHandler(studio as never);
 const apiNode = toNodeHandler(api);
@@ -231,8 +239,13 @@ yourApp.use('/gnl', toNodeHandler(gnlApi));
 // Every path 404s while looking like the package is broken.
 import express from 'express';
 import { toNodeHandler } from '@gnldev/server/node';
-import { app as api, studio } from './app.js';
 import { drainOnSignal } from '@gnldev/durable';
+// Loaded here, not imported, so that a refusal to start (no GNL_ADMIN_TOKEN: \`.env\` in development, your host's
+// secrets when deployed) prints its one-line message and exits non-zero, with no stack trace.
+const { app: api, studio } = await import('./app.js').catch((e: unknown) => {
+  console.error(e instanceof Error && e.name === 'OpenAccessNotChosenError' ? e.message + ' In this project, set GNL_ADMIN_TOKEN in .env (gnl init wrote one) or in your host\\'s environment.' : e);
+  process.exit(1);
+});
 
 const server = express();
 
@@ -276,8 +289,13 @@ yourApp.use('/gnl', toNodeHandler(gnlApi));
 import Fastify from 'fastify';
 import middie from '@fastify/middie';
 import { toNodeHandler } from '@gnldev/server/node';
-import { app as api, studio } from './app.js';
 import { drainOnSignal } from '@gnldev/durable';
+// Loaded here, not imported, so that a refusal to start (no GNL_ADMIN_TOKEN: \`.env\` in development, your host's
+// secrets when deployed) prints its one-line message and exits non-zero, with no stack trace.
+const { app: api, studio } = await import('./app.js').catch((e: unknown) => {
+  console.error(e instanceof Error && e.name === 'OpenAccessNotChosenError' ? e.message + ' In this project, set GNL_ADMIN_TOKEN in .env (gnl init wrote one) or in your host\\'s environment.' : e);
+  process.exit(1);
+});
 
 const server = Fastify();
 await server.register(middie);
@@ -342,8 +360,13 @@ yourApp.use(c2k((req: { url?: string }, res: unknown, _next: () => void) => {
 import Koa from 'koa';
 import c2k from 'koa-connect';
 import { toNodeHandler } from '@gnldev/server/node';
-import { app as api, studio } from './app.js';
 import { drainOnSignal } from '@gnldev/durable';
+// Loaded here, not imported, so that a refusal to start (no GNL_ADMIN_TOKEN: \`.env\` in development, your host's
+// secrets when deployed) prints its one-line message and exits non-zero, with no stack trace.
+const { app: api, studio } = await import('./app.js').catch((e: unknown) => {
+  console.error(e instanceof Error && e.name === 'OpenAccessNotChosenError' ? e.message + ' In this project, set GNL_ADMIN_TOKEN in .env (gnl init wrote one) or in your host\\'s environment.' : e);
+  process.exit(1);
+});
 
 const studioNode = toNodeHandler(studio as never);
 const apiNode = toNodeHandler(api);
@@ -393,8 +416,13 @@ import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { Module } from '@nestjs/common';
 import { toNodeHandler } from '@gnldev/server/node';
-import { app as api, studio } from './app.js';
 import { drainOnSignal } from '@gnldev/durable';
+// Loaded here, not imported, so that a refusal to start (no GNL_ADMIN_TOKEN: \`.env\` in development, your host's
+// secrets when deployed) prints its one-line message and exits non-zero, with no stack trace.
+const { app: api, studio } = await import('./app.js').catch((e: unknown) => {
+  console.error(e instanceof Error && e.name === 'OpenAccessNotChosenError' ? e.message + ' In this project, set GNL_ADMIN_TOKEN in .env (gnl init wrote one) or in your host\\'s environment.' : e);
+  process.exit(1);
+});
 
 @Module({ controllers: [], providers: [] })
 class AppModule {}
@@ -489,7 +517,7 @@ export function hostReadme(host: HostRecipe, mode: HostMode = 'own'): string {
     'server attached — that is the half the other two deployment paths use.',
     '',
     '```',
-    'npx tsx src/server.ts     # your own server, your own host',
+    'npx tsx --env-file-if-exists=.env src/server.ts     # your own server, your own host (loads .env)',
     'gnl dev                   # development: REST + Studio on one port, no server file involved',
     '```',
     '',

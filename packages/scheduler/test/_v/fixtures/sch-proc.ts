@@ -18,7 +18,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 setTimeout(() => process.exit(0), cfg.lifeMs).unref?.();
 
 const storage = await newStorage(cfg.url);
-await storage.runs.get('warm');
+await storage.init?.(); // opens the store now: the first call of a cold store can take longer than a poll
 if (cfg.bindLiveness) await storeLiveness(storage.runs, { own: () => storage.processLiveness() }); // what createGnl's executor does at start
 
 const runner: WorkflowRunner = {

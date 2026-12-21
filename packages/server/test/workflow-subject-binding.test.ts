@@ -16,7 +16,7 @@
 // the only one binding applies to. All three in one setup, because the rule is an asymmetry and one
 // kind cannot show an asymmetry.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { InMemoryJournal, runOwnerOf } from '@gnldev/durable';
 import { workflow, step, waitForResume } from '@gnldev/workflow';
 import { roleAuth } from '@gnldev/auth';
 import { createRestApi } from '../src/index.js';
@@ -73,7 +73,9 @@ describe('POST /workflows/:name/run — an end user is bound to itself', () => {
     const { api, journal } = makeApi();
     const res = await post(api, '/workflows/w/run', MALLORY, { runId: 'wf-1', resourceId: 'u-ayse', input: 'hi' });
     expect(res.status).toBe(200);
-    expect((await journal.get<{ resourceId?: string }>('wf-1:input'))?.resourceId).toBe('mallory');
+    const owned = await runOwnerOf(journal as never, 'wf-1');
+    expect(owned.state).toBe('owned');
+    expect(owned.state === 'owned' ? owned.record?.resourceId : undefined).toBe('mallory');
   });
 
   it("YABANCI özne aynı runId'yle geri gelemez — replay 404 (yokmuş gibi), adım çıktısı sızmaz", async () => {
@@ -104,7 +106,9 @@ describe('POST /workflows/:name/run — an end user is bound to itself', () => {
     expect(res.status).toBe(200);
     // The record exists (a missing one read as "not started" and let an end user take the run over),
     // and it names nobody.
-    const input = await journal.get<{ resourceId?: string }>('wf-org:input');
+    const owned = await runOwnerOf(journal as never, 'wf-org');
+    expect(owned.state).toBe('owned');
+    const input = owned.state === 'owned' ? owned.record : undefined;
     expect(input).toBeDefined();
     expect(input?.resourceId, 'no invented owner').toBeUndefined();
   });

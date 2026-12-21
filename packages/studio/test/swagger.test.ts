@@ -9,7 +9,7 @@ import { call } from './call.js';
 
 describe('openapi.json — swagger stays in sync with server.ts', () => {
   it('documents DELETE /threads/{id}/messages (thread truncate)', async () => {
-    const app = createStudioApp({ reader: new InMemoryJournal() });
+    const app = createStudioApp({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const spec = (await (await call(app, '/openapi.json')).json()) as any;
     expect(spec.paths['/threads/{id}/messages']?.delete).toBeTruthy();
     // GET on the same path must still be documented too (the entry was merged, not replaced).
@@ -23,7 +23,7 @@ describe('openapi.json — swagger stays in sync with server.ts', () => {
    * and a spec that omits them describes a route that always 400s.
    */
   it('documents the /dead-events surface, separately from the /events SSE stream', async () => {
-    const app = createStudioApp({ reader: new InMemoryJournal() });
+    const app = createStudioApp({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const spec = (await (await call(app, '/openapi.json')).json()) as any;
 
     expect(spec.paths['/dead-events']?.get, 'the dead-letter list is undocumented').toBeTruthy();
@@ -52,7 +52,7 @@ describe('openapi.json — swagger stays in sync with server.ts', () => {
    * and retry rather than to surface an error.
    */
   it('documents the statuses these two routes answer besides 200', async () => {
-    const app = createStudioApp({ reader: new InMemoryJournal() });
+    const app = createStudioApp({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const spec = (await (await call(app, '/openapi.json')).json()) as any;
 
     const release = String(spec.paths['/dead-events/release'].post.summary ?? '');
@@ -74,7 +74,7 @@ describe('openapi.json — swagger stays in sync with server.ts', () => {
   });
 
   it('documents the changed PUT /policy contract (rules + ifVersion)', async () => {
-    const app = createStudioApp({ reader: new InMemoryJournal() });
+    const app = createStudioApp({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const spec = (await (await call(app, '/openapi.json')).json()) as any;
     expect(spec.paths['/policy']?.put).toBeTruthy();
     expect(spec.paths['/policy']?.get).toBeTruthy();
@@ -95,7 +95,7 @@ describe('openapi.json — swagger stays in sync with server.ts', () => {
    * has to decide deliberately rather than by omission.
    */
   it('publishes `cursor` as an opaque token, not a number', async () => {
-    const app = createStudioApp({ reader: new InMemoryJournal() });
+    const app = createStudioApp({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const spec = (await (await call(app, '/openapi.json')).json()) as any;
 
     // Every paginated route, not just the one that prompted this — a single `integer` left behind

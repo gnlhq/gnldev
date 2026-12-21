@@ -12,7 +12,7 @@
 //   answeredAs — 'staff' | 'requester'.
 // WHO MAY answer was not changed by step 1; step 2 (KARAR-1 "ADIM 2") decides it — see the "who may answer" tests.
 //
-// Read back through the public journal API (`runKeys.approval`, exported by @gnldev/durable).
+// Read back from the store (`readAnswers`): the answer is the store's, `<run>:approval:<id>` is the 0.18 shape.
 import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { z } from 'zod';
 import { InMemoryStorage, InMemoryJournal, type Journal, providerIdOf } from '@gnldev/durable';
@@ -23,7 +23,7 @@ import { aguiSurface } from '../../agui/src/index.js';
 import { createA2AServer } from '../../a2a/src/server.js';
 
 // Call ids are GNL ids (`c1.gnl-<run>-<step>-<n>`, the provider's id is the prefix): an approval row is found by the provider's id.
-const isApprovalOf = (key: string, providerId: string): boolean => key.includes(':approval:') && providerIdOf(key.slice(key.lastIndexOf(':approval:') + ':approval:'.length)) === providerId;
+import { answersForCall } from './answers-of.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 
@@ -74,11 +74,11 @@ const post = async (h: Handler, path: string, authz: string, body: unknown) => {
   return { status: res.status, text: await res.text() };
 };
 
-/** The one approval row for `toolCallId` (the org partition prefixes keys, so it is found by suffix). */
+/** The one recorded answer for `toolCallId` (the store's: `readAnswers`, whatever run it sits in). */
 async function recordOf(journal: Journal, toolCallId: string): Promise<Record<string, unknown>> {
-  const keys = (await journal.listKeys('')).filter((k) => isApprovalOf(k, toolCallId));
-  expect(keys, `exactly one approval row for ${toolCallId}`).toHaveLength(1);
-  return (await journal.get(keys[0]!)) as Record<string, unknown>;
+  const rows = await answersForCall(journal, toolCallId, providerIdOf);
+  expect(rows, `exactly one recorded answer for ${toolCallId}`).toHaveLength(1);
+  return rows[0] as unknown as Record<string, unknown>;
 }
 
 function restApi(kind: 'guard' | 'confirm', surfaces: unknown[] = []) {
@@ -218,7 +218,7 @@ describe('who may answer (d25 step 2 decides; step 1 left it unchanged)', () => 
     const r = await post(api, '/agents/support/resume', tok('u-ayse'), { runId: 'r-own-guard', approvals: { c1: true } });
     expect(r.status, r.text).toBe(403);
     expect(refunds).toEqual([]);
-    expect((await journal.listKeys('')).filter((k) => isApprovalOf(k, 'c1'))).toEqual([]);
+    expect(await answersForCall(journal as never, 'c1', providerIdOf)).toEqual([]);
   });
 
   it('today\'s behaviour is kept: another customer still cannot answer somebody else\'s question (404, nothing recorded)', async () => {
@@ -227,6 +227,6 @@ describe('who may answer (d25 step 2 decides; step 1 left it unchanged)', () => 
     const r = await post(api, '/agents/support/resume', tok('u-mallory'), { runId: 'r-other', approvals: { c1: true } });
     expect(r.status).toBe(404);
     expect(refunds).toEqual([]);
-    expect((await journal.listKeys('')).filter((k) => isApprovalOf(k, 'c1'))).toEqual([]);
+    expect(await answersForCall(journal as never, 'c1', providerIdOf)).toEqual([]);
   });
 });

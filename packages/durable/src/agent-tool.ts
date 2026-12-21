@@ -12,29 +12,9 @@ import { addressedInterrupt as addressed, approvalsForChild } from './guard.js';
 import type { Answerer } from './approval-authority.js';
 import type { ModelInput, ToolSet } from './types.js';
 import type { RunLimits } from './limits.js';
-import { registerSubRun } from './limits.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { AGENT_TOOL_NAMES, REMOVED_AGENT_TOOL_NAMES, refuseRunLimitNames, AGENT_TOOL_OPTS_NAMES } from './option-names.js';
-
-/**
- * carry taint across the sub-agent runId boundary. Taint is keyed per-run, so a nested run
- * (`agent:${toolCallId}`) starts CLEAN even when its parent is tainted — a side effect inside the
- * sub-agent would then bypass the parent's `taintedSideEffects` ladder. If the parent is tainted at the
- * moment it spawns the sub-agent, mark the nested run tainted BEFORE it executes any tools, preserving
- * the ORIGINAL provenance and noting it was inherited. Only-stricter / fail-safe: an un-tainted parent
- * (or an unknown parentRunId) changes nothing. First-wins/idempotent, so a resume re-marks harmlessly.
- */
-async function inheritParentTaint(journal: Journal, parentRunId: string | undefined, nestedRunId: string): Promise<void> {
-  if (!parentRunId) return;
-  const parentTaint = await readRunTaint(journal, parentRunId);
-  if (!parentTaint) return;
-  await markRunTainted(journal, nestedRunId, {
-    toolCallId: parentTaint.toolCallId,
-    toolName: parentTaint.toolName,
-    source: parentTaint.source,
-    reason: `inherited from tainted parent run '${parentRunId}'${parentTaint.reason ? `: ${parentTaint.reason}` : ''}`,
-  });
-}
+import { assertStepBound } from './limit-values.js';
 
 export interface AgentToolConfig {
   journal: Journal;
@@ -110,6 +90,20 @@ export interface DelegationResult {
 }
 
 /**
+ * The outcome question a run is waiting on, read off the error its caller got (OutcomeUnknownError from
+ * durable-tool's ladder, which names the call): by name, one `cause` deep. `undefined` for any other error.
+ */
+export function outcomeQuestionOf(e: unknown): { toolCallId: string; toolName: string; key: string; message: string } | undefined {
+  for (let x = e as { name?: unknown; message?: unknown; detail?: unknown; cause?: unknown } | null | undefined, i = 0; x && typeof x === 'object' && i < 2; x = x.cause as typeof x, i++) {
+    if (x.name !== 'OutcomeUnknownError') continue;
+    const d = (x.detail ?? {}) as { key?: unknown; toolCallId?: unknown; toolName?: unknown };
+    if (typeof d.key !== 'string' || typeof d.toolCallId !== 'string') return undefined;
+    return { key: d.key, toolCallId: d.toolCallId, toolName: typeof d.toolName === 'string' ? d.toolName : '?', message: typeof x.message === 'string' ? x.message : 'its outcome is unknown' };
+  }
+  return undefined;
+}
+
+/**
  * A finished child's outcome, read from its tool outcomes — the agent-as-tool result and a network step
  * both carry it, so a parent and a router branch on the same facts.
  */
@@ -140,14 +134,14 @@ function failedCalls(steps: readonly unknown[] | undefined): NonNullable<Delegat
 
 /**
  * Taint across the delegation boundary, both ways, around one child run. Down: a tainted parent's child
- * starts tainted, so its side effects meet the same `taintedSideEffects` ladder. Up: content the child
- * read taints the parent too — otherwise the parent acting on what the child brought back (a payment
- * after the child read a web page) skipped the ladder (measured: the payment ran).
+ * starts tainted, so its side effects meet the same `taintedSideEffects` ladder — the child's own entry marks it,
+ * right after its admission (taint.ts `inheritParentTaint`: the store records a taint only on a run it holds, and
+ * the child is born inside `run`). Up: content the child read taints the parent too — otherwise the parent acting on
+ * what the child brought back (a payment after the child read a web page) skipped the ladder (measured: the payment ran).
  */
 export async function runDelegated<R>(journal: Journal, parentRunId: string | undefined, nestedRunId: string, requestRunId: string, run: () => Promise<R>): Promise<R> {
-  // The child's work is the request's work from its first step: the parent's budget sees it in flight.
-  if (parentRunId) await registerSubRun(journal, parentRunId, nestedRunId, requestRunId);
-  await inheritParentTaint(journal, parentRunId, nestedRunId);
+  // The child's work is the request's work from its first step: its spend lands on the request's totals on the store
+  // (`request_totals`, under `requestRunId`), which the parent's budget reads (limits.ts storeSpend).
   try {
     return await run();
   } finally {
@@ -189,7 +183,19 @@ export function delegationTool(
       const nestedRunId = nestedAgentRunId(parentRunId, options?.toolCallId);
       const identity = childIdentity(identityOf(options), nestedRunId);
       const res = await runDelegated(journal, parentRunId, nestedRunId, requestOf(identity), () =>
-        runChild(task, nestedRunId, { identity, ...(parentRunId ? { parentRunId } : {}), ...(options?.abortSignal ? { abortSignal: options.abortSignal } : {}), approvals, ...(options?.gnlAnswerer ? { answerer: options.gnlAnswerer } : {}) }));
+        runChild(task, nestedRunId, { identity, ...(parentRunId ? { parentRunId } : {}), ...(options?.abortSignal ? { abortSignal: options.abortSignal } : {}), approvals, ...(options?.gnlAnswerer ? { answerer: options.gnlAnswerer } : {}) }))
+        // A CHILD WAITING ON A PERSON is a child that asked, whether the question is an approval or the outcome
+        // question ("did this call's effect happen?", OutcomeUnknownError): the parent suspends with it on its
+        // interrupts — it does not hand the error to its model and complete. Answered in gnl pending, the
+        // parent's next run continues the child (durable-tool: a nested outcome interrupt whose call is answered).
+        .catch((e: unknown) => {
+          const q = outcomeQuestionOf(e);
+          if (!q) throw e;
+          // The approvals the child's same step asked beside it surface too, each as what it is (Y8(b)).
+          const carrier = e as { alsoAsked?: Interrupt[]; cause?: { alsoAsked?: Interrupt[] } } | null;
+          const also = (carrier?.alsoAsked ?? carrier?.cause?.alsoAsked ?? []).filter((i) => i.toolCallId !== q.toolCallId);
+          return { text: '', steps: [], interrupts: [{ toolCallId: q.toolCallId, toolName: q.toolName, args: undefined, reason: q.message, outcome: { key: q.key } }, ...also] } as unknown as Awaited<ReturnType<RunChild>>;
+        });
       const interrupts = (res.interrupts ?? []).map((i) => addressed(options?.toolCallId, i));
       if (interrupts.length) {
         const first = interrupts[0]!;
@@ -209,7 +215,7 @@ export function delegationTool(
             // surfaced question from this list, and a human must see what they approve. The same list
             // is the suspend arm's only source of truth (durable-tool `nestedAnswered`) and bounds what
             // may come down from the parent's approval map.
-            nested: { runId: nestedRunId, ...(base.agent ? { agent: base.agent } : {}), interrupts: interrupts.map((i) => ({ toolCallId: i.toolCallId, toolName: i.toolName, args: i.args, reason: i.reason, ...(i.needs ? { needs: i.needs } : {}), ...(i.semPair ? { semPair: i.semPair } : {}), ...(i.delegatedTo ? { delegatedTo: i.delegatedTo } : {}) })) },
+            nested: { runId: nestedRunId, ...(base.agent ? { agent: base.agent } : {}), interrupts: interrupts.map((i) => ({ toolCallId: i.toolCallId, toolName: i.toolName, args: i.args, reason: i.reason, ...(i.needs ? { needs: i.needs } : {}), ...(i.semPair ? { semPair: i.semPair } : {}), ...(i.delegatedTo ? { delegatedTo: i.delegatedTo } : {}), ...(i.outcome ? { outcome: i.outcome } : {}) })) },
           },
         } as any;
       }
@@ -232,6 +238,7 @@ export function createAgentTool(
   refuseUnknownNames('createAgentTool', config, AGENT_TOOL_NAMES, REMOVED_AGENT_TOOL_NAMES);
   refuseUnknownNames('createAgentTool', opts, AGENT_TOOL_OPTS_NAMES);
   refuseRunLimitNames('createAgentTool: limits', config.limits);
+  assertStepBound('createAgentTool', config.maxSteps);
   return delegationTool(opts?.description ?? 'Delegate a task to an expert sub-agent', config.journal, async (task, nestedRunId, frame) => {
     const model = typeof config.model === 'function' ? await config.model(nestedRunId) : config.model;
     // The sub-agent's id is the engine's (`agent:<parent>:<call>`): begun here, from the parent's call.

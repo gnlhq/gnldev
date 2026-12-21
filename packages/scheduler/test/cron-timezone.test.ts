@@ -10,8 +10,9 @@
 //   - a wall time that happens twice (fall back) fires once, at its first occurrence — unless the cron's
 //     hour field is `*`: then every real hour is a run, and both happen.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
-import { nextCronTime, scheduleWorkflow, pollScheduler, listTriggers, type WorkflowRunner } from '../src/index.js';
+import { InMemoryStorage, toJournal } from '@gnldev/durable';
+import { SqliteStorage } from '@gnldev/durable/sqlite';
+import { nextCronTime, scheduleWorkflow, pollScheduler, listTriggers, scheduledForOf, type WorkflowRunner } from '../src/index.js';
 
 let warn: ReturnType<typeof vi.spyOn>;
 beforeEach(() => { warn = vi.spyOn(console, 'warn').mockImplementation(() => {}); });
@@ -75,45 +76,57 @@ describe('nextCronTime with a time zone', () => {
   });
 });
 
-describe('scheduleWorkflow({ cron, tz })', () => {
+describe.each([
+  ['in-memory', () => new InMemoryStorage()],
+  ['sqlite', () => new SqliteStorage(':memory:')],
+] as const)('scheduleWorkflow({ cron, tz }) — %s', (_n, make) => {
   const T0 = Date.UTC(2026, 2, 27, 12);
   const runner = (): WorkflowRunner => ({ async runWorkflow(_n, _i, o) { return { runId: o?.runId ?? '?' }; } });
+  const journal = () => { const s: any = make(); return { s, j: toJournal(s.runs) as any }; };
 
   it('the poller fires a Berlin 02:30 trigger across the spring-forward day: once a day', async () => {
-    const j = new InMemoryJournal();
+    // A trigger is due by the store's clock (CHANGELOG: "`pollScheduler`'s `now` is only the time handed to `budgetGuard`"), which
+    // a test cannot walk through four days of March 2026. The trigger is registered on 27 March and the store's clock is already
+    // past all four days, so its misfire policy 'catchup' fires the missed occurrences one per poll, oldest first: the slot each
+    // fire was born for (`scheduledForOf`) is the same four slots the walk over the days found.
+    const { j } = journal();
     const r = runner();
-    await scheduleWorkflow(j, { id: 'nightly', name: 'wf', cron: '30 2 * * *', tz: 'Europe/Berlin' }, T0);
+    await scheduleWorkflow(j, { id: 'nightly', name: 'wf', cron: '30 2 * * *', tz: 'Europe/Berlin', misfire: 'catchup' }, T0);
     const seen: number[] = [];
-    for (let t = T0; t < Date.UTC(2026, 2, 31, 12); t += 15 * 60_000) {
-      const before = (await listTriggers(j))[0]!.nextRunAt;
-      const res = await pollScheduler(j, r, t);
-      if (res.fired) seen.push(before);
+    for (let n = 0; n < 4; n++) {
+      const res = await pollScheduler(j, r);
+      expect(res.fired, `poll ${n}`).toBe(1);
+      const slot = await scheduledForOf({ journal: j, runId: `sched:nightly:${n}` });
+      expect(slot, `the slot of fire ${n}`).toBeDefined();
+      seen.push(slot!);
     }
     expect(seen.map(iso)).toEqual(['2026-03-28T01:30', '2026-03-29T01:30', '2026-03-30T00:30', '2026-03-31T00:30']);
     expect((await listTriggers(j))[0]).toMatchObject({ tz: 'Europe/Berlin', fireCount: 4 });
   });
 
   it('refuses a zone that does not exist, and tz on every / at — nothing written', async () => {
-    const j = new InMemoryJournal();
+    const { j } = journal();
     await expect(scheduleWorkflow(j, { id: 'a', name: 'wf', cron: '0 9 * * *', tz: 'Mars/Olympus' }, T0)).rejects.toThrow(/tz/);
     await expect(scheduleWorkflow(j, { id: 'b', name: 'wf', every: 60_000, tz: 'Europe/Berlin' }, T0)).rejects.toThrow(/tz/);
     await expect(scheduleWorkflow(j, { id: 'c', name: 'wf', at: T0, tz: 'Europe/Berlin' }, T0)).rejects.toThrow(/tz/);
-    expect(await j.listKeys!('sched:')).toEqual([]);
+    expect(await listTriggers(j)).toEqual([]);
   });
 
   it('a zone spelled two ways is one spec (the canonical IANA name is stored)', async () => {
-    const j = new InMemoryJournal();
+    const { j } = journal();
     await scheduleWorkflow(j, { id: 'n', name: 'wf', cron: '0 9 * * *', tz: 'europe/berlin' }, T0);
     await scheduleWorkflow(j, { id: 'n', name: 'wf', cron: '0 9 * * *', tz: 'Europe/Berlin' }, T0); // no refusal
     expect((await listTriggers(j))[0]!.tz).toBe('Europe/Berlin');
   });
 
   it('a trigger stored without tz keeps its definition: the same spec again is a no-op, not a "different spec"', async () => {
-    const j = new InMemoryJournal();
+    const { j } = journal();
     await scheduleWorkflow(j, { id: 'u', name: 'wf', cron: '0 9 * * *' }, T0);
-    const def = await j.get('sched:def:u');
-    expect(def).not.toHaveProperty('tz');
+    const [stored] = await listTriggers(j);
+    expect(stored).toBeDefined();
+    expect(stored!.tz).toBeUndefined();
     await scheduleWorkflow(j, { id: 'u', name: 'wf', cron: '0 9 * * *' }, T0);
+    expect(await listTriggers(j)).toHaveLength(1);
     await expect(scheduleWorkflow(j, { id: 'u', name: 'wf', cron: '0 9 * * *', tz: 'Europe/Berlin' }, T0)).rejects.toThrow(/differs in tz/);
   });
 });

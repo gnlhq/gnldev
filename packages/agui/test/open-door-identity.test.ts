@@ -20,7 +20,7 @@ const post = (h: any, headers: Record<string, string>, runId: string) =>
   h(new Request('http://localhost/agents/a/run', { method: 'POST', headers, body: JSON.stringify({ runId, prompt: 'hello' }) }));
 function setup(opts: Record<string, unknown> = {}) {
   const calls = { n: 0 };
-  const h = createAguiRoute({ journal: new InMemoryJournal(), agents: { a: { model: model(calls) } } } as any, opts as any);
+  const h = createAguiRoute({ journal: new InMemoryJournal(), agents: { a: { model: model(calls) } } } as any, { allowOpenAccess: true, ...opts } as any);
   return { h, calls };
 }
 const tokenOrAnonymous = (req: Request) => (req.headers.get('authorization') === 'Bearer ok' ? { kind: 'subject' as const, id: 'u1', roles: [] } : undefined);

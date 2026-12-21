@@ -1,12 +1,12 @@
 // DatasetsManager — dataset VERSION HISTORY + experiment
-// records + experiment COMPARISON (regression/improvement deltas). Journal-based → persistence comes
-// free from the storage layer, and the studio can read from the same journal.
+// records + experiment COMPARISON (regression/improvement deltas). Store-backed → persistence comes
+// free from the store behind the journal, and the studio can read from the same store.
 //
-// Key schema (':' is FORBIDDEN in ids so they stay invisible to parseJournalKey — validated below):
-//   ds:def:<dsId>:v<N>      → the Nth version of the dataset definition ({ dataset, at, hash })
-//   ds:def:<dsId>:latest    → { version: N }
-//   ds:exp:<dsId>:<expId>   → experiment record ({ result, at, label, datasetVersion })
-import { claim, stableStringify, assertJournalGuarantees } from '@gnldev/durable';
+// Records (':' is FORBIDDEN in ids so the keys stay unambiguous — validated below):
+//   evals:dataset   <dsId>:v<N>      → the Nth version of the dataset definition ({ dataset, at, hash })
+//   evals:dataset   <dsId>:latest    → { version: N }
+//   evals:experiment <dsId>:<expId>  → experiment record ({ result, at, label, datasetVersion })
+import { stableStringify, assertJournalGuarantees, recordsOf } from '@gnldev/durable';
 import type { Journal } from '@gnldev/durable';
 import type { Scorer } from './scorer.js';
 import { evalDataset } from './dataset.js';
@@ -63,38 +63,40 @@ export interface RunExperimentOptions {
 /** Journal-based dataset/experiment manager. */
 export function createDatasetsManager(journal: Journal) {
   assertJournalGuarantees(journal, 'createDatasetsManager');
-  const requireListKeys = () => journal.listKeys.bind(journal);
+  const records = recordsOf(journal, 'createDatasetsManager');
+  const DEF = 'evals:dataset';
+  const EXP = 'evals:experiment';
 
   /** Save a versioned dataset: if the content is UNCHANGED, no new version is opened (hash comparison). */
   async function saveDataset(dataset: Dataset, now: number = Date.now()): Promise<DatasetVersion> {
     assertId('dataset', dataset.id);
     const hash = stableStringify(dataset);
-    const latest = await journal.get<{ version: number }>(`ds:def:${dataset.id}:latest`);
+    const latest = (await records.getRecord<{ version: number }>(DEF, `${dataset.id}:latest`))?.value;
     if (latest) {
-      const cur = await journal.get<{ dataset: Dataset; at: number; hash: string }>(`ds:def:${dataset.id}:v${latest.version}`);
+      const cur = (await records.getRecord<{ dataset: Dataset; at: number; hash: string }>(DEF, `${dataset.id}:v${latest.version}`))?.value;
       if (cur && cur.hash === hash) return { version: latest.version, at: cur.at, dataset: cur.dataset };
     }
     const version = (latest?.version ?? 0) + 1;
-    await journal.put(`ds:def:${dataset.id}:v${version}`, { dataset, at: now, hash });
-    await journal.put(`ds:def:${dataset.id}:latest`, { version });
+    await records.putRecord(DEF, `${dataset.id}:v${version}`, { dataset, at: now, hash });
+    await records.putRecord(DEF, `${dataset.id}:latest`, { version });
     return { version, at: now, dataset };
   }
 
   async function getDataset(dsId: string, version?: number): Promise<DatasetVersion | undefined> {
-    const v = version ?? (await journal.get<{ version: number }>(`ds:def:${dsId}:latest`))?.version;
+    const v = version ?? (await records.getRecord<{ version: number }>(DEF, `${dsId}:latest`))?.value.version;
     if (v == null) return undefined;
-    const rec = await journal.get<{ dataset: Dataset; at: number }>(`ds:def:${dsId}:v${v}`);
+    const rec = (await records.getRecord<{ dataset: Dataset; at: number }>(DEF, `${dsId}:v${v}`))?.value;
     return rec ? { version: v, at: rec.at, dataset: rec.dataset } : undefined;
   }
 
   /** All versions of a dataset (ascending). */
   async function listVersions(dsId: string): Promise<{ version: number; at: number; cases: number }[]> {
-    const keys = await requireListKeys()(`ds:def:${dsId}:v`);
+    const rows = await records.listRecords<{ dataset: Dataset; at: number }>(DEF, `${dsId}:v`);
     const out: { version: number; at: number; cases: number }[] = [];
-    for (const k of keys) {
-      const v = Number(k.slice(`ds:def:${dsId}:v`.length));
+    for (const row of rows) {
+      const v = Number(row.key.slice(`${dsId}:v`.length));
       if (!Number.isFinite(v)) continue;
-      const rec = await journal.get<{ dataset: Dataset; at: number }>(k);
+      const rec = row.value;
       if (rec) out.push({ version: v, at: rec.at, cases: rec.dataset.cases.length });
     }
     return out.sort((a, b) => a.version - b.version);
@@ -115,8 +117,8 @@ export function createDatasetsManager(journal: Journal) {
 
     const expId = opts.experimentId ?? `e${now.toString(36)}`;
     assertId('experiment', expId);
-    const key = `ds:exp:${dsv.dataset.id}:${expId}`;
-    const existing = await journal.get<ExperimentRecord>(key);
+    const key = `${dsv.dataset.id}:${expId}`;
+    const existing = (await records.getRecord<ExperimentRecord>(EXP, key))?.value;
     if (existing) return existing;
 
     // scope = dataset+experiment: DIFFERENT experiments on the same dataset don't see each other's
@@ -126,21 +128,20 @@ export function createDatasetsManager(journal: Journal) {
       id: expId, datasetId: dsv.dataset.id, datasetVersion: dsv.version, at: now,
       ...(opts.label ? { label: opts.label } : {}), result,
     };
-    if (!(await claim(journal, key, rec))) return (await journal.get<ExperimentRecord>(key))!; // winner of the race
+    if ((await records.appendRecord(EXP, key, rec)) === 'existed') return (await records.getRecord<ExperimentRecord>(EXP, key))!.value; // winner of the race
     return rec;
   }
 
   async function getExperiment(dsId: string, expId: string): Promise<ExperimentRecord | undefined> {
-    return journal.get<ExperimentRecord>(`ds:exp:${dsId}:${expId}`);
+    return (await records.getRecord<ExperimentRecord>(EXP, `${dsId}:${expId}`))?.value;
   }
 
   /** A dataset's experiments (ascending by time). */
   async function listExperiments(dsId: string): Promise<{ id: string; at: number; label?: string; datasetVersion: number; aggregate: Record<string, number> }[]> {
-    const prefix = `ds:exp:${dsId}:`;
-    const keys = await requireListKeys()(prefix);
+    const rows = await records.listRecords<ExperimentRecord>(EXP, `${dsId}:`);
     const out: { id: string; at: number; label?: string; datasetVersion: number; aggregate: Record<string, number> }[] = [];
-    for (const k of keys) {
-      const rec = await journal.get<ExperimentRecord>(k);
+    for (const row of rows) {
+      const rec = row.value;
       if (rec) out.push({ id: rec.id, at: rec.at, label: rec.label, datasetVersion: rec.datasetVersion, aggregate: rec.result.aggregate });
     }
     return out.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : 1));

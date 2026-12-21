@@ -28,12 +28,12 @@
 // carried-over messages are normalized into ModelMessage shape while preserving CONTENT exactly
 // (filling in toolName, typing `output` as `{type:'json'|'text', value}`, parsing the tool-call
 // `input` JSON string into an object). "Carried over exactly" is at the content level, not the byte level.
-import { runKeys, claim } from './journal.js';
+import { runKeys } from './journal.js';
 import { executionRunId, rawInputFingerprint } from './hash.js';
-import { derivedRunIdBase, parseDerivedRunId, runRecordKey, minted, withMintOf } from './run-id-grammar.js';
-import type { WorkScope } from './hash.js';
+import { derivedRunIdBase, parseDerivedRunId } from './run-id-grammar.js';
 import { upgradeFormat } from './format.js';
-import { runOwnerOf, claimRunOwner, UNKNOWN } from './run-identity.js';
+import { scopeOf } from './store-scope.js';
+import { birthGate } from './run-identity.js';
 import { reconstructState } from './time-travel.js';
 import type { ReconstructSeed } from './time-travel.js';
 import type { Journal, JournalReader } from './journal.js';
@@ -42,7 +42,7 @@ import { ROLLOVER_NAMES } from './option-names.js';
 
 export interface RolloverOptions {
   /**
-   * New runId. Omitted → `pickNextRunId` picks one, and WHICH SPELLING depends on the source:
+   * New runId. Omitted → `nextRunIdCandidates` picks one, and WHICH SPELLING depends on the source:
    * `run1_<digest>#2` for an engine-derived run (the execution axis), `${runId}@2` for a raw one
    * (incrementing @N — existing ones are counted/skipped). See that function for why the two regimes
    * exist rather than one.
@@ -55,12 +55,9 @@ export interface RolloverOptions {
 export interface RolloverResult {
   newRunId: string;
   seededMessages: number;
-  /** Messages seeded into the new run (identical to the `messages` in `runKeys.input(newRunId)`). */
+  /** Messages seeded into the new run (identical to the `messages` of its frozen input). */
   messages: unknown[];
 }
-
-/** Handoff marker on the old run: `${runId}:rollover` → `{ to, at }` (invisible to parseJournalKey). */
-export const rolloverKey = (runId: string) => runRecordKey(runId, 'rollover');
 
 /**
  * The next period's id — TWO REGIMES, deliberately (§4, condition 5).
@@ -85,26 +82,17 @@ export const rolloverKey = (runId: string) => runRecordKey(runId, 'rollover');
  * slot. One id carries one suffix, so "period 2 of fork 1" has no spelling; the seed still carries
  * the identity forward, which is what the next period actually reads.
  */
-async function pickNextRunId(journal: Journal, runId: string): Promise<string> {
+function nextRunIdCandidates(runId: string): (n: number) => string | undefined {
+  // Both branches SKIP names already taken: the store's `lineage.rolloverRun` takes the first candidate it holds no run for.
   const derivedBase = derivedRunIdBase(runId);
   if (derivedBase !== undefined) {
     const start = (parseDerivedRunId(runId)?.execution ?? 1) + 1;
-    for (let n = start; n < start + 10_000; n++) {
-      const cand = executionRunId(derivedBase, n);
-      if ((await journal.get(runKeys.input(cand))) === undefined) return cand;
-    }
-    throw new Error(
-      `@gnldev/durable: rolloverRun could not find a free execution number (all '${derivedBase}#<n>' are taken).`,
-    );
+    return (n) => (n <= 10_000 ? executionRunId(derivedBase, start + n - 1) : undefined);
   }
   const m = /^(.*)@(\d+)$/.exec(runId); // handoff of 'agent@2' → start searching from 'agent@3'
   const base = m ? m[1]! : runId;
   const start = m ? Number(m[2]) + 1 : 2;
-  for (let n = start; n < start + 10_000; n++) {
-    const cand = `${base}@${n}`;
-    if ((await journal.get(runKeys.input(cand))) === undefined) return cand;
-  }
-  throw new Error(`@gnldev/durable: rolloverRun could not find a free epoch name (all '${base}@N' are taken).`);
+  return (n) => (n <= 10_000 ? `${base}@${start + n - 1}` : undefined);
 }
 
 function parseMaybeJson(s: unknown): unknown {
@@ -165,22 +153,18 @@ export function toModelMessages(raw: unknown[]): unknown[] {
 }
 
 /**
- * Period handoff: carries the old run's FINAL state (`reconstructState`) into a new runId's
- * `:input` seed. Deterministic + idempotent + non-destructive:
+ * Period handoff, on the store (`lineage.rolloverRun`, design §8 "hand a run over to its next period"): carries the old
+ * run's FINAL state (`reconstructState` over its steps and calls, after `carry`) into a new run's frozen input.
+ * Deterministic + idempotent + non-destructive:
  *
- * **Deterministic target:** a `${runId}:rollover` → `{ to, at }` marker is written to the old run
- *   via `claim`. The same old run CANNOT be handed off a SECOND time (even with a different
- *   `newRunId`) — the EXISTING target in the marker is returned. Of two concurrent rollovers, only
- *   one determines the target.
- * **Idempotent seed:** `runKeys.input(newRunId)` is written via `claim`; if the key already
- *   exists, the EXISTING seed is preserved (not overwritten), and the second call returns the same
- *   result as a no-op. This also freezes the non-deterministic `carry` (e.g. an LLM summary) exactly once.
- * **No deletion:** the old journal is untouched; trimming/purge is a separate decision (retention.ts).
- *
- * The old run's `system` (if present, from its `:input`) is carried over to the new seed exactly.
- * `journal` must provide a read surface (`readRun`) — the SQLite/Postgres/InMemory adapters provide
- * it; a journal that doesn't provide it throws a clear error. Handing off a period that has a
- * suspended tool works structurally but is not recommended — do the handoff at period close (when nothing is suspended).
+ * **Deterministic target:** the source's row names its next period (`rolled_over_to`), written once: the same old run
+ *   CANNOT be handed off a SECOND time (even with a different `newRunId`) — the decided target is returned. Of two
+ *   concurrent rollovers, only one determines the target.
+ * **Idempotent seed:** the next period is BORN with its seed (its frozen input, first write wins): a second call returns
+ *   the same result. This also freezes the non-deterministic `carry` (e.g. an LLM summary) exactly once.
+ * **The identity and the protections travel:** the next period's owner, thread, work key, actor, origin and limit
+ *   columns are the source's (the store copies them in the birth's transaction); its seed carries a fingerprint.
+ * **No deletion:** the old run is untouched; trimming/purge is a separate decision (retention.ts).
  */
 export async function rolloverRun(journal: Journal, runId: string, opts?: RolloverOptions): Promise<RolloverResult> {
   refuseUnknownNames('rolloverRun', opts, ROLLOVER_NAMES);
@@ -191,104 +175,24 @@ export async function rolloverRun(journal: Journal, runId: string, opts?: Rollov
         `Use an adapter like InMemoryJournal / SqliteStorage.runs / PostgresStorage.runs.`,
     );
   }
-
-  // 1) The target. A handoff already decided (the marker under the source) is reported as it is — the
-  // idempotent second call. Otherwise this call's candidate is BORN first and the marker decides after:
-  // the next period's first write is its birth (claimRunOwner, which holds the run-id gate), so a
-  // refused id leaves nothing behind — not even a marker pointing at it.
-  const candidate = opts?.newRunId ?? (await pickNextRunId(journal, runId));
-  const decided = await journal.get<{ to?: string }>(rolloverKey(runId));
-  if (decided?.to) {
-    const already = await journal.get<{ messages?: unknown[] }>(runKeys.input(decided.to));
-    if (already !== undefined) {
-      const msgs = Array.isArray(already.messages) ? already.messages : [];
-      return { newRunId: decided.to, seededMessages: msgs.length, messages: msgs };
-    }
-  }
-
-  // 3) Materialize the old run's final state (input + all model/tool steps).
-  const entries = await readRun.call(journal, runId);
-  // Tip genişletildi: `:input` kimlik alanlarını da taşıyor (persistInput yazıyor) ve devir onları
-  // aktarmak zorunda — ReconstructSeed yalnız mesaj/sistem yeniden kurulumunu tarifliyor.
-  const oldInput = upgradeFormat(
-    await journal.get<
-      ReconstructSeed & {
-        threadId?: string;
-        resourceId?: string;
-        actor?: string;
-        agent?: string;
-        workKey?: string;
-        workScope?: WorkScope;
-        origin?: string;
-      }
-    >(runKeys.input(runId)),
-    runKeys.input(runId),
-  ); // H13
-  if (entries.length === 0 && oldInput === undefined) {
-    throw new Error(`@gnldev/durable: rolloverRun — no journal record for '${runId}' (no state found to hand over).`);
-  }
-  const state = reconstructState(entries, entries.length, oldInput);
-  let messages = toModelMessages(state.messages);
-  if (opts?.carry) messages = await opts.carry(messages);
-
-  // 4) Write the seed via claim (the race loser discards its own result and reports the winner's seed).
-  // KİMLİK DE DEVREDİLİR. Tohum yalnız `messages` (+ `system`) taşıyordu; `threadId`, `resourceId`,
-  // `actor` ve `agent` düşüyordu. Sonuç kalıcı: yeni koşumun `:input`'u ilk yazan kazanır, yani
-  // dönem devrinde SAHİPLİ bir koşum SAHİPSİZ doğuyor ve bir daha sahiplenilemiyor. Sahipsizlik
-  // sessizce her kapıyı açar — ownershipDenied `!owner` dalında geçer, actor kilidi ateşlemez,
-  // purgeResource o koşumu hiç bulamaz. Devir bir kimlik değişimi değil, aynı işin devamıdır.
-  //
-  // İŞİN ADI DA DEVREDİLİR (P2 alanları, paket #4). `workKey`/`workScope` aynı sebeple burada:
-  // dönem devri bir işin devamıdır, yeni bir iş değil. Düşerlerse yeni dönem `listRunsPaged({workKey})`
-  // sorgusundan kaybolur ve Studio'da opak bir id olarak durur — üstelik tam da adı en çok gereken
-  // koşumlarda: dönem devri haftalarca yaşayan, insanın "hangisiydi bu" diye sorduğu koşumun kendisi.
-  // Kapsam devri değil KOPYASI: türetilmiş id'nin dijesti eski adı zaten dondurmuş durumda; buradaki
-  // kayıt o adı okunur tutar, yeniden türetme iddiası taşımaz.
-  //
-  // PARMAK İZİ DE TOHUMLA BİRLİKTE DOĞAR. Türetilmiş bir id'de girdi parmak izi KOŞULSUZ denetlenir
-  // (§5) — ama denetim `frozen.hash` üstünden yürüyor, tohumda `hash` yoktu, ve `persistInput`
-  // `:input` doluysa hiç çalışmıyor. İki doğru davranış birleşince `run1_<dijest>#2` kalıcı olarak
-  // parmak izsiz kalıyordu: yeni döneme ne gönderilirse gönderilsin denetim `undefined` dalında
-  // sessizce geçiyor ve bambaşka bir içerik "aynı işin devamı" diye replay ediliyordu. Eksenin en
-  // korunması gereken ucu — bir işin ikinci, üçüncü dönemi — tek korumasız ucuydu.
-  //
-  // Formül `persistInput`'unkiyle AYNI olmak zorunda, yoksa meşru sürdürme 409 yer; o yüzden iki
-  // kopya değil tek fonksiyon (`rawInputFingerprint`). Tohumun `prompt`'u yok, `messages` + `system`
-  // var — devrin sözleşmesi zaten bu: yeni dönem tohumun İÇERİĞİYLE sürdürülür. Ham devirde de
-  // yazılıyor: orada kapı `strictInput` opt-in'i olmadan açılmaz, yani eski davranış aynı kalır,
-  // ama isteyen için artık bağlayacak bir parmak izi vardır.
-  // The owner is the SOURCE's, read the one way every door reads it (run-identity.ts) — ownerless
-  // included: copying only `resourceId` turned a staff run's next generation into an `unknown` one.
-  const src = await runOwnerOf(journal, runId);
-  if (src.state === 'unreadable') throw src.error;
-  const seed = {
-    messages,
-    hash: rawInputFingerprint({ messages, ...(oldInput?.system !== undefined ? { system: oldInput.system } : {}) }),
-    ...(oldInput?.system !== undefined ? { system: oldInput.system } : {}),
-    ...(oldInput?.threadId !== undefined ? { threadId: oldInput.threadId } : {}),
-    ...(oldInput?.actor !== undefined ? { actor: oldInput.actor } : {}),
-    ...(oldInput?.agent !== undefined ? { agent: oldInput.agent } : {}),
-    ...(oldInput?.workKey !== undefined ? { workKey: oldInput.workKey } : {}),
-    ...(oldInput?.workScope !== undefined ? { workScope: oldInput.workScope } : {}),
-    // Who supplied the input travels too: the next period continues the same input.
-    ...(oldInput?.origin !== undefined ? { origin: oldInput.origin } : {}),
-  };
-  // Born through the one start point (claimRunOwner): the owner is the SOURCE's, ownerless included.
-  // First write wins; the loser of a race reports the winner's seed. An id this function picked itself
-  // (`<runId>@<n>`, `run1_…#<n>`) is the engine's and carries its mark; an explicit `newRunId` is a
-  // caller's spelling and is judged like any other.
-  const owner = src.state === 'owned' ? src.owner : UNKNOWN;
-  const born = decided?.to ?? candidate;
-  await claimRunOwner(journal, born, owner, withMintOf({ ...seed }, decided?.to !== undefined || opts?.newRunId === undefined ? minted({ runId: born }) : {}));
-  // 5) The handoff: the marker's winner names the next period. A racer that lost (two explicit ids at
-  // once) reports the winner's; the id it birthed holds a seed nothing points to.
-  let newRunId = born;
-  if (decided?.to === undefined && !(await claim(journal, rolloverKey(runId), { to: born, at: Date.now() }))) {
-    const existing = await journal.get<{ to: string }>(rolloverKey(runId));
-    if (!existing?.to) throw new Error(`@gnldev/durable: the '${rolloverKey(runId)}' marker could not be read (corrupt record?).`);
-    newRunId = existing.to;
-  }
-  const winner = await journal.get<{ messages?: unknown[] }>(runKeys.input(newRunId));
-  const msgs = Array.isArray(winner?.messages) ? winner!.messages! : [];
-  return { newRunId, seededMessages: msgs.length, messages: msgs };
+  const s = await scopeOf(journal, 'rolloverRun');
+  // The next period's id when the caller names none (see nextRunIdCandidates): the first free candidate, the engine's mark on it.
+  const candidates = nextRunIdCandidates(runId);
+  const gate = birthGate(journal, { ...(opts?.newRunId === undefined ? { mint: (id: string) => id } : {}), refuseErased: true });
+  const r = await s.store.lineage.rolloverRun({
+    ...s.at, sourceRunId: runId, ...(opts?.newRunId !== undefined ? { newRunId: opts.newRunId } : {}), candidates, gate,
+    seed: async (src) => {
+      // The run's entries as the run reads them (its steps and calls on the store, a windowed call's record beside them).
+      const entries = await readRun.call(journal, runId);
+      const oldInput = upgradeFormat(src.input as ReconstructSeed | undefined, runKeys.input(runId)); // H13
+      const state = reconstructState(entries, entries.length, oldInput);
+      let messages = toModelMessages(state.messages);
+      if (opts?.carry) messages = await opts.carry(messages);
+      // THE SEED'S FINGERPRINT (§5): the same formula as `persistInput`'s (`rawInputFingerprint`), over the seed's own
+      // content — a later call to the next period with other content is refused, its own content continues it.
+      const system = (oldInput as { system?: unknown } | undefined)?.system;
+      return { messages, inputHash: { hash: rawInputFingerprint({ messages, ...(system !== undefined ? { system } : {}) }), form: 'request' } };
+    },
+  });
+  return { newRunId: r.newRunId, seededMessages: r.seededMessages, messages: r.messages };
 }

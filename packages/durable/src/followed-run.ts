@@ -12,7 +12,7 @@
 import { toUIMessageStream, createUIMessageStreamResponse } from 'ai';
 import type { DetachedRuns } from './detached.js';
 import { readRunEvents, formatCursor, readCursor, type RunCursor, type RunEvent, type RunState } from './run-events.js';
-import { decodeEvent, errorOf, type ErrorData } from './event-codec.js';
+import { DELTA_KINDS, decodeEvent, errorOf, type ErrorData } from './event-codec.js';
 import type { Journal } from './journal.js';
 import { RunCanceledError } from './cancel.js';
 
@@ -129,8 +129,19 @@ export function followedRun(runs: DetachedRuns, req: { runId: string; scope?: st
           for (;;) {
             const { value: ev, done } = await it.next();
             if (done) { c.close(); resolveStreamed(); return; }
-            cursor = ev.seq;
-            offset = ev.offset ?? 0;
+            // ONE PLACE, ONE ID: a delta segment is placed by its characters (after event `seq - 1`, holding `n` of
+            // the segment event `seq`), live or read back. Live, the follow hands it as `seq - 1` with `offset`;
+            // committed, the same segment is event `seq` and gets the same place, so a reader's `Last-Event-ID` is
+            // the same on both paths and resumes at the same point (a resume from it reads event `seq` minus what it holds).
+            const text = (ev.data as { text?: unknown } | undefined)?.text;
+            if (ev.offset === undefined && DELTA_KINDS.has(ev.kind) && typeof text === 'string' && text !== '') {
+              const held = ev.seq === cursor + 1 ? offset : 0;
+              cursor = ev.seq - 1;
+              offset = held + text.length;
+            } else {
+              cursor = ev.seq;
+              offset = ev.offset ?? 0;
+            }
             if (ev.kind === 'status') {
               const st = ev.data as RunEnding;
               if (ENDINGS.has(st.state)) {

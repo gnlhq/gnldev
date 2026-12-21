@@ -3,7 +3,7 @@
 import { describe, it, expect } from 'vitest';
 import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
-import { InMemoryJournal, policyGuard, evaluatePolicy, POLICY_KEY } from '../src/index.js';
+import { InMemoryJournal, policyGuard, evaluatePolicy, writePolicy } from '../src/index.js';
 import { runDurable } from '../src/run.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
@@ -40,14 +40,14 @@ describe('policyGuard (journal-live)', () => {
     expect(charges.n).toBe(1);
 
     // Write a rule the way Studio would → new run falls into approval, tool DOES NOT RUN
-    await journal.put(POLICY_KEY, { version: 1, rules: [{ tool: 'chargeCard', action: 'require-approval', reason: 'limit' }] });
+    await writePolicy(journal, { version: 1, rules: [{ tool: 'chargeCard', action: 'require-approval', reason: 'limit' }] });
     const r2 = await runDurable({ runId: 'pg-2', journal, model: agent(), tools, guard, prompt: 'pay', stopWhen: stepCountIs(4) } as any);
     expect(r2.interrupts).toHaveLength(1);
     expect(r2.interrupts[0]).toMatchObject({ toolName: 'chargeCard', reason: 'limit' });
     expect(charges.n).toBe(1); // did not run without approval
 
     // deny rule: tool is rejected, model sees the result
-    await journal.put(POLICY_KEY, { version: 2, rules: [{ tool: 'chargeCard', action: 'deny', reason: 'forbidden' }] });
+    await writePolicy(journal, { version: 2, rules: [{ tool: 'chargeCard', action: 'deny', reason: 'forbidden' }] });
     const r3 = await runDurable({ runId: 'pg-3', journal, model: agent(), tools, guard, prompt: 'pay', stopWhen: stepCountIs(4) } as any);
     expect(r3.interrupts).toHaveLength(0);
     expect(charges.n).toBe(1); // deny → never ran

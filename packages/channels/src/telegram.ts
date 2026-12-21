@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
-import { refuseConfigNames, type CreateGnlConfig } from '@gnldev/durable';
-import { enqueue, createWorker, type JobCtx, type Worker, type QueueWorkerOptions } from '@gnldev/queue';
+import { refuseConfigNames, isOutcomeQuestion, type CreateGnlConfig } from '@gnldev/durable';
+import { enqueue, createWorker, ANSWERS_A_QUESTION, type EnqueueOptions, type JobCtx, type Worker, type QueueWorkerOptions } from '@gnldev/queue';
 import { refuseUnknownNames, optionNames } from '@gnldev/options';
 import { channelRuntime, runFor, postOnce, approvalRefusalNotice, type ReplyTool } from './core.js';
 
@@ -121,6 +121,11 @@ export function telegramChannel(config: CreateGnlConfig, opts: TelegramChannelOp
       });
     } catch (e) {
       // The engine refused a yes that was not theirs to give: said in the chat, not retried (it cannot change).
+      // The run's own call is in doubt (its outcome is unknown): no approval answers it, a person does in `gnl pending`.
+      if ((e as { name?: string } | null)?.name === 'OutcomeUnknownError') {
+        await postOnce(ctx, replyTool(job), `telegram-outcome:${workKeyOf(job.chatId, job.messageId)}`, { text: "A call's outcome is unknown: did its effect happen? An approval does not answer this; answer it in `gnl pending`." });
+        return { waitingOutcome: true };
+      }
       const notice = approvalRefusalNotice(e);
       if (notice === undefined) throw e;
       await postOnce(ctx, replyTool(job), `telegram-refused:${workKeyOf(job.chatId, job.messageId)}`, { text: notice });
@@ -131,9 +136,14 @@ export function telegramChannel(config: CreateGnlConfig, opts: TelegramChannelOp
       return { runId: result.runId };
     }
     const studio = opts.studioUrl ? ` — or in Studio: ${opts.studioUrl.replace(/\/+$/, '')}/runs/${result.runId}` : '';
-    const lines = [`This needs an approval before I go on${studio}.`];
+    const lines: string[] = result.interrupts.some((a) => !isOutcomeQuestion(a)) ? [`This needs an approval before I go on${studio}.`] : [];
     const keyboard: Array<Array<{ text: string; callback_data: string }>> = [];
     for (const a of result.interrupts) {
+      if (isOutcomeQuestion(a)) {
+        // An outcome question ("did this call's effect happen?") has no buttons: no approval answers it.
+        lines.push(`• Did ${a.toolName}'s effect happen? An approval does not answer this; answer it in \`gnl pending\`${lines.length === 0 ? studio : ''}.`);
+        continue;
+      }
       lines.push(`• ${a.toolName} ${JSON.stringify(a.args ?? {}).slice(0, 300)}`);
       // A call id too long for Telegram's 64 bytes gets no button: it is approved in Studio.
       if (Buffer.byteLength(`a:${a.toolCallId}`) <= CALLBACK_DATA_MAX) {
@@ -179,7 +189,9 @@ export function telegramChannel(config: CreateGnlConfig, opts: TelegramChannelOp
       id: `${workKeyOf(m.chat.id, asked.message_id)}:decide:${decision[2]}`,
       resourceId: `telegram:${botId}:${asked.from.id}`,
       ...(served.orgId ? { orgId: served.orgId } : {}),
-    });
+      // An answer, not a request: Deny then Approve on one question is the same job again, and the first decision stands (no K-7b warning).
+      [ANSWERS_A_QUESTION]: true,
+    } as EnqueueOptions);
     if (q.id) await call('answerCallbackQuery', { callback_query_id: q.id }).catch(() => undefined);
     return new Response(null, { status: 200 });
   }

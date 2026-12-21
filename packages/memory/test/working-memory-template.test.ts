@@ -3,8 +3,9 @@
 // so the model never saw the values it had saved (and a readOnly reader saw nothing at all).
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
-import { InMemoryStorage, runDurable, workingMemoryScope } from '@gnldev/durable';
+import { InMemoryStorage, runDurable } from '@gnldev/durable';
 import { AgentMemory } from '../src/index.js';
+import { threadWmOnStore } from './store-rows.js';
 
 const template = '# User\n- name:\n- city:';
 
@@ -29,7 +30,7 @@ describe('working memory with a template shows what was saved', () => {
     const storage = new InMemoryStorage();
     const mem = new AgentMemory({ storage, workingMemory: { template } });
     await runDurable({ runId: 'r1', journal: storage.runs, model: saveThenAnswer(), memory: mem, threadId: 'th', prompt: 'save' });
-    expect(await storage.memory.getWorkingMemory(workingMemoryScope.thread('th'))).toEqual({ name: 'Ada', city: 'Izmir' });
+    expect(await threadWmOnStore(storage, 'th')).toEqual({ name: 'Ada', city: 'Izmir' });
 
     let seen = '';
     await runDurable({ runId: 'r2', journal: storage.runs, model: saveThenAnswer((s) => (seen = s)), memory: mem, threadId: 'th', prompt: 'again' });
@@ -40,6 +41,7 @@ describe('working memory with a template shows what was saved', () => {
   it('readOnly with a template: the reader sees the saved values', async () => {
     const storage = new InMemoryStorage();
     const mem = new AgentMemory({ storage, workingMemory: { template, readOnly: true } });
+    await mem.createThread({ id: 'th', resourceId: '' });
     await mem.applyWorkingMemoryUpdate('th', { name: 'Eve' });
     expect((await mem.loadContext('th', {})).system).toContain('Eve');
   });
@@ -55,6 +57,7 @@ describe('working memory with a template shows what was saved', () => {
     const storage = new InMemoryStorage();
     const schema = z.object({ name: z.string().optional() });
     const mem = new AgentMemory({ storage, workingMemory: { template, schema } });
+    await mem.createThread({ id: 'th', resourceId: '' });
     await mem.applyWorkingMemoryUpdate('th', { name: 'Ada' });
     const system = (await mem.loadContext('th', {})).system ?? '';
     expect(system).toContain('Ada');
@@ -65,6 +68,7 @@ describe('working memory with a template shows what was saved', () => {
     const storage = new InMemoryStorage();
     const mem = new AgentMemory({ storage, workingMemory: { template } });
     expect((await mem.loadContext('th', {})).system).toContain(template);
+    await mem.createThread({ id: 'th', resourceId: '' });
     await mem.applyWorkingMemoryUpdate('th', { name: 'Ada' });
     expect((await mem.loadContext('th', {})).system).toContain(template);
   });

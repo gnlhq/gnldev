@@ -62,15 +62,22 @@ describe('k4 R1 (A3) — a long fire does not starve another trigger', () => {
 });
 
 describe('k4 R2 (A5) — catch-up is bounded and every fire carries its slot', () => {
-  const T = Date.UTC(2026, 10, 2, 12, 0, 0);
+  // CHANGELOG: "A trigger is due by the store's clock ... `pollScheduler`'s/`poll`'s `now` is only the time handed to
+  // `budgetGuard`" — so the day asleep ends at the store's present minute, not at a time the poll names. T is that minute
+  // (a start in the last 10 s of a minute waits for the next one, so no minute turns during the test).
+  const minuteNow = async () => {
+    if (Date.now() % MIN > 50_000) await sleep(MIN - (Date.now() % MIN) + 50);
+    return Math.floor(Date.now() / MIN) * MIN;
+  };
   for (const kind of ['cron', 'every'] as const) {
     it(`${kind} 1/min, catchup, maxCatchup 10, after a day asleep: at most 10 fires, the latest slots, each knows its slot`, async () => {
+      const T = await minuteNow();
       const j = new InMemoryJournal();
       const slots: Array<number | undefined> = [];
       const runner: WorkflowRunner = { async runWorkflow(_n, _i, o) { slots.push(await slotOf(j, o!.runId!, o)); return { runId: o!.runId! }; } };
       await scheduleWorkflow(j, { id: 't', name: 'wf', misfire: 'catchup', maxCatchup: 10, ...(kind === 'cron' ? { cron: '* * * * *' } : { every: MIN }) }, T - DAY);
       let fired = 0;
-      for (let p = 0; p < 2000; p++) { const r = await pollScheduler(j, runner, T + p * 1000); if (!r.fired) break; fired += r.fired; }
+      for (let p = 0; p < 2000; p++) { const r = await pollScheduler(j, runner); if (!r.fired) break; fired += r.fired; }
       console.log(`[k4 R2] ${kind} catchup: fired=${fired} first slot=${slots[0] && new Date(slots[0]).toISOString()} last=${slots.at(-1) && new Date(slots.at(-1)!).toISOString()}`);
       expect(fired).toBeLessThanOrEqual(10);
       expect(slots.every((s) => typeof s === 'number')).toBe(true);
@@ -78,12 +85,13 @@ describe('k4 R2 (A5) — catch-up is bounded and every fire carries its slot', (
       expect(new Set(slots).size).toBe(slots.length);
     }, 60_000);
     it(`${kind} 1/min, latest after a day asleep: one fire, for the LATEST missed slot`, async () => {
+      const T = await minuteNow();
       const j = new InMemoryJournal();
       const slots: Array<number | undefined> = [];
       const runner: WorkflowRunner = { async runWorkflow(_n, _i, o) { slots.push(await slotOf(j, o!.runId!, o)); return { runId: o!.runId! }; } };
       await scheduleWorkflow(j, { id: 't', name: 'wf', ...(kind === 'cron' ? { cron: '* * * * *' } : { every: MIN }) }, T - DAY);
       let fired = 0;
-      for (let p = 0; p < 50; p++) { const r = await pollScheduler(j, runner, T + 30_000 + p * 1000); if (!r.fired) break; fired += r.fired; }
+      for (let p = 0; p < 50; p++) { const r = await pollScheduler(j, runner); if (!r.fired) break; fired += r.fired; }
       expect(fired).toBe(1);
       expect(slots).toEqual([T]);
       expect((await listTriggers(j))[0]!.nextRunAt).toBe(T + MIN);
@@ -185,13 +193,18 @@ describe('k4 siblings', () => {
         return { runId: o!.runId! };
       },
     };
-    await scheduleWorkflow(j, { id: 'r', name: 'wf', every: 1500 }, 0); // grid 1500, 3000, 4500…
-    await pollScheduler(j, runner, 1500); // fails → retry at 2500 (backoff 1 s)
-    await pollScheduler(j, runner, 2500); // succeeds
+    // The grid is on the store's clock now: it starts 1550 ms ago, so its first occurrence S (50 ms ago) is due and the
+    // next (S + 1500) is 1450 ms ahead. The failed fire's retry is due 1 s (the backoff) after the failure, on that clock.
+    const base = Date.now() - 1550;
+    await scheduleWorkflow(j, { id: 'r', name: 'wf', every: 1500 }, base);
+    const S = base + 1500;
+    await pollScheduler(j, runner); // fails → retry 1 s later
+    await sleep(1050);
+    await pollScheduler(j, runner); // succeeds
     const next = (await listTriggers(j))[0]!.nextRunAt;
     console.log(`[k4 S8] slots=${JSON.stringify(slots)} next=${next}`);
-    expect(slots).toEqual([1500, 1500]);
-    expect(next).toBe(3000);
+    expect(slots).toEqual([S, S]);
+    expect(next).toBe(S + 1500);
   });
 
   it('S9 the run itself reads its slot after a resume nobody scheduled (createGnl + waitForResume)', async () => {

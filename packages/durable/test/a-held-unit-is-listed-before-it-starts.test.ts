@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { toJournal } from '../src/storage.js';
-import { holdWhile, HAND_PREFIX, storeLiveness } from '../src/process-liveness.js';
+import { holdWhile, storeLiveness } from '../src/process-liveness.js';
+import { scopeOf } from '../src/store-scope.js';
 
 describe('a held unit is listed before it starts', () => {
   for (const delayMs of [0, 50]) {
@@ -19,12 +20,15 @@ describe('a held unit is listed before it starts', () => {
       await storage.init?.();
       const journal = toJournal(storage.runs) as any;
       await storeLiveness(journal, { own: () => (storage as any).processLiveness?.() });
-      const put = journal.put.bind(journal);
-      (journal as any).put = async (k: string, v: unknown) => { if (k.startsWith(HAND_PREFIX)) await new Promise((r) => setTimeout(r, delayMs)); return put(k, v); };
+      // The shadow is the store's `host` hold: its write is made slow on purpose.
+      const { store, at } = await scopeOf(journal, 'test');
+      const take = store.admission.takeHold.bind(store.admission);
+      (store.admission as any).takeHold = async (i: { kind?: string }) => { if (i.kind === 'host') await new Promise((r) => setTimeout(r, delayMs)); return take(i as never); };
+      const hosts = async () => (await store.admission.listHostHolds({ via: at.via })).map((r) => r.runId);
       let seen: string[] | undefined;
-      await holdWhile(async () => { seen = (await journal.listKeys(HAND_PREFIX)); }, { journal, name: 'run-1', what: 'the run is executing' });
-      expect(seen?.length, 'the shadow was written before the work began').toBe(1);
-      expect(await journal.listKeys(HAND_PREFIX), 'and removed once it settled').toEqual([]);
+      await holdWhile(async () => { seen = await hosts(); }, { journal, name: 'run-1', what: 'the run is executing' });
+      expect(seen, 'the shadow was written before the work began').toEqual(['run-1']);
+      expect(await hosts(), 'and removed once it settled').toEqual([]);
       await storage.close?.();
       rmSync(dir, { recursive: true, force: true });
     });

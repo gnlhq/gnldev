@@ -10,49 +10,37 @@
 // prevent, while the capability probe reported the server perfectly able to serialise. The probe asks
 // what the SERVER can do; `tx` decides whether we are actually IN a transaction. They can disagree.
 //
-// The split this test pins: single-statement writes still work, because they never needed a
-// transaction. Only the multi-statement callers refuse. A guard that refused everything would be
-// easier to write and would make the adapter useless for the run-less keys it handles correctly.
+// Now: the store's every write is a transaction, so the refusal is at construction. A pool with no `connect`
+// is not accepted at all, and no statement reaches it. (The old split, a memory port withdrawn and single-statement
+// key writes still served, went with the key-value port: there is no write that never needed a transaction.)
 import { describe, it, expect } from 'vitest';
 import { PostgresStorage } from '../src/postgres-storage.js';
-import { newDb } from 'pg-mem';
 
-/** A legal pool that cannot pin a client — no `connect`, exactly as the optional type allows. */
+/** A legal-looking pool that cannot pin a client: no `connect`. Every statement sent to it is recorded. */
 function queryOnlyPool() {
-  const { Pool } = newDb().adapters.createPg();
-  const real = new Pool();
-  return { query: (s: string, p?: unknown[]) => real.query(s, p), options: { max: 10 } } as never;
+  const sent: string[] = [];
+  return { sent, pool: { query: async (s: string) => { sent.push(s); return { rows: [] }; }, options: { max: 10 } } as never };
 }
 
 describe('PostgresStorage on a pool that cannot hold a transaction', () => {
-  it('withdraws the memory port instead of offering one that loses messages', async () => {
-    const st = new PostgresStorage({ pool: queryOnlyPool() });
-    // Synchronous check, so it is settled before anyone can call anything.
-    expect(st.capabilities.memory).toBe('none');
+  it('is refused at construction, naming what a usable pool has', () => {
+    const { pool } = queryOnlyPool();
+    expect(() => new PostgresStorage({ pool })).toThrow(/usable pool \(one with `query` and `connect`\)/);
   });
 
-  it('still serves writes that never needed a transaction', async () => {
-    const st = new PostgresStorage({ pool: queryOnlyPool() });
-    // A key that belongs to no run is one upsert. Refusing it would break a working path for a
-    // guarantee it does not depend on.
-    await st.runs.put('not-a-run-key', { a: 1 });
-    expect(await st.runs.get('not-a-run-key')).toEqual({ a: 1 });
+  it('is refused before any statement is sent: nothing is worked around with autocommit', () => {
+    const { pool, sent } = queryOnlyPool();
+    expect(() => new PostgresStorage({ pool })).toThrow();
+    expect(sent).toEqual([]);
   });
 
-  it('refuses the journal writes that span more than one statement', async () => {
-    const st = new PostgresStorage({ pool: queryOnlyPool() });
-    // Each of these reads a previous state and writes derived rows alongside the entry; run
-    // bookkeeping and the entry must land together or the run index goes stale.
-    await expect(st.runs.put('r1:model:0', { ok: true })).rejects.toThrow(/no connect\(\)/);
-    await expect(st.runs.putIfAbsent('r2:tool:x', { status: 'succeeded' })).rejects.toThrow(/no connect\(\)/);
-    await expect(st.runs.applyBatch!({ puts: [{ key: 'r3:model:0', value: 1 }] })).rejects.toThrow(/no connect\(\)/);
+  it('says what to pass instead', () => {
+    const { pool } = queryOnlyPool();
+    expect(() => new PostgresStorage({ pool })).toThrow(/connectionString/);
+    expect(() => new PostgresStorage({ pool })).toThrow(/new pg\.Pool/);
   });
 
-  it('says the configuration is unusable rather than merely reduced', async () => {
-    const st = new PostgresStorage({ pool: queryOnlyPool() });
-    const err = await st.runs.put('r1:model:0', { ok: true }).catch((e: Error) => e);
-    // The operator needs to know it is not a degraded mode they can accept, and what to pass instead.
-    expect(err.message).toMatch(/unusable/);
-    expect(err.message).toMatch(/real `pg` Pool/);
+  it('a pool with `connect` but no `query` is refused too', () => {
+    expect(() => new PostgresStorage({ pool: { connect: async () => ({}) } as never })).toThrow(/usable pool/);
   });
 });

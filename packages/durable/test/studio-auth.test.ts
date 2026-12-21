@@ -4,10 +4,9 @@ import { describe, it, expect } from 'vitest';
 import { stepCountIs } from 'ai';
 import { createStudioApi, createStudioAdmin } from '../../studio/src/server.js';
 import { roleAuth } from '../../studio/src/auth.js';
-import { InMemoryJournal } from '../src/journal.js';
-import { runDurable, resumeRun } from '../src/run.js';
+import { InMemoryJournal, runDurable, resumeRun } from '@gnldev/durable';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
-import type { Guard } from '../src/guard.js';
+import type { Guard } from '@gnldev/durable';
 import { call } from './call.js';
 
 function makeModel() {

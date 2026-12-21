@@ -1,6 +1,6 @@
 // 8.8 — Scorers + llmJudge + scoreRun (journal-trace, deterministic & replayable).
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { InMemoryJournal, runDurable } from '@gnldev/durable';
 import { exactMatch, contains, regexScore } from '../src/scorer.js';
 import { llmJudge } from '../src/llm-judge.js';
 import { scoreRun } from '../src/score-run.js';
@@ -46,7 +46,7 @@ describe('8.8 scoreRun (journal-trace)', () => {
   it('scores the last model text; llmJudge memoized → same score on resume, model called once', async () => {
     const journal = new InMemoryJournal();
     // Journal trace: the final text of the last model entry is scored.
-    await journal.put('r:model:0', { content: [{ type: 'text', text: 'the result is correct' }], finishReason: 'stop', usage: {}, warnings: [] });
+    await runDurable({ runId: 'r', journal, model: mockModel('the result is correct', { n: 0 }), prompt: 'q' } as any);
     const c = { n: 0 };
     const judge = llmJudge({ model: mockModel('SCORE: 0.9\nREASON: good', c), rubric: 'is it correct?' });
 

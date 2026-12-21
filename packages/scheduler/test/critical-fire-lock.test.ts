@@ -22,68 +22,77 @@
 //      Trigger. Under rule 1 this case stops being self-inflicted, but it is still reachable for real
 //      (a second replica, a manual run of the same runId) and is the difference between "late" and
 //      "never fires again".
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, createGnl, acquireRunLock, RunBusyError } from '@gnldev/durable';
+import { describe, it, expect, afterAll } from 'vitest';
+import { InMemoryStorage, createGnl, acquireRunLock, RunBusyError, toJournal, type Storage } from '@gnldev/durable';
+import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { scheduleWorkflow, pollScheduler, listTriggers, type WorkflowRunner } from '../src/index.js';
 
-const STATE = (id: string) => `sched:state:${id}`;
-const FAIL = (id: string) => `sched:fail:${id}`;
-interface TriggerState { nextRunAt: number; attempts: number; fireCount: number; status: string }
-
 /**
- * Real wall-clock times, deliberately. The collision only bites when the poller's `now` and the
- * engine's `Date.now()` are the same clock — which they are in production (`pollScheduler`'s default
- * now IS Date.now). With a synthetic `now = 300_000` the scheduler's lock would look expired to the
- * engine (300_000 + ttl is decades in the past) and the takeover would hide the bug completely.
+ * A trigger is due by the STORE's clock, which a test cannot move (CHANGELOG: "A trigger is due by the store's clock ...
+ * `pollScheduler`'s `now` is only the time handed to `budgetGuard`"; a deferral and a retry time are the store's clock too).
+ * The test's every-5-minutes trigger is therefore an every-`EVERY` ms trigger and the test waits, in real time, until the
+ * stored next time has passed: the same occurrences in the same order, the retry gap `retryMs` shortened the same way. What
+ * each case asserts (a critical run is never locked out by its own fire, a lock-acquisition refusal is a deferral and not an
+ * attempt, a real failure survives a deferral) does not depend on the length of the gap.
  */
-const T0 = Date.now();
+const EVERY = 150;
+const RETRY_MS = 200;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function untilDue(j: any, id: string): Promise<void> {
+  const t = (await listTriggers(j)).find((x) => x.id === id)!;
+  await sleep(Math.max(0, t.nextRunAt - Date.now()) + 30);
+}
 
-describe('critical preset × scheduler fire lock', () => {
-  it('a critical workflow on a cron trigger FIRES — it does not lock itself out and exhaust its attempts', async () => {
-    const journal = new InMemoryJournal();
+const ends: Array<() => unknown> = [];
+afterAll(async () => { for (const end of ends.reverse()) await end(); });
+const BACKENDS: Array<[string, () => Storage]> = [
+  ['in-memory', () => new InMemoryStorage()],
+  ['sqlite', () => { const s = new SqliteStorage(':memory:') as unknown as Storage; ends.push(() => (s as any).close?.()); return s; }],
+];
+
+describe.each(BACKENDS)('critical preset × scheduler fire lock — %s', (_n, make) => {
+  const critical = (storage: Storage, w: unknown, name = 'w') => createGnl({ storage, preset: 'critical', workflows: { [name]: w as any } } as never);
+
+  it('a critical workflow on a trigger FIRES — it does not lock itself out and exhaust its attempts', async () => {
+    const storage = make();
+    const j = toJournal(storage.runs) as any;
     const ran: unknown[] = [];
-    const gnl = createGnl({
-      journal,
-      preset: 'critical',
-      workflows: {
-        'saglik-5dk': { async run(input: unknown) { ran.push(input); return { ok: true }; }, build: () => [] } as any,
-      },
-    });
+    const gnl = critical(storage, { async run(input: unknown) { ran.push(input); return { ok: true }; }, build: () => [] }, 'saglik-5dk');
 
-    await scheduleWorkflow(journal, { id: 'saglik-5dk', name: 'saglik-5dk', every: 300_000, input: { probe: 1 } }, T0);
-    const out = await pollScheduler(journal, gnl as unknown as WorkflowRunner, T0 + 300_000);
+    await scheduleWorkflow(j, { id: 'saglik-5dk', name: 'saglik-5dk', every: EVERY, input: { probe: 1 } });
+    await untilDue(j, 'saglik-5dk');
+    const out = await pollScheduler(j, gnl as unknown as WorkflowRunner);
 
     expect(ran).toEqual([{ probe: 1 }]); // the live symptom was `[]` — not one step ran
     expect(out).toMatchObject({ fired: 1, failed: 0, skipped: 0 });
-    const st = await journal.get<TriggerState>(STATE('saglik-5dk'));
-    expect(st?.status).toBe('pending');
-    expect(st?.attempts).toBe(0);
-    expect(st?.fireCount).toBe(1);
+    const [t] = await listTriggers(j);
+    expect(t).toMatchObject({ status: 'pending', attempts: 0, fireCount: 1 });
   });
 
   it('and it keeps firing — five polls, five runs, no attempt is ever consumed', async () => {
     // The live trigger died on the FIFTH attempt (maxAttempts default), so five is the number that
     // reproduces the whole arc rather than just its first step.
-    const journal = new InMemoryJournal();
+    const storage = make();
+    const j = toJournal(storage.runs) as any;
     let runs = 0;
-    const gnl = createGnl({
-      journal,
-      preset: 'critical',
-      workflows: { w: { async run() { runs++; return 1; }, build: () => [] } as any },
-    });
-    await scheduleWorkflow(journal, { id: 'saglik-5dk', name: 'w', every: 300_000 }, T0);
-    for (let i = 1; i <= 5; i++) await pollScheduler(journal, gnl as unknown as WorkflowRunner, T0 + i * 300_000);
+    const gnl = critical(storage, { async run() { runs++; return 1; }, build: () => [] });
+    await scheduleWorkflow(j, { id: 'saglik-5dk', name: 'w', every: EVERY });
+    for (let i = 1; i <= 5; i++) {
+      await untilDue(j, 'saglik-5dk');
+      await pollScheduler(j, gnl as unknown as WorkflowRunner);
+    }
 
     expect(runs).toBe(5);
-    const st = await journal.get<TriggerState>(STATE('saglik-5dk'));
-    expect(st).toMatchObject({ status: 'pending', attempts: 0, fireCount: 5 });
-    expect(await journal.get(FAIL('saglik-5dk'))).toBeUndefined(); // nothing was ever recorded as a failure
+    const [t] = await listTriggers(j);
+    expect(t).toMatchObject({ status: 'pending', attempts: 0, fireCount: 5 });
+    expect(t!.lastError).toBeUndefined(); // nothing was ever recorded as a failure
   });
 
   it('a GENUINE concurrent runner still gets the 409 — the fire lock did not stop being exclusive', async () => {
     // Rule 1 must not be read as "drop the lock". Two pollers, one slow workflow: exactly one fires,
     // the other records a skip.
-    const journal = new InMemoryJournal();
+    const storage = make();
+    const j = toJournal(storage.runs) as any;
     let starts = 0;
     const runner: WorkflowRunner = {
       async runWorkflow(_n, _i, o) {
@@ -92,77 +101,58 @@ describe('critical preset × scheduler fire lock', () => {
         return { runId: o?.runId ?? 'x' };
       },
     };
-    await scheduleWorkflow(journal, { id: 't', name: 'w', every: 300_000 }, T0);
+    await scheduleWorkflow(j, { id: 't', name: 'w', every: EVERY });
+    await untilDue(j, 't');
     const [a, b] = await Promise.all([
-      pollScheduler(journal, runner, T0 + 300_000, { owner: 'poller-a' }),
-      pollScheduler(journal, runner, T0 + 300_000, { owner: 'poller-b' }),
+      pollScheduler(j, runner, undefined, { owner: 'poller-a' }),
+      pollScheduler(j, runner, undefined, { owner: 'poller-b' }),
     ]);
     expect(starts).toBe(1);
     expect(a.fired + b.fired).toBe(1);
     expect(a.skipped + b.skipped).toBe(1);
   });
 
-  it('the fire lock is a SEPARATE key but still under the run prefix — two locks, one purge', async () => {
-    // Both halves of the design in one assertion. Separate, or the run refuses its own caller (the
-    // whole bug). Under `<runId>:`, or a sibling namespace accumulates one orphan record per fire
-    // that no `purgeRun`/`sweepRuns` prefix delete ever reaches — a five-minute trigger fires ~105k
-    // times a year.
-    const journal = new InMemoryJournal();
-    const gnl = createGnl({
-      journal,
-      preset: 'critical',
-      workflows: { w: { async run() { return 1; }, build: () => [] } as any },
-    });
-    await scheduleWorkflow(journal, { id: 't', name: 'w', every: 300_000 }, T0);
-    await pollScheduler(journal, gnl as unknown as WorkflowRunner, T0 + 300_000);
-
-    const keys = await journal.listKeys!('sched:t:0:');
-    expect(keys).toContain('sched:t:0:fire:lock'); // the poller's
-    expect(keys).toContain('sched:t:0:lock'); // the run's — and they are not the same key
-  });
-
   it('a real foreign holder of the run lock also fires the run-busy refusal — and THAT is a deferral, not an attempt', async () => {
-    // Rule 2, with the collision removed: somebody outside this scheduler holds `<runId>:lock` (a
+    // Rule 2, with the collision removed: somebody outside this scheduler holds the run's lock (a
     // second replica mid-run, an operator's manual run of the same id). The critical preset refuses,
     // and the trigger must WAIT rather than spend a retry.
-    const journal = new InMemoryJournal();
+    const storage = make();
+    const j = toJournal(storage.runs) as any;
     let runs = 0;
-    const gnl = createGnl({
-      journal,
-      preset: 'critical',
-      workflows: { w: { async run() { runs++; return 1; }, build: () => [] } as any },
-    });
-    await scheduleWorkflow(journal, { id: 't', name: 'w', every: 300_000 }, T0);
-    const foreign = await acquireRunLock(journal, 'sched:t:0', 'another-replica', 600_000);
+    const gnl = critical(storage, { async run() { runs++; return 1; }, build: () => [] });
+    await scheduleWorkflow(j, { id: 't', name: 'w', every: EVERY });
+    const foreign = await acquireRunLock(j, 'sched:t:0', 'another-replica', 600_000);
     expect(foreign).not.toBeNull();
 
-    const busy = await pollScheduler(journal, gnl as unknown as WorkflowRunner, T0 + 300_000, { retryMs: 30_000 });
+    await untilDue(j, 't');
+    const before = Date.now();
+    const busy = await pollScheduler(j, gnl as unknown as WorkflowRunner, undefined, { retryMs: RETRY_MS });
+    const after = Date.now();
     expect(runs).toBe(0);
     expect(busy).toMatchObject({ fired: 0, failed: 0, rescheduled: 0, skipped: 1 });
-    const st = await journal.get<TriggerState>(STATE('t'));
-    expect(st?.attempts).toBe(0); // the retry budget is untouched
-    expect(st?.status).toBe('pending');
-    expect(st?.nextRunAt).toBe(T0 + 300_000 + 30_000); // deferred by retryMs
-    expect(await journal.get(FAIL('t'))).toBeUndefined(); // "somebody else is running it" is not a failure
-
     // The deferral is COUNTED where an operator looks. A trigger stuck deferring reads 'pending'
     // with a near-future nextRunAt — identical to a healthy one — so without this the failure mode is
     // "the health check has not run in a week and the dashboard is green".
-    const [info] = await listTriggers(journal);
-    expect(info).toMatchObject({ id: 't', status: 'pending', fireCount: 0, deferrals: 1 });
-    expect(info!.lastError).toBeUndefined();
+    const [info] = await listTriggers(j);
+    expect(info).toMatchObject({ id: 't', status: 'pending', attempts: 0, fireCount: 0, deferrals: 1 }); // the retry budget is untouched
+    expect(info!.lastError).toBeUndefined(); // "somebody else is running it" is not a failure
+    // Deferred by retryMs on the store's clock (the real clock here), to the millisecond of the poll's own bracket.
+    expect(info!.nextRunAt).toBeGreaterThanOrEqual(before + RETRY_MS - 50);
+    expect(info!.nextRunAt).toBeLessThanOrEqual(after + RETRY_MS + 50);
 
     // …and once the other holder is done, the very next poll fires normally.
     await foreign!.release();
-    const ok = await pollScheduler(journal, gnl as unknown as WorkflowRunner, T0 + 300_000 + 30_000);
+    await untilDue(j, 't');
+    const ok = await pollScheduler(j, gnl as unknown as WorkflowRunner, undefined, { retryMs: RETRY_MS });
     expect(runs).toBe(1);
     expect(ok.fired).toBe(1);
   });
 
   it('a run-busy deferral never becomes the recorded lastError — the real failure survives it', async () => {
-    // The live trigger's `sched:fail:` said "already running", which told an operator nothing about
+    // The live trigger's failure record said "already running", which told an operator nothing about
     // why the workflow could not run. A deferral must not overwrite (or pre-empt) the genuine error.
-    const journal = new InMemoryJournal();
+    const storage = make();
+    const j = toJournal(storage.runs) as any;
     let mode: 'boom' | 'busy' = 'boom';
     const runner: WorkflowRunner = {
       async runWorkflow() {
@@ -172,25 +162,27 @@ describe('critical preset × scheduler fire lock', () => {
         throw new Error('NIM 404: model retired');
       },
     };
-    await scheduleWorkflow(journal, { id: 't', name: 'w', every: 300_000, maxAttempts: 2 }, T0);
+    await scheduleWorkflow(j, { id: 't', name: 'w', every: EVERY, maxAttempts: 2 });
+    const state = async () => (await listTriggers(j))[0]!;
 
-    let now = T0 + 300_000;
-    await pollScheduler(journal, runner, now); // real error → attempts 1
-    expect((await journal.get<TriggerState>(STATE('t')))?.attempts).toBe(1);
+    await untilDue(j, 't');
+    await pollScheduler(j, runner, undefined, { retryMs: RETRY_MS }); // real error → attempts 1
+    expect((await state()).attempts).toBe(1);
 
     mode = 'busy';
-    now = (await journal.get<TriggerState>(STATE('t')))!.nextRunAt;
-    const deferred = await pollScheduler(journal, runner, now);
+    await untilDue(j, 't');
+    const deferred = await pollScheduler(j, runner, undefined, { retryMs: RETRY_MS });
     expect(deferred.skipped).toBe(1);
-    expect((await journal.get<TriggerState>(STATE('t')))?.attempts).toBe(1); // NOT 2 — the budget is intact
-    expect((await journal.get<TriggerState>(STATE('t')))?.status).toBe('pending');
+    expect((await state()).attempts).toBe(1); // NOT 2 — the budget is intact
+    expect((await state()).status).toBe('pending');
 
     mode = 'boom';
-    now = (await journal.get<TriggerState>(STATE('t')))!.nextRunAt;
-    const dead = await pollScheduler(journal, runner, now);
+    await untilDue(j, 't');
+    const dead = await pollScheduler(j, runner, undefined, { retryMs: RETRY_MS });
     expect(dead.failed).toBe(1);
-    const fail = await journal.get<{ error: string }>(FAIL('t'));
-    expect(fail?.error).toContain('NIM 404'); // the diagnosis an operator needs
-    expect(fail?.error).not.toContain('already running');
-  });
+    const fail = await state();
+    expect(fail.status).toBe('failed');
+    expect(fail.lastError).toContain('NIM 404'); // the diagnosis an operator needs
+    expect(fail.lastError).not.toContain('already running');
+  }, 30_000);
 });

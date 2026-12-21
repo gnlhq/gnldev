@@ -24,6 +24,7 @@ import { SqliteStorage } from '../src/sqlite-storage.js';
 import { summarizeRun, runKeys } from '../src/journal.js';
 import { mintCallId } from '../src/call-identity.js';
 import { spawnFixtureEnv } from './fixtures/watchdog.js';
+import { readToolEntry } from './store-seed.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const tsxBin = join(here, '..', '..', '..', 'node_modules', '.bin', 'tsx');
@@ -62,7 +63,7 @@ describe('real cross-process suspend/approval persistence', () => {
 
       // toolCallId + args can be READ BACK from the suspended record (an approval UI can see these
       // after a crash/restart and reconstruct the approval screen).
-      const toolRec = await b1.runs.get<any>(runKeys.tool(runId, chargeId));
+      const toolRec = await readToolEntry(b1.runs, runId, runKeys.tool(runId, chargeId));
       expect(toolRec).toMatchObject({
         status: 'suspended',
         output: {
@@ -94,7 +95,7 @@ describe('real cross-process suspend/approval persistence', () => {
       const summary2 = page2.items.find((r) => r.runId === runId);
       expect(summary2).toMatchObject({ runId, status: 'completed', modelSteps: 2, toolCalls: 1 });
 
-      const toolRecAfter = await b2.runs.get<any>(runKeys.tool(runId, chargeId));
+      const toolRecAfter = await readToolEntry(b2.runs, runId, runKeys.tool(runId, chargeId));
       expect(toolRecAfter).toMatchObject({ status: 'succeeded', output: { charged: 5000 } });
 
       await b2.close();

@@ -8,9 +8,9 @@ import { describe, it, expect, afterEach } from 'vitest';
 import pg from 'pg';
 import { tool } from 'ai';
 import { z } from 'zod';
-import { DetachedRuns, streamDurable, readRunEvents, postgresLiveness, installProcessLiveness, type Journal, type Launch } from '../src/index.js';
+import { DetachedRuns, streamDurable, readRunEvents, postgresLiveness, installProcessLiveness, toJournal, type Journal, type Launch } from '../src/index.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
-import { execKey } from '../src/exec-record.js';
+import { execRowOf } from './fixtures/exec-store.js';
 import { beginDrain, endDrain } from '../src/process-liveness.js';
 import { streamingModel, textOf } from './detached/models.js';
 
@@ -77,10 +77,10 @@ async function scenario(tag: string, url: string, launchFor: (runId: string, jou
   if (drainFlag) beginDrain();
   try { await A.runs.close(); } finally { if (drainFlag) endDrain(); }
   const afterClose = await readRunEvents(A.journal, runId);
-  const exec = await A.journal.get(execKey(undefined, runId));
-  const keys = (await (A.journal as any).listKeys('')).filter((k: string) => k.includes(runId) && !k.includes(':ev:'));
+  const exec = await execRowOf(A.journal, runId);
+  // The run's entries as the store reads them (its records; the event log is read above).
   const recs: Record<string, unknown> = {};
-  for (const k of keys) recs[k] = await A.journal.get(k);
+  for (const e of await toJournal(A.journal as object).readRun(runId)) recs[e.key] = e.value;
   await A.liveness.close();
   await A.storage.close();
 
@@ -88,7 +88,7 @@ async function scenario(tag: string, url: string, launchFor: (runId: string, jou
   // B's sweep: does anybody continue the run?
   await sleep(1_500);
   const bAfterSweep = await readRunEvents(B.journal, runId);
-  const execB = await B.journal.get(execKey(undefined, runId));
+  const execB = await execRowOf(B.journal, runId);
   // A caller asks B for the run.
   const started = await B.runs.start({ runId, launch: launchFor(runId, B.journal) });
   const followed: any[] = [];

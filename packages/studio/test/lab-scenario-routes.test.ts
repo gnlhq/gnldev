@@ -3,14 +3,20 @@
 // to that organization; played against the agent as the host defines it, with no record of the play
 // kept (its failures quote the people's data); removed by id. Every route takes 'write' and is audited
 // by title and run, never content.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { tool } from 'ai';
 import { z } from 'zod';
-import { InMemoryJournal, runDurable, gnlTool, withOrg, purgeResource } from '@gnldev/durable';
+import { InMemoryJournal, runDurable, gnlTool, withOrg, purgeResource, recordsOf } from '@gnldev/durable';
+import { scopeOf } from '../../durable/src/store-scope.js';
+import { dumpHits } from '../../durable/test/store/erasure/fixture.js';
 import { createMockModel } from '../../durable/test/mock.js';
 import { createStudioApi } from '../src/server.js';
 import { studioLab } from '../../lab/src/index.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the journal this file makes, the store scan and the server that reads it share one store link
+// (a second copy refuses the first copy's journal by design), so `@gnldev/durable` is the source copy for this module graph.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const authProvider = {
   authenticate: (req: Request) => {
@@ -40,9 +46,18 @@ const real = () => ({
 });
 const trap = () => Object.fromEntries(Object.entries(real()).map(([k, v]) => [k, { ...v, execute: async () => { throw new Error(`the lab ran ${k}`); } }])) as any;
 
+/**
+ * What the organization's lab keeps as experiments (its `lab:exp` records), by key. A sentinel record is put first, so an
+ * empty list can not mean "the listing sees nothing": what a route keeps would show beside it.
+ */
+const SENTINEL = 'sentinel';
+const keptBy = async (j: InMemoryJournal) => (await recordsOf(withOrg(j, 'acme') as never, 'lab test').listRecords('lab:exp', '')).map((r) => r.key);
+
 async function setup() {
   const j = new InMemoryJournal();
   await runDurable({ runId: 'r1', journal: withOrg(j, 'acme'), agentName: 'shop', resourceId: 'ayse', prompt: 'Ship my order.', system: 'You are a shop agent.', model: model(), tools: real() } as any);
+  await recordsOf(withOrg(j, 'acme') as never, 'lab test').putRecord('lab:exp', SENTINEL, { v: 0 });
+  expect(await keptBy(j), 'the listing sees a kept record').toEqual([SENTINEL]);
   const lab = studioLab({ config: { agents: { shop: { tools: trap(), system: 'You are a shop agent.' } } }, models: { cheap: model() } });
   return { j, app: createStudioApi({ reader: j, auth: authProvider as any, lab }) };
 }
@@ -66,7 +81,7 @@ describe('the saved scenario routes', () => {
     expect(ran.status).toBe(200);
     expect((await ran.json()).scenarios[0]).toMatchObject({ id: s.id, passed: 2 });
     // the play is not kept, and the audit names the title and run, never the content
-    expect(await j.listKeys('org:acme:__lab__:exp:')).toEqual([]);
+    expect(await keptBy(j), 'nothing was kept beside the sentinel').toEqual([SENTINEL]);
     const audit = await (await call(app, '/audit?action=lab.scenario-save', { headers: AS.acme })).json();
     expect(audit.items[0]).toMatchObject({ target: 'shop', detail: { runId: 'r1', scenario: s.id, title: 'Ship to Ankara' } });
     // its tool results are changed in place by its own organization only; the audit names what changed, not to what
@@ -89,10 +104,11 @@ describe('the saved scenario routes', () => {
   it("erasing the person erases the scenario copied from their conversation", async () => {
     const { j, app } = await setup();
     expect((await post(app, '/lab/saved-scenarios', { runId: 'r1', title: 'kept', expect: ANKARA }, AS.acme)).status).toBe(201);
-    expect(JSON.stringify([...(j as any).store.entries()])).toContain('AYSE-PRIVATE-ADDR');
+    const store = (await scopeOf(j, 'lab test')).store;
+    expect(Object.keys(await dumpHits(store as never, 'AYSE-PRIVATE-ADDR')).length, 'the person\'s data is on the store before the erasure').toBeGreaterThan(0);
     await purgeResource(withOrg(j, 'acme'), 'ayse');
     expect(await list(app, AS.acme)).toEqual([]);
-    expect(JSON.stringify([...(j as any).store.entries()])).not.toContain('AYSE-PRIVATE-ADDR');
+    expect(await dumpHits(store as never, 'AYSE-PRIVATE-ADDR'), 'no table of the store holds the person\'s data after the erasure').toEqual({});
   });
 
   it('a request without a title, an expectation, or a run the caller can see never reaches the lab', async () => {
@@ -127,7 +143,7 @@ describe('the saved scenario routes', () => {
     const audit = await (await call(app, '/audit?action=lab.playground', { headers: AS.acme })).json();
     expect(audit.items.map((x: any) => x.target).sort()).toEqual(['measure', 'play']);
     expect(JSON.stringify(audit)).not.toContain('PLAYGROUNDADDR');
-    expect(await j.listKeys('org:acme:__lab__:exp:')).toEqual([]);
+    expect(await keptBy(j), 'nothing was kept beside the sentinel').toEqual([SENTINEL]);
     // the definition is checked before any model is asked
     expect((await post(app, '/lab/playground/play', { agent: { system: 'x', tools: [{ name: 'a' }] }, model: 'cheap', messages }, AS.acme)).status).toBe(400);
     expect((await post(app, '/lab/playground/play', { agent, model: 'cheap', messages: [{ role: 'assistant', content: 'hi' }] }, AS.acme)).status).toBe(400);

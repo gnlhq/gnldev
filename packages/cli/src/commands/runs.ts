@@ -6,14 +6,16 @@ import type { Command } from './types.js';
 import { flag, flagBool } from '../args.js';
 import { loadConfig } from '../config.js';
 import type { GnlDevConfig } from '../config.js';
-import { getJournal } from '../journal-util.js';
-import { loadDurable, projectDirOf } from '../runtime.js';
+import { getJournal, portJournal } from '../journal-util.js';
+import { loadDurable, projectDirOf, resolveFromProject } from '../runtime.js';
+import type * as SchedulerStore from '@gnldev/durable/scheduler-store';
+import { loadSchedulerStore } from './triggers.js';
 import { colorStatus, printTable } from '../ansi.js';
 
 export interface RunsOptions {
   /** The FULL RunStatus vocabulary. This union used to stop at 'failed' while the row below already
    *  Knew about 'running', so `--status running` type-checked only through a cast at the call site. */
-  status?: 'completed' | 'suspended' | 'failed' | 'running' | 'canceled';
+  status?: 'completed' | 'suspended' | 'failed' | 'running' | 'canceled' | 'pending';
   /**
    * WHICH JOB — an EXACT match against the caller's declared name (`RunSummary.workKey`).
    *
@@ -28,7 +30,7 @@ export interface RunsOptions {
 
 export interface RunRow {
   runId: string;
-  status: 'completed' | 'suspended' | 'failed' | 'running' | 'canceled';
+  status: 'completed' | 'suspended' | 'failed' | 'running' | 'canceled' | 'pending';
   modelSteps: number;
   toolCalls: number;
   costUsd?: number;
@@ -46,17 +48,31 @@ export interface RunRow {
 /** Newest-first (journal append order is ascending → reversed), same convention as studio's GET /runs. */
 export async function listRunsCore(config: GnlDevConfig, d: typeof Durable, opts: RunsOptions = {}): Promise<RunRow[]> {
   const journal = getJournal(config, d);
+  // The cost reads the stored price table through the store's port: the configured journal, not the reader Proxy.
+  const priced = portJournal(config, d);
   let summaries = [...(await journal.listRuns())].reverse();
   if (opts.status) summaries = summaries.filter((r) => r.status === opts.status);
   // FILTER BEFORE SLICE, like `--status` above and for the reason listRunsPaged spells out: filtering
   // after the slice silently drops matches off the page a caller asked for.
   if (opts.workKey) summaries = summaries.filter((r) => (r as { workKey?: string }).workKey === opts.workKey);
   if (opts.limit !== undefined) summaries = summaries.slice(0, opts.limit);
+  // THE COSTS, ONE READ PER PAGE: the listing's runs' model steps are read in one store read per page of ids
+  // (`getRunCosts`, priced from today's table read once), not one run at a time — 400 runs on Postgres were 1 243
+  // statements and 13 s before the first line. A page whose read fails falls back to each row's own read, which says
+  // what it said before (a missing store port is refused; anything else is a blank cost).
+  const PAGE = 500;
+  const costs = new Map<string, { costUsd: number }>();
+  for (let i = 0; i < summaries.length; i += PAGE) {
+    const ids = summaries.slice(i, i + PAGE).map((r) => r.runId);
+    const got = await d.getRunCosts(priced, ids).catch((e: unknown) => { if ((e as { name?: unknown } | null)?.name === 'StorePortMissingError') throw e; return undefined; });
+    if (got) for (const [id, c] of got) costs.set(id, c);
+  }
   return Promise.all(
     summaries.map(async (r) => {
       // getRunCost is best-effort per row: it never throws on missing/unknown usage (returns 0s), so a
       // single malformed record can't blow up the whole listing.
-      const cost = await d.getRunCost(journal, r.runId).catch(() => undefined);
+      // A journal with no store port is refused loudly (StorePortMissingError), never listed with blank costs.
+      const cost = costs.get(r.runId) ?? await d.getRunCost(priced, r.runId).catch((e: unknown) => { if ((e as { name?: unknown } | null)?.name === 'StorePortMissingError') throw e; return undefined; });
       const workKey = (r as { workKey?: string }).workKey;
       return {
         runId: r.runId, status: r.status, modelSteps: r.modelSteps, toolCalls: r.toolCalls,
@@ -69,14 +85,72 @@ export async function listRunsCore(config: GnlDevConfig, d: typeof Durable, opts
   );
 }
 
+export interface ReleaseHeldOptions {
+  /** The owner package that is not installed. */
+  owner: 'queue' | 'scheduler';
+  /** The organization whose runs are released (absent: the root scope). */
+  orgId?: string;
+  /** The runs to release; absent: every flagged run of that owner in the organization, up to `limit`. */
+  runIds?: string[];
+  limit?: number;
+}
+
+/**
+ * `gnl runs release-held --owner queue|scheduler`: clears the owner's hold (`held_by_owner`) on runs whose owner package
+ * is not installed, so core retention may take them. The store refuses a run while that package's tables hold a live
+ * owner row for it (a job not ended, a fire under way).
+ */
+export async function releaseHeldCore(config: GnlDevConfig, d: typeof Durable, s: typeof SchedulerStore, opts: ReleaseHeldOptions): Promise<SchedulerStore.ReleaseHeldRunsAnswer> {
+  return s.schedulerOf(portJournal(config, d), 'gnl runs release-held').releaseHeldRuns({
+    owner: opts.owner, orgId: opts.orgId ?? '',
+    ...(opts.runIds && opts.runIds.length ? { runIds: opts.runIds } : {}), ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+  });
+}
+
+/** The owner packages whose runs `release-held` names. */
+const HOLD_OWNERS = { queue: '@gnldev/queue', scheduler: '@gnldev/scheduler' } as const;
+
+async function releaseHeldCommand(argv: string[]): Promise<void> {
+  const owner = flag(argv, 'owner');
+  if (owner !== 'queue' && owner !== 'scheduler') throw new Error(`--owner must be queue or scheduler, got '${owner ?? ''}'`);
+  const orgId = flag(argv, 'org');
+  const runIds = argv.flatMap((a, i) => (a === '--run' && argv[i + 1] !== undefined ? [argv[i + 1]!] : []));
+  const limitRaw = flag(argv, 'limit');
+  let limit: number | undefined;
+  if (limitRaw !== undefined) {
+    limit = Number(limitRaw);
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error(`--limit must be a whole number from 1, got '${limitRaw}'`);
+  }
+  const json = flagBool(argv, 'json');
+  const configPath = flag(argv, 'config') ?? 'gnl.config.ts';
+  const projectDir = projectDirOf(configPath);
+  // For runs WHOSE OWNER PACKAGE IS NOT INSTALLED (§8 "release held runs"): an installed owner clears its own holds.
+  const installed = await resolveFromProject(HOLD_OWNERS[owner], projectDir).then(() => true, () => false);
+  if (installed) {
+    throw new Error(`gnl runs release-held: ${HOLD_OWNERS[owner]} is installed in this project — its runs are released by its own endings. This command is for a deployment that removed it.`);
+  }
+  const config = await loadConfig(configPath);
+  const d = await loadDurable(projectDir);
+  const s = await loadSchedulerStore(projectDir);
+  const a = await releaseHeldCore(config, d, s, { owner, ...(orgId !== undefined ? { orgId } : {}), ...(runIds.length ? { runIds } : {}), ...(limit !== undefined ? { limit } : {}) });
+  if (json) { console.log(JSON.stringify(a, null, 2)); return; }
+  console.log(`Released ${a.released.length} run(s) held by ${owner}.`);
+  for (const r of a.released) console.log(`  ${r}`);
+  if (a.refused.length) {
+    console.log(`Refused ${a.refused.length} run(s): ${owner}'s tables still hold a live owner row for each.`);
+    for (const r of a.refused) console.log(`  ${r}`);
+  }
+}
+
 export const runsCommand: Command = {
   name: 'runs',
   group: 'inspect',
-  summary: 'List runs (status, steps, cost)',
-  usage: 'gnl runs [--status completed|suspended|failed|running|canceled] [--work-key <key>] [--limit N] [--json] [--config gnl.config.ts]',
+  summary: 'List runs (status, steps, cost); release runs held by a removed queue or scheduler',
+  usage: 'gnl runs [--status completed|suspended|failed|running|canceled|pending] [--work-key <key>] [--limit N] [--json] [--config gnl.config.ts] | gnl runs release-held --owner queue|scheduler [--org <id>] [--run <runId>]... [--limit N] [--json]',
   async run(ctx) {
+    if (ctx.argv[0] === 'release-held') return releaseHeldCommand(ctx.argv.slice(1));
     const status = flag(ctx.argv, 'status');
-    const STATUSES = ['completed', 'suspended', 'failed', 'running', 'canceled'] as const;
+    const STATUSES = ['completed', 'suspended', 'failed', 'running', 'canceled', 'pending'] as const;
     if (status !== undefined && !(STATUSES as readonly string[]).includes(status)) {
       // A list, not a chain of !== — this line has now lagged the vocabulary three times ('failed',
       // 'running', 'canceled'); a chain invites the fourth, a list shared with the message does not.

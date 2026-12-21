@@ -33,7 +33,7 @@ const workflows = { 'report-wf': { build: () => [{ id: 's1' }], run: async () =>
 function mkApi(opts: object = {}) {
   return createRestApi(
     { journal: new InMemoryJournal(), agents: AGENTS, workflows } as never,
-    { org: {}, ...opts } as never,
+    { allowOpenAccess: true, org: {}, ...opts } as never,
   );
 }
 
@@ -116,7 +116,7 @@ describe('GET /openapi.json for an organization-scoped caller', () => {
 describe('GET /openapi.json for a caller with no organization', () => {
   // Backward compatibility, and the configuration almost every deployment is in.
   it('serves every agent when no `org` option is configured', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: AGENTS, workflows } as never);
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: AGENTS, workflows } as never, { allowOpenAccess: true });
     const doc = await (await schema(api)).json();
 
     expect(namesInDoc(doc, Object.keys(AGENTS)), 'a single-tenant deployment lost agents from its schema')
@@ -129,7 +129,7 @@ describe('GET /openapi.json for a caller with no organization', () => {
   });
 
   it('serves every agent when auth is off entirely', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: AGENTS } as never, { org: {} } as never);
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: AGENTS } as never, { allowOpenAccess: true, org: {} } as never);
     const doc = await (await schema(api, { 'x-gnl-org': 'acme' })).json();
     // No auth provider means no identity, but the header still scopes — the filter must follow the
     // resolved org, not the presence of a principal.
@@ -171,7 +171,7 @@ describe('what the schema route must keep doing', () => {
   it('honours a custom title', async () => {
     const api = createRestApi(
       { journal: new InMemoryJournal(), agents: AGENTS } as never,
-      { org: {}, title: 'My API' } as never,
+      { allowOpenAccess: true, org: {}, title: 'My API' } as never,
     );
     expect((await (await schema(api, { 'x-gnl-org': 'acme' })).json()).info.title).toBe('My API');
   });

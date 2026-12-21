@@ -32,15 +32,17 @@ is. If the holder really is gone, the TTL releases it without anyone deleting an
    system and answer `{ done: true, output }` or `{ done: false }`. This is the only option that
    scales, because it answers automatically the next hundred times too.
 
-2. **Decide by hand, then write the answer the resume will read.** The effect landed:
+2. **Decide by hand, then record the answer the resume will read.** The effect landed:
    ```
-   journal.put(detail.key, <the real output>)
+   await resolveWorkflowStep(journal, err.detail, { kind: 'landed', output: <the real output> })
    ```
    The effect never fired:
    ```
-   journal.put(`${detail.key}:_claim`, { startedAt: Date.now(), released: true })
+   await resolveWorkflowStep(journal, err.detail, { kind: 'never-fired' })
    ```
    The first makes the resume replay the step; the second makes it take the claim over and re-run.
+   `resolveWorkflowStep` (from `@gnldev/workflow`) finds the step by `detail.runId` and `detail.stepKey`; it
+   answers `true` when it wrote and `false`, writing nothing, when the step is no longer unresolved.
 
 3. **Make the step repeatable** so the question stops mattering — an idempotency key the downstream
    system honours, and then drop `sideEffect: true`.

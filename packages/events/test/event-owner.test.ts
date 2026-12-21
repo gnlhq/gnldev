@@ -4,6 +4,7 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage, withOrgStorage } from '@gnldev/durable';
 import { emit, createConsumer, EventDepthExceededError, type EventMeta } from '../src/index.js';
+import { eventsRowsOf } from './_store-view.js';
 
 async function consume(storage: InMemoryStorage, topic: string) {
   const seen: Array<[unknown, EventMeta]> = [];
@@ -24,7 +25,7 @@ describe('an event carries its owner', () => {
   it('a system event is stored and delivered exactly as before', async () => {
     const storage = new InMemoryStorage();
     await emit(storage.work!, 't', { n: 1 }, { id: 'e1' });
-    expect((await storage.work!.list('evt:t')).items[0]?.payload ?? (await storage.work!.list('t')).items[0]?.payload).toEqual({ n: 1 });
+    expect(await eventsRowsOf(storage.work, "SELECT org_id, event_id FROM @events WHERE topic = 't'")).toEqual([{ org_id: '', event_id: 'e1' }]);
     const [[payload, meta]] = await consume(storage, 't') as any;
     expect(payload).toEqual({ n: 1 });
     expect({ ...meta, signal: undefined }).toEqual({ id: 'e1', topic: 't', signal: undefined });

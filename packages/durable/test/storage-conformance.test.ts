@@ -7,15 +7,17 @@ import { describe, it, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { newDb } from 'pg-mem';
 import pg from 'pg';
 import { InMemoryStorage } from '@gnldev/durable';
 import { storageConformance } from '@gnldev/durable/testing';
-import { SqliteStorage } from '../src/sqlite-storage.js';
-import { LibsqlStorage } from '../src/libsql-storage.js';
-import { PostgresStorage } from '../src/postgres-storage.js';
-import { MysqlStorage } from '../src/mysql-storage.js';
-import { MongoStorage } from '../src/mongo-storage.js';
+// Every store from the built package, the module graph the kit (`@gnldev/durable/testing`) runs in: a store is
+// known by the store layer of the graph that made it (store/link.ts), so a source-built store handed to the
+// built kit has no port there.
+import { SqliteStorage } from '@gnldev/durable/sqlite';
+import { LibsqlStorage } from '@gnldev/durable/libsql';
+import { PostgresStorage } from '@gnldev/durable/postgres';
+import { MysqlStorage } from '@gnldev/durable/mysql';
+import { MongoStorage } from '@gnldev/durable/mongo';
 import { MYSQL_SERVERS, MONGO_URL, freshDatabase, freshMongoDatabase, mysqlStores } from './real-backends.js';
 
 const PG_URL = process.env.GNL_PG_URL;
@@ -44,12 +46,8 @@ storageConformance('libSQL (a file)', () => {
   return s;
 }, { describe, it, timeout: 120_000, reopen: (s) => new LibsqlStorage(libsqlFile.get(s)!) });
 
-// pg-mem is a test double: it reports a lost claim as won, cannot page a run list, lets other
-// connections see a batch before it commits, cannot order two appends, and cannot make a liveness.
-storageConformance('Postgres (pg-mem)', () => {
-  const { Pool } = newDb().adapters.createPg();
-  return new PostgresStorage({ pool: new Pool() });
-}, { describe, it, exactClaim: false, pageWalk: false, serialisesAppends: false, ports: ['work', 'vectors', 'memory', 'upgrade'], timeout: 120_000 });
+// (No pg-mem cell: pg-mem is refused by name. Its promises are held by the real Postgres cell below, with exact claims, page walks
+// and serialised appends, and the kit's own `exactClaim` / `pageWalk` / `serialisesAppends` doubles' flags are not needed.)
 
 if (PG_URL) {
   const admin = new pg.Pool({ connectionString: PG_URL, max: 2 });
@@ -70,7 +68,7 @@ if (PG_URL) {
     schemas.push(schema);
     await admin.query(`CREATE SCHEMA ${schema}`);
     return openIn(schema);
-  }, { describe, it, clock: 'shared', timeout: 120_000, reopen: (s) => openIn(pgSchema.get(s)!) });
+  }, { describe, it, timeout: 120_000, reopen: (s) => openIn(pgSchema.get(s)!) });
 }
 
 mysqlStores();
@@ -81,7 +79,7 @@ for (const { name, url } of MYSQL_SERVERS) {
     const s = new MysqlStorage({ connectionString: u });
     myUrl.set(s, u);
     return s;
-  }, { describe, it, clock: 'shared', timeout: 120_000, reopen: (s) => new MysqlStorage({ connectionString: myUrl.get(s)! }) });
+  }, { describe, it, timeout: 120_000, reopen: (s) => new MysqlStorage({ connectionString: myUrl.get(s)! }) });
 }
 
 if (MONGO_URL) {
@@ -91,5 +89,5 @@ if (MONGO_URL) {
     const s = new MongoStorage({ connectionString: u });
     moUrl.set(s, u);
     return s;
-  }, { describe, it, clock: 'shared', timeout: 120_000, reopen: (s) => new MongoStorage({ connectionString: moUrl.get(s)! }) });
+  }, { describe, it, timeout: 120_000, reopen: (s) => new MongoStorage({ connectionString: moUrl.get(s)! }) });
 }

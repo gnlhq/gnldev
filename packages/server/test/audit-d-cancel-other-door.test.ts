@@ -39,8 +39,8 @@ describe('POST /runs/:id/cancel reaching the executing run', () => {
     it(`a cancel through a second handler on the same store stops the run (durable=${durable})`, async () => {
       const captured = { deltas: 0 } as { signal?: AbortSignal; deltas: number };
       const journal = new InMemoryJournal();
-      const a = createRestApi({ journal, agents: { chat: { model: slowModel(captured) } } });
-      const b = createRestApi({ journal, agents: { chat: { model: slowModel(captured) } } });
+      const a = createRestApi({ journal, agents: { chat: { model: slowModel(captured) } } }, { allowOpenAccess: true });
+      const b = createRestApi({ journal, agents: { chat: { model: slowModel(captured) } } }, { allowOpenAccess: true });
       const runId = `x-${durable}`;
       const res = await call(a, '/agents/chat/stream', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId, prompt: 'hi' }) });
       const r = res.body!.getReader();

@@ -19,7 +19,7 @@ import { createUIMessageStreamResponse } from 'ai';
 import type { AsyncIterableStream, StreamTextResult, UIMessage, UIMessageChunk, UIMessageStreamOptions } from 'ai';
 import { maskSentinelOutput } from './sentinel-mask.js';
 import { refuseMisspelledNames, optionNames } from '@gnldev/options';
-import { endAnswerOf, endUserError, upstreamWire, clientFeedOf } from '@gnldev/durable';
+import { endAnswerOf, endUserError, upstreamWire, clientFeedOf, requireOptionalPeer } from '@gnldev/durable';
 
 /** A `data-gnl-interrupt` chunk's payload — one entry per newly-masked suspend in this transform call.
  * FAZ-2: `runId` (when the caller provided one) is the approval ADDRESS — without it the client's
@@ -33,7 +33,8 @@ export interface GnlInterruptData {
 /**
  * Wraps a native `UIMessageChunk` stream with sentinel masking:
  * a `tool-output-available` chunk whose `output` carries `__gnl_suspend` → the chunk's `output` is
- *    Replaced with `{ pending: 'approval', toolName, reason }`, and a `data-gnl-interrupt` chunk
+ *    Replaced with `{ pending: 'approval', toolName, reason }` (`pending: 'outcome'` for an outcome question — see
+ *    maskSentinelOutput), and a `data-gnl-interrupt` chunk
  *    `{ type: 'data-gnl-interrupt', data: { interrupts: [...] } }` is appended right after it (so a
  *    `useChat` client can render an approval UI without inspecting tool internals).
  * `__gnl_limit_exceeded` / `__gnl_blocked` outputs → replaced with `{ blocked: true, code, message }`
@@ -73,17 +74,61 @@ function maskSentinelChunks(runId?: string): TransformStream<UIMessageChunk, UIM
   });
 }
 
+/**
+ * ai's `redactToolErrors` (added in ai 7.0.171): whether a failed tool call's error text in the stream is replaced
+ * with `onError`'s answer. Declared here as well, so the option has one shape against every ai 7.x this package
+ * accepts (an ai before 7.0.171 does not declare it). It is forwarded to ai as ai means it. This adapter always
+ * passes an `onError` (see chatErrorText), so ai's default is `true`: a tool's error text is redacted exactly as
+ * an ai before 7.0.171 always did. `false` is refused on an ai that cannot honor it (see refuseUnhonoredRedaction).
+ */
+interface RedactToolErrorsOption {
+  redactToolErrors?: boolean;
+}
+
 // Held to the INSTALLED ai's types by the compiler (`optionNames`): a name the SDK adds fails this
-// build until it is listed here — which is how ai@7.0.132's `onStepEnd`/`onStepFinish` were found. At
-// runtime the list only decides what counts as a misspelling, so an older 7.x is unaffected by it.
-const UI_STREAM_NAMES = optionNames<UIMessageStreamOptions<UIMessage> & { runId?: string }>()([
+// build until it is listed here — which is how ai@7.0.132's `onStepEnd`/`onStepFinish` and ai@7.0.171's
+// `redactToolErrors` were found. At runtime the list only decides what counts as a misspelling, so an
+// older 7.x is unaffected by it. `redactToolErrors` is listed through RedactToolErrorsOption, so the list
+// holds against an ai with and without it.
+const UI_STREAM_NAMES = optionNames<Omit<UIMessageStreamOptions<UIMessage>, 'redactToolErrors'> & RedactToolErrorsOption & { runId?: string }>()([
   'originalMessages', 'generateMessageId', 'onStepEnd', 'onStepFinish', 'onEnd', 'onFinish', 'messageMetadata', 'sendReasoning',
-  'sendSources', 'sendFinish', 'sendStart', 'onError', 'runId',
+  'sendSources', 'sendFinish', 'sendStart', 'onError', 'redactToolErrors', 'runId',
 ]);
 const UI_RESPONSE_NAMES = optionNames<ToUIMessageStreamResponseOptions<UIMessage>>()([
   'originalMessages', 'generateMessageId', 'onStepEnd', 'onStepFinish', 'onEnd', 'onFinish', 'messageMetadata', 'sendReasoning',
-  'sendSources', 'sendFinish', 'sendStart', 'onError', 'runId', 'consumeSseStream', 'headers', 'status', 'statusText',
+  'sendSources', 'sendFinish', 'sendStart', 'onError', 'redactToolErrors', 'runId', 'consumeSseStream', 'headers', 'status',
+  'statusText',
 ]);
+
+/** The installed ai's version, `null` when it cannot be read. Read once. */
+let aiVersion: [number, number, number] | null | undefined;
+function installedAiVersion(): [number, number, number] | null {
+  if (aiVersion !== undefined) return aiVersion;
+  try {
+    const { version } = requireOptionalPeer<{ version?: unknown }>('ai/package.json');
+    const m = typeof version === 'string' ? /^(\d+)\.(\d+)\.(\d+)/.exec(version) : null;
+    aiVersion = m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  } catch {
+    aiVersion = null;
+  }
+  return aiVersion;
+}
+
+/**
+ * `redactToolErrors: false` asks for a tool's own error text to reach the client. An ai before 7.0.171 does not
+ * read the option and redacts every tool error, so the request would be dropped without a word: it is refused
+ * there instead. `true` (and leaving it out) is what such an ai does anyway. An ai whose version cannot be read
+ * gets the option forwarded as written.
+ */
+function refuseUnhonoredRedaction(where: string, opts: RedactToolErrorsOption | undefined): void {
+  if (opts?.redactToolErrors !== false) return;
+  const v = installedAiVersion();
+  if (v && (v[0] < 7 || (v[0] === 7 && v[1] === 0 && v[2] < 171))) {
+    throw new TypeError(
+      `${where}: \`redactToolErrors: false\` needs ai 7.0.171 or newer; the installed ai ${v.join('.')} redacts every tool error, so the option would be ignored. Upgrade ai, or leave the option out.`,
+    );
+  }
+}
 
 /**
  * What the chat stream's error part says, and where its cause goes. EVERY error is written to the server log
@@ -116,10 +161,11 @@ function chatErrorText(error: unknown, runId?: string): string {
  */
 export function toUIMessageStream<UI_MESSAGE extends UIMessage = UIMessage>(
   result: Pick<StreamTextResult<any, any, any>, 'toUIMessageStream'>,
-  opts?: UIMessageStreamOptions<UI_MESSAGE> & { runId?: string },
+  opts?: Omit<UIMessageStreamOptions<UI_MESSAGE>, 'redactToolErrors'> & RedactToolErrorsOption & { runId?: string },
 ): AsyncIterableStream<UIMessageChunk> {
   // The rest goes on to the AI SDK: a misspelling of a known name is refused, a newer SDK's name passes.
   refuseMisspelledNames('toUIMessageStream', opts, UI_STREAM_NAMES);
+  refuseUnhonoredRedaction('toUIMessageStream', opts);
   // FAZ-2: `runId` is OURS (stamped onto interrupt chunks), not the AI SDK's — split it off before
   // handing the rest to the native stream builder.
   const { runId, ...native } = opts ?? {};
@@ -145,7 +191,8 @@ export function toUIMessageStream<UI_MESSAGE extends UIMessage = UIMessage>(
  * public surface.
  */
 export interface ToUIMessageStreamResponseOptions<UI_MESSAGE extends UIMessage = UIMessage>
-  extends UIMessageStreamOptions<UI_MESSAGE>,
+  extends Omit<UIMessageStreamOptions<UI_MESSAGE>, 'redactToolErrors'>,
+    RedactToolErrorsOption,
     ResponseInit {
   consumeSseStream?: (options: { stream: ReadableStream<string> }) => PromiseLike<void> | void;
   /** FAZ-2: stamped onto `data-gnl-interrupt` chunks as the approval address (see GnlInterruptData). */
@@ -163,6 +210,6 @@ export function toUIMessageStreamResponse<UI_MESSAGE extends UIMessage = UIMessa
 ): Response {
   refuseMisspelledNames('toUIMessageStreamResponse', opts, UI_RESPONSE_NAMES);
   const { status, statusText, headers, consumeSseStream, ...streamOpts } = opts ?? {};
-  const stream = toUIMessageStream(result, streamOpts as UIMessageStreamOptions<UI_MESSAGE> | undefined);
+  const stream = toUIMessageStream(result, streamOpts);
   return createUIMessageStreamResponse({ status, statusText, headers, consumeSseStream, stream });
 }

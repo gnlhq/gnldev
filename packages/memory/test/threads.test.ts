@@ -2,6 +2,7 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage } from '@gnldev/durable';
 import { AgentMemory } from '../src/index.js';
+import { convOf } from './store-rows.js';
 
 const u = (content: string) => ({ role: 'user', content });
 
@@ -21,12 +22,17 @@ describe('Track 3 thread management', () => {
   it('thread lists come newest-created first (createdAt DESC — the sidebar contract)', async () => {
     const storage = new InMemoryStorage();
     const mem = new AgentMemory({ storage });
-    // Explicit timestamps via the store (createThread stamps Date.now(), which can tie within a ms).
-    await storage.memory.upsertThread({ id: 'old', resourceId: 'u1', createdAt: 1000, updatedAt: 5000 });
-    await storage.memory.upsertThread({ id: 'mid', resourceId: 'u1', createdAt: 2000, updatedAt: 2000 });
-    await storage.memory.upsertThread({ id: 'new', resourceId: 'u1', createdAt: 3000, updatedAt: 3000 });
+    // The store stamps each thread's birth; distinct milliseconds keep the order a fact, not a tie-break.
+    const tick = () => new Promise((r) => setTimeout(r, 5));
+    await mem.createThread({ id: 'old', resourceId: 'u1' });
+    await tick();
+    await mem.createThread({ id: 'mid', resourceId: 'u1' });
+    await tick();
+    await mem.createThread({ id: 'new', resourceId: 'u1' });
+    await tick();
+    await mem.updateThread('old', { title: 'touched last' });
 
-    // createdAt DESC — NOT updatedAt: 'old' was touched last (updatedAt 5000) but stays last.
+    // createdAt DESC — NOT last activity: 'old' was touched last but stays last.
     expect((await mem.listThreads({ resourceId: 'u1' })).map((t) => t.id)).toEqual(['new', 'mid', 'old']);
     expect((await mem.listAllThreads()).map((t) => t.id)).toEqual(['new', 'mid', 'old']);
   });
@@ -68,17 +74,22 @@ describe('Track 3 thread management', () => {
     await mem.loadContext('src', {}); // compaction is triggered → OM counters advance
     expect(counter.calls).toBe(1);
 
-    const srcObservedSeq = await storage.runs.get<number>('om:src:observedSeq');
-    const srcObserveSeq = await storage.runs.get<number>('om:src:observeSeq');
-    const srcObs = await storage.memory.getObservations('src');
+    const c = await convOf(storage);
+    const srcState = await c.memory.omState({ ...c.at, threadId: 'src' });
+    const srcObs = await c.memory.getObservations({ ...c.at, threadId: 'src' });
+    expect(srcState!.observedSeq).toBeGreaterThan(0);
     expect(srcObs.length).toBeGreaterThan(0);
 
     await mem.cloneThread('src', { newThreadId: 'dst' });
 
-    // The counters must be copied verbatim (the clone inherits the source's observation state).
-    expect(await storage.runs.get<number>('om:dst:observedSeq')).toBe(srcObservedSeq);
-    expect(await storage.runs.get<number>('om:dst:observeSeq')).toBe(srcObserveSeq);
-    expect(await storage.memory.getObservations('dst')).toEqual(srcObs);
+    // The counters (threads.om_observed_seq / om_observe_seq / om_reflect_seq) must be copied verbatim (the clone inherits the source's observation state).
+    const dstState = await c.memory.omState({ ...c.at, threadId: 'dst' });
+    expect(dstState!.observedSeq).toBe(srcState!.observedSeq);
+    expect(dstState!.observeSeq).toBe(srcState!.observeSeq);
+    expect(dstState!.reflectSeq).toBe(srcState!.reflectSeq);
+    const dstObs = await c.memory.getObservations({ ...c.at, threadId: 'dst' });
+    expect(dstObs.every((o) => o.threadId === 'dst')).toBe(true);
+    expect(dstObs.map(({ threadId: _t, ...o }) => o)).toEqual(srcObs.map(({ threadId: _t, ...o }) => o)); // the same observations, under the clone's id
 
     // A loadContext call on the clone does NOT re-observe already-observed messages (no double observation):
     // neither a new LLM call happens, nor does the unobserved message count in the context differ from the source.

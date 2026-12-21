@@ -5,7 +5,7 @@
 // importing @gnldev/workflow (see the route's own JSDoc in server.ts for why).
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '@gnldev/durable';
-import { workflow, step, waitForResume } from '@gnldev/workflow';
+import { workflow, step, waitForResume, cancelWorkflowRun } from '@gnldev/workflow';
 import { createStudioApi, type WorkflowDef } from '../src/server.js';
 import { call } from './call.js';
 
@@ -21,6 +21,7 @@ describe('studio: P0.4 workflow resume + canceled (code-defined workflow)', () =
     ];
     let i = 0;
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       gnl: {
         listAgents: () => [],
@@ -44,6 +45,7 @@ describe('studio: P0.4 workflow resume + canceled (managed workflow, real engine
   function makeApp(journal: InMemoryJournal) {
     const defs = new Map<string, WorkflowDef>([['approvewf', { name: 'approvewf', steps: [] }]]);
     return createStudioApi({
+      allowOpenAccess: true,
       reader: journal,
       gnl: { listAgents: () => [], run: async () => ({ text: 'unused' }) },
       workflowStore: {
@@ -87,9 +89,9 @@ describe('studio: P0.4 workflow resume + canceled (managed workflow, real engine
     const app = makeApp(journal);
     await post(app, '/workflows/approvewf/run', { input: 'hi', runId: 'm-2' }); // suspend
 
-    // Durably cancel by writing the SAME flag @gnldev/workflow's cancelWorkflowRun would (kept minimal —
-    // avoids importing @gnldev/workflow's cancelWorkflowRun into the test just for this one write).
-    await journal.put('m-2:wf:_canceled', { at: Date.now() });
+    // Durably cancel the way a host does: the engine's own cancel, which records the flag in the store (a journal key
+    // is no longer written — CHANGELOG: no journal can be read or written by key, K34).
+    expect(await cancelWorkflowRun(journal as never, 'm-2')).toBe(true);
 
     const r2 = await (await post(app, '/workflows/approvewf/run', { input: 'hi', runId: 'm-2', resume: { approval: { ok: true } } })).json();
     expect(r2.canceled).toBe(true);
@@ -107,6 +109,7 @@ describe('studio: P0.4 workflow resume + canceled (managed workflow, real engine
     expect((await res.json()).error).toMatch(/invalid status/);
 
     const noCapApp = createStudioApi({
+      allowOpenAccess: true,
       reader: { listRuns: async () => [], readRun: async () => [] } as any,
       gnl: { listAgents: () => [], run: async () => ({}) },
     });

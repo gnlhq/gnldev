@@ -14,9 +14,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
-import * as durable from '@gnldev/durable';
-import { toJournal, stampFormat, runDurable, endDrain } from '@gnldev/durable';
-import { SqliteStorage } from '@gnldev/durable/sqlite';
+// The store, the seeding helpers and the commands all run on ONE copy of the package (the source): two copies do not share a store's port.
+import * as durable from '../../durable/src/index.js';
+import { toJournal, runDurable, endDrain } from '../../durable/src/index.js';
+import { SqliteStorage } from '../../durable/src/sqlite-storage.js';
+import { seedModelStep, seedRunningCall } from '../../durable/test/store-seed.js';
 
 const loadConfig = vi.fn();
 vi.mock('../src/config.js', () => ({ loadConfig: (...a: unknown[]) => loadConfig(...a) }));
@@ -48,13 +50,12 @@ const callsTool = (toolName: string): any => ({
     : { content: [{ type: 'tool-call', toolCallId: 'call-1', toolName, input: JSON.stringify({ id: 'A' }) }], finishReason: 'tool-calls', usage, warnings: [] }),
 });
 
-/** A run whose side-effecting call was stopped mid-body by a process that is gone (the crash shape). */
+/** A run whose side-effecting call was stopped mid-body by a process that is gone (the crash shape), written through the store. */
 async function seedInDoubt(storage: SqliteStorage, runId: string): Promise<void> {
   const j = toJournal(storage.runs);
-  await j.put(`${runId}:input`, stampFormat({ at: 1, prompt: 'go', agent: 'shop' }));
-  await j.put(`${runId}:outcome`, { status: 'running', at: 1 });
-  await j.put(`${runId}:model:0`, { content: [{ type: 'tool-call', toolCallId: 'call-1', toolName: 'charge', input: JSON.stringify({ id: 'A' }) }] });
-  await j.put(`${runId}:tool:call-1`, stampFormat({ status: 'running', startedAt: 1, attempts: 1, claimTtlMs: 1_000, idempotencyKey: `${runId}:call-1`, toolName: 'charge' }));
+  const epoch = await seedModelStep(j, runId, { content: [{ type: 'tool-call', toolCallId: 'call-1', toolName: 'charge', input: JSON.stringify({ id: 'A' }) }] }, { end: 'open', entityName: 'shop' });
+  // The call's claim was taken and its holder stopped renewing long ago (past its 1 s ttl): the call in doubt.
+  await seedRunningCall(j, runId, epoch, 'call-1', { toolName: 'charge', idempotencyKey: `${runId}:call-1`, claimTtlMs: 1_000, ageMs: 60_000 });
 }
 
 function chargeTool(recover?: (input: unknown, o: { idempotencyKey: string }) => Promise<unknown>) {
@@ -86,7 +87,8 @@ describe('gnl pending', () => {
     await commands.pending!.run({ argv: [] });
     expect(asked).toEqual(['r-rec:call-1']);
     // `gnl pending` closed the store it was given: read the file again.
-    expect((await toJournal(new SqliteStorage(join(dir, 'runs.db')).runs).get<any>('r-rec:tool:call-1')).status).toBe('succeeded');
+    const entries = await toJournal(new SqliteStorage(join(dir, 'runs.db')).runs).readRun('r-rec');
+    expect((entries.find((e: any) => e.key === 'r-rec:tool:call-1')?.value as any)?.status).toBe('succeeded');
     expect(process.exitCode ?? 0).toBe(0);
   });
 
