@@ -8,7 +8,7 @@ import { call } from './call.js';
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const model = (): any => ({ specificationVersion: 'v2', provider: 'mock', modelId: 'm', supportedUrls: {}, doGenerate: async () => { throw new Error('no gen'); },
   doStream: async () => ({ stream: new ReadableStream({ start(c) { for (const p of [{ type: 'stream-start', warnings: [] }, { type: 'text-start', id: '1' }, { type: 'text-delta', id: '1', delta: 'Answer' }, { type: 'text-end', id: '1' }, { type: 'finish', finishReason: 'stop', usage }]) c.enqueue(p); c.close(); } }) }) });
-const api = () => createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: model() } } }, { protectionsBanner: false } as any);
+const api = () => createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: model() } } }, { allowOpenAccess: true, protectionsBanner: false } as any);
 const post = (a: any, p: string, b: any) => call(a, p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) });
 let logs: string[];
 beforeEach(() => {

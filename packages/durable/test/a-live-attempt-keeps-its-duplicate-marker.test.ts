@@ -54,10 +54,9 @@ describe.each(STORES)("a live attempt's duplicate marker — %s", (_name, make) 
     await inBody.p;
     await sleep(TTL * 3);
     const c = call('c2');
-    await Promise.race([c, sleep(200)]);
+    expect(((await c) as { __gnl_limit_exceeded?: { kind?: string } }).__gnl_limit_exceeded?.kind).toBe('duplicateSideEffect');
     expect(executions).toBe(1);
     finish.open();
-    expect(((await c) as { __gnl_limit_exceeded?: { kind?: string } }).__gnl_limit_exceeded?.kind).toBe('duplicateSideEffect');
     expect(await a).toEqual({ chargeId: 'ch_1' });
     expect(executions).toBe(1);
   });

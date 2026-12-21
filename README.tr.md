@@ -20,7 +20,7 @@ değiştirmez: **yan etkili bir tool çağrısı ASLA sessizce iki kere olmaz.**
 effect"**tir — çağrı-bazlı dedup + güvenli-varsayılan; garantinin tam adı
 [**yan etkiler için at-most-once**](./packages/durable/README.md#what-never-charged-twice-actually-means):
 `recover()`/`idempotencyKey` ile garanti sağlayıcının
-kendisine kadar uzanır, belirsizlikte (crash sonrası sonuç bilinmiyorsa) sessiz tekrar yerine **blok + onay**.
+kendisine kadar uzanır, belirsizlikte (crash sonrası ya da yan etkili araç hata fırlattıktan sonra sonuç bilinmiyorsa) sessiz tekrar yerine **sonuç sorusu**: önce `recover()`, sonra `idempotent: true`, sonra `gnl pending`'de bir insan.
 AI SDK biliyorsan bunu da biliyorsun.
 
 ```ts
@@ -68,7 +68,7 @@ kez yapılmaz** — aynı tool çağrısı (`toolCallId`) ASLA sessizce iki kez 
 opt-in `idempotency: 'args'` ile aynı
 **argümanlar** da sessizce iki kez çalışmaz — model aynı işi yepyeni bir `toolCallId` ile yeniden planlasa bile (sahadaki baskın
 duplicate vakası, aşağıya bak); sonucu belirsiz kalan bir çağrı önce
-`recover()` ile sağlayıcıya sorulur, hâlâ belirsizse sessizce tekrar etmek yerine **bloklanıp insan onayı istenir**.
+`recover()` ile sağlayıcıya sorulur, hâlâ belirsizse sessizce tekrar etmek yerine **bekleyip bir insana ("oldu mu?") sorulur**.
 Aracın, motorun enjekte ettiği `idempotencyKey`'i aşağıya taşıdığı (ya da `recover()` cevapladığı) kurulumda zincir
 uçtan uca tam-bir-kez'e tamamlanır — bu ortak bir garantidir ve öyle söylenir ("asla iki kez tahsil edilmez"
 ifadesinin [gerçek anlamı](packages/durable/README.md#what-never-charged-twice-actually-means))
@@ -128,7 +128,7 @@ testler: `packages/durable/test/with-idempotency.test.ts`.
 
 | Sadece bizde | Parite (+durable twist) |
 |---|---|
-| [at-most-once](./packages/durable/README.md#what-never-charged-twice-actually-means) tool/model/MCP/RAG yan etkisi · **LLM-aware args-bazlı idempotency** (`idempotency: 'args'` / `idempotencyKey` — modelin aynı çağrıyı yeni `toolCallId` ile yeniden planlamasını dedup'lar) · deterministic replay (opt-in `replay: 'strict'` → **tool argümanı** kayması `DivergenceError` fırlatır; **model adımı** kayması strict'te bile yalnız `console.warn` eder, lenient varsayılanda hiç kontrol edilmez — replay dayatılan kısıt değil, **opt-in güvence**) · time-travel + fork · **deterministik model fallback** (kazanan journal'a yazılır, resume yapışır) · **org-scoped journal** (`withOrg` — organizasyon izolasyonu + aynı garantinin mirası) · **edge-native**: çekirdek **57,4 KiB gzip**, AI SDK dahil **125,1 KiB gzip** = CF Workers ücretsiz limitinin %4,1'i (`pnpm --filter @gnldev/showcase bundle` ile ölçülür — esbuild, minify, esm/browser) · durable queue (heartbeat'li lock renew) · event bus (exactly-once işaretleme + at-least-once teslim) · network-ötesi A2A (opt-in HMAC-SHA256 imza) · idempotent OTEL · cross-run cache · dış-çağrı **zaman aşımları** (`timeouts: {modelStepMs,toolMs,claimTtlMs}` → `StepTimeoutError`) · **fail-closed auth** (production'da provider yoksa kurulum hata verir) · **onay (approval) kararları journal'da first-class** (onaylandı-ama-tool-çalışmadan-crash senaryosunda resume kararı `approvals` parametresi verilmese bile journal'dan uygular) | agent loop · **requestContext DI** (dinamik model/system/tools) · memory (recall/schema-WM/thread/OM) · workflows (evented) · MCP (client+server) · evals (+datasets) · auto-REST/OpenAPI (409/422 resumable sözleşmesi) · processors · RAG (+rerank) · cost ledger |
+| [at-most-once](./packages/durable/README.md#what-never-charged-twice-actually-means) tool/model/MCP/RAG yan etkisi · **LLM-aware args-bazlı idempotency** (`idempotency: 'args'` / `idempotencyKey` — modelin aynı çağrıyı yeni `toolCallId` ile yeniden planlamasını dedup'lar) · deterministic replay (opt-in `replay: 'strict'` → **tool argümanı** kayması `DivergenceError` fırlatır; **model adımı** kayması strict'te bile yalnız `console.warn` eder, lenient varsayılanda hiç kontrol edilmez — replay dayatılan kısıt değil, **opt-in güvence**) · time-travel + fork · **deterministik model fallback** (kazanan journal'a yazılır, resume yapışır) · **org-scoped journal** (`withOrg` — organizasyon izolasyonu + aynı garantinin mirası) · **edge-native**: çekirdek **57,4 KiB gzip**, AI SDK dahil **125,1 KiB gzip** = CF Workers ücretsiz limitinin %4,1'i (`pnpm --filter @gnldev/showcase bundle` ile ölçülür — esbuild, minify, esm/browser) · durable queue (heartbeat'li lock renew) · event bus (exactly-once işaretleme + at-least-once teslim) · network-ötesi A2A (opt-in HMAC-SHA256 imza) · idempotent OTEL · cross-run cache · dış-çağrı **zaman aşımları** (`timeouts: {modelStepMs,toolMs,claimTtlMs}` → `StepTimeoutError`) · **fail-closed auth** (production'da provider yoksa kurulum hata verir) · **onay (approval) kararları journal'da first-class** (onaylandı-ama-tool-çalışmadan-crash senaryosunda resume kararı `approvals` parametresi verilmese bile journal'dan uygular) · **onay, sonucu bilinmeyen çağrıyı asla yeniden çalıştırmaz**: süreci ölen ya da gövdesi hata fırlatan (fırlatılan her değer, `timeouts.toolMs` sınırı dahil) yan etkili bir çağrı, eski bir onaya dayanarak bir daha çalıştırılmaz; etkiden önce mi sonra mı olduğunu gnl ayırt edemez, bu yüzden önce aracın `recover()`'ını sorar, sonra `idempotent: true`'ya bakar, sonra bir insana sorar (`gnl pending`). `ToolDidNotRunError` fırlatan araç "hiçbir şey yapılmadı" demiş olur: bu model için düz bir hatadır | agent loop · **requestContext DI** (dinamik model/system/tools) · memory (recall/schema-WM/thread/OM) · workflows (evented) · MCP (client+server) · evals (+datasets) · auto-REST/OpenAPI (409/422 resumable sözleşmesi) · processors · RAG (+rerank) · cost ledger |
 
 ## Gereksinimler
 
@@ -259,7 +259,7 @@ yetkilendirme, kanallar — onun garantilerini miras alır; olgunlukları farkl�
 söyler). Hepsini kullan ya da sadece çekirdeği mevcut agent'ına tak. Farkı temelinde:
 **çağrı-bazında exactly-once effect + deterministic replay**. "Exactly-once" burada mutlak bir fiziksel garanti değil — **çağrı-bazlı dedup + güvenli-varsayılan**
 demektir: aynı `toolCallId` bir daha çalışmaz, sonucu belirsiz kalan çağrı `recover()`/`idempotencyKey` ile
-sağlayıcıya kadar takip edilir, hâlâ belirsizse sistem **sessizce tekrar etmek yerine bloklanıp onay ister**
+sağlayıcıya kadar takip edilir, hâlâ belirsizse sistem **sessizce tekrar etmek yerine bekleyip bir insana sorar**
 (yeniden planlanmış bir çağrının sızmasını engelleyen sentinel `packages/durable/test/blocked-sentinel.test.ts`'te,
 recover merdiveni `packages/durable/test/crash-window.test.ts`'te) — opak step-snapshot'lı bir durable agent'ın vermediği budur. Daha eski agent
 framework'leri bazı yerlerde daha geniş ve daha olgun (ses ve görsel editör bizde bilinçli olarak kapsam dışı),
@@ -297,7 +297,7 @@ böylece kopyayı *Stripe* birleştiriyor. Sağlam bir kalıp, ve sana üç şey
 
 gnl tekilleştirmeyi journal'a koyuyor: varsayılan olarak `toolCallId` ile, opt-in yaparsan argüman
 hash'i veya mantıksal bir anahtarla, istersen koşular arası — ve sonuç gerçekten bilinemediğinde
-(etki ile kaydı arasındaki çöküş) iki yönden birine tahmin yürütmek yerine **durup insana soruyor.**
+(etki ile kaydı arasındaki çöküş) iki yönden birine tahmin yürütmek yerine **durup insana soruyor.** (Onay bu soruyu cevaplamaz.)
 Doğruluk varsayılan, her çağrı yerinde ayrı bir yükümlülük değil. Diğer pratik fark: bu, zaten
 işlettiğin depolamanın üstünde bir kütüphane (`node:sqlite`, Postgres, kendi adaptörün),
 üzerine dağıtım yapacağın bir platform değil. Bu adaptör bir biçim değil, bir sözleşmedir:

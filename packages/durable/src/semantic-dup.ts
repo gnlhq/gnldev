@@ -15,9 +15,9 @@
 // Score alone NEVER suspends. Nothing here is ever told to the model (a model that "knows it was
 // done" may skip the call itself — indirect silent dedup; permanent rule). Numbers/amounts never
 // enter the embedded text. The canonical sentence is built ONLY from validated tool args (never the
-// thread's free text — the injection boundary). Data lives in the journal under the thread's own
-// `xthr:<threadId>:` family, so ONE purgeThread sweep reclaims vectors, tombstones and markers
-// Together; records survive RUN retention on purpose (yesterday's work must outlive its run's log).
+// thread's free text — the injection boundary). Data lives in the store under the thread (`call_claims` `sem` rows,
+// `semantic_pairs`), so ONE purgeThread reclaims vectors, tombstones and verdicts together; records survive RUN
+// retention on purpose (yesterday's work must outlive its run's log).
 // Best-effort and fail-open end to end: an unreachable embedder degrades to today's behavior — it
 // never blocks a tool result and never takes the layers below with it.
 import type { Journal } from './journal.js';
@@ -25,6 +25,9 @@ import { assertThreadId } from './journal.js';
 import { runRuleLadder, rulesConfigOf } from './semantic-rules.js';
 import type { RuleTrace } from './semantic-rules.js';
 import { validateJudgeConfig } from './semantic-judge.js';
+import { readCallStanding } from './call-standing.js';
+import { doubtFormOf } from './durable-tool.js';
+import type { PriorHolder } from './side-success.js';
 
 /** Run-level half of the double opt-in (`limits.sideEffectDuplicates.semantic`). */
 export interface SemanticDupConfig {
@@ -93,17 +96,32 @@ export interface SemDupRecord {
   amounts: Record<string, number>;
   discriminators: Record<string, string>;
   firstToolCallId: string;
+  /** The run and the record of the call that wrote it (X4: the call's record is the truth, this record an index of it). */
+  firstRunId?: string;
+  callKey?: string;
+  /**
+   * PROVISIONAL (K-12): written when the call's attempt starts, while its outcome is open ("in progress, outcome not
+   * known"); the success write replaces it with the final record (no flag, `at` = the success time). Whether the
+   * call is unfinished or succeeded is never read from this flag — it is read from the call's own record, as for
+   * every side record (call-standing.ts); the flag only says which `at` the record holds and that a success
+   * must replace it, not keep it first-wins.
+   */
+  provisional?: true;
+  /** Set on a provisional record whose call has passed the race check and is on its way to its body (K12-20). */
+  committed?: true;
   at: number;
+  /**
+   * THE HOLDER A SUCCESS DISPLACED (K12-44): this final record is a success written over another call's provisional record
+   * (side-success.ts). The success is the record, and that call is kept here: its own effect may have happened too. A later
+   * answer that it did not run takes off only this.
+   */
+  priorHolder?: PriorHolder;
 }
 
 export const SEM_TEMPLATE_VERSION = '1';
 
 export const semKey = (threadId: string, toolName: string, argsHash: string): string =>
   (assertThreadId(threadId), `xthr:${threadId}:sem-${toolName}-${argsHash}`);
-/** "These two are DIFFERENT jobs" — born when a human approves a semantic suspend; that pair is
- *  Never asked about again. Same xthr family: dies with the thread. */
-export const semTombKey = (threadId: string, toolName: string, priorHash: string, newHash: string): string =>
-  (assertThreadId(threadId), `xthr:${threadId}:semtomb-${toolName}-${priorHash}-${newHash}`);
 
 /** Normalized equality for identity values: trim + NFKC + case-fold — 'ABC-1' vs 'abc-1' class
  *  Differences close deterministically instead of leaning on the probabilistic side.
@@ -438,37 +456,35 @@ export interface SemPlan {
   canonical: string;
 }
 
-/** Called from the success choke point. Fields write SYNCHRONOUSLY (cheap, deterministic half of the
- *  Protection); the vector is fail-open — an embed failure drops it, never the record, never the
- *  Tool result. Best-effort overall: a journal hiccup here loses one future question, nothing else. */
-export async function writeSemRecord(journal: Journal, plan: SemPlan, firstToolCallId: string): Promise<EmbedOutcome> {
+/**
+ * A call's semantic record before it has a first call and a time: what its success writes, PLANNED when the
+ * call is claimed and kept on the attempt's record (durable-tool `PlannedSideRecords`), so whoever settles the
+ * call writes it — the engine, or a person's answer in gnl pending, which has no embedder. Plain data.
+ * `vecB64` is the canonical sentence's vector when the embedder gave one at the claim.
+ */
+export interface SemDraft {
+  threadId: string;
+  toolName: string;
+  argsHash: string;
+  embedModelId: string;
+  canonical: string;
+  identity: Record<string, string>;
+  amounts: Record<string, number>;
+  discriminators: Record<string, string>;
+  vecB64?: string;
+}
+
+/** The draft of a call's semantic record: the deterministic half, and the vector (fail-open: an embed failure drops it, never the record). */
+export async function semDraftOf(plan: SemPlan): Promise<{ draft: SemDraft; embedded: EmbedOutcome }> {
   const embedded = await embedCached(plan.cfg, plan.canonical);
-  try {
-    // First-wins stamps, same contract as the dup marker at the same choke point: a repeat's success
-    // never overwrites the original firstToolCallId/at (the future question must show the FIRST
-    // result's address, and `at` must not artificially extend a ttl window). A missing vector may be
-    // backfilled once the embedder recovers — that part is not identity, it is capability.
-    const cur = await journal.get<SemDupRecord>(semKey(plan.threadId, plan.toolName, plan.argsHash)).catch(() => undefined);
-    const rec: SemDupRecord = {
-      v: 1,
-      toolName: plan.toolName,
-      argsHash: plan.argsHash,
-      embedModelId: plan.cfg.embedModelId,
-      templateVersion: SEM_TEMPLATE_VERSION,
-      canonical: plan.canonical,
+  return {
+    draft: {
+      threadId: plan.threadId, toolName: plan.toolName, argsHash: plan.argsHash, embedModelId: plan.cfg.embedModelId,
+      canonical: plan.canonical, identity: plan.fields.identity, amounts: plan.fields.amounts, discriminators: plan.fields.discriminators,
       ...(embedded.vec ? { vecB64: encodeVec(Array.from(embedded.vec)) } : {}),
-      identity: plan.fields.identity,
-      amounts: plan.fields.amounts,
-      discriminators: plan.fields.discriminators,
-      firstToolCallId: cur?.firstToolCallId ?? firstToolCallId,
-      at: cur?.at ?? (journal.now ? await journal.now() : Date.now()),
-    };
-    if (cur?.vecB64 && !rec.vecB64) rec.vecB64 = cur.vecB64;
-    await journal.put(semKey(plan.threadId, plan.toolName, plan.argsHash), rec);
-  } catch {
-    /* best-effort — the terminal record is authoritative and already written */
-  }
-  return embedded;
+    },
+    embedded,
+  };
 }
 
 // ── read side ──
@@ -479,6 +495,8 @@ export interface GrayCandidate {
   rec: SemDupRecord;
   score: number;
   trace: RuleTrace[];
+  /** The earlier work finished (`completed`), or its attempt has not finished and may have run (`in-flight`, K-12). */
+  state: 'completed' | 'in-flight';
 }
 
 export type SemVerdict =
@@ -501,39 +519,79 @@ export type SemVerdict =
       kind: 'suspend';
       score: number;
       firstToolCallId: string;
+      /** The run and the record of the call the earlier record names (read again where an approval answers the question, K-12). */
+      firstRunId?: string;
+      callKey?: string;
       priorHash: string;
       priorCanonical: string;
       amountsDiffer: string[];
+      /** The earlier work finished, or its attempt has not finished and may have run (K-12): the words differ, the question is the same. */
+      state: 'completed' | 'in-flight';
       /** 'identity' = v1's deterministic field equality; 'rule' = the ladder normalized both sides
        *  into equality. Both are deterministic; the distinction drives the message and telemetry. */
       origin: 'identity' | 'rule';
       trace?: RuleTrace[];
     };
 
+/**
+ * `me`: the scan is made by a call whose own provisional record is already written (the race check, durable-tool): of two
+ * calls that started together and passed the gate both, the one that started later — by the date of its record, then
+ * its arguments' digest — is the one asked; an attempt that has not finished and started after `me` is no candidate
+ * (it meets this one's record and is asked itself). Finished work is a candidate whenever it started.
+ */
+export interface ScanScope {
+  me?: { at: number; argsHash: string };
+  /** The records an earlier scan of the same call already saw: this scan reads only what appeared since (the race check). */
+  skip?: ReadonlySet<string>;
+  /** Filled with the keys this scan listed, for a later scan's `skip` — except a record of a call settled as not run, which
+   *  may move to a new attempt before the later scan (K12-20) and is read again. */
+  seenOut?: Set<string>;
+  /** Records that are not candidates for this scan (the twin a question already named: an approval looks for any other, K12-28). */
+  except?: (rec: SemDupRecord) => boolean;
+}
+
 /** The candidate scan. Everything probabilistic ends at "candidate"; everything that decides is
  *  Deterministic field equality. Returns 'none' loudly-typed rather than throwing — fail-open. */
-export async function findSemanticCandidate(journal: Journal, plan: SemPlan, ttlMs?: number): Promise<SemVerdict> {
+export async function findSemanticCandidate(journal: Journal, plan: SemPlan, ttlMs: number | undefined, opts: ScanScope | undefined, source: SemSource): Promise<SemVerdict> {
   // FAIL-OPEN AS A MECHANICAL BOUND, not a promise: every journal read below lives inside this one
   // try — a single flaky get/now must degrade to 'none', never throw the TOOL CALL itself into
   // 'failed' (that would be a regression from today's behavior, the opposite of best-effort).
   try {
-    return await scanCandidates(journal, plan, ttlMs);
+    return await scanCandidates(journal, plan, ttlMs, opts, source);
   } catch {
     return { kind: 'none' };
   }
 }
 
-async function scanCandidates(journal: Journal, plan: SemPlan, ttlMs?: number): Promise<SemVerdict> {
-  const prefix = `xthr:${plan.threadId}:sem-${plan.toolName}-`;
-  const keys = (await journal.listKeys(prefix).catch(() => [] as string[]))
+/**
+ * WHERE A THREAD'S SEMANTIC RECORDS ARE KEPT: the store's `sem` side rows (side-rows.ts `semRowSource`), and the pairs a
+ * person ruled different work (`semantic_pairs` `kind = 'tomb'`). Each record is named by its journal-form key, the name
+ * every reader compares (AG3, call-standing.ts).
+ */
+export interface SemSource {
+  /** The keys of the thread's records of the plan's tool. */
+  list(plan: Pick<SemPlan, 'threadId' | 'toolName'>): Promise<string[]>;
+  get(key: string): Promise<SemDupRecord | undefined>;
+  /** A record whose call did not run and never will again: removed. */
+  drop(key: string, rec: SemDupRecord): Promise<void>;
+  /** A record left completed over a call answered "it did not run" whose run attempts it again: set to its attempt's form (AD3). */
+  afterNotRun(key: string, rec: SemDupRecord, reading: import('./call-standing.js').CallReading, ref: import('./call-standing.js').CallRef): Promise<void>;
+  /** Whether a person ruled the pair of these two argument digests different work (either order). */
+  ruledDifferent(plan: Pick<SemPlan, 'threadId' | 'toolName'>, a: string, b: string): Promise<boolean>;
+}
+
+async function scanCandidates(journal: Journal, plan: SemPlan, ttlMs: number | undefined, opts: ScanScope | undefined, source: SemSource): Promise<SemVerdict> {
+  const listed = (await source.list(plan).catch(() => [] as string[]))
     .filter((k) => k !== semKey(plan.threadId, plan.toolName, plan.argsHash));
+  if (opts?.seenOut) for (const k of listed) opts.seenOut.add(k);
+  const keys = opts?.skip ? listed.filter((k) => !opts.skip!.has(k)) : listed;
   if (keys.length === 0) return { kind: 'none' };
 
   const nowMs = journal.now ? await journal.now() : Date.now();
   let droppedStamp = 0;
-  const candidates: SemDupRecord[] = [];
+  const candidates: Array<{ rec: SemDupRecord; state: 'completed' | 'in-flight' }> = [];
   for (const k of keys) {
-    const rec = await journal.get<SemDupRecord>(k);
+    const rec = await source.get(k);
     if (!rec || rec.v !== 1) continue;
     // The cross-tool AND cross-thread gates are DECISIONS, so they are enforced against the record's
     // own ADDRESS — a raw prefix cannot carry either, on any backend (measured identically on
@@ -550,16 +608,42 @@ async function scanCandidates(journal: Journal, plan: SemPlan, ttlMs?: number): 
     // that really lives here and fails for one reached through an ambiguous prefix. (The foreign
     // thread's record passes the first check — same tool name — and only the address catches it.)
     if (rec.toolName !== plan.toolName) continue;
+    if (opts?.except?.(rec)) continue;
     if (k !== semKey(plan.threadId, rec.toolName, rec.argsHash)) continue;
     if (ttlMs !== undefined && nowMs - rec.at > ttlMs) continue; // aged out of the window
     if (rec.embedModelId !== plan.cfg.embedModelId || rec.templateVersion !== SEM_TEMPLATE_VERSION || !rec.vecB64) {
       droppedStamp++; // never compared silently across models/templates — excluded and counted
       continue;
     }
-    if ((await journal.get(semTombKey(plan.threadId, plan.toolName, rec.argsHash, plan.argsHash))) !== undefined) {
-      continue; // a human already ruled this pair "different work" — never re-asked
+    // A human already ruled this pair "different work" — never re-asked, whichever of the two calls starts later
+    // (the ruling is about the PAIR, read in either order). A read that fails is not swallowed here: the whole scan
+    // answers 'none' (findSemanticCandidate's fail-open), never a question over a pair a person may have ruled on.
+    if (await source.ruledDifferent(plan, rec.argsHash, plan.argsHash)) continue;
+    // AN INDEX OF ITS CALL (X4): read through the call's own record. The record exists exactly while the call's outcome
+    // is open (K-12), and what the call's record says decides how it is met: succeeded — the earlier work, as ever;
+    // unfinished (an attempt in its body, one that died there, a body that threw, unanswered) — an attempt that has not
+    // finished and may have run: a candidate like any other, in other words; settled as not run (answered "it did not
+    // run", a plain failure, a claim given back) — no candidate; one that did not run and never will again leaves a
+    // stale record: removed. A record that names no run speaks as before. Only through a record of the same work (AG3,
+    // call-standing.ts).
+    const ref = { ...(rec.callKey ? { key: rec.callKey } : {}), ...(rec.firstRunId ? { runId: rec.firstRunId } : {}), toolCallId: rec.firstToolCallId, work: { kind: 'sem' as const, key: k, toolName: rec.toolName, argsHash: rec.argsHash } };
+    const reading = await readCallStanding(journal, ref);
+    const { standing } = reading;
+    if (standing === 'not-run') { opts?.seenOut?.delete(k); await source.drop(k, rec); continue; }
+    if (standing === 'open' || standing === 'live') {
+      // Answered "it did not run" and its run attempts it again: removed (it has no in-flight form) — the new attempt writes it again (AD3, AB2, K-12 A2).
+      if (reading.answeredNotRun) { opts?.seenOut?.delete(k); await source.afterNotRun(k, rec, reading, ref); continue; }
+      // A plain failure (a body that said it did not run): settled, nobody is asked — not a candidate. Its own attempt removed the record when it failed.
+      if (reading.rec?.status === 'failed' && doubtFormOf(reading.rec) === undefined) { opts?.seenOut?.delete(k); continue; }
+      // An attempt that has passed its own check (`committed`) is on its way to its body: it is asked about whatever its date.
+      // One that has not is another call at the same gate: of the two, the later dated is asked.
+      if (opts?.me && rec.committed !== true && !(rec.at < opts.me.at || (rec.at === opts.me.at && rec.argsHash < opts.me.argsHash))) continue;
+      candidates.push({ rec, state: 'in-flight' });
+      continue;
     }
-    candidates.push(rec);
+    // A provisional record whose call's record is gone (erased with its run) stands for nothing.
+    if (rec.provisional === true && standing === 'unknown') continue;
+    candidates.push({ rec, state: 'completed' });
   }
   if (candidates.length === 0) return { kind: 'none', ...(droppedStamp ? { droppedStamp } : {}) };
 
@@ -569,7 +653,7 @@ async function scanCandidates(journal: Journal, plan: SemPlan, ttlMs?: number): 
   const minSim = plan.cfg.minSimilarity ?? 0.6;
   const topK = plan.cfg.topK ?? 3;
   const scored = candidates
-    .map((rec) => ({ rec, score: cosine(embedded.vec!, decodeVec(rec.vecB64!)) }))
+    .map(({ rec, state }) => ({ rec, state, score: cosine(embedded.vec!, decodeVec(rec.vecB64!)) }))
     .filter((c) => c.score >= minSim)
     .sort((a, b) => b.score - a.score)
     .slice(0, topK);
@@ -585,7 +669,7 @@ async function scanCandidates(journal: Journal, plan: SemPlan, ttlMs?: number): 
   let droppedDiscriminator = 0;
   let droppedByRule = 0;
   const gray: GrayCandidate[] = [];
-  for (const { rec, score } of scored) {
+  for (const { rec, state, score } of scored) {
     const discKeys = plan.id.discriminatorFields ?? [];
     if (discKeys.some((k) => (rec.discriminators[k] ?? '') !== (plan.fields.discriminators[k] ?? ''))) {
       // Negation gate — deterministic and final: a declared discriminator difference is the tool
@@ -596,21 +680,21 @@ async function scanCandidates(journal: Journal, plan: SemPlan, ttlMs?: number): 
     const idEqual = plan.id.keys.every((k) => (rec.identity[k] ?? '') === (plan.fields.identity[k] ?? ''));
     if (idEqual) {
       const amountsDiffer = (plan.id.amountFields ?? []).filter((k) => rec.amounts[k] !== plan.fields.amounts[k]);
-      return { kind: 'suspend', score, firstToolCallId: rec.firstToolCallId, priorHash: rec.argsHash, priorCanonical: rec.canonical, amountsDiffer, origin: 'identity' };
+      return { kind: 'suspend', score, firstToolCallId: rec.firstToolCallId, ...(rec.firstRunId ? { firstRunId: rec.firstRunId } : {}), ...(rec.callKey ? { callKey: rec.callKey } : {}), priorHash: rec.argsHash, priorCanonical: rec.canonical, amountsDiffer, origin: 'identity', state };
     }
     // Score alone still never suspends. What follows is deterministic structure, not similarity.
-    if (!rules) { droppedIdentity++; gray.push({ rec, score, trace: [] }); continue; }
+    if (!rules) { droppedIdentity++; gray.push({ rec, score, trace: [], state }); continue; }
     const ladder = runRuleLadder(plan.id.keys, rec.identity, plan.fields.identity, rules);
     if (ladder.kind === 'separate') { droppedByRule++; continue; }
     if (ladder.kind === 'match') {
       const amountsDiffer = (plan.id.amountFields ?? []).filter((k) => rec.amounts[k] !== plan.fields.amounts[k]);
       return {
-        kind: 'suspend', score, firstToolCallId: rec.firstToolCallId, priorHash: rec.argsHash,
-        priorCanonical: rec.canonical, amountsDiffer, origin: 'rule', trace: ladder.trace,
+        kind: 'suspend', score, firstToolCallId: rec.firstToolCallId, ...(rec.firstRunId ? { firstRunId: rec.firstRunId } : {}), ...(rec.callKey ? { callKey: rec.callKey } : {}), priorHash: rec.argsHash,
+        priorCanonical: rec.canonical, amountsDiffer, origin: 'rule', trace: ladder.trace, state,
       };
     }
     droppedIdentity++;
-    gray.push({ rec, score, trace: ladder.trace });
+    gray.push({ rec, score, trace: ladder.trace, state });
   }
   return {
     kind: 'none',

@@ -8,6 +8,7 @@ import { durableTool } from '../../src/durable-tool.js';
 import { BACKEND, BASE_URL, newStorage, scopeUrl } from './backends.mjs';
 import { acquireRunLock } from '../../src/run-lock.js';
 import { storeLiveness } from '../../src/process-liveness.js';
+import { scopeOf } from '../../src/store-scope.js';
 
 const URL_ = BASE_URL!;
 // A measurement against a real server (K3_BACKEND, backends.mjs): skipped without one, as every real-backend test is.
@@ -15,21 +16,31 @@ const live = it.skipIf(!(BASE_URL));
 let storage: Awaited<ReturnType<typeof newStorage>>;
 let armed: string | false = false;
 let queries = 0;
+let injected = 0;
 let counting = false;
 beforeAll(async () => {
   if (!(BASE_URL)) return;
   storage = await newStorage(await scopeUrl('claims'), { src: true });
-  await storage.runs.get('warm');
+  await (storage.runs as any).countRuns({});
   await storeLiveness(storage.runs, { own: () => storage.processLiveness() });
-  const j = storage.runs as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
-  for (const m of ['put', 'putIfMatch', 'putIfAbsent', 'applyBatch']) {
-    const orig = j[m]?.bind(j);
-    if (!orig) continue;
-    j[m] = async (...a: unknown[]) => {
-      if (armed === m || armed === '*') { armed = false; throw new Error(`injected transient failure in ${m}`); }
+  // The success write is the store's `endCall` (a call-mode record) or `endWindow` (an `idempotency: 'args'` window) with the ending
+  // `succeeded` (0.18: a journal `put`/`putIfMatch`): the next one fails once, as a transient store error does, when armed with '*'.
+  const calls = (await scopeOf(storage.runs, 'k3-claims')).store.toolCalls as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+  for (const m of ['endCall', 'endWindow']) {
+    const orig = calls[m]!.bind(calls);
+    calls[m] = async (...a: unknown[]) => {
+      const ending = (a[0] as { ending?: { state?: string } } | undefined)?.ending?.state;
+      if ((armed === m || armed === '*') && ending === 'succeeded') { armed = false; injected++; throw new Error(`injected transient failure in ${m}`); }
       return orig(...a);
     };
   }
+  // A run lock's release is the store's delete of its `run_holds` row (0.18: a journal `putIfMatch` to `expires: 0`).
+  const adm = (await scopeOf(storage.runs, 'k3-claims')).store.admission as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+  const release = adm.releaseHold!.bind(adm);
+  adm.releaseHold = async (...a: unknown[]) => {
+    if (armed === 'releaseHold') { armed = false; throw new Error('injected transient failure in releaseHold'); }
+    return release(...a);
+  };
   // The statement count is only printed (never asserted); it is Postgres' driver that is hooked.
   if (BACKEND === 'postgres') {
     const oq = (pg as any).Client.prototype.query;
@@ -62,6 +73,8 @@ for (const mode of ['args', 'call'] as const) {
     const call = (id: string) => durableTool(tool as any, { journal: storage.runs, runId } as any, 'charge').execute!({ orderId: 'o1' }, { toolCallId: id } as any);
     const first = await within(call('c1'), 5000);
     armed = false;
+    expect(injected, 'the success write failed once (the injection fired)').toBe(1);
+    injected = 0;
     queries = 0; counting = true;
     // The effect happened and its success is kept being written until it lands (durable-tool settleSuccess,
     // liveness-audit D3): until then the attempt is live, and a 'call' twin is answered busy — for a moment,
@@ -101,7 +114,7 @@ live('S4: a run lock whose release failed once is not held for the life of this 
   const key = uid();
   const a = await acquireRunLock(storage.runs, key, 'A', 400);
   expect(a).not.toBeNull();
-  armed = 'putIfMatch';
+  armed = 'releaseHold';
   await a!.release(); // best effort: swallowed
   armed = false;
   const t0 = performance.now();

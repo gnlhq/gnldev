@@ -16,6 +16,7 @@ import { InMemoryJournal } from '../src/journal.js';
 import { createGnl } from '../src/registry.js';
 import { claimRunOwner, STAFF } from '../src/run-identity.js';
 import { scoreSample, assertDistinctScorerNames, memoizeScoring } from '../src/scoring.js';
+import { readScoreMemos, seedScoreMemo } from './fixtures/network-records.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
 const model = () => createMockModel(async () => finalTextResult('Paris'));
@@ -59,13 +60,13 @@ describe('createGnl agent scorers', () => {
     const run = () => gnl.run('a', { runId: 'old-1', messages: [{ role: 'user', content: 'capital of France?' }] } as any);
     await run();
     // What 0.9.0 left behind for this run: the judge saw no input, said 0, and it was memoized by name.
-    await journal.put('old-1:proc:eval:rel', { v: { score: 0, reason: 'input required' } });
+    await seedScoreMemo(journal, 'old-1', 'rel', 'no-basis', { score: 0, reason: 'input required' }); // a memo of no basis the run's scorer knows
     calls = 0;
     expect(((await run()) as any).scores.rel.score).toBe(0.9);
     expect(((await run()) as any).scores.rel.score).toBe(0.9);
     expect(calls).toBe(1);
-    // The record keeps the `{ v }` shape the Studio scores route and rebuildMetrics read.
-    expect(await journal.get('old-1:proc:eval:rel')).toEqual({ v: { score: 0.9 }, basis: expect.any(String) });
+    // The run's score memo (what the Studio scores route and rebuildMetrics read) is the recomputed one.
+    expect(await readScoreMemos(journal, 'old-1')).toEqual([{ scorer: 'rel', v: { score: 0.9 } }]);
   });
 });
 

@@ -1,13 +1,15 @@
 // Invariant: a SemanticMemory thread goes with its thread — erasing its owner and sweeping it by age
-// leave none of its messages in the journal.
+// leave none of its messages in the store (B5-S3: its `messages` rows; 0.18 kept a journal log under `sem:<thread>:log`).
 //
 // Measured before: SemanticMemory keeps its log under `sem:<thread>:log`, and `purgeThread`,
 // `sweepThreads` and `eraseSubject` knew only `mem:`/`om:`/`xthr:`. Erasing the owner listed the thread
 // in `unreachedThreads` and left every message; the sweep never saw the thread at all. Data written by
 // the current code, not only 0.9.0's.
 import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, InMemoryJournal, createGnl, assignThreadOwner, eraseSubject, sweepThreads, toJournal, semanticLogKey } from '@gnldev/durable';
+import { InMemoryStorage, InMemoryJournal, createGnl, assignThreadOwner, eraseSubject, sweepThreads, toJournal } from '@gnldev/durable';
 import { echoModel } from '@gnldev/durable/mock';
+import { scopeOf } from '../../durable/dist/store-scope.js';
+import { engineOf } from '../../durable/dist/store/port.js';
 import { SemanticMemory } from '../src/index.js';
 
 const embed = async (t: string) => [t.length, 1, 1];
@@ -23,19 +25,24 @@ describe('SemanticMemory and the thread lifecycle', () => {
     await assignThreadOwner(journal, 't-u2', 'u2');
     const report = await eraseSubject(storage, 'u1');
     expect(report.unreachedThreads).toEqual([]);
-    expect(await journal.get(semanticLogKey('t-u1'))).toBeUndefined();
+    expect(await sm.getMessages('t-u1')).toEqual([]); // its rows are gone from the store
     expect((await sm.getMessages('t-u2')).map((m) => m.content)).toEqual(['U2 keeps this']);
   });
 
-  it('the retention sweep removes a SemanticMemory log older than the window and keeps a recent one', async () => {
+  it('the retention sweep removes a SemanticMemory thread idle longer than the window and keeps a recent one', async () => {
+    // CHANGELOG: "a thread whose `last_activity_at` (its last turn, append or change) is older than `olderThanMs` goes with
+    // its runs and every row ... a message's own `ts`/`at`/`createdAt` no longer dates it" — so the idle thread is aged in the store.
     const journal = toJournal(new InMemoryStorage().runs);
     const sm = new SemanticMemory({ journal, embed });
-    const now = Date.UTC(2026, 9, 1);
-    await sm.append('old', [{ role: 'user', content: 'old', createdAt: now - 200 * 86_400_000 }]);
-    await sm.append('new', [{ role: 'user', content: 'new', createdAt: now - 86_400_000 }]);
-    const r = await sweepThreads(journal, { olderThanMs: 90 * 86_400_000, now });
+    await sm.append('old', [{ role: 'user', content: 'old' }]);
+    await sm.append('new', [{ role: 'user', content: 'new' }]);
+    const e: any = engineOf((await scopeOf(journal, 'semantic-memory-erasure')).store);
+    const d = e.dialect;
+    expect(((await e.query(`SELECT COUNT(*) AS n FROM ${d.table('threads')} WHERE thread_id IN ('old', 'new')`, [])).rows[0] as any).n).toEqual(2n); // both rows exist before the sweep
+    await e.query(`UPDATE ${d.table('threads')} SET last_activity_at = ${d.plusMs(d.storeNow, String(-200 * 86_400_000))} WHERE thread_id = 'old'`, []);
+    const r = await sweepThreads(journal, { olderThanMs: 90 * 86_400_000 });
     expect(r.purged).toEqual(['old']);
-    expect(await journal.get(semanticLogKey('old'))).toBeUndefined();
+    expect(await sm.getMessages('old')).toEqual([]);
     expect((await sm.getMessages('new')).map((m) => m.content)).toEqual(['new']);
   });
 
@@ -49,7 +56,7 @@ describe('SemanticMemory and the thread lifecycle', () => {
     expect((await sweepThreads(journal, { olderThanMs: 60_000, now: Date.now() })).purged).toEqual([]);
     const r = await sweepThreads(journal, { olderThanMs: 60_000, now: Date.now() + 86_400_000 });
     expect(r).toMatchObject({ purged: ['t1'], keptNoTs: 0 });
-    expect(await journal.get(semanticLogKey('t1'))).toBeUndefined();
+    expect(await sm.getMessages('t1')).toEqual([]);
   });
 
   it("a deleted run's worker takes back the turn it appended (`retract` by the run's batch key), and only that turn", async () => {

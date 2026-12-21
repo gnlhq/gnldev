@@ -2,7 +2,7 @@
 // the run lands in acme's partition stamped as hers, and the end-user view that the server hands a
 // caller lists it for her and for nobody else.
 import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, createGnl, scopeConfigToOrg, withSubjectJournal } from '@gnldev/durable';
+import { InMemoryStorage, createGnl, scopeConfigToOrg, withSubjectJournal, workflowStepOutputOf, runOwnerOf, user } from '@gnldev/durable';
 import { workflow, step } from '@gnldev/workflow';
 import { scheduleWorkflow, pollScheduler } from '../src/index.js';
 
@@ -20,16 +20,16 @@ describe('a scheduled workflow for an end user, end to end', () => {
     expect(r.fired).toBe(1);
 
     const runId = `sched:${trigger}:0`;
-    const step0 = `${runId}:wf:summarise`;
     const acme = scopeConfigToOrg(config, 'acme').journal as never;
-    expect(await (acme as any).get(step0)).toEqual({ text: 'SUMMARY-W39' });
+    expect(await workflowStepOutputOf(acme, runId, 'summarise')).toEqual({ text: 'SUMMARY-W39' });
     const listed = async (who: string) => ((await withSubjectJournal(acme, who).listRuns!()) as Array<{ runId: string }>).map((r) => r.runId);
     expect(await listed('ayse')).toContain(runId);
     expect(await listed('mallory')).not.toContain(runId);
     // Stamped as hers at birth — which is what every other end-user gate reads.
-    expect(await (acme as any).get(`${runId}:input`)).toMatchObject({ resourceId: 'ayse' });
+    const owner = await runOwnerOf(acme, runId);
+    expect(owner.state === 'owned' ? owner.owner : owner.state).toEqual(user('ayse', 'acme'));
     // Not in the platform partition, and not in another organization's.
-    expect(await storage.runs.get(step0)).toBeUndefined();
-    expect(await (scopeConfigToOrg(config, 'globex').journal as any).get(step0)).toBeUndefined();
+    expect(await workflowStepOutputOf(storage.runs, runId, 'summarise')).toBeUndefined();
+    expect(await workflowStepOutputOf(scopeConfigToOrg(config, 'globex').journal as never, runId, 'summarise')).toBeUndefined();
   });
 });

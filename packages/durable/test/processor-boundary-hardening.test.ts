@@ -8,7 +8,9 @@
 // what the frozen `:input` + `:memctx` let regression.ts replay. None of them looks at an index or at
 // which internal signal fired.
 import { describe, it, expect, vi } from 'vitest';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
+import { readRunInput, readRunMemoryContext } from '../src/store-run-view.js';
+import { DieOnWriteAhead, PlainMemory } from './dying-memory.js';
 import { BasicMemory } from '../src/memory.js';
 import { runDurable, streamDurable } from '../src/run.js';
 import { replayRun } from '../src/regression.js';
@@ -110,15 +112,11 @@ describe('a same-runId re-entry runs on the FROZEN input, never on the caller’
     // before the memory append. The retry re-enters with a raw `incoming` and a skipped chain, and
     // this is the case where the marker cannot save memory either — nothing had claimed it yet.
     // Measured before the fix: `RAW PII IN MEMORY? true · MODEL SAW RAW? true`.
-    class DieOnMemCtx extends InMemoryJournal {
-      armed = false;
-      async put(key: string, value: unknown): Promise<void> {
-        if (this.armed && key.endsWith(':memctx')) { this.armed = false; throw new Error('disk gone'); }
-        return super.put(key, value as any);
-      }
-    }
-    const journal = new DieOnMemCtx();
-    const memory = new BasicMemory(journal);
+    // B5-S3: the input and its memory context freeze in ONE write, so the window is the developer's own memory's:
+    // frozen, then the append's claim dies (a store-kept memory freezes in the write-ahead's own transaction).
+    const journal = new DieOnWriteAhead();
+    journal.armed = false;
+    const memory = new PlainMemory();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const seen: any[] = [];
     const model = createMockModel(async ({ prompt }: any) => { seen.push(prompt); return finalTextResult('ok'); });
@@ -128,23 +126,26 @@ describe('a same-runId re-entry runs on the FROZEN input, never on the caller’
     journal.armed = true;
     await expect(runDurable({ ...opts, runId: 'r3-1', model, prompt: `SORU ${SECRET}` })).rejects.toThrow('disk gone');
     // `:input` really did freeze, masked, while the thread never got the question.
-    expect(JSON.stringify(await journal.get(runKeys.input('r3-1')))).toContain(MASK);
+    expect(JSON.stringify(await readRunInput(journal, 'r3-1'))).toContain(MASK);
     expect(await dumpOf(memory, 'r3')).not.toContain('SORU');
+    const layoutAfterAttempt1 = await readRunMemoryContext(journal, 'r3-1');
+    // Ruled difference (B3): the record lands WITH the input, so attempt 1 left one (0.18: none, its write died).
+    expect(layoutAfterAttempt1).toBeDefined(); // the equality below is not two undefineds
 
     await runDurable({ ...opts, runId: 'r3-1', model, prompt: `SORU ${SECRET}` });
 
     expect(await dumpOf(memory, 'r3')).not.toContain(SECRET); // memory
     expect(JSON.stringify(seen)).not.toContain(SECRET);       // and the provider
-    // The `:memctx` write is what died. Before `:input.turn`, nothing then recorded where the turn sat
-    // inside the frozen input: the turn was refused ('boundary-lost') and the thread got the answer
-    // with no question. The locator rides in `:input` now, so the MASKED question is stored, once.
+    // The append died after the freeze. The frozen record says where the turn sits inside the frozen input, so the
+    // MASKED question is stored, once, never refused as 'boundary-lost'.
     expect(warn.mock.calls.flat().join(' ')).not.toContain('no recoverable copy of this turn');
     const thread = await dumpOf(memory, 'r3');
     expect(thread).toContain('SORU');
     expect(thread).toContain(MASK);
     expect(thread.split('SORU').length - 1).toBe(1);
-    // Only the attempt that froze `:input` writes `:memctx`; this one did not.
-    expect(await journal.get(runKeys.memoryContext('r3-1'))).toBeUndefined();
+    // Only the attempt that froze the input froze its memory context; the retry kept it (first wins).
+    expect(await readRunMemoryContext(journal, 'r3-1')).toMatchObject({ incomingCount: 1 });
+    expect(await readRunMemoryContext(journal, 'r3-1'), "attempt 1's record, whole, unmoved").toEqual(layoutAfterAttempt1);
     warn.mockRestore();
   });
 });
@@ -180,7 +181,7 @@ describe('the turn span may not be narrowed from the START either', () => {
     // and the row it stepped over fell onto the history side — gone from the thread, `:memctx`
     // reading `incomingCount: 1` as if one message were all the caller sent, and no warning.
     expect(dump).toContain('answer briefly');
-    const rec: any = await journal.get(runKeys.memoryContext('v1-b'));
+    const rec: any = await readRunMemoryContext(journal, 'v1-b');
     expect(rec.incomingCount).toBe(2); // both rows, counted against the frozen input
     expect(rec.incomingUnrecoverable).toBeUndefined();
     expect(warn).not.toHaveBeenCalled();
@@ -233,7 +234,7 @@ describe('dropping a turn as "already stored" needs the LOADED history to say so
     // thread ["ilk soru","ilk soru","bir","iki"], stamped `incomingDedupedByShape` (which reads
     // "duplicate", not "lost"), the second question nowhere and no warning.
     expect(await dumpOf(memory, 'w1')).toContain('second question');
-    const rec: any = await journal.get(runKeys.memoryContext('w1-b'));
+    const rec: any = await readRunMemoryContext(journal, 'w1-b');
     expect(rec.incomingDedupedByShape).toBeUndefined();
     expect(rec.incomingUnrecoverable).toBeUndefined();
   });
@@ -250,7 +251,7 @@ describe('dropping a turn as "already stored" needs the LOADED history to say so
 
     const saved = await memory.getMessages('w2');
     expect(saved.filter((m: any) => m?.role === 'user').length).toBe(1);
-    expect(((await journal.get(runKeys.memoryContext('w2-b'))) as any).incomingDedupedByShape).toBe(true);
+    expect(((await readRunMemoryContext(journal, 'w2-b')) as any).incomingDedupedByShape).toBe(true);
   });
 });
 
@@ -270,8 +271,8 @@ describe('`:memctx.incomingCount` counts the frozen input as it was actually fro
     await expect(runDurable({ ...opts, runId: 'x1-b', model: forbiddenModel(), prompt: `mail: ${SECRET}` })).rejects.toThrow('403');
     await runDurable({ ...opts, runId: 'x1-c', model: replyModel('two'), prompt: 'mail: baska@ornek.com' });
 
-    const rec: any = await journal.get(runKeys.memoryContext('x1-c'));
-    const frozen: any = await journal.get(runKeys.input('x1-c'));
+    const rec: any = await readRunMemoryContext(journal, 'x1-c');
+    const frozen: any = await readRunInput(journal, 'x1-c');
     // The dedupe drops the re-concat AND the chain's appended row, so the frozen input is shorter
     // than the array the count was taken from. Measured before the fix: incomingCount 2 against a
     // 3-row frozen input, so the slice reached back into turn 1.
@@ -313,7 +314,7 @@ describe('rows the chain contributes inside the turn are counted, so the thread 
     // evidence separates them) — what was missing is any record OF it. `chainAppended` says nothing
     // here by construction: the insertion is not behind the turn.
     expect(saved.filter((m: any) => JSON.stringify(m).includes('[araya]')).length).toBe(3);
-    const rec: any = await journal.get(runKeys.memoryContext('y1-3'));
+    const rec: any = await readRunMemoryContext(journal, 'y1-3');
     expect(rec.incomingCount).toBe(3);
     expect(rec.chainAppended).toBeUndefined();
     expect(rec.chainInserted).toBe(1); // 3 stored rows, 2 of them the caller's
@@ -324,7 +325,7 @@ describe('rows the chain contributes inside the turn are counted, so the thread 
     const memory = new BasicMemory(journal);
     const opts = { journal, memory, threadId: 'y2', processors: [redactor] } as const;
     await runDurable({ ...opts, runId: 'y2-a', model: replyModel('one'), prompt: `mail: ${SECRET}` });
-    const rec: any = await journal.get(runKeys.memoryContext('y2-a'));
+    const rec: any = await readRunMemoryContext(journal, 'y2-a');
     expect(rec.chainInserted).toBeUndefined();
     expect(rec.chainAppended).toBeUndefined();
   });
@@ -358,7 +359,7 @@ describe('a chain that leaves no evidence reports the loss instead of guessing p
     // into the thread as turn 2's question. `incomingCount: 1`, no stamp, no warning.
     expect(saved.filter((m: any) => m?.role === 'user' && JSON.stringify(m).includes('ASISTAN-CEVABI')).length).toBe(0);
     expect(warn.mock.calls.flat().join(' ')).toContain('boundary-lost');
-    expect(((await journal.get(runKeys.memoryContext('z1-b'))) as any).incomingUnrecoverable).toBe('boundary-lost');
+    expect(((await readRunMemoryContext(journal, 'z1-b')) as any).incomingUnrecoverable).toBe('boundary-lost');
     warn.mockRestore();
   });
 
@@ -388,8 +389,8 @@ describe('a chain that leaves no evidence reports the loss instead of guessing p
     expect(dump).toContain('two');                     // the answer is there — an answer with no question
     // The model did see the question (that is what makes the loss a loss, not a no-op).
     expect(JSON.stringify(seen[0])).toContain('second question');
-    expect(((await journal.get(runKeys.memoryContext('z2-b'))) as any).incomingUnrecoverable).toBe('boundary-lost');
-    expect(((await journal.get(runKeys.memoryContext('z2-b'))) as any).incomingCount).toBe(0);
+    expect(((await readRunMemoryContext(journal, 'z2-b')) as any).incomingUnrecoverable).toBe('boundary-lost');
+    expect(((await readRunMemoryContext(journal, 'z2-b')) as any).incomingCount).toBe(0);
     expect(warn.mock.calls.flat().join(' ')).toContain('no recoverable copy of this turn');
     warn.mockRestore();
   });
@@ -415,7 +416,7 @@ describe('an assistant prefill ends a turn; it does not erase one', () => {
     const dump = await dumpOf(memory, 'p1');
     expect(dump).toContain('second question');
     expect(dump).toContain('Cevap:');
-    const rec: any = await journal.get(runKeys.memoryContext('p1-b'));
+    const rec: any = await readRunMemoryContext(journal, 'p1-b');
     expect(rec.incomingCount).toBe(2);
     expect(rec.echoTrimmed).toBe(0);
   });
@@ -435,7 +436,7 @@ describe('an assistant prefill ends a turn; it does not erase one', () => {
     const after = await memory.getMessages('p2');
     expect(after.length).toBe(5); // 2 (turn 1) + question + prefill + answer — nothing re-persisted
     expect(after.filter((m: any) => JSON.stringify(m).includes('first question')).length).toBe(1);
-    const rec: any = await journal.get(runKeys.memoryContext('p2-b'));
+    const rec: any = await readRunMemoryContext(journal, 'p2-b');
     expect(rec.echoTrimmed).toBe(2);
     expect(rec.incomingCount).toBe(2);
   });
@@ -475,8 +476,8 @@ describe('the shipped chain (piiRedactor + tokenLimiter + moderation) is unchang
     expect(withChain.map((m: any) => m.role)).toEqual(without.map((m: any) => m.role));
     expect(JSON.stringify(withChain)).toBe(JSON.stringify(without)); // same content, message for message
     for (let n = 1; n <= 10; n++) {
-      const a: any = await journal.get(runKeys.memoryContext(`sc1-${n}`));
-      const b: any = await journal.get(runKeys.memoryContext(`sc2-${n}`));
+      const a: any = await readRunMemoryContext(journal, `sc1-${n}`);
+      const b: any = await readRunMemoryContext(journal, `sc2-${n}`);
       expect(a.incomingCount, `turn ${n}`).toBe(b.incomingCount);
       expect(a.echoTrimmed, `turn ${n}`).toBe(b.echoTrimmed);
       expect(a.chainAppended, `turn ${n}`).toBeUndefined();

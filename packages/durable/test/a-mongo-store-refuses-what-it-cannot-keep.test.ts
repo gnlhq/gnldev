@@ -20,6 +20,7 @@
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
 import { MongoStorage, mongoLiveness } from '../src/mongo-storage.js';
+import { admitIn, STAFF } from '../src/run-identity.js';
 import { MONGO_URL, MONGO_STANDALONE_URL, freshMongoDatabase, mongoUrlFor } from './real-backends.js';
 
 type Client = {
@@ -37,7 +38,7 @@ describe.skipIf(!MONGO_STANDALONE_URL)('a standalone MongoDB server is refused, 
     const s = new MongoStorage({ connectionString: url });
     try {
       await expect(s.init()).rejects.toThrow(/replica set/);
-      await expect(s.runs.put('k', 1)).rejects.toThrow(/replica set/);
+      await expect(admitIn(s, { runId: 'k', caller: STAFF, kind: 'agent', newRun: true } as never)).rejects.toThrow(/replica set/);
     } finally { await s.close(); }
     const c = new (MongoClient())(MONGO_STANDALONE_URL!);
     try {

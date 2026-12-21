@@ -5,7 +5,7 @@
 // derived source vs raw source, for all three, plus the round-trip of every `#` suffix and the purge
 // boundary the suffix creates.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, runKeys, runIdOfKey, parseJournalKey } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
 import { assertRunIdSafe } from '../src/run.js';
 import { derivedRunId, executionRunId, forkRunId, parseDerivedRunId, isDerivedRunId } from '../src/hash.js';
 import { forkRun } from '../src/time-travel.js';
@@ -14,8 +14,20 @@ import { replayRun } from '../src/regression.js';
 import { purgeRun } from '../src/retention.js';
 import { runDurable } from '../src/run.js';
 import { createBatch } from '../src/batch.js';
-import { writeXid } from '../src/xid.js';
-import { createMockModel, finalTextResult } from './mock.js';
+import { z } from 'zod';
+import { stepCountIs } from 'ai';
+import { gnlTool, user } from '../src/index.js';
+import { xidOnStore } from './store-side-rows.js';
+import { runOwnerOf } from '../src/run-identity.js';
+import { createMockModel, finalTextResult, toolCallResult, countToolResults } from './mock.js';
+
+// PL135: a run's existence and its identity record are the store's `runs` row (it was `<runId>:input`): `runOwnerOf`
+// says whether the run exists (`owned` / `missing`) and rebuilds the record (workKey, workScope, resourceId) from its columns.
+const runStateOf = async (journal: InMemoryJournal, runId: string) => (await runOwnerOf(journal as never, runId)).state;
+const recordOf = async (journal: InMemoryJournal, runId: string) => {
+  const o = await runOwnerOf(journal as never, runId);
+  return o.state === 'owned' ? (o.record as { workKey?: string; workScope?: unknown; resourceId?: string } | undefined) : undefined;
+};
 
 const DERIVED = derivedRunId('assistant', 'resource', 'u-1', 'invoice-4471');
 
@@ -45,7 +57,7 @@ describe('paket #4 — fork keeps a derived id inside the namespace', () => {
     expect(() => assertRunIdSafe(f.newRunId)).not.toThrow();
     expect(parseDerivedRunId(f.newRunId)).toEqual({ digest: DERIVED.slice('run1_'.length), fork: 1 });
     // the copy really landed under the new id
-    expect(await journal.get(runKeys.input(f.newRunId))).toBeDefined();
+    expect(await runStateOf(journal, f.newRunId)).toBe('owned');
   });
 
   it('the fork counter is DETERMINISTIC, not a clock: the second fork of the same run is `#fork-2`', async () => {
@@ -118,7 +130,7 @@ describe('paket #4 — rollover hands the period over on the execution axis', ()
       workScope: { kind: 'resource', value: 'u-1' },
     } as any);
     const r = await rolloverRun(journal, DERIVED);
-    const seed = await journal.get<{ workKey?: string; workScope?: unknown; resourceId?: string }>(runKeys.input(r.newRunId));
+    const seed = await recordOf(journal, r.newRunId);
     expect(seed?.workKey).toBe('invoice-4471');
     expect(seed?.workScope).toEqual({ kind: 'resource', value: 'u-1' });
     expect(seed?.resourceId).toBe('u-1'); // the identity carry that P2 already added stays
@@ -181,17 +193,22 @@ describe('paket #4 — the `#` suffixes round-trip', () => {
     expect(() => forkRunId(DERIVED, 0)).toThrow(/≥ 1/);
   });
 
-  it('journal keys of a `#` id parse back to the `#` id — the suffix is part of the RUN, not of the record', () => {
+  it('a `#` id is the RUN: the store holds its entries under that id, and it shows up in the run index like any other run', async () => {
+    const journal = new InMemoryJournal();
     const second = executionRunId(DERIVED, 2);
-    const forked = forkRunId(DERIVED, 1);
-    expect(parseJournalKey(runKeys.model(second, 0))).toEqual({ runId: second, kind: 'model' });
-    expect(parseJournalKey(runKeys.tool(second, 'c1'))).toEqual({ runId: second, kind: 'tool' });
-    // `:input` needs the format stamp to corroborate the key (see runIdOfKey) — the `#` is what is
-    // under test here, not the corroboration rule.
-    expect(runIdOfKey(runKeys.input(second), { _v: 1 })).toBe(second);
-    expect(runIdOfKey(runKeys.input(forked), { _v: 1 })).toBe(forked);
-    // and a `#` id shows up in the run index like any other run
-    expect(runIdOfKey(runKeys.model(forked, 0))).toBe(forked);
+    await tinyRun(journal, second, 'second');
+    const forked = (await (async () => { await tinyRun(journal, DERIVED); return forkRun(journal, DERIVED, 1); })()).newRunId;
+    expect(forked).toBe(forkRunId(DERIVED, 1));
+    for (const id of [second, forked]) {
+      const entries = await journal.readRun(id);
+      expect(entries.length, `${id} has entries`).toBeGreaterThan(0);
+      // every entry says which run it is of: the whole `#` id, never the base
+      expect([...new Set(entries.map((e) => e.runId))], id).toEqual([id]);
+      expect(entries.some((e) => e.kind === 'model'), `${id} has its model step`).toBe(true);
+      expect(await runStateOf(journal, id)).toBe('owned');
+    }
+    const indexed = (await journal.listRuns!()).map((r: { runId: string }) => r.runId);
+    expect(indexed).toEqual(expect.arrayContaining([DERIVED, second, forked]));
   });
 });
 
@@ -214,23 +231,26 @@ describe('paket #4 — the runId-text readers that deliberately STAY', () => {
       tool, toolName: 'pay', itemKey: (i: unknown) => (i as { ref: string }).ref, resourceId: 'acct-1',
     } as never);
 
-    // The same work already happened elsewhere, under a DERIVED runId.
-    await writeXid(
-      journal,
-      { resourceId: 'acct-1', toolName: 'pay', identity: { ref: 'f-7' }, amounts: { amount: 70 }, channel: 'chat' },
-      `${DERIVED}#2`,
-      'tc-chat',
-    );
+    // The same work already happened elsewhere, under a DERIVED runId: a real run of `pay` by the same person, through the engine,
+    // which claims the cross-channel id on the store.
+    const payRun = async (runId: string, args: { ref: string; amount: number }, channel?: string) => {
+      const pay = gnlTool({ description: 'pay', inputSchema: z.object({ ref: z.string(), amount: z.number() }), execute: async () => ({ paid: true }) } as any,
+        { sideEffect: true, semanticIdentity: { keys: ['ref'], amountFields: ['amount'] } } as any);
+      const model = createMockModel(async ({ prompt }: any) => countToolResults(prompt) === 0 ? toolCallResult('pay', `tc-${runId.slice(-4)}`, args) : finalTextResult('done'));
+      await runDurable({ runId, journal, model, tools: { pay }, prompt: 'pay', caller: user('acct-1'), resourceId: 'acct-1', stopWhen: stepCountIs(4), ...(channel ? { channel } : {}) } as any);
+    };
+    await payRun(`${DERIVED}#2`, { ref: 'f-7', amount: 70 }, 'chat');
+    expect(await xidOnStore(journal, { resourceId: 'acct-1', toolName: 'pay', identity: { ref: 'f-7' } }), 'the run claimed the cross-channel id').toBeDefined();
     const p = await batch.preflight('b-1', [{ ref: 'F-7', amount: 70 }] as never);
     expect(p.xidHits.map((r) => r.itemKey)).toEqual(['F-7']); // reported, NOT self-filtered away
 
     // …and the filter it DOES exist for still fires: another item of this same batch.
-    await writeXid(
-      journal,
-      { resourceId: 'acct-1', toolName: 'pay', identity: { ref: 'f-8' }, amounts: { amount: 80 } },
-      'batch:b-1:F-0',
-      'item:F-0',
-    );
+    // A run of the batch's own (`batch:b-1:F-0`, the item the batch began), through the batch: its item key is `F-0`, its work is f-8.
+    const earlier = createBatch(journal, { tool, toolName: 'pay', itemKey: () => 'F-0', resourceId: 'acct-1' } as never);
+    const only = [{ ref: 'F-8', amount: 80 }] as never;
+    const ran = await earlier.run('b-1', only, { planToken: (await earlier.preflight('b-1', only)).token });
+    expect(ran.summary.done, 'the batch ran its item').toBe(1);
+    expect(await xidOnStore(journal, { resourceId: 'acct-1', toolName: 'pay', identity: { ref: 'f-8' } }), 'the batch item claimed its id').toBeDefined();
     const p2 = await batch.preflight('b-1', [{ ref: 'F-8', amount: 80 }] as never);
     expect(p2.xidHits).toHaveLength(0);
   });
@@ -244,11 +264,11 @@ describe('paket #4 — `#2` is a DIFFERENT run, and purge must treat it as one',
     await tinyRun(journal, second, 'second');
 
     await purgeRun(journal, DERIVED);
-    expect(await journal.get(runKeys.input(DERIVED))).toBeUndefined();
-    expect(await journal.get(runKeys.input(second))).toBeDefined(); // NOT swept along
+    expect(await runStateOf(journal, DERIVED)).toBe('missing');
+    expect(await runStateOf(journal, second)).toBe('owned'); // NOT swept along
 
     await purgeRun(journal, second);
-    expect(await journal.get(runKeys.input(second))).toBeUndefined();
+    expect(await runStateOf(journal, second)).toBe('missing');
   });
 
   it('and the same holds for a fork suffix', async () => {
@@ -256,7 +276,7 @@ describe('paket #4 — `#2` is a DIFFERENT run, and purge must treat it as one',
     await tinyRun(journal, DERIVED);
     const f = await forkRun(journal, DERIVED, 1);
     await purgeRun(journal, f.newRunId);
-    expect(await journal.get(runKeys.input(f.newRunId))).toBeUndefined();
-    expect(await journal.get(runKeys.input(DERIVED))).toBeDefined();
+    expect(await runStateOf(journal, f.newRunId)).toBe('missing');
+    expect(await runStateOf(journal, DERIVED)).toBe('owned');
   });
 });

@@ -57,10 +57,10 @@ export interface ServerDeps {
  * be able to say yes to taking production down. Collapsing them into a single token means everyone
  * who can watch can also restart.
  *
- * Unset, both are open and `@gnldev/auth` says so once on the first request. That is the right
- * default for `pnpm start` on a laptop and the wrong one everywhere else — which is why
- * `createRestApi` REFUSES to start without a provider under NODE_ENV=production rather than quietly
- * carrying this convenience into a deployment.
+ * Unset, both are open — chosen out loud with `allowOpenAccess` below — and `@gnldev/auth` says so once at
+ * startup. That is the right default for `pnpm start` on a laptop and the wrong one everywhere else. The
+ * doors themselves refuse to start with no provider and no `allowOpenAccess: true` in every environment;
+ * this example passes the option only while no credential is set, so a deployment that sets one is closed.
  *
  *   ONCALL_ADMIN=s3cr3t  → curl -H 'authorization: Bearer s3cr3t' …
  */
@@ -147,11 +147,12 @@ export function buildServer(deps: ServerDeps) {
       { gnl },
       {
         // The same provider as the approval endpoint answers who is calling: an engineer with a token is
-        // that engineer; a request with none (`pnpm start` on a laptop, no ONCALL_ADMIN) is anonymous,
-        // and the route then answers it only on localhost / an IP and only from this machine's pages —
-        // list a deployment's name with `allowedHosts` (or GNL_ALLOWED_HOSTS). In production the route
-        // refuses to start without an `identify`.
+        // that engineer. With no ONCALL_ADMIN (`pnpm start` on a laptop) nothing says who calls, so the
+        // route is opened on purpose (`allowOpenAccess`) and answers an anonymous request only on
+        // localhost / an IP and only from this machine's pages — list a deployment's name with
+        // `allowedHosts` (or GNL_ALLOWED_HOSTS). With a token set, a request with none is refused.
         identify: (req) => authProvider?.authenticate(req),
+        allowOpenAccess: !authProvider,
         resolveThreadId: (_c, body) => body?.incidentId ?? body?.id,
         resolveRunId: (_c, body) => body?.runId,
       },
@@ -184,6 +185,8 @@ export function buildServer(deps: ServerDeps) {
         truncateMessagesAfter: (tid, afterIndex) => memory.truncateMessagesAfter(tid, afterIndex),
       },
       auth: authProvider,
+      // Same rule as the REST mount above: open only while no credential is set (the laptop path).
+      allowOpenAccess: !authProvider,
     }),
   );
 

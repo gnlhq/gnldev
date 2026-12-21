@@ -22,7 +22,8 @@ The surface has no identity to authenticate, and the request was addressed to it
   anyway …"`. A request the provider refuses is answered with its own refusal (`roleAuth`'s 401 for no
   token), whatever the name;
 - a request to a standalone door — `createChatRoute`, `createAguiRoute`, or `createMcpServer` over HTTP
-  — that **resolved no caller**: the door has no `identify`, or its `identify` answered nothing for this
+  — that **resolved no caller** and that the door serves anyway because it was built with `allowOpenAccess: true` (without it
+  such a door refuses to start, or answers 401): the door has no `identify`, or its `identify` answered nothing for this
   request (an anonymous visitor, or `identify: () => undefined`) — `"this request carried no identity the
   createChatRoute door resolved …"`. Having an `identify` does not turn the rule off; resolving a caller
   does. A door handed `authorize` asks it first: an anonymous request it refuses is answered with that

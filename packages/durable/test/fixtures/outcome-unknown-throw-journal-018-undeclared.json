@@ -1,0 +1,132 @@
+{
+ "runId": "r018-undeclared",
+ "effects": 1,
+ "tables": {
+  "gnl_run_journal": [
+   {
+    "key": "r018-undeclared:input",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"at\":1794624531688,\"prompt\":\"pay order A-1\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"0a943a55e7ae31f2\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794624531676",
+    "owner": null,
+    "ord": "2"
+   },
+   {
+    "key": "r018-undeclared:model:0",
+    "run_id": "r018-undeclared",
+    "kind": "model",
+    "suspended": false,
+    "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-pay.gnl-5pg4iehr-0-0\",\"toolName\":\"pay\",\"input\":\"{\\\"order\\\":\\\"A-1\\\",\\\"amount\\\":20}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"outcome-unknown-throw-none\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794624531714",
+    "owner": null,
+    "ord": "6"
+   },
+   {
+    "key": "r018-undeclared:proc:__gnl_model_claim:0",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794624531716,\"reqHash\":\"fe0c8e629abae43e\"}}",
+    "created_at": "1794624531712",
+    "owner": null,
+    "ord": "5"
+   },
+   {
+    "key": "r018-undeclared:tool:call-pay.gnl-5pg4iehr-0-0",
+    "run_id": "r018-undeclared",
+    "kind": "tool",
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"failed\",\"error\":\"Error: boom after effect\",\"attempts\":1,\"sideEffect\":true,\"toolName\":\"pay\",\"idempotencyKey\":\"r018-undeclared:call-pay.gnl-5pg4iehr-0-0\",\"_v\":2}}",
+    "created_at": "1794624531725",
+    "owner": null,
+    "ord": "7"
+   },
+   {
+    "key": "r018-undeclared:proc:dup-pay-366bef19be722c8e",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"firstToolCallId\":\"call-pay.gnl-5pg4iehr-0-0\",\"firstRunId\":\"r018-undeclared\",\"at\":1794624531738,\"released\":true}}",
+    "created_at": "1794624531731",
+    "owner": null,
+    "ord": "8"
+   },
+   {
+    "key": "r018-undeclared:model:1",
+    "run_id": "r018-undeclared",
+    "kind": "model",
+    "suspended": false,
+    "value": "{\"json\":{\"content\":[{\"type\":\"text\",\"text\":\"saw: [{\\\"type\\\":\\\"error-text\\\",\\\"value\\\":\\\"Error: boom after effect\\\"}]\"}],\"finishReason\":{\"unified\":\"stop\",\"raw\":\"stop\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"outcome-unknown-throw-none\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794624531743",
+    "owner": null,
+    "ord": "10"
+   },
+   {
+    "key": "r018-undeclared:proc:__gnl_model_claim:1",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794624531744,\"reqHash\":\"272dbd61d55a2155\"}}",
+    "created_at": "1794624531742",
+    "owner": null,
+    "ord": "9"
+   },
+   {
+    "key": "r018-undeclared:usage-counted",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":true}",
+    "created_at": "1794624531746",
+    "owner": null,
+    "ord": "11"
+   },
+   {
+    "key": "__metrics__done:r018-undeclared",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"at\":1794624531754}}",
+    "created_at": "1794624531755",
+    "owner": null,
+    "ord": "12"
+   },
+   {
+    "key": "__metrics__run:r018-undeclared",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"runId\":\"r018-undeclared\",\"status\":\"completed\",\"costUsd\":0,\"totalTokens\":4,\"modelSteps\":2,\"toolCalls\":1,\"startTs\":1794624531688,\"durationMs\":55,\"finalizedAt\":1794624531754}}",
+    "created_at": "1794624531755",
+    "owner": null,
+    "ord": "13"
+   },
+   {
+    "key": "r018-undeclared:outcome",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"completed\",\"at\":1794624531758,\"attempt\":1794624531682}}",
+    "created_at": "1794624531684",
+    "owner": null,
+    "ord": "3"
+   }
+  ],
+  "gnl_runs": [
+   {
+    "run_id": "r018-undeclared",
+    "model_steps": 2,
+    "tool_calls": 1,
+    "suspended_count": 0,
+    "outcome": null,
+    "status": "completed",
+    "created_at": "1794624531680",
+    "updated_at": "1794624531759",
+    "thread_id": null,
+    "resource_id": ""
+   }
+  ]
+ }
+}

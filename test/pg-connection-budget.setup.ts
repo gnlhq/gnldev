@@ -37,6 +37,10 @@ const WORKERS = 3;
  * sides: at 5 six real-process tests (a-background-tool-wake, a-background-tool-across-processes, detached-run-failures-across-processes,
  * one-process-two-databases, b1-continuation-id-hijack-processes) timed out because their children need ~6 (pool + boot lock + liveness),
  * (at 8 those five pass). detached-run-scale-postgres is the exception below.
+ * The child's own pg pools are clamped to CHILD_LIMIT - 1 = 7 (preload only; one slot stays for the liveness session, and the boot lock and the
+ * liveness probe are taken while the pool is empty): a default pool of 10 would grow past 8 when two tasks start together, and the capped
+ * Client.connect would then wait, unseen by pg-pool, until an idle client expired (10 s) - a hidden 10 s stall in every store call. A budget wait
+ * over 1 s in a child prints one stderr line, so such a wait can never look like a product stall again. The fleet (child 11) keeps a pool of 10.
  */
 const CHILD_LIMIT = 8;
 /**

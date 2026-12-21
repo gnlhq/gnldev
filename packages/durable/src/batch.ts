@@ -28,14 +28,19 @@
 // sessiz-VE-görünmez yok (her item raporda + incident/zarf izleri); onDuplicate kararı OKUYAN
 // politikadan gelir (kayıtlar veri taşır).
 import { argsHash } from './hash.js';
-import { runKeys, claim } from './journal.js';
+import { runKeys } from './journal.js';
+import { readRecordAt } from './call-row.js';
+import { scopeOf } from './store-scope.js';
+import { BatchPurgedError } from './store/errors.js';
 import { admitRun, callerFromResourceId, callerOf, runIdentity, userIdOf, type Caller } from './run-identity.js';
 import type { Journal, DurableCtx } from './journal.js';
 import { durableTool } from './durable-tool.js';
 import { resolveApprovals, hasRunProbe } from './run.js';
-import { readXid, xidPlanOf, xidWhen, amountsDifferOf } from './xid.js';
+import { xidPlanOf, xidWhen, amountsDifferOf } from './xid.js';
+import { readXidAnywhere } from './side-rows.js';
 import { identityUnusableReason } from './semantic-dup.js';
 import { BatchPlanMismatchError } from './errors.js';
+import { classifyRunError, completeRunOnStore, currentAttemptEpoch, failRunOnStore } from './outcome.js';
 import { batchItemRunId, composerMark } from './run-id-grammar.js';
 import type { AnyTool } from './types.js';
 import { refuseUnknownNames } from '@gnldev/options';
@@ -105,8 +110,6 @@ function assertSafeId(kind: string, v: string): void {
 
 const itemRunId = batchItemRunId;
 const itemToolCallId = (key: string) => `item:${key}`;
-const planKey = (batchId: string) => `batch:${batchId}:plan`;
-const reportKey = (batchId: string) => `batch:${batchId}:report`;
 
 /** Kanonik parmak izi: itemKey'e göre SIRALI (liste sırası plan kimliğini değiştirmez). */
 function tokenOf(cfg: BatchConfig, items: unknown[]): { token: string; keyed: Array<{ key: string; item: unknown }> } {
@@ -124,7 +127,7 @@ function mapPolicy(p: BatchConfig['onDuplicate']): 'skip' | 'suspend' | 'block' 
 }
 
 /** Çıktı ŞEKLİNDEN sınıflandırma (hakem tuzak 1 — statüye bakma). */
-function classify(out: unknown, replayed: boolean): { outcome: BatchItemOutcome; detail?: string; cut?: boolean } {
+function classify(out: unknown, replayed: boolean): { outcome: BatchItemOutcome; detail?: string; cut?: boolean; busy?: boolean } {
   const o = out as Record<string, unknown> | null | undefined;
   if (o && typeof o === 'object') {
     if ('__gnl_suspend' in o) return { outcome: 'suspended', detail: (o.__gnl_suspend as { reason?: string })?.reason };
@@ -135,7 +138,7 @@ function classify(out: unknown, replayed: boolean): { outcome: BatchItemOutcome;
       // KESME yalnız TEKRAR tespitinde (hüküm 7) — taint/maliyet blokları item'ı düşürür, batch'i değil.
       return { outcome: 'failed', detail: lim?.message, cut: lim?.kind === 'duplicateSideEffect' };
     }
-    if ('__gnl_blocked' in o) return { outcome: 'failed', detail: 'busy (another worker holds this item)' }; // tek meşgul item batch'i düşürmez
+    if ('__gnl_blocked' in o) return { outcome: 'failed', detail: 'busy (another worker holds this item)', busy: true }; // tek meşgul item batch'i düşürmez
   }
   return { outcome: replayed ? 'replayed' : 'done' };
 }
@@ -156,6 +159,27 @@ export function createBatch(journal: Journal, cfg: BatchConfig) {
     throw new Error(`@gnldev/durable: batch tool '${cfg.toolName}' does not declare its side-effect intent — add sideEffect/idempotent/recover (the library's own 'developer forgot to mark it' standard).`);
   }
 
+  /**
+   * THE ITEM'S ENDING on its run record, by the run's own ending writes (`completeRunOnStore` / `failRunOnStore`, one
+   * transaction each, every engine): an item done, replayed, skipped or denied (its one call answered: the run's work is
+   * over) `completed`; an item failed `failed` with its error text. An item suspended keeps `running` (it waits for a
+   * person; its suspension is read from its call); one busy in another worker writes nothing (that worker ends it).
+   * Fenced by this attempt's epoch; when a concurrent re-entry of the same item moved the epoch on, the ending is
+   * written at the current one (the item's claim, not the epoch, is what keeps its effect once). A cancel recorded on
+   * the run is final and stays.
+   */
+  async function endItemRun(runId: string, epoch: number | undefined, outcome: BatchItemOutcome, detail?: string, err?: unknown): Promise<void> {
+    if (outcome === 'suspended' || outcome === 'not-run') return;
+    const write = (e: number) => outcome === 'failed'
+      ? failRunOnStore(journal, runId, e, err ?? new Error(detail ?? 'the batch item failed'))
+      : completeRunOnStore(journal, runId, e);
+    let at = epoch ?? (await currentAttemptEpoch(journal, runId));
+    if (at === undefined) return;
+    if ((await write(at)) !== 'stale') return;
+    at = await currentAttemptEpoch(journal, runId);
+    if (at !== undefined) await write(at);
+  }
+
   async function preflight(batchId: string, items: unknown[]): Promise<BatchPlan> {
     assertSafeId('batchId', batchId);
     const { token, keyed } = tokenOf(cfg, items);
@@ -173,7 +197,7 @@ export function createBatch(journal: Journal, cfg: BatchConfig) {
     }
     for (const { key, item } of keyed) {
       // okuma 1: kendi soyundaki terminal kayıt
-      const rec = await journal.get<{ status?: string; output?: unknown }>(runKeys.tool(itemRunId(batchId, key), itemToolCallId(key)));
+      const rec = (await readRecordAt(journal, runKeys.tool(itemRunId(batchId, key), itemToolCallId(key)))).rec as { status?: string } | undefined;
       if (rec?.status === 'succeeded') { plan.exactRepeats.push({ itemKey: key, detail: 'already completed in a previous run of this batch' }); continue; }
       if (rec?.status === 'suspended') { plan.suspended.push({ itemKey: key, detail: 'awaiting a human decision (reminder due)' }); continue; }
       // okuma 2: kanallar-arası kimlik (yalnız beyan + resourceId varsa)
@@ -189,7 +213,7 @@ export function createBatch(journal: Journal, cfg: BatchConfig) {
       // hiç bakılmadı"yı aynı çıktıya indirirdi.
       if (idUnusable) (plan.xidIdentityUnusable ??= []).push({ itemKey: key, detail: idUnusable });
       if (cfg.resourceId && cfg.tool.semanticIdentity && !idUnusable) {
-        const x = await readXid(journal, xidPlanOf(cfg.tool.semanticIdentity, cfg.toolName, item, cfg.resourceId, `batch:${batchId}`));
+        const x = await readXidAnywhere(journal, xidPlanOf(cfg.tool.semanticIdentity, cfg.toolName, item, cfg.resourceId, `batch:${batchId}`));
         // self-filter BATCH-SCOPED (hakem tuzak 3): aynı batch'in BAŞKA item'ının yazdığı XID
         // "başka kanal" diye çift raporlanmasın.
         //
@@ -204,7 +228,8 @@ export function createBatch(journal: Journal, cfg: BatchConfig) {
           let now = Date.now(); try { if (journal.now) now = await journal.now(); } catch { /* görüntü saati — fail-open */ }
           const diff = amountsDifferOf(x, item);
           // Started and not finished (claimed in flight before its effect): it may have run — a hit, said as such.
-          if (x.inFlight) plan.xidHits.push({ itemKey: key, detail: `same identity started ${xidWhen(x, now)} and not finished — it may have run (first: ${x.first.toolCallId})` });
+          // A success recorded beside that holder (K12-43): said too — the work was completed.
+          if (x.inFlight) plan.xidHits.push({ itemKey: key, detail: `same identity started ${xidWhen(x, now)} and not finished — it may have run (first: ${x.first.toolCallId})${x.completedBy ? `; another call completed it (${x.completedBy.toolCallId})` : ''}` });
           else if (diff.length) plan.amountMismatches.push({ itemKey: key, detail: `same identity completed ${xidWhen(x, now)}, but ${diff.join(', ')} differ` });
           else plan.xidHits.push({ itemKey: key, detail: `same identity completed ${xidWhen(x, now)} (first: ${x.first.toolCallId})` });
           continue;
@@ -227,17 +252,16 @@ export function createBatch(journal: Journal, cfg: BatchConfig) {
     // Every item's id is composed — and held to the spelling rule (`batchItemRunId`) — before the plan
     // that names them is written. Each item is then born through the one birth (`admitRun` below).
     for (const { key } of keyed) itemRunId(batchId, key);
-    // Plan first-wins; claim KAYBI ≠ 409 (hakem tuzak 2): token eşitse bu, raporun meşru replay'idir.
-    const won = await claim(journal, planKey(batchId), { v: 1, token, at: Date.now(), itemKeys: keyed.map((k) => k.key) });
-    if (!won) {
-      const frozen = await journal.get<{ token?: string }>(planKey(batchId));
-      if (frozen?.token !== undefined && frozen.token !== token) {
-        throw new BatchPlanMismatchError(
-          `@gnldev/durable: batch '${batchId}' was already started with a DIFFERENT plan (${frozen.token} != ${token}) — one batchId carries one plan; use a fresh batchId for a changed list.`,
-          { batchId, expectedToken: frozen.token, actualToken: token },
-        );
-      }
-    }
+    // THE PLAN (the store's "a batch's plan"): first wins on the batch's row; a second plan with the same token is a
+    // legitimate re-run (the report is derived again), another token is refused (BatchPlanMismatchError), and a batch
+    // id that `purgeBatch` retired is refused (BatchPurgedError). The item rows name their runs.
+    const s = await scopeOf(journal, 'createBatch');
+    const subjectId = batchCaller.kind === 'user' ? batchCaller.id : undefined;
+    await s.store.queue.planBatch({
+      ...s.at, batchId, token, ownerKind: batchCaller.kind,
+      ...(subjectId !== undefined ? { subjectId } : {}),
+      items: keyed.map((k) => ({ itemKey: k.key, runId: itemRunId(batchId, k.key), ...(subjectId !== undefined ? { subjectId } : {}) })),
+    });
     const report: BatchReport = {
       batchId, token,
       summary: { done: 0, replayed: 0, skipped: 0, denied: 0, suspended: 0, failed: 0, 'not-run': 0 },
@@ -279,7 +303,14 @@ export function createBatch(journal: Journal, cfg: BatchConfig) {
       // The same entry as every run kind (run-identity.ts admitRun): an item run that is someone
       // else's is refused, a re-entry runs as the recorded owner.
       // The batch composed this id, so the batch begins it (run-id-grammar.ts `begin: 'composer'`).
-      const { acting } = await admitRun(journal, runId, batchCaller, { batch: batchId, itemKey: key, ...composerMark(runId) });
+      // THE ITEM'S BIRTH (the store's): the item run's row, held by its batch, born as the batch's caller. A batch
+      // purged while it runs leaves its item rows gone: nothing is born for it.
+      if ((await s.store.queue.birthBatchItem({ ...s.at, batchId, itemKey: key, caller: batchCaller })) === 'gone') throw new BatchPurgedError(batchId);
+      // The item's run starts here, so its birth record is ADMITTED (`enters`: the record the birth opened, never started
+      // until now, stops reading `pending`; a re-run of the batch is an attempt of its own) and reads `running` until the
+      // item ends (`endItemRun` below writes its ending; a `completed` or `canceled` already recorded stays).
+      // A refusal here (another caller's run, another target) ends no record: the refused record is always another's.
+      const { acting, attemptEpoch } = await admitRun(journal, runId, batchCaller, { batch: batchId, itemKey: key, ...composerMark(runId) }, { enters: true });
       const ctx: DurableCtx = {
         journal, runId, approvals: resolved,
         identity: runIdentity(acting, runId),
@@ -294,17 +325,22 @@ export function createBatch(journal: Journal, cfg: BatchConfig) {
         const out = await (wrapped.execute as (args: unknown, o: { toolCallId: string }) => Promise<unknown>)(item, { toolCallId: tcid });
         const replayed = (ctx.replayLog ?? []).some((e) => e.toolCallId === tcid);
         const c = classify(out, replayed);
+        if (!c.busy) await endItemRun(runId, attemptEpoch, c.outcome, c.detail);
         report.summary[c.outcome] += 1;
         report.items.push({ itemKey: key, runId, outcome: c.outcome, ...(c.detail ? { detail: c.detail } : {}) });
         if (c.cut && (cfg.onDuplicate ?? 'suspend-item') === 'fail-batch') cut = true;
       } catch (e) {
+        // A failure of the item's run (not a refusal, a cancel or an erasure, `classifyRunError`) is its run's `failed`.
+        if (classifyRunError(e) === 'failure') await endItemRun(runId, attemptEpoch, 'failed', undefined, e).catch(() => undefined);
         report.summary.failed += 1;
         report.items.push({ itemKey: key, runId, outcome: 'failed', detail: (e as Error).message?.slice(0, 300) });
       }
     }
-    // Ucuz okuma yüzeyi — düz put (rapor her koşumda yeniden türetilir, bu kopya bayatlayabilir ve
-    // bayatlaması zararsızdır; kaynak her zaman run() dönüşüdür).
-    try { await journal.put(reportKey(batchId), report); } catch { /* best-effort */ }
+    // Ucuz okuma yüzeyi — the store's "report" on the item rows (derived again on every run; the source is always
+    // run()'s return). A batch purged meanwhile takes no report (the store writes nothing).
+    try {
+      await s.store.queue.reportBatch({ ...s.at, batchId, items: report.items.map((i) => ({ itemKey: i.itemKey, outcome: i.outcome, ...(i.detail !== undefined ? { detail: i.detail } : {}) })) });
+    } catch { /* best-effort */ }
     return report;
   }
 

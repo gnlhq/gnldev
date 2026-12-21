@@ -1,7 +1,7 @@
 // Dry-run: runs a managed workflow with a stub agent + a TEMPORARY journal — the real agent is
 // never called, no trace is left in the persistent journal; validates flow/template wiring end-to-end.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { InMemoryJournal, listWorkflowStepRows } from '@gnldev/durable';
 import { createStudioApi, type WorkflowDef } from '../src/server.js';
 import { compileManagedWorkflow } from '../src/managed-workflow.js';
 import { call } from './call.js';
@@ -14,6 +14,7 @@ function makeApp(journal: InMemoryJournal, realRuns: { n: number }) {
     ] }],
   ]);
   return createStudioApi({
+    allowOpenAccess: true,
     reader: journal,
     gnl: {
       listAgents: () => [],
@@ -49,7 +50,7 @@ describe('workflow dry-run', () => {
     // Template wiring verified: s2's prompt saw s1's output ({{prev}})
     expect(String(res.steps.find((s: any) => s.id === 's2')?.output)).toContain('Fix:');
     // NO trace in the persistent journal
-    expect(journal.keys().filter((k) => k.includes(':wf:'))).toHaveLength(0);
+    expect(await listWorkflowStepRows(journal, 'dry-1')).toHaveLength(0);
   });
 
   it('real-run behavior is unchanged; code workflow + dryRun → 501', async () => {
@@ -61,7 +62,7 @@ describe('workflow dry-run', () => {
     expect(real.ok).toBe(true);
     expect(real.dryRun).toBeUndefined();
     expect(realRuns.n).toBe(2); // two steps = two real agent calls
-    expect(journal.keys().filter((k) => k.includes(':wf:'))).toHaveLength(2); // persistent trace exists
+    expect(await listWorkflowStepRows(journal, 'r-1')).toHaveLength(2); // persistent trace exists
 
     expect((await post(app, 'codewf', { dryRun: true })).status).toBe(501);
   });

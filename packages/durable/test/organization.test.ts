@@ -1,22 +1,20 @@
 // withOrg: journal scoped to an organization — the same runId is independent across different
 // organizations, exactly-once guarantees are preserved per organization, the read surface (listRuns) is isolated.
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
 import { InMemoryJournal } from '../src/journal.js';
 import type { Journal } from '../src/journal.js';
 import { withOrg } from '../src/organization.js';
 import { acquireRunLock } from '../src/run-lock.js';
-import { getOrgUsage, USAGE_KEY } from '../src/budget.js';
+import { getOrgUsage } from '../src/budget.js';
+import { readRunOutcome } from '../src/outcome.js';
+import { sweepRuns } from '../src/retention.js';
+import { scopeOf } from '../src/store-scope.js';
+import { modelRecord, seedModelStep } from './store-seed.js';
 import { runDurable } from '../src/run.js';
 import { createMockModel, toolCallResult, finalTextResult, countToolResults } from './mock.js';
 
-// k3: acquireRunLock dates and judges a lock on the store's clock only; a test moves that clock.
-async function atClock<T>(t: number, f: () => Promise<T>): Promise<T> {
-  vi.useFakeTimers({ toFake: ['Date'] });
-  vi.setSystemTime(t);
-  try { return await f(); } finally { vi.useRealTimers(); }
-}
 
 function agentModel(text: string) {
   return createMockModel(async (options: any) =>
@@ -75,9 +73,12 @@ describe('withOrg: journal scoped to an organization', () => {
       expect(e.runId).toBe('r-a'); // the prefix doesn't leak
       expect(e.key.startsWith('org:')).toBe(false); // the 'org:' storage prefix doesn't leak outside the view
     }
-    // In the shared raw journal, the keys really are prefixed (the mechanism behind isolation)
-    expect(shared.keys().some((k) => k.startsWith('org:acme:'))).toBe(true);
-    expect(shared.keys().some((k) => k.startsWith('org:globex:'))).toBe(true);
+    // On the store, each run is a row of its own organization: its scope reads it (the mechanism behind isolation),
+    // the other organization's scope reads nothing of it.
+    expect((await readRunOutcome(acme, 'r-a'))?.status).toBe('completed');
+    expect((await readRunOutcome(globex, 'r-g'))?.status).toBe('completed');
+    expect(await readRunOutcome(globex, 'r-a')).toBeUndefined();
+    expect(await readRunOutcome(acme, 'r-g')).toBeUndefined();
   });
 
   it("orgId must not contain ':' / must not be empty", () => {
@@ -92,49 +93,58 @@ describe('withOrg: journal scoped to an organization', () => {
 // SILENTLY disappeared in the org view (atomic lock takeover fell back to best-effort, budget
 // counters fell back to legacy). This block tests that every bridge exists + org isolation.
 describe('withOrg: optional capability bridges (no capability loss)', () => {
-  it('putIfMatch works as an atomic CAS in the org view and is org-isolated', async () => {
+  // `putIfMatch` (a key's compare-and-set) is gone with the key-value port (CHANGELOG): the atomic claim is the store's own
+  // (`atomicClaim` / `compareAndSet`), seen through the run lock. Two organizations hold the same run id's lock independently,
+  // and within one organization a live lock is taken once.
+  it('the atomic claim works in the org view and is org-isolated', async () => {
     const shared = new InMemoryJournal();
     const acme = withOrg(shared, 'acme');
     const globex = withOrg(shared, 'globex');
-    await acme.put('k', 'v1');
-    await globex.put('k', 'other');
 
-    expect(await acme.putIfMatch!('k', 'v1', 'v2')).toBe(true);   // expected matched → changed
-    expect(await acme.putIfMatch!('k', 'v1', 'v3')).toBe(false);  // now v2 → CAS rejects
-    expect(await acme.get('k')).toBe('v2');
-    expect(await globex.get('k')).toBe('other'); // the other organization is UNAFFECTED
+    expect(await acquireRunLock(acme, 'k', 'w-1', 60_000), 'acme takes the lock').not.toBeNull();
+    expect(await acquireRunLock(acme, 'k', 'w-2', 60_000), 'a live lock is taken once').toBeNull();
+    expect(await acquireRunLock(globex, 'k', 'w-3', 60_000), 'the other organization is UNAFFECTED').not.toBeNull();
   });
 
   it('a store without the guarantees is refused, naming them — never given a view that promises less', () => {
     const bare = { get: async () => undefined, put: async () => {} } as unknown as Journal;
-    expect(() => withOrg(bare, 'acme')).toThrow(/withOrg was handed a store without `putIfAbsent`, `putIfMatch`, `applyBatch`, `incrBy`, `getCounters`, `listKeys`, `deletePrefix`, `now`/);
+    expect(() => withOrg(bare, 'acme')).toThrow(/withOrg was handed a store without `atomicClaim`, `compareAndSet`, `atomicBatch`, `exactCounters`, `storeClock`/);
   });
 
   it('run-lock: of two workers racing to take over an expired lock in the org view, ONLY ONE succeeds (CAS)', async () => {
     const shared = new InMemoryJournal();
     const acme = withOrg(shared, 'acme');
-    const stale = await atClock(1_000, () => acquireRunLock(acme, 'r1', 'w-old', 10));
-    expect(stale).not.toBeNull(); // acquired at t=1000, stale at t=1010
+    const stale = await acquireRunLock(acme, 'r1', 'w-old', 10);
+    expect(stale).not.toBeNull(); // stale 10 ms later, on the store's clock
+    await new Promise((r) => setTimeout(r, 40));
 
-    const [a, b] = await atClock(5_000, () => Promise.all([
+    const [a, b] = await Promise.all([
       acquireRunLock(acme, 'r1', 'w-a', 60_000),
       acquireRunLock(acme, 'r1', 'w-b', 60_000),
-    ]));
+    ]);
     const winners = [a, b].filter(Boolean);
-    expect(winners).toHaveLength(1); // without the putIfMatch bridge, best-effort put → BOTH would "win"
+    expect(winners).toHaveLength(1); // the takeover is one conditional update of the row read → ONE winner
+    // The organization's lock is the organization's: the root scope holds no lock for the same id.
+    expect(await acquireRunLock(shared, 'r1', 'root', 60_000)).not.toBeNull();
   });
 
-  it('incrBy/getCounters work in the org view and are org-isolated; the budget counter path (getOrgUsage) is O(1) in the org view', async () => {
+  it('the organization\'s usage is the organization\'s own and isolated; the budget counter path (getOrgUsage) is O(1) in the org view', async () => {
     const shared = new InMemoryJournal();
     const acme = withOrg(shared, 'acme');
     const globex = withOrg(shared, 'globex');
+    const counterOf = async (j: Journal) => {
+      const s = await scopeOf(j, 'counterOf');
+      const row = await s.store.metrics.readOrgUsage({ ...s.at });
+      return row ? { runs: row.runs, tokens: row.totalTokens, costUsd: Number(row.costUsd) } : undefined;
+    };
 
-    await acme.incrBy!(USAGE_KEY, { runs: 2, tokens: 100, costUsd: 0.5 });
-    expect(await acme.getCounters!(USAGE_KEY)).toEqual({ runs: 2, tokens: 100, costUsd: 0.5 });
-    expect(await globex.getCounters!(USAGE_KEY)).toBeUndefined(); // isolation
+    // Two runs of acme end, with 100 tokens and $0.5 between them (each ending counts its own).
+    await seedModelStep(acme, 'u1', modelRecord(60), { spend: { inputTokens: 30, outputTokens: 30, costUsd: '0.25' } });
+    await seedModelStep(acme, 'u2', modelRecord(40), { spend: { inputTokens: 20, outputTokens: 20, costUsd: '0.25' } });
+    expect(await counterOf(acme)).toEqual({ runs: 2, tokens: 100, costUsd: 0.5 });
+    expect(await counterOf(globex)).toBeUndefined(); // isolation
 
-    // budget.ts:getOrgUsage calls withOrg internally → finds the counter path thanks to the bridge
-    // (without the bridge: getCounters undefined → would fall back to the legacy full-scan fallback).
+    // budget.ts:getOrgUsage reads the organization's counter alone.
     const usage = await getOrgUsage(shared, 'acme', undefined, /* strictSuspendedCost */ false);
     expect(usage).toEqual({ runs: 2, tokens: 100, costUsd: 0.5 });
   });
@@ -153,8 +163,11 @@ describe('withOrg: optional capability bridges (no capability loss)', () => {
     await runDurable({ runId: 'r-a', journal: acme, model: agentModel('a'), tools: makeTools({ charges: 0 }), prompt: 'x', stopWhen: stepCountIs(4) } as any);
     await runDurable({ runId: 'r-g', journal: globex, model: agentModel('g'), tools: makeTools({ charges: 0 }), prompt: 'x', stopWhen: stepCountIs(4) } as any);
 
-    const stale = await acme.listStaleRuns!(Date.now() + 60_000); // cutoff in the future → all are stale
-    expect(stale).toEqual(['r-a']); // only acme's, unprefixed; globex's does NOT leak
+    // The retention sweep is the stale-run lister now (the journal's own `listStaleRuns` lists only ghosts): a sweep
+    // through acme's view with a horizon in the future finds every acme run stale, and only acme's — globex's does NOT leak.
+    const swept = await sweepRuns(acme as any, { olderThanMs: 1, now: Date.now() + 60_000 });
+    expect(swept.purged).toEqual(['r-a']); // only acme's, unprefixed
+    expect((await (globex as any).listRuns()).map((r: any) => r.runId)).toEqual(['r-g']);
   });
 
   it('readRunStats works in the org view by prefixing runId', async () => {
@@ -174,12 +187,10 @@ describe('withOrg: optional capability bridges (no capability loss)', () => {
 describe('P0.3: listRunsPaged (InMemoryJournal direct + withOrg bridge)', () => {
   it('InMemoryJournal.listRunsPaged: filters (status/agent) + offset-cursor pagination', async () => {
     const j = new InMemoryJournal();
-    await j.put('lp-a:input', { prompt: 'x', agent: 'alpha' });
-    await j.put('lp-a:model:0', { ok: true });
-    await j.put('lp-b:input', { prompt: 'x', agent: 'beta' });
-    await j.put('lp-b:model:0', { ok: true });
-    await j.put('lp-b:tool:t1', { status: 'suspended', output: {} });
-    await j.put('lp-c:model:0', { ok: true }); // no :input → no agent
+    // The runs are the store's: lp-a (agent alpha) and lp-c (no agent) completed, lp-b (agent beta) waits on an approval.
+    await seedModelStep(j, 'lp-a', modelRecord(2), { entityName: 'alpha' });
+    await seedModelStep(j, 'lp-b', modelRecord(2), { entityName: 'beta', end: 'suspended' });
+    await seedModelStep(j, 'lp-c', modelRecord(2)); // no agent
 
     const all = await j.listRunsPaged();
     expect(all.items.map((r) => r.runId).sort()).toEqual(['lp-a', 'lp-b', 'lp-c']);
@@ -235,10 +246,14 @@ describe('P0.3: listRunsPaged (InMemoryJournal direct + withOrg bridge)', () => 
     expect(new Set(seen.map((r) => r.runId)).size).toBe(seen.length);
   });
 
-  it('withOrg: if the underlying journal has no listRunsPaged, the org view does not either', () => {
+  // CHANGELOG: "The run list (`listRuns`, `listRunsPaged`) reads only the store": the view no longer forwards the inner
+  // object's own `listRunsPaged`, so removing that member changes nothing — the view answers from the store.
+  it('withOrg: the org view\'s listRunsPaged is the store\'s, whatever member the inner object carries', async () => {
     const inner = new InMemoryJournal();
     (inner as { listRunsPaged?: unknown }).listRunsPaged = undefined;
     const view = withOrg(inner, 'acme');
-    expect(view.listRunsPaged).toBeUndefined();
+    await seedModelStep(view, 'lp-x', modelRecord(2));
+    expect(typeof view.listRunsPaged).toBe('function');
+    expect((await view.listRunsPaged!()).items.map((r) => r.runId)).toEqual(['lp-x']);
   });
 });

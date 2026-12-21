@@ -13,6 +13,9 @@ import { mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LibsqlStorage } from '../src/libsql-storage.js';
+import { toJournal } from '../src/storage.js';
+import { scopeOf } from '../src/store-scope.js';
+import { modelRecord, seedModelStep, readStepRecord } from './store-seed.js';
 
 const dirs: string[] = [];
 afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
@@ -21,11 +24,15 @@ const file = () => { const d = mkdtempSync(join(tmpdir(), 'gnl-libsql-')); dirs.
 describe('a libSQL store keeps only what it can', () => {
   it('a local file opens, and keeps what it is given', async () => {
     const s = new LibsqlStorage(file());
-    await s.runs.put('k', { v: 1 });
-    expect(await s.runs.get('k')).toEqual({ v: 1 });
-    expect(await s.runs.putIfMatch!('k', { v: 1 }, { v: 2 })).toBe(true);
-    expect(await s.runs.putIfMatch!('k', { v: 1 }, { v: 3 })).toBe(false);
-    s.close();
+    const j = toJournal(s.runs);
+    // The store's own writes (the key-value `put`/`get`/`putIfMatch` are gone, K34): a step is answered and read back.
+    const epoch = await seedModelStep(j, 'r1', modelRecord(10, { content: [{ type: 'text', text: 'first' }] }), { end: 'none' });
+    expect(await readStepRecord(j, 'r1', 0)).toMatchObject({ content: [{ type: 'text', text: 'first' }] });
+    // The first answer stands: a second answer of the same claim (what `putIfMatch` compared and set) does not replace it.
+    const sc = await scopeOf(j, 'test');
+    await sc.store.steps.answerModelStep({ ...sc.at, runId: 'r1', step: 0, holdId: 'seed-r1-0', attemptEpoch: epoch, claimNo: 1, record: modelRecord(10, { content: [{ type: 'text', text: 'second' }] }) } as never).catch(() => undefined);
+    expect(await readStepRecord(j, 'r1', 0)).toMatchObject({ content: [{ type: 'text', text: 'first' }] });
+    await s.close();
   });
 
   it('an embedded replica is refused, naming why', () => {

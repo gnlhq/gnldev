@@ -4,7 +4,9 @@
 // `running`, a question is open) writes nothing until answered, so it is not — and a refusal says what to
 // do about the runs that are (siblings of release audit D5).
 import { describe, it, expect, afterAll } from 'vitest';
-import { InMemoryStorage, runKeys, subjectRuns, stampFormat } from '../../src/index.js';
+import { InMemoryStorage, subjectRuns } from '../../src/index.js';
+import { user } from '../../src/run-identity.js';
+import { modelRecord, seedModelStep, seedRunningCall } from '../store-seed.js';
 import { SqliteStorage } from '../../src/sqlite-storage.js';
 import { PostgresStorage } from '../../src/postgres-storage.js';
 
@@ -23,23 +25,20 @@ if (PG_URL) {
 
 const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
-/** Three runs of one person; ids carry `u` so a shared Postgres database holds no one else's. */
+/** Three runs of one person; ids carry `u` so a shared Postgres database holds no one else's. All written through the store. */
 async function seed(storage: any, u: string) {
   const j = storage.runs;
   const at = Date.now();
-  const run = async (runId: string) => {
-    await j.put(runKeys.input(runId), { prompt: 'hi', resourceId: `alice-${u}`, threadId: `t-${runId}` });
-    await j.put(runKeys.outcome(runId), { status: 'running', at });
-  };
+  const alice = user(`alice-${u}`);
+  const run = (runId: string, end: 'open' | 'suspended') => seedModelStep(j, runId, modelRecord(2), { end, caller: alice, threadId: `t-${runId}` });
   // Waiting on a person: a question is open, nothing is claimed.
-  await run(`parked-${u}`);
-  await j.put(runKeys.tool(`parked-${u}`, 'c1'), stampFormat({ status: 'suspended', output: { __suspended: true }, toolName: 'pay' }));
+  await run(`parked-${u}`, 'suspended');
   // Executing: its outcome is the write-ahead `running`, no question.
-  await run(`busy-${u}`);
+  await run(`busy-${u}`, 'open');
   // A question is open, and another call of the same step is still executing.
-  await run(`parked-busy-${u}`);
-  await j.put(runKeys.tool(`parked-busy-${u}`, 'c1'), stampFormat({ status: 'suspended', output: { __suspended: true }, toolName: 'pay' }));
-  await j.put(runKeys.tool(`parked-busy-${u}`, 'c2'), stampFormat({ status: 'running', startedAt: at, attempts: 1 }));
+  const epoch = await run(`parked-busy-${u}`, 'suspended');
+  await seedRunningCall(j, `parked-busy-${u}`, epoch, 'c2', { toolName: 'pay' });
+  void at;
 }
 
 describe.each(STORES)('a run parked on a person (%s)', (name, make) => {
@@ -55,9 +54,7 @@ describe.each(STORES)('a run parked on a person (%s)', (name, make) => {
   it.skipIf(name.startsWith('postgres'))('adoptIntoOrg passes a deployment whose only open run waits on a person', async () => {
     const storage = await make();
     const j = storage.runs;
-    await j.put(runKeys.input('parked'), { prompt: 'hi', resourceId: 'alice', threadId: 't-parked' });
-    await j.put(runKeys.outcome('parked'), { status: 'running', at: Date.now() });
-    await j.put(runKeys.tool('parked', 'c1'), stampFormat({ status: 'suspended', output: { __suspended: true }, toolName: 'pay' }));
+    await seedModelStep(j, 'parked', modelRecord(2), { end: 'suspended', caller: user('alice'), threadId: 't-parked' });
     await expect(storage.adoptIntoOrg('acme', { allowUnregistered: true, dryRun: true })).resolves.toBeDefined();
   });
 

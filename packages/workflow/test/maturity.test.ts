@@ -2,18 +2,9 @@
 // waitFor (evented) suspend/resume. (waitFor's `check` in real usage hooks into @gnldev/events.)
 import { describe, it, expect } from 'vitest';
 import { workflow, sleep, waitFor } from '../src/index.js';
+import { storeJournal } from './fixtures/store-journal.js';
 
-function memJournal() {
-  const m = new Map<string, unknown>();
-  return {
-    async get<T>(k: string): Promise<T | undefined> {
-      return m.has(k) ? (structuredClone(m.get(k)) as T) : undefined;
-    },
-    async put(k: string, v: unknown): Promise<void> {
-      m.set(k, structuredClone(v));
-    },
-  };
-}
+const memJournal = storeJournal;
 
 describe('@gnldev/workflow maturity', () => {
   it('foreach: journaled per item → completed ones do not run again on resume', async () => {

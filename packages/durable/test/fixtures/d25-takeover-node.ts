@@ -17,7 +17,7 @@ import { writeReady } from './write-ready.js';
 import { tool } from 'ai';
 import { z } from 'zod';
 import { armFixtureWatchdog } from './watchdog.js';
-import { createGnl, gnlTool, readRunOutcome, type Journal } from '../../src/index.js';
+import { createGnl, gnlTool, readRunOutcome, withOrgStorage, type Journal } from '../../src/index.js';
 import { sealRequestContext, serverIdentityOf } from '../../src/registry.js';
 import { identityOf } from '../../src/run-identity.js';
 import { SqliteStorage } from '../../src/sqlite-storage.js';
@@ -95,7 +95,11 @@ const server = createServer(async (req, res) => {
       await r.consumeStream();
       return json(res, 200, { ok: true });
     }
-    if (req.method === 'GET' && url.pathname === '/outcome') return json(res, 200, (await readRunOutcome(journal, url.searchParams.get('runId')!)) ?? null);
+    // `org` names the organization whose scope the outcome is read in; without it the read is at the root scope.
+    if (req.method === 'GET' && url.pathname === '/outcome') {
+      const at = url.searchParams.get('org');
+      return json(res, 200, (await readRunOutcome(at ? (withOrgStorage(storage, at).runs as unknown as Journal) : journal, url.searchParams.get('runId')!)) ?? null);
+    }
     res.writeHead(404).end();
   } catch (e: any) { json(res, 500, { error: String(e?.stack ?? e) }); }
 });

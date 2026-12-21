@@ -16,6 +16,7 @@ import { InMemoryJournal } from '../src/journal.js';
 import { withModelFallback } from '../src/model-router.js';
 import { mintCallId } from '../src/call-identity.js';
 import { countToolResults, streamFromGenerate } from './mock.js';
+import { callRecordOnStore } from './store-side-rows.js';
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 
@@ -50,7 +51,8 @@ async function run(model: any, schemaCompat: boolean, runId = `sc-${Math.random(
   const seen: unknown[] = [];
   const journal = new InMemoryJournal();
   await runDurable({ runId, journal, prompt: 'send', model, tools: { sendMail: mailTool(seen) }, schemaCompat, stopWhen: stepCountIs(3) } as any);
-  const rec: any = await journal.get(`${runId}:tool:${mintCallId('call-1', runId, 0, 0)}`);
+  // The call's record is the store's row (no journal key is read).
+  const rec: any = (await callRecordOnStore(journal, runId, mintCallId('call-1', runId, 0, 0)))?.record;
   return { seen, rec };
 }
 

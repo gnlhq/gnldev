@@ -8,7 +8,8 @@
 import { describe, it, expect } from 'vitest';
 import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
+import { readStepRecord } from './store-seed.js';
 import { BasicMemory } from '../src/memory.js';
 import { streamDurable } from '../src/run.js';
 
@@ -89,7 +90,7 @@ describe('streaming fidelity (journal = single source of truth)', () => {
     });
     await res.text;
 
-    const step0 = await journal.get<{ parts: any[] }>(runKeys.model('fid-1', 0));
+    const step0 = await readStepRecord(journal, 'fid-1', 0) as { parts: any[] };
     const types = step0!.parts.map((p) => p.type);
     // Order is preserved: reasoning → text (before the tool) → tool-call
     expect(types).toEqual([
@@ -98,7 +99,7 @@ describe('streaming fidelity (journal = single source of truth)', () => {
     ]);
     // Provider signatures don't get dropped (this is where the Gemini/Anthropic breakage seen elsewhere came from)
     expect(step0!.parts.find((p) => p.type === 'reasoning-end')?.providerMetadata?.anthropic?.signature).toBe('SIG-THINK-1');
-    const step1 = await journal.get<{ parts: any[] }>(runKeys.model('fid-1', 1));
+    const step1 = await readStepRecord(journal, 'fid-1', 1) as { parts: any[] };
     expect(step1!.parts.find((p) => p.type === 'finish')?.providerMetadata?.google?.thoughtSignature).toBe('TS-9');
   });
 

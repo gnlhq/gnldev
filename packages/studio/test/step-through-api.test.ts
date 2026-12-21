@@ -8,6 +8,7 @@ describe('studio: workflow step-through API', () => {
   it('maxSteps is passed into gnl.runWorkflow opts; paused/stepId are in the response', async () => {
     const received: unknown[] = [];
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       gnl: {
         listAgents: () => [],

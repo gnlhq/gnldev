@@ -5,7 +5,7 @@ import { describe, it, expect } from 'vitest';
 import { InMemoryStorage, createGnl } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { createBatch } from '../src/batch.js';
-import { user, runOwnerOf } from '../src/run-identity.js';
+import { user, runOwnerOf, frozenRequestOf } from '../src/run-identity.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
 describe.each([
@@ -16,7 +16,7 @@ describe.each([
     const storage = make();
     const gnl = createGnl({ storage, agents: { w: { model: createMockModel(async () => finalTextResult('w')) } } });
     await expect(gnl.run('w', { runId: 'batch:B:F-1', prompt: 'x', caller: user('mallory') })).rejects.toThrow(/composed by/);
-    expect(await storage.runs.listKeys('batch:B:F-1:')).toEqual([]);
+    expect(await frozenRequestOf(storage.runs, 'batch:B:F-1'), 'the refused stranger left no run row').toBeUndefined();
 
     let paid = 0;
     const b = createBatch(storage.runs, {
@@ -27,6 +27,7 @@ describe.each([
     const p = await b.preflight('B', list);
     await b.run('B', list, { planToken: p.token });
     expect(paid).toBe(1);
+    expect(await frozenRequestOf(storage.runs, 'batch:B:F-1'), 'the same read finds the item\'s run once it ran (so the empty read above was a real absence)').toBeDefined();
     const o: any = await runOwnerOf(storage.runs, 'batch:B:F-1');
     expect(o.state === 'owned' ? o.owner.id : o.state).toBe('alice');
   });

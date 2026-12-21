@@ -18,7 +18,13 @@
 //       under `conv:` — which is exactly where run `conv:msg1` lives. Two legitimate runs, one
 //       purge, one of them collateral.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, runKeys, purgeRun, assertRunIdSafe } from '../src/index.js';
+import { InMemoryJournal, purgeRun, assertRunIdSafe } from '../src/index.js';
+import { markOf } from './append-marks.js';
+import { modelRecord, readModelStep, seedModelStep, seedRun, seedToolCall } from './store-seed.js';
+import { freezeInput } from './store/admission/fixture.js';
+import { frozenRequestOf } from '../src/run-identity.js';
+import { engineOf } from '../src/store/port.js';
+import { scopeOf } from '../src/store-scope.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 
 describe('(a) a runId may not carry the journal\'s own record separators', () => {
@@ -47,24 +53,29 @@ describe.each([
   ['InMemory', () => new InMemoryJournal() as any],
   ['Sqlite', () => new SqliteStorage(':memory:').runs as any],
 ])('(b) purgeRun does not prefix-capture a neighbour\'s memory markers (%s)', (_name, make) => {
-  it("purging r-1 leaves r-10's mem-appended / mem-user-appended markers", async () => {
+  it("purging r-1 leaves r-10's append marks (the run row's user / produced marks)", async () => {
+    // B5-S3: the marks are the run row's columns, no journal keys; the boundary is the same one — a run whose id
+    // EXTENDS r-1 keeps its row, and so its marks.
     const journal = make();
-    await journal.put(runKeys.model('r-1', 0), { content: [] });
-    await journal.put(runKeys.memAppended('r-1'), true);
-    await journal.put(runKeys.memUserAppended('r-1'), true);
-    // The neighbour whose id EXTENDS r-1 — the boundary purge.test.ts already protects for `${runId}:`
-    // keys (which carry a trailing colon) but not for these two, which do not.
-    await journal.put(runKeys.model('r-10', 0), { content: [] });
-    await journal.put(runKeys.memAppended('r-10'), true);
-    await journal.put(runKeys.memUserAppended('r-10'), true);
+    const mark = async (runId: string) => {
+      const e = await seedModelStep(journal, runId, modelRecord(2), { end: 'none' });
+      const s = await scopeOf(journal, 'test');
+      for (const half of ['user', 'produced'] as const) {
+        expect(await s.store.messages.claimAppend({ ...s.at, runId, attemptEpoch: e, half })).toBe('claimed');
+        await s.store.messages.finishAppend({ ...s.at, runId, half });
+      }
+    };
+    await mark('r-1');
+    await mark('r-10');
+    expect(await markOf(journal, 'r-1', 'produced')).toBe('done');
 
     await purgeRun(journal, 'r-1');
 
-    expect(await journal.get(runKeys.memAppended('r-1'))).toBeUndefined();
-    expect(await journal.get(runKeys.memUserAppended('r-1'))).toBeUndefined();
-    expect(await journal.get(runKeys.memAppended('r-10'))).toBe(true);
-    expect(await journal.get(runKeys.memUserAppended('r-10'))).toBe(true);
-    expect(await journal.get(runKeys.model('r-10', 0))).toBeDefined();
+    expect(await markOf(journal, 'r-1', 'user')).toBeUndefined();
+    expect(await markOf(journal, 'r-1', 'produced')).toBeUndefined();
+    expect(await markOf(journal, 'r-10', 'user')).toBe('done');
+    expect(await markOf(journal, 'r-10', 'produced')).toBe('done');
+    expect(await readModelStep(journal, 'r-10', 0)).toBeDefined();
   });
 });
 
@@ -72,43 +83,58 @@ describe.each([
   ['InMemory', () => new InMemoryJournal() as any],
   ['Sqlite', () => new SqliteStorage(':memory:').runs as any],
 ])('(c) purgeRun does not swallow a run whose id extends it (%s)', (_name, make) => {
+  /** A run as the store keeps it: a model step, a tool call, its frozen request and its limits (what the old keys `:model:`, `:tool:`, `:input` and `:cfg:limits` held). */
+  async function seed(journal: any, runId: string, text: string): Promise<void> {
+    await seedModelStep(journal, runId, modelRecord(2, { content: [{ type: 'text', text }] }), { end: 'none', details: { limits: { maxSteps: 3 } } });
+    await seedToolCall(journal, runId, await seedRun(journal, runId), 'c9', { n: 7 });
+    await freezeInput((await scopeOf(journal, 'test')).store, '', runId, { prompt: `${text} prompt` });
+  }
+  /** What of the run is left, read through the store. */
+  async function left(journal: any, runId: string) {
+    const s = await scopeOf(journal, 'test');
+    const engine = engineOf(s.store) as unknown as { dialect: { table(n: string): string }; query: (sql: string, p?: readonly unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }> };
+    const limits = (await engine.query(`SELECT max_steps FROM ${engine.dialect.table('run_details')} WHERE run_id = $1`, [runId])).rows;
+    return {
+      model: await readModelStep(journal, runId, 0),
+      tool: await s.store.toolCalls.readCall({ ...s.at, callId: `c-${runId}-c9` } as never),
+      input: await frozenRequestOf(journal, runId),
+      limits: limits.length > 0 && limits[0]!.max_steps !== null && limits[0]!.max_steps !== undefined,
+    };
+  }
+
   it("purgeRun('conv') leaves run 'conv:msg1' whole", async () => {
     const journal = make();
     // Both are ordinary runs. `conv:msg1` is precisely the shape @gnldev/chat-adapter derives per
     // turn (`${conversationId}:${messageId}`), so a host that ALSO runs something under the bare
     // conversation id has this pair by accident, not by misuse.
-    await journal.put(runKeys.model('conv', 0), { content: ['parent'] });
-    await journal.put(runKeys.input('conv'), { prompt: 'parent prompt', _v: 1 });
-    await journal.put(runKeys.model('conv:msg1', 0), { content: ['neighbour'] });
-    await journal.put(runKeys.tool('conv:msg1', 'c9'), { status: 'succeeded', output: 7 });
-    await journal.put(runKeys.input('conv:msg1'), { prompt: 'neighbour prompt', _v: 1 });
-    await journal.put(runKeys.cfgModel('conv:msg1'), { spec: 'm/1' });
+    await seed(journal, 'conv', 'parent');
+    await seed(journal, 'conv:msg1', 'neighbour');
+    // They exist before the purge (so "nothing left" below is a deletion, not an absence).
+    for (const id of ['conv', 'conv:msg1']) {
+      const l = await left(journal, id);
+      expect([id, l.model !== undefined, l.tool !== undefined, l.input !== undefined, l.limits]).toEqual([id, true, true, true, true]);
+    }
 
     await purgeRun(journal, 'conv');
 
     // The target is gone…
-    expect(await journal.get(runKeys.model('conv', 0))).toBeUndefined();
-    expect(await journal.get(runKeys.input('conv'))).toBeUndefined();
+    const gone = await left(journal, 'conv');
+    expect([gone.model, gone.tool, gone.input, gone.limits]).toEqual([undefined, undefined, undefined, false]);
     // …and the neighbour is untouched, down to the records that carry its PII.
-    expect(await journal.get(runKeys.model('conv:msg1', 0))).toBeDefined();
-    expect(await journal.get(runKeys.tool('conv:msg1', 'c9'))).toBeDefined();
-    expect(await journal.get(runKeys.input('conv:msg1'))).toBeDefined();
-    expect(await journal.get(runKeys.cfgModel('conv:msg1'))).toBeDefined();
+    const kept = await left(journal, 'conv:msg1');
+    expect([kept.model !== undefined, kept.tool !== undefined, kept.input !== undefined, kept.limits]).toEqual([true, true, true, true]);
   });
 
   it('with no extending neighbour, the whole `${runId}:` namespace still goes', async () => {
     const journal = make();
-    await journal.put(runKeys.model('solo', 0), { content: [] });
-    await journal.put(runKeys.input('solo'), { prompt: 'p', _v: 1 });
-    await journal.put(runKeys.cfgModel('solo'), { spec: 'm/1' });
-    await journal.put(runKeys.proc('solo', 'redact'), { out: 1 });
+    await seed(journal, 'solo', 'solo');
+    const before = await left(journal, 'solo');
+    expect([before.model !== undefined, before.tool !== undefined, before.input !== undefined, before.limits]).toEqual([true, true, true, true]);
 
     const deleted = await purgeRun(journal, 'solo');
 
-    expect(deleted).toBeGreaterThanOrEqual(4);
-    expect(await journal.get(runKeys.model('solo', 0))).toBeUndefined();
-    expect(await journal.get(runKeys.input('solo'))).toBeUndefined();
-    expect(await journal.get(runKeys.cfgModel('solo'))).toBeUndefined();
-    expect(await journal.get(runKeys.proc('solo', 'redact'))).toBeUndefined();
+    expect(deleted).toBeGreaterThanOrEqual(1);
+    const after = await left(journal, 'solo');
+    expect([after.model, after.tool, after.input, after.limits]).toEqual([undefined, undefined, undefined, false]);
   });
 });

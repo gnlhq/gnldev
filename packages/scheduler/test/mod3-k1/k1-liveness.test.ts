@@ -9,6 +9,7 @@
 //   C1               a liveness handed to a component BESIDE the store's own is refused, loudly.
 // Measured: process-liveness sessions held in the database, and the `proc`/`owner` each stamp carries.
 import { describe, it, expect, afterEach, vi } from 'vitest';
+import { scopeOf } from '../../../durable/dist/store-scope.js';
 import { createGnl, LivenessConflictError } from '@gnldev/durable';
 import { createWorker, enqueue } from '../../../queue/src/index.js';
 import { createScheduler, scheduleWorkflow, type WorkflowRunner } from '../../src/index.js';
@@ -26,9 +27,9 @@ function model(onExec: (owner: string | undefined) => void, storage: any): any {
     specificationVersion: 'v3', provider: 'k1', modelId: 'k1', supportedUrls: {},
     doGenerate: async () => { throw new Error('stream only'); },
     doStream: async () => {
-      const keys: string[] = await storage.runs.listKeys('__exec__');
-      const recs = await Promise.all(keys.map((k) => storage.runs.get(k)));
-      onExec((recs.find((r: any) => r?.status === 'running') as any)?.owner);
+      const sc = await scopeOf(storage.runs, 'k1-liveness');
+      const recs = await sc.store.reads.readExecutions({ via: sc.at.via });
+      onExec(recs.find((r) => r.execStatus === 'running')?.holderProcessId ?? undefined);
       return { stream: new ReadableStream({ start(c) {
         c.enqueue({ type: 'stream-start', warnings: [] });
         c.enqueue({ type: 'text-start', id: 't' }); c.enqueue({ type: 'text-delta', id: 't', delta: 'ok' }); c.enqueue({ type: 'text-end', id: 't' });
@@ -44,12 +45,14 @@ async function app(kind: Kind, order: Array<'worker' | 'gnl' | 'sched'>, explici
   const L = explicit ? await makeLiveness(distMods, fresh.conn) : undefined;
   const storage: any = openStore(distMods, fresh.conn, L);
   ends.push(async () => { await storage.close(); await L?.close(); await fresh.dispose(); });
-  await storage.runs.get('warm');
+  await storage.init();
   const seen: Record<string, string | undefined> = {};
   const gnl = createGnl({ storage, agents: { a: { model: model((o) => { seen.exec = o; }, storage) } } } as any);
-  const worker = createWorker(storage, { t: async (_p: unknown, ctx: any) => { seen.lease = (await storage.runs.get(`${ctx.runId}:lease:lock`))?.proc; } }, { ttlMs: 5_000 });
+  // The process a hold names is read from the store (CHANGELOG: the journal-keyed `<run>:lease:lock` and `<run>:fire:lock` records are
+  // gone): a job's lease is its run's `lease` hold, a fire's hold is the trigger row's `fire_process_id`.
+  const worker = createWorker(storage, { t: async (_p: unknown, ctx: any) => { const sc = await scopeOf(storage.runs, 'k1-liveness'); seen.lease = (await sc.store.admission.readHold({ ...sc.at, runId: ctx.runId, kind: 'lease' }))?.processId; } }, { ttlMs: 5_000 });
   ends.push(async () => { worker.stop(); await worker.close(); });
-  const runner: WorkflowRunner = { async runWorkflow(_n, _i, o) { seen.fire = (await storage.runs.get(`${o!.runId}:fire:lock`))?.proc; return { runId: o!.runId! }; } };
+  const runner: WorkflowRunner = { async runWorkflow(_n, _i, o) { const sc = await scopeOf(storage.runs, 'k1-liveness'); seen.fire = (await sc.store.scheduler.readTrigger({ ...sc.at, triggerId: 's1' }))?.fireProcessId ?? undefined; return { runId: o!.runId! }; } };
   const sched = createScheduler(storage.runs, runner, { pollMs: 100, lockTtlMs: 5_000 });
   const errors: string[] = [];
   for (const step of order) {
@@ -59,7 +62,10 @@ async function app(kind: Kind, order: Array<'worker' | 'gnl' | 'sched'>, explici
       if (step === 'sched') { await scheduleWorkflow(storage.runs, { id: 's1', name: 'wf', at: Date.now() - 1 }); await sched.poll(); }
     } catch (e) { errors.push(`${step}: ${(e as Error).name}: ${(e as Error).message.slice(0, 120)}`); }
   }
-  return { L, seen, errors, locks: await fresh.sessions() };
+  // The ids this process's components took (the given liveness's, or the store's own as the hold rows name it): what a server that
+  // lists no locks is asked about.
+  const ids = [L?.id, seen.lease, seen.exec, seen.fire].filter((x): x is string => typeof x === 'string');
+  return { L, seen, errors, locks: await fresh.sessions(ids) };
 }
 
 for (const kind of kinds()) {
@@ -142,24 +148,27 @@ for (const kind of kinds()) {
     }, 30_000);
     // S1: who ends a liveness. The store ends the one it made; the one it was given is its owner's.
     it('S1 close(): the store ends its own liveness, and leaves a given one to its owner', async () => {
+      let ids: string[] = [];
       const settled = async (fresh: Awaited<ReturnType<typeof freshDatabase>>, want: number): Promise<number> => {
-        let n = await fresh.sessions();
-        for (let i = 0; i < 20 && n !== want; i++) { await sleep(250); n = await fresh.sessions(); }
+        let n = await fresh.sessions(ids);
+        for (let i = 0; i < 20 && n !== want; i++) { await sleep(250); n = await fresh.sessions(ids); }
         return n;
       };
       const fresh = await freshDatabase(kind, 'liveness');
       ends.push(() => fresh.dispose());
       const own: any = openStore(distMods, fresh.conn);
-      await own.processLiveness();
-      expect(await fresh.sessions()).toBe(1);
+      const ownL = await own.processLiveness();
+      expect(await fresh.sessions([ownL.id])).toBe(1);
+      ids = [ownL.id];
       await own.close();
       expect(await settled(fresh, 0)).toBe(0); // its own: ended with the store
 
       const L = await makeLiveness(distMods, fresh.conn);
+      ids = [L.id];
       const given: any = openStore(distMods, fresh.conn, L);
       expect(await given.processLiveness()).toBe(L);
       await given.close();
-      expect(await fresh.sessions()).toBe(1); // the given one: still held
+      expect(await fresh.sessions(ids)).toBe(1); // the given one: still held
       expect(await L.confirm()).toBe(true);
       await L.close();
       expect(await settled(fresh, 0)).toBe(0);

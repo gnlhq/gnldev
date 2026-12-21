@@ -6,17 +6,15 @@
 // 'completed', and exportRun handed them to OTel with SpanStatusCode.OK and $0 of cost. The one signal
 // an operator most needs was the one the system could not express.
 //
-// So each terminal boundary writes what happened. Deliberately a plain `put`, not a `claim`: a run that
-// failed, was fixed, and resumed to success must stop being 'failed'. Last writer wins because the last
-// writer is the one that knows.
-//
-// Best-effort, like every other observability write here (usage counters, metrics, incidents): a
-// journal that refuses this write must not take down a run that otherwise succeeded, and must not
-// convert a real error into a different one on the failure path.
-import { revokedWhy, continuesElsewhere } from './execution-grant.js';
-import { runKeys } from './journal.js';
+// So each terminal boundary writes what happened, on the store (B5-S2): the admission writes `running`, "complete" and
+// "fail" write the ending in the run's ending transaction (R5's rules, fenced by the attempt's epoch). A store that
+// refuses the ending's write fails the call that ended the run: it is the run's record, not an advisory counter.
 import type { Journal, RunOutcomeRecord } from './journal.js';
 import { RunBusyError, CALLER_CONFLICT_CODES, safeUpstreamUrl, safeUpstreamBody } from './errors.js';
+import type { TurnHalf } from './store/messages/types.js';
+import { scopeOf } from './store-scope.js';
+export { attemptEndOf } from './contract/outcome.js';
+
 
 /**
  * Errors that mean "this run did not run", not "this run failed".
@@ -72,8 +70,13 @@ import { RunBusyError, CALLER_CONFLICT_CODES, safeUpstreamUrl, safeUpstreamBody 
  *
  * The two that are NOT caller conflicts stay written out: a compensation and a cancel are deliberate
  * lifecycle ends, not somebody being refused.
+ *
+ * OutcomeUnknownError: a call's outcome is unknown and the run WAITS for it — a person's answer to the
+ *   outcome question, a late attempt's report, recover(). Recorded 'failed', the run left every list that
+ *   shows what waits (`pendingWork` reads open runs) while its question was still open; recorded nothing,
+ *   it reads as it did when this attempt began (`running`) and `gnl pending` lists the call.
  */
-const NOT_A_RUN_FAILURE = new Set([...Object.keys(CALLER_CONFLICT_CODES), 'CompensatedRunError', 'RunCanceledError', 'RunErasedError', 'RunDrainedError']);
+const NOT_A_RUN_FAILURE = new Set([...Object.keys(CALLER_CONFLICT_CODES), 'CompensatedRunError', 'RunCanceledError', 'RunErasedError', 'RunDrainedError', 'OutcomeUnknownError']);
 
 /**
  * How a run's error relates to its outcome record. RunBusyError alone cannot answer this — it is
@@ -98,46 +101,6 @@ export function classifyRunError(err: unknown): 'failure' | 'contended' | 'not-a
   }
   const name = (err as { name?: string } | null)?.name;
   return name && NOT_A_RUN_FAILURE.has(name) ? 'not-a-failure' : 'failure';
-}
-
-/**
- * WHETHER AN ATTEMPT THAT THREW COUNTS — the one answer a queue worker and a scheduler give before they
- * spend an attempt of a unit (a job, a fire) on an error:
- *
- *   'released' — this process gave the unit up, it did not fail: it is draining (RunDrainedError: "another
- *                process continues it") or cannot judge other processes right now (LivenessUnavailableError,
- *                retryable). The attempt is given back and nothing is recorded; the unit stays due for a
- *                process that is not leaving — or this one, shortly. Counted, a drain dead-lettered the
- *                job on its last attempt and failed the trigger, and nobody continued them (audit C4/C5).
- *   'deferred' — the unit's OWN run is already executing elsewhere: the engine refused this caller AT LOCK
- *                ACQUISITION of `unitRunId` (RunBusyError `atLockAcquisition`, its `runId`). Nothing was tried;
- *                it comes back later. Any OTHER run being busy is not the unit's run executing elsewhere: the
- *                unit's own code ran (and may have done its work) before it called that run, so it is an
- *                attempt — counted, bounded by maxAttempts. Read as a deferral, a handler that called a
- *                run held for good by a frozen process re-ran its effect on every poll and never
- *                dead-lettered (audit R2-5).
- *   'erased'   — the unit's OWN run was deleted (RunErasedError of `unitRunId`): refused at its birth, or
- *                stopped while it ran. It can never run again under that id, so no attempt is left to
- *                spend: the unit ends now, failed, with that error — retried, it reported a deletion
- *                "while it was running" on every attempt of a run that no longer ran (e2e F1). Another
- *                run deleted under the unit is the unit's own code failing: an attempt.
- *   'attempt'  — everything else: the unit's own code ran and failed — a time limit (`timeout`) or a cancel
- *                that stopped it included (execution-grant.ts); a lost lease or a release is 'released'.
- *
- * By name, one `cause` deep (a library may wrap what it rethrows): a host with two resolved copies of
- * this package must not get a different answer from a failed `instanceof`.
- */
-export function attemptEndOf(err: unknown, unitRunId: string): 'released' | 'deferred' | 'erased' | 'attempt' {
-  // Its right to execute was revoked (execution-grant.ts): released or taken by another holder → the work
-  // continues elsewhere, nothing of it ended here. A time limit or a cancel is the unit's own attempt.
-  const why = revokedWhy(err);
-  if (why !== undefined) return continuesElsewhere(why) ? 'released' : 'attempt';
-  for (let e = err as { name?: unknown; atLockAcquisition?: unknown; runId?: unknown; cause?: unknown } | null | undefined, i = 0; e && typeof e === 'object' && i < 2; e = e.cause as typeof e, i++) {
-    if (e.name === 'RunDrainedError' || e.name === 'LivenessUnavailableError') return 'released';
-    if (e.name === 'RunBusyError' && e.atLockAcquisition === true && e.runId === unitRunId) return 'deferred';
-    if (e.name === 'RunErasedError' && e.runId === unitRunId) return 'erased';
-  }
-  return 'attempt';
 }
 
 export function isRunFailure(err: unknown): boolean {
@@ -184,123 +147,52 @@ function errorNameOf(err: unknown): { errorName?: string; errorCode?: string; er
   };
 }
 
-/** @internal — engine plumbing shared with the GNL door, memory and rag packages; gnl builds its argument, no host writes it. */
-export async function recordRunOutcome(
-  journal: Journal,
-  runId: string,
-  outcome: RunOutcomeRecord,
-  opts?: { fillOnly?: boolean; notAfterTerminal?: boolean },
-): Promise<void> {
-  try {
-    const key = runKeys.outcome(runId);
-    // The shared clock when the journal has one: two workers' outcomes are ordered against each
-    // other, and local clocks are exactly what cannot do that.
-    const at = await journal.now();
-    const next: RunOutcomeRecord = { ...outcome, at };
-    // MONOTONIC, not last-writer-wins. The audit measured the failure: worker A dies on a 401 but its
-    // 'failed' put is slow; the lock is already free, worker B resumes the SAME run, succeeds, writes
-    // 'completed' — then A's stale put lands and a run that succeeded reads 'failed', permanently.
-    // A verdict may only be replaced by a NEWER one, and the replacement is CAS'd so a concurrent
-    // newer write is never clobbered by this one. Three attempts, then yield — this is observability,
-    // losing the race to a fresher verdict is the correct outcome.
-    for (let i = 0; i < 3; i++) {
-      const raw = await journal.get<RunOutcomeRecord>(key);
-      const cur = raw as RunOutcomeRecord | undefined;
-      if (cur !== undefined) {
-        if (opts?.fillOnly) return; // a verdict already stands, and this caller may only fill absence
-        // This record says HOW A RUN ENDED, and a run that already ended did not end by being
-        // canceled. Used only by the cancel path: an operator cancelling a run that finished a second
-        // before the click must not relabel a run whose output is sitting right there in the
-        // timeline, and cancelling one that already failed must not erase the 401. 'running' is not
-        // an ending, so it IS replaced — which is the whole point, since a mid-flight run, a crashed
-        // one, and a suspended one all carry exactly that record. A re-cancel lands here too and
-        // returns, which is the idempotence cancel.ts already promises.
-        if (opts?.notAfterTerminal && cur.status !== 'running') return;
-        // NEWEST ATTEMPT, not newest write. The time a verdict is written says nothing about which
-        // attempt it belongs to: a worker whose model call failed frees the run and writes 'failed'
-        // afterwards, and that write can be slow — while it was, another worker ran the same run and
-        // completed it, and the late write, dated by the shared clock at the moment it LANDED, read as
-        // the newest news (measured on Postgres: a completed run read 'failed', permanently). The
-        // attempt's start is fixed before it does anything, on the same clock, so an older attempt's
-        // record never replaces a newer attempt's — whenever it arrives. A record without one (written
-        // before the field, or the operator's cancel) is ordered by its `at`.
-        if (next.attempt !== undefined && next.attempt < (cur.attempt ?? cur.at)) return;
-        if (typeof cur.at === 'number' && cur.at > next.at) return; // a newer verdict already stands
-        // A write-ahead 'running' may never bury a CANCEL. Every other verdict still can when it is
-        // strictly newer — a run that finished DESPITE a late cancel really did finish, and calling
-        // that canceled would be the lie in the other direction (the cancel takes effect at the next
-        // model-step boundary; against a run on its last step it simply arrives too late). But a
-        // start marker is not an ending, and this race is reachable without any of that nuance: a
-        // worker that passed assertNotCanceled microseconds before the flag landed writes runStarted
-        // right after it, then throws RunCanceledError at its next step and — correctly — records
-        // nothing, leaving a canceled run reading 'running' forever.
-        if (cur.status === 'canceled' && next.status === 'running') return;
-        // A same-millisecond tie between a TERMINAL verdict and a 'running' start goes to the
-        // terminal: the start is only newer information when it is STRICTLY newer. Without this, a
-        // resume's start stamped in the same ms as the previous attempt's verdict flickered the run
-        // back to 'running' even though nothing had run yet — harmless but noisy; and the reverse
-        // race (terminal then same-ms running from a parallel starter) hid a real ending.
-        if (typeof cur.at === 'number' && cur.at === next.at && next.status === 'running' && cur.status !== 'running') return;
-        if (await journal.putIfMatch(key, raw, next)) return;
-        continue; // lost the CAS — re-read, the winner may be newer than us
-      }
-      if (await journal.putIfAbsent(key, next)) return;
-      // someone filled it first — re-read and compare
-    }
-  } catch {
-    // Advisory: the run's own result is already decided. Losing this costs an operator the reason,
-    // not the framework its correctness.
-  }
+/** The store's error fields of a failed outcome (`outcome_error`), as today's record held them. */
+export function outcomeErrorOf(err: unknown): { error: string } & ReturnType<typeof errorNameOf> {
+  return { error: messageOf(err), ...errorNameOf(err) };
 }
 
 /**
- * The instant an attempt begins, on the clock its verdicts are dated by (the store's, when it has one):
- * what `runStarted` records and every later verdict of the same attempt carries (`RunOutcomeRecord.attempt`).
- * Taken before the attempt writes anything, so no slow write can make it later. `undefined` when the
- * store cannot say — the attempt's verdicts are then ordered by `at`, as before.
+ * "complete" (§8) for THIS attempt (`attemptEpoch`, the epoch its admission or takeover gave it), on the store, in ONE
+ * transaction: the outcome `completed`, the run's returned `output` (I:27), THE ENDING PACKAGE with the ending's counts
+ * (usage, daily stats: once per run, by the package's marks) and the executor's record `running -> ending` when an
+ * executor holds the run. A store that refuses the write throws, and the caller fails with it (a failing outcome write
+ * is never a silent success). `stale` (another attempt holds the run), `ended` (canceled), `yielded` (a newer outcome
+ * stands) and `no-run` write nothing and are answered, not thrown. A journal with no store port is refused.
+ * @internal — engine plumbing shared with the GNL door; gnl builds its argument, no host writes it.
  */
-export async function attemptStart(journal: Journal): Promise<number | undefined> {
-  try {
-    return journal.now ? await journal.now() : Date.now();
-  } catch {
-    return undefined;
-  }
+export async function completeRunOnStore(
+  journal: Journal, runId: string, attemptEpoch: number,
+  opts: { output?: { text: string; processed: boolean }; thread?: { threadId: string; user?: TurnHalf; produced: TurnHalf; taintHashes?: readonly string[] } } = {},
+): Promise<'completed' | 'yielded' | 'stale' | 'ended' | 'thread-not-live' | 'no-run'> {
+  const s = await scopeOf(journal, 'completeRun');
+  return (await s.store.endings.completeRun({ ...s.at, runId, attemptEpoch, ...(opts.output ? { output: opts.output } : {}), ...(opts.thread ? { thread: opts.thread } : {}) })).outcome;
 }
 
-const ofAttempt = (attempt: number | undefined) => (attempt !== undefined ? { attempt } : {});
-
-export const runSucceeded = (journal: Journal, runId: string, at: number, attempt?: number): Promise<void> =>
-  recordRunOutcome(journal, runId, { status: 'completed', at, ...ofAttempt(attempt) });
-
-export const runFailed = (journal: Journal, runId: string, err: unknown, at: number, attempt?: number): Promise<void> =>
-  recordRunOutcome(journal, runId, { status: 'failed', at, error: messageOf(err), ...errorNameOf(err), ...ofAttempt(attempt) });
-
-/** A fenced-out attempt's failure: only ever fills an ABSENT verdict — the surviving executor's wins. */
-export const runFailedIfUnrecorded = (journal: Journal, runId: string, err: unknown, at: number, attempt?: number): Promise<void> =>
-  recordRunOutcome(journal, runId, { status: 'failed', at, error: messageOf(err), ...errorNameOf(err), ...ofAttempt(attempt) }, { fillOnly: true });
+/**
+ * "fail" (§8) for THIS attempt, on the store, in ONE transaction (THE ENDING PACKAGE at level 1, the ending's counts).
+ * A fenced-out attempt (`stale`) writes nothing: the surviving executor's verdict stands. A store that refuses the
+ * write throws. @internal
+ */
+export async function failRunOnStore(journal: Journal, runId: string, attemptEpoch: number, err: unknown): Promise<'failed' | 'yielded' | 'stale' | 'no-run'> {
+  const s = await scopeOf(journal, 'failRun');
+  return (await s.store.steps.failRun({ ...s.at, runId, attemptEpoch, error: outcomeErrorOf(err) })).outcome;
+}
 
 /**
- * The write-ahead start marker. Recorded at every attempt's entry (a resume is a new attempt), so a
- * run killed between here and its terminal write reads 'running' — never 'completed', which is what
- * the absence of any record used to mean. Monotonic like every outcome write: it cannot bury a
- * strictly newer terminal, and a stale attempt's late start cannot resurrect a finished run.
+ * The run's current attempt epoch on the store (`runs.attempt_epoch`), or undefined for a run with no row: what a
+ * caller with no admission of its own (a workflow's runner, a tool door's call) fences its ending with.
  */
-export const runStarted = (journal: Journal, runId: string, at: number, attempt?: number): Promise<void> =>
-  recordRunOutcome(journal, runId, { status: 'running', at, ...ofAttempt(attempt) });
+export async function currentAttemptEpoch(journal: Journal, runId: string): Promise<number | undefined> {
+  const s = await scopeOf(journal, 'readCompletion');
+  return (await s.store.endings.readCompletion({ ...s.at, runId }))?.attemptEpoch;
+}
 
-/**
- * The operator's ending. Written by `cancelAgentRun` — the durable cancel's single choke point — with
- * the `at` of the WINNING flag record, so a re-cancel keeps stamping the original decision's moment
- * rather than sliding it forward. `notAfterTerminal` because a cancel can only decide how a run ended
- * if it had not already ended (see recordRunOutcome), and no straggling start marker may bury it.
- */
-export const runCanceled = (journal: Journal, runId: string, at: number): Promise<void> =>
-  recordRunOutcome(journal, runId, { status: 'canceled', at }, { notAfterTerminal: true });
-
-/** The recorded outcome, or undefined for a run written before outcomes existed. */
+/** The recorded outcome (the store's `runs.outcome`), or undefined for a run with none. */
 export async function readRunOutcome(journal: Journal, runId: string): Promise<RunOutcomeRecord | undefined> {
   try {
-    return await journal.get<RunOutcomeRecord>(runKeys.outcome(runId));
+    const s = await scopeOf(journal, 'readRunOutcome');
+    return await s.store.reads.readRunOutcome({ ...s.at, runId });
   } catch {
     return undefined;
   }

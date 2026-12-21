@@ -11,6 +11,7 @@ import { InMemoryJournal } from '../src/journal.js';
 import { InMemoryStorage } from '../src/in-memory-storage.js';
 import { runDurable } from '../src/run.js';
 import { createGnl, sealRequestContext } from '../src/registry.js';
+import { withOrgStorage } from '../src/index.js';
 import { withIdempotency } from '../src/idempotent-tools.js';
 import { compensateRun } from '../src/compensation.js';
 import { identityOf, toolContextFor, runIdentity, user } from '../src/run-identity.js';
@@ -83,7 +84,8 @@ describe('P2-5 the hooks see the call context execute sees (agent path through c
     const storage = new InMemoryStorage();
     const cfg = { storage, agents: { a: { model: callsOnce('charge', { id: 'x' }), tools: { charge: probeTool(log, { shared: false }) } } } } as any;
     await createGnl(cfg).run('a', { runId: 'h1', prompt: 'x', context: sealed() } as any);
-    await compensateRun('h1', { journal: storage.runs as any, tools: { charge: probeTool(log, { shared: false }) } as never });
+    // Owner decision A: the run was started on root storage by a caller with an orgId, so it was born in org-1's scope and is compensated there.
+    await compensateRun('h1', { journal: withOrgStorage(storage, 'org-1').runs as any, tools: { charge: probeTool(log, { shared: false }) } as never });
     expect(log.compensate?.[0]).toMatchObject({ kind: 'user', id: 'ayse', orgId: 'org-1' });
   });
 });

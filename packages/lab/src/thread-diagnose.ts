@@ -42,7 +42,7 @@
 // The verdict follows rules written before any play (verdictOf). No tool runs and nothing is written:
 // every call is answered from the recording, an override or an answer the person gave.
 import { generateText, type LanguageModel, type ModelMessage, type ToolSet } from 'ai';
-import { argsHash, restoreProviderIds, priceFor, runKeys, settleModelContent, usageAndCostFromModelValue, type JournalReader, type ModelPricing, type RunOutcomeRecord, type RunStatus, type RunSummary } from '@gnldev/durable';
+import { argsHash, restoreProviderIds, priceFor, readRunOutcome, readRunInput, settleModelContent, usageAndCostFromModelValue, type JournalReader, type ModelPricing, type RunOutcomeRecord, type RunStatus, type RunSummary } from '@gnldev/durable';
 import { refuseUnknownNames } from '@gnldev/options';
 import {
   replayCounterfactual, maskConversation, runTrials, wilson, newcombe, normalQuantile, readerOf, recordedTrace, recordedResults, checkExpectation,
@@ -62,7 +62,7 @@ import { THREAD_PLAN_NAMES, DIAGNOSE_TURN_NAMES, PLAN_DIAGNOSIS_NAMES } from './
  * nothing in it says how the agent behaves. `failed`: it ended badly after the model answered (a tool
  * that threw, a limit). The rest are the run's own status.
  */
-export type TurnClass = 'infrastructure' | 'failed' | 'suspended' | 'completed' | 'running' | 'canceled';
+export type TurnClass = 'infrastructure' | 'failed' | 'suspended' | 'completed' | 'running' | 'canceled' | 'pending';
 
 /** Connection failures a provider client reports by code (Node's and undici's). */
 const NETWORK_CODES = new Set([
@@ -329,8 +329,8 @@ interface Loaded {
   layout: LabLayout;
 }
 
-async function loadRun(j: { get: <T>(key: string) => Promise<T | undefined> }, runId: string): Promise<Loaded | undefined> {
-  const input = await j.get<Loaded['input']>(runKeys.input(runId));
+async function loadRun(j: object, runId: string): Promise<Loaded | undefined> {
+  const input = (await readRunInput(j, runId)) as Loaded['input'] | undefined;
   if (!input) return undefined;
   const messages = (Array.isArray(input.messages) ? input.messages : typeof input.prompt === 'string' ? [{ role: 'user', content: input.prompt }] : []) as ModelMessage[];
   const { sources, layout } = await sourcesOf(j, runId, input);
@@ -532,7 +532,7 @@ export async function threadPlan(opts: ThreadPlanOptions): Promise<ThreadPlanRes
   const turns: ThreadTurn[] = [];
   for (let k = 0; k < page.length; k++) {
     const summary = page[k]!, index = offset + k;
-    const outcome = await j.get<RunOutcomeRecord>(runKeys.outcome(summary.runId));
+    const outcome = await readRunOutcome(j, summary.runId);
     const cls = classifyTurn(summary, outcome);
     const run = await load(summary.runId);
     const entries = await j.readRun(summary.runId);
@@ -959,7 +959,7 @@ export async function diagnoseTurn(opts: DiagnoseTurnOptions): Promise<DiagnoseT
   const at = summaries.findIndex((r) => r.runId === opts.runId);
   const summary = summaries[at];
   if (summary) {
-    const cls = classifyTurn(summary, await j.get<RunOutcomeRecord>(runKeys.outcome(opts.runId)));
+    const cls = classifyTurn(summary, await readRunOutcome(j, opts.runId));
     if (cls.class === 'infrastructure') throw new RangeError(`@gnldev/lab: run '${opts.runId}' ended before the model could be asked (${cls.reason}) — nothing in it says how the agent behaves`);
   }
   const earlier = await Promise.all(summaries.slice(Math.max(0, at - ABSENCE_LOOKBACK), Math.max(0, at)).map(async (r, i) => ({ turn: Math.max(0, at - ABSENCE_LOOKBACK) + i + 1, run: await loadRun(j, r.runId) })));

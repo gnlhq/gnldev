@@ -44,6 +44,10 @@ engine, 403, model not called.) The same request asked of the gate and of a door
   0 rule files touched. Changing the rule touches one function — measured: an origin-list
   `allowCrossSite` changed one logic site (the alternative with two copies needed two, and leaving one out
   type-checked and diverged in 5 more cells).
+- **Scope note (K-8, 0.19):** this ADR decides what an open surface REFUSES for a request with no identity. Whether
+  a request with no identity is served at all is decided before it, once, by `closed-door.ts`: a door with no
+  provider refuses to be built, and a door with a provider answers such a request 401, unless the door has
+  `allowOpenAccess: true` (the checks here then apply to the visitors it serves). `NODE_ENV` plays no part.
 - **Breaking (0.x):** a deployment whose pages on other sites call Studio/REST with no credential under a
   provider that allows it must add `allowCrossSite: true`. A door handed `authorize` now answers an
   anonymous request it refuses with that refusal (401) instead of `cross_site_refused` / `host_not_allowed`.

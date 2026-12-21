@@ -10,27 +10,22 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { InMemoryStorage, createGnl, gnlTool, user } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
-import { EXEC_PREFIX } from '../src/exec-record.js';
+import { hookCalls } from './fixtures/hook-writes.js';
+import { scopeOf } from '../src/store-scope.js';
 import { createMockModel, toolCallResult, finalTextResult } from './mock.js';
 
 const dirs: string[] = [];
 afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 
-/** `storage` whose runs journal parks an execution record `ms` late. */
-function slowPark<S extends { runs: any }>(storage: S, ms = 50): S {
-  const runs = new Proxy(storage.runs, {
-    get(t, k) {
-      if (k === 'putIfMatch') {
-        return async (key: string, expected: unknown, next: any) => {
-          if (key.startsWith(EXEC_PREFIX) && next?.status === 'parked') await new Promise((r) => setTimeout(r, ms));
-          return t.putIfMatch(key, expected, next);
-        };
-      }
-      const v = t[k];
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  });
-  return new Proxy(storage, { get: (t, k) => (k === 'runs' ? runs : (t as any)[k]) });
+/** `storage` whose store parks an execution record `ms` late (hooked in place: the store keeps its port). */
+async function slowPark<S extends { runs: any }>(storage: S, ms = 50): Promise<S> {
+  await hookCalls(storage.runs, async (call, next) => {
+    const parks = (call.name === 'steps.suspendStep' && call.input?.park !== undefined)
+      || (call.name === 'steps.settleExecution' && typeof (call.input?.to as { parked?: unknown } | undefined)?.parked === 'string');
+    if (parks) await new Promise((r) => setTimeout(r, ms));
+    return next();
+  }, { scopeOf: async (g, w) => scopeOf(g, w) });
+  return storage;
 }
 
 function agentsWith(paid: string[]) {
@@ -44,7 +39,7 @@ const ROUNDS = 5;
 describe('an answer that arrives right after its question is kept', () => {
   it('by the executor that asked: the resume runs the approved call', async () => {
     const paid: string[] = [];
-    const g = createGnl({ storage: slowPark(new InMemoryStorage()), agents: agentsWith(paid), memory: false } as any);
+    const g = createGnl({ storage: await slowPark(new InMemoryStorage()), agents: agentsWith(paid), memory: false } as any);
     const answers: string[] = [];
     for (let i = 0; i < ROUNDS; i++) {
       const first: any = await g.run('payer', { runId: `r${i}`, prompt: 'go', caller: user('ayse') } as any);
@@ -59,7 +54,7 @@ describe('an answer that arrives right after its question is kept', () => {
     dirs.push(dir);
     const file = join(dir, 'app.db');
     const paid: string[] = [];
-    const asker = createGnl({ storage: slowPark(new SqliteStorage(file)), agents: agentsWith(paid), memory: false } as any);
+    const asker = createGnl({ storage: await slowPark(new SqliteStorage(file)), agents: agentsWith(paid), memory: false } as any);
     const answerer = createGnl({ storage: new SqliteStorage(file), agents: agentsWith(paid), memory: false } as any);
     const answers: string[] = [];
     for (let i = 0; i < ROUNDS; i++) {
@@ -75,7 +70,7 @@ describe('an answer that arrives right after its question is kept', () => {
     dirs.push(dir);
     const file = join(dir, 'app.db');
     const paid: string[] = [];
-    const asker = createGnl({ storage: slowPark(new SqliteStorage(file), 7_000), agents: agentsWith(paid), memory: false } as any);
+    const asker = createGnl({ storage: await slowPark(new SqliteStorage(file), 7_000), agents: agentsWith(paid), memory: false } as any);
     const answerer = createGnl({ storage: new SqliteStorage(file), agents: agentsWith(paid), memory: false } as any);
     const first: any = await asker.run('payer', { runId: 'r-frozen', prompt: 'go', caller: user('ayse') } as any);
     const t0 = Date.now();

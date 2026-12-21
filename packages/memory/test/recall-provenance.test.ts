@@ -6,6 +6,7 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage } from '@gnldev/durable';
 import { AgentMemory } from '../src/index.js';
+import { convOf } from './store-rows.js';
 
 const DIMS = ['refund', 'shipping', 'weather', 'joke'];
 const embed = async (text: string): Promise<number[]> => {
@@ -20,7 +21,8 @@ describe('recall provenance', () => {
     const mem = new AgentMemory({ storage, embed, recentN: 2, recall: { topK: 1, messageRange: 1 } });
     await mem.append('t', [u('refund policy here'), u('filler neighbor'), u('weather talk'), u('recent a'), u('recent b')]);
 
-    const recalled = await storage.memory.recall('t', await embed('refund'), { topK: 1, messageRange: 1, scope: 'thread' });
+    const c = await convOf(storage);
+    const recalled = await c.memory.portRecall({ ...c.at, threadId: 't', embedding: await embed('refund'), opts: { topK: 1, messageRange: 1, scope: 'thread' } });
     const hit = recalled.find((r) => r.text?.includes('refund policy'));
     const neighbor = recalled.find((r) => r.text?.includes('filler neighbor'));
     expect(hit?.score).toBeGreaterThan(0);
@@ -42,7 +44,7 @@ describe('recall provenance', () => {
     // The window refs themselves — "what went to the model", not just how many.
     expect(prov.recent?.map((r) => r.preview)).toEqual(['recent a', 'recent b']);
     expect(prov.recalled.length).toBe(1);
-    expect(prov.recalled[0]).toMatchObject({ threadId: 'th', seq: 0, role: 'user' });
+    expect(prov.recalled[0]).toMatchObject({ threadId: 'th', seq: 1, role: 'user' });
     expect(prov.recalled[0]!.preview).toContain('refund policy');
     expect(prov.recalled[0]!.score).toBeGreaterThan(0);
     expect(prov.workingMemoryChars).toBeGreaterThan(0);

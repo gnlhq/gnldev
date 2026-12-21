@@ -1,20 +1,22 @@
 // @gnldev/memory — rich agent memory, durable twist. AgentMemory implements `Memory` (compatible with run.ts)
-// + a rich `loadContext` hook. GREENFIELD: storage is split into two ports —
-//   • MemoryStore (storage.memory): thread/message/working-memory/observations (derived, queryable).
-//   • RunJournal   (storage.runs):   OM's LLM memoization + durable progress (replay is deterministic).
+// + a rich `loadContext` hook. Its threads, messages, working memory and observations are the store's conversation
+// tables (design §3b), reached through the store port of `storage.runs` (its organization, its person binding):
+//   • the thread's record is the store's `threads` row ONLY: a run's admission writes its owner, the run's write-ahead
+//     its title under the run's fence, so nothing a run does after an erasure can bring the person's thread back;
+//   • a run on the same store appends the turn itself (`STORE_KEPT`), in its own transactions.
 // loadContext runs BEFORE persistInput, so the whole context freezes into `:input` = replayable.
-import { REPLAYED_SEGMENT_RE } from '@gnldev/durable';
 import { cosineSimilarity } from 'ai';
-import { requireCapability, durableProcessorStep, workingMemoryScope, OM_LEAVES, OM_VECTOR_SOURCE, OBSERVATION_VECTOR_KEY, type OmLeaf } from '@gnldev/durable';
-import { threadOwnerOf, threadRecordOwner, toJournal, purgeThread, orgStorageScopeOf, orgPrefix, orgVectorId, vectorWriteBatch, VECTOR_PARTITION, assertRootThreadId, assertRootOutsideOrganizations, type Memory } from '@gnldev/durable';
+import { requireCapability, observationEmbedding, workingMemoryScope, OM_VECTOR_SOURCE, OBSERVATION_VECTOR_KEY } from '@gnldev/durable';
+import { conversationStoreOf, builderStep, STORE_KEPT, type ConversationStore, type StoreKept } from '@gnldev/durable';
+import { threadOwnerOf, toJournal, purgeThread, orgStorageScopeOf, orgPrefix, orgVectorId, vectorWriteBatch, VECTOR_PARTITION, assertRootThreadId, assertRootOutsideOrganizations, type Memory } from '@gnldev/durable';
 import { PROVENANCE_RECENT_CAP, messagePreview } from '@gnldev/durable';
-import type { Storage, RunJournal, MemoryStore, MessageRecord, MessageAppend, ThreadRecord, RecallOptions, MemoryContextProvenance, RecalledMessageRef } from '@gnldev/durable';
+import type { Storage, RunJournal, MessageRecord, ThreadRecord, RecallOptions, MemoryContextProvenance, RecalledMessageRef } from '@gnldev/durable';
 import { messageText, hasNorm, type Embed } from './keys.js';
 import { deepMerge } from './deep-merge.js';
 import { createWorkingMemoryTool, renderWorkingMemorySystem, type WorkingMemoryConfig } from './working-memory.js';
-import { observe, reflect, approxTokens, resolveModel, type ObservationalMemoryConfig, type Observation, type OmRecallMatch } from './observational.js';
+import { observeCall, reflectCall, approxTokens, resolveModel, type ObservationalMemoryConfig, type Observation, type OmRecallMatch } from './observational.js';
 import { refuseUnknownNames } from '@gnldev/options';
-import { MEMORY_CONFIG_NAMES, refuseMemoryBagNames, GET_MESSAGES_NAMES, LOAD_CONTEXT_NAMES, RECALL_OBSERVATIONS_NAMES, CREATE_THREAD_NAMES, UPDATE_THREAD_NAMES, CLONE_THREAD_NAMES, DELETE_THREAD_NAMES } from './option-names.js';
+import { MEMORY_CONFIG_NAMES, refuseMemoryBagNames, GET_MESSAGES_NAMES, LOAD_CONTEXT_NAMES, RECALL_OBSERVATIONS_NAMES, CREATE_THREAD_NAMES, UPDATE_THREAD_NAMES, CLONE_THREAD_NAMES, DELETE_THREAD_NAMES, COMPACT_NAMES, GET_MESSAGES_PAGE_NAMES } from './option-names.js';
 
 export type { ThreadRecord, RecallOptions };
 
@@ -47,30 +49,13 @@ export interface LoadedContext {
   provenance?: MemoryContextProvenance;
 }
 
-const HUGE = 1_000_000_000; // "fetch everything" page limit (parity; a real consumer uses pagination)
-/**
- * The comment this line used to carry — "contains no ':model:'/':tool:' → clean for the reader" —
- * was true only while nobody named a thread 'model'. `om:model:observedSeq` parses as run 'om' with a
- * model step (parseJournalKey is text-based), which puts 'om' in the run index and hands the ENTIRE
- * observational-memory keyspace to the next retention sweep. Same class as the measured `mem:`
- * deletion in @gnldev/durable's BasicMemory, same boundary fix: the id is validated where the key is
- * built.
- */
-function assertOmThreadId(tid: string): string {
-  // Segment-based, not colon-based: colons in thread ids are long-standing supported behaviour
-  // (sweepThreads suffix inference); the collision is a SEGMENT named 'model'/'tool'.
-  if (REPLAYED_SEGMENT_RE.test(tid)) {
-    throw new Error(
-      `@gnldev/memory: thread id '${tid}' would collide with the journal's key schema — ` +
-      `a ':'-delimited segment named 'model' or 'tool' reads as a run record (see parseJournalKey in @gnldev/durable)`,
-    );
-  }
-  return tid;
-}
-/** Its leaves are `OM_LEAVES`, which `purgeThread` in @gnldev/durable erases with the thread. */
-const omKey = (tid: string, k: OmLeaf) => `om:${assertOmThreadId(tid)}:${k}`;
-/** The pseudo-runId OM's durable steps run under — validated for the same reason as omKey. */
-const omRunId = (tid: string) => `om:${assertOmThreadId(tid)}`;
+/** THE TRIGGERING RUN of a builder pass (MB20): the run whose memory load started it, and its request's root. */
+type Trigger = { runId: string; requestRootId?: string };
+
+/** What the observer's step stores: the summary WITH its block, so a builder that finds it uses that block (P5 step 2). */
+interface ObserveRecord { text: string; fromSeq: number; toSeq: number; sourceSeqs: number[] }
+/** What the reflector's step stores: the summary and the observations it condensed (P6). */
+interface ReflectRecord { text: string; sourceIds: string[]; fromSeq?: number; toSeq?: number }
 
 /**
  * The namespace an organization's memory writes its observation vectors under when the store is not
@@ -104,6 +89,15 @@ function omVectorNamespace(storage: Storage, store: unknown): string | undefined
   return memOrg !== undefined && storeOrg === undefined ? orgPrefix(memOrg).slice(0, -1) : undefined;
 }
 
+/** One stored message row as today's `MessageRecord` (the store's `content` is the SDK message). */
+function recordOf(threadId: string, r: { seq: number; role: string; content: unknown; text?: string; embedding?: number[]; metadata?: unknown; createdAtMs: number }): MessageRecord {
+  return {
+    threadId, seq: r.seq, role: r.role, message: r.content, ts: r.createdAtMs,
+    ...(r.text !== undefined ? { text: r.text } : {}), ...(r.embedding !== undefined ? { embedding: r.embedding } : {}),
+    ...(r.metadata !== undefined && r.metadata !== null ? { metadata: r.metadata as Record<string, unknown> } : {}),
+  };
+}
+
 let idCounter = 0;
 function genId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${(idCounter++).toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -119,7 +113,8 @@ export class AgentMemory implements Required<Memory> {
   /** Storage (shared by tests/cli). */
   readonly storage: Storage;
   protected runs: RunJournal;
-  protected store: MemoryStore;
+  /** The run appends this memory's turn in its own transactions when it runs on the same store (`STORE_KEPT`). */
+  readonly [STORE_KEPT]: StoreKept;
   protected embed?: Embed;
   protected recentN: number;
   protected recallDefaults: RecallOptions;
@@ -137,7 +132,7 @@ export class AgentMemory implements Required<Memory> {
     this.config = config;
     this.storage = config.storage;
     this.runs = config.storage.runs;
-    this.store = config.storage.memory!;
+    this[STORE_KEPT] = { journal: toJournal(this.runs), rows: (messages) => this.rowsOf(messages as any[]) };
     this.embed = config.embed;
     this.recentN = config.recentN ?? 6;
     this.recallDefaults = { topK: 3, threshold: 0, messageRange: 0, scope: 'thread', ...config.recall };
@@ -188,8 +183,32 @@ export class AgentMemory implements Required<Memory> {
    */
   private omVectorNs: string | undefined;
 
+  /** The store's conversation tables in this memory's scope. */
+  protected conv(where: string): Promise<ConversationStore> {
+    return conversationStoreOf(this.runs, `AgentMemory.${where}`);
+  }
+
   protected async allMessages(threadId: string): Promise<MessageRecord[]> {
-    return (await this.store.getMessages(threadId, { limit: HUGE })).items;
+    const c = await this.conv('getMessages');
+    return (await c.messages.readMessages({ ...c.at, threadId })).map((r) => recordOf(threadId, r));
+  }
+
+  /**
+   * The rows of `messages` as the store writes them: the SDK message whole as the content, its role, its text, and the
+   * embedding computed HERE, before any transaction (see `append`).
+   */
+  protected async rowsOf(messages: readonly any[]): Promise<Array<{ role: string; content: unknown; text?: string; embedding?: number[]; metadata?: unknown }>> {
+    const rows: Array<{ role: string; content: unknown; text?: string; embedding?: number[]; metadata?: unknown }> = [];
+    for (const message of messages) {
+      const text = messageText(message);
+      const embedding = text && this.embed ? await this.embed(text) : undefined;
+      rows.push({
+        role: typeof message?.role === 'string' && message.role !== '' ? message.role : 'user', content: message ?? null,
+        ...(text ? { text } : {}), ...(embedding ? { embedding } : {}),
+        ...(message?.metadata !== undefined && message?.metadata !== null ? { metadata: message.metadata } : {}),
+      });
+    }
+    return rows;
   }
 
   /**
@@ -216,13 +235,9 @@ export class AgentMemory implements Required<Memory> {
    */
   async append(threadId: string, messages: any[]): Promise<void> {
     this.scoped(threadId);
-    const rows: MessageAppend[] = [];
-    for (const message of messages) {
-      const text = messageText(message);
-      const embedding = text && this.embed ? await this.embed(text) : undefined;
-      rows.push({ threadId, role: message?.role ?? 'user', text, embedding, metadata: message?.metadata, ts: Date.now(), message });
-    }
-    await this.store.appendMessages(threadId, rows);
+    const rows = await this.rowsOf(messages);
+    const c = await this.conv('append');
+    await c.messages.append({ ...c.at, threadId, messages: rows });
   }
 
   /**
@@ -409,14 +424,9 @@ export class AgentMemory implements Required<Memory> {
    */
   async appendOnce(threadId: string, messages: any[], batchKey: string): Promise<boolean> {
     this.scoped(threadId);
-    if (!this.store.appendMessagesOnce) { await this.append(threadId, messages); return true; }
-    const rows: MessageAppend[] = [];
-    for (const message of messages) {
-      const text = messageText(message);
-      const embedding = text && this.embed ? await this.embed(text) : undefined;
-      rows.push({ threadId, role: message?.role ?? 'user', text, embedding, metadata: message?.metadata, ts: Date.now(), message });
-    }
-    return this.store.appendMessagesOnce(threadId, rows, batchKey);
+    const rows = await this.rowsOf(messages);
+    const c = await this.conv('appendOnce');
+    return (await c.messages.append({ ...c.at, threadId, messages: rows, batchKey })).outcome === 'stored';
   }
 
   /**
@@ -426,7 +436,8 @@ export class AgentMemory implements Required<Memory> {
    */
   async retract(threadId: string, batchKey: string): Promise<void> {
     this.scoped(threadId);
-    await this.store.retractBatch?.(threadId, batchKey);
+    const c = await this.conv('retract');
+    await c.messages.retractBatch({ ...c.at, threadId, batchKey });
   }
 
   /** Track 1: last N + query-based topK recall. */
@@ -484,11 +495,11 @@ export class AgentMemory implements Required<Memory> {
       };
     }
     const qEmb = await this.embed(opts.query);
-    const recalled = await this.store.recall(threadId, qEmb, {
-      ...this.recallDefaults,
-      scope: opts.scope ?? this.recallDefaults.scope,
-      resourceId: opts.resourceId,
-    });
+    const c = await this.conv('recall');
+    const recalled: MessageRecord[] = await c.memory.portRecall({
+      ...c.at, threadId, embedding: qEmb,
+      opts: { ...this.recallDefaults, scope: opts.scope ?? this.recallDefaults.scope, ...(opts.resourceId !== undefined ? { resourceId: opts.resourceId } : {}) },
+    }) as MessageRecord[];
     const recentSeqs = new Set(recent.map((e) => e.seq));
     const deduped = recalled.filter((r) => !(r.threadId === threadId && recentSeqs.has(r.seq)));
     const paired = await this.pairRecalledToolCalls(deduped, recent);
@@ -529,9 +540,8 @@ export class AgentMemory implements Required<Memory> {
    * Any other out-of-range `afterIndex` (< -1, or >= the displayed list's length) is a no-op: returns
    * `0`, mirroring the port's own "afterSeq >= max seq → 0" boundary contract, rather than throwing.
    *
-   * Returns `null` — distinct from `0` — when the underlying `MemoryStore` doesn't implement
-   * `deleteMessagesAfter` at all (adapter capability gap), so a caller (e.g. Studio's route) can
-   * answer "not supported" (501) instead of reporting a silent no-op.
+   * Never `null` any more: the store's conversation tables always truncate (`null` meant a memory store without
+   * `deleteMessagesAfter`).
    *
    * Observational memory is brought back in line with the cut (`forgetObservedAfter`). It used to be
    * left alone, and the cost was not only a stale summary: the observed-up-to cursor stayed past the
@@ -542,9 +552,8 @@ export class AgentMemory implements Required<Memory> {
    */
   async truncateMessagesAfter(threadId: string, afterIndex: number): Promise<number | null> {
     this.scoped(threadId);
-    const del = this.store.deleteMessagesAfter;
-    if (!del) return null;
-    let cut = -1;
+    // The store's positions start at 1, so 0 is "before the first message": the whole thread.
+    let cut = 0;
     if (afterIndex !== -1) {
       if (!Number.isInteger(afterIndex) || afterIndex < -1) return 0;
       const all = await this.allMessages(threadId);
@@ -552,59 +561,77 @@ export class AgentMemory implements Required<Memory> {
       if (afterIndex >= displayed.length) return 0;
       cut = displayed[afterIndex]!.seq;
     }
-    const removed = await del.call(this.store, threadId, cut);
-    await this.forgetObservedAfter(threadId, cut);
-    return removed;
+    // The store's truncation (P11) also takes, in its own transaction, every observation that summarises a deleted
+    // message and the observer's and reflector's steps over them, gives back what a dropped reflection condensed, and
+    // moves the observed-up-to position back, so the next turn's messages reach the model.
+    const c = await this.conv('truncateMessagesAfter');
+    return c.memory.truncateAfterSeq({ ...c.at, threadId, afterSeq: cut });
   }
 
   /**
-   * After a truncation at `cut`: drop every observation that summarises a deleted message, give back
-   * the observations a dropped reflection had condensed, and pull the observed-up-to cursor back so the
-   * kept messages a dropped observation covered are shown raw again, and every message written after
-   * the cut is shown at all. The step counters (`observeSeq`, `reflectSeq`) are NOT reset: they name
-   * memoized observer steps, and reusing one would replay the summary of the deleted messages.
-   * A range-less (pre-P2) observation cannot be placed, so it is kept unless the whole thread was cleared.
+   * `Memory.getMessagesPage`: the thread's messages newest first, a page at a time, from the store's `messages` (§9f
+   * item 3): `before` the previous page's `nextBefore`, `limit` default 50.
    */
-  protected async forgetObservedAfter(threadId: string, cut: number): Promise<void> {
-    const observed = await this.runs.get<number>(omKey(threadId, 'observedSeq'));
-    const obs: Observation[] = await this.store.getObservations(threadId);
-    const gone = obs.filter((o) => (o.toSeq != null ? o.toSeq > cut : cut === -1));
-    if (gone.length) {
-      const goneIds = new Set(gone.map((o) => o.id));
-      const freed = new Set(gone.filter((o) => o.level > 0).flatMap((o) => o.sourceIds));
-      const kept = obs.filter((o) => !goneIds.has(o.id)).map((o) => (freed.has(o.id) && o.condensed ? { ...o, condensed: false } : o));
-      await this.store.putObservations(threadId, kept);
+  async getMessagesPage(threadId: string, opts: { before?: number; limit?: number } = {}): Promise<{ items: Array<{ seq: number; role: string; message: unknown; ts: number }>; nextBefore?: number }> {
+    refuseUnknownNames('getMessagesPage', opts, GET_MESSAGES_PAGE_NAMES);
+    this.scoped(threadId);
+    const c = await this.conv('getMessagesPage');
+    const page = await c.memory.getMessagesPage({
+      ...c.at, threadId, ...(opts.before !== undefined ? { before: opts.before } : {}), ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+    });
+    return {
+      items: page.items.map((r) => ({ seq: r.seq, role: r.role, message: r.message, ts: r.ts })),
+      ...(page.nextBefore !== undefined ? { nextBefore: page.nextBefore } : {}),
+    };
+  }
+
+  /**
+   * `Memory.truncateMessagesAfterSeq`: the message numbered `afterSeq` is kept, every later one goes (`0` clears the
+   * thread), by the store's truncation (P11) — the same cut `truncateMessagesAfter` makes, named by the message's number.
+   */
+  async truncateMessagesAfterSeq(threadId: string, afterSeq: number): Promise<number | null> {
+    this.scoped(threadId);
+    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0) {
+      throw new TypeError(`@gnldev/memory: truncateMessagesAfterSeq('${threadId}', ${String(afterSeq)}): afterSeq is a message's number, a whole number from 0; nothing was deleted.`);
     }
-    if (observed === undefined) return;
-    let floor = cut;
-    for (const o of gone) if (o.level === 0 && o.fromSeq != null) floor = Math.min(floor, o.fromSeq - 1);
-    if (observed > floor) await this.runs.put(omKey(threadId, 'observedSeq'), floor);
+    const c = await this.conv('truncateMessagesAfterSeq');
+    return c.memory.truncateAfterSeq({ ...c.at, threadId, afterSeq });
   }
 
   /** Rich context hook (run.ts feature-detects it). */
-  async loadContext(threadId: string, opts: { query?: string; resourceId?: string; incoming?: any[]; titleIncoming?: any[] }): Promise<LoadedContext> {
+  async loadContext(threadId: string, opts: { query?: string; resourceId?: string; incoming?: any[]; titleIncoming?: any[]; runId?: string; requestRootId?: string }): Promise<LoadedContext> {
     refuseUnknownNames('loadContext', opts, LOAD_CONTEXT_NAMES);
     this.scoped(threadId);
-    // Every thread a run touches is indexed, so it is listed (Studio's thread list). A run with no
-    // resource indexes it with resourceId '' — the column is NOT NULL — and '' names nobody
-    // (`threadRecordOwner`), so ownership reads exactly as if the entry did not exist.
-    {
-      // The title comes from `titleIncoming` when the caller gives it: a run passes the input chain's
-      // OUTPUT so a redactor's masking reaches the title too (and the title-generating model). Absent, the
-      // title is cut from `incoming` — right for a caller with no processors.
+    // THE TRIGGERING RUN (MB20): a run passes itself, so a builder pass this load starts counts on it.
+    const trigger: Trigger | undefined = opts.runId ? { runId: opts.runId, ...(opts.requestRootId ? { requestRootId: opts.requestRootId } : {}) } : undefined;
+    // The thread's record is the store's `threads` row, and nothing here writes one: a run's admission wrote its owner
+    // and the run's write-ahead writes its title under the run's fence. Writing it here, after admission, re-created an
+    // erased person's thread — owner and title — when the erasure landed between the two.
+    // A title-generating model sees the input chain's OUTPUT (`titleIncoming`), so a redactor's masking reaches it; its
+    // title replaces the cut one only on a live row (a thread deleted meanwhile refuses it).
+    if (this.titleGen) {
       const fu = (opts.titleIncoming ?? opts.incoming ?? []).find((m: any) => m?.role === 'user');
-      await this.ensureThreadIndexed(threadId, opts.resourceId ?? '', fu ? messageText(fu) : undefined);
+      const firstText = fu ? messageText(fu) : undefined;
+      if (firstText) {
+        const c = await this.conv('loadContext');
+        const rec = await c.memory.getThread({ ...c.at, threadId });
+        if (rec && !rec.title) {
+          void Promise.resolve(this.titleGen(firstText))
+            .then((t) => { const s = (t ?? '').trim(); return s ? this.updateThread(threadId, { title: s.slice(0, 80) }) : undefined; })
+            .catch(() => {});
+        }
+      }
     }
     let messages: any[];
     const provenance: MemoryContextProvenance = { recalled: [], recentCount: 0 };
     if (this.om?.enabled) {
       if (this.om.buffering) {
-        if (this.om.onCompact && (await this.needsCompaction(threadId))) await this.om.onCompact(threadId);
+        if (this.om.onCompact && (await this.needsCompaction(threadId))) await (trigger ? this.om.onCompact(threadId, trigger) : this.om.onCompact(threadId));
       } else {
-        await this.compactIfNeeded(threadId);
+        await this.compactIfNeeded(threadId, trigger);
       }
-      const obs = (await this.store.getObservations(threadId)).filter((o) => !o.condensed);
-      const observedSeq = (await this.runs.get<number>(omKey(threadId, 'observedSeq'))) ?? -1;
+      const obs = (await this.observations(threadId)).filter((o) => !o.condensed);
+      const observedSeq = await this.observedSeq(threadId);
       const { window: unobservedRecs, dropped: unobservedDropped } = this.applyWindowRule(await this.allMessages(threadId), observedSeq);
       const unobserved = unobservedRecs.map((m) => m.message);
       messages = obs.length
@@ -638,8 +665,22 @@ export class AgentMemory implements Required<Memory> {
     return out;
   }
 
-  // ── Track 4: observational memory (durable, RunJournal-memoized) ───────────────
-  protected async compactIfNeeded(threadId: string): Promise<void> {
+  // ── Track 4: observational memory (the thread's builder steps on the store, §3b P5, P6) ─────────
+  /** The thread's observed-up-to position (`threads.om_observed_seq`; 0: nothing observed, positions start at 1). */
+  protected async observedSeq(threadId: string): Promise<number> {
+    const c = await this.conv('observedSeq');
+    return (await c.memory.omState({ ...c.at, threadId }))?.observedSeq ?? 0;
+  }
+
+  /**
+   * The observation builder (P5). Each round reads the thread's counters, takes the oldest unobserved messages down to
+   * half the threshold as the block, and runs the observer as the thread's step `observe:<n>`: a stored answer is used
+   * with ITS block and no call is made; the call's spend counts on the triggering run. The observation is committed with
+   * both counters moved only while they still hold what this round read; otherwise (another builder, a truncation) the
+   * round reads again. A triggering run past its limit, canceled or gone makes no call: the pass stops with the
+   * positions where they are and the next turn's pass tries again (the turn is never failed by it).
+   */
+  protected async compactIfNeeded(threadId: string, trigger?: Trigger): Promise<void> {
     if (!this.om?.enabled) return;
     const obsCfg = this.om.observation ?? {};
     const tokenMode = obsCfg.tokenThreshold != null;
@@ -647,14 +688,16 @@ export class AgentMemory implements Required<Memory> {
     const keepBudget = Math.floor(threshold / 2);
     const tok = this.om.countTokens ?? approxTokens;
     const sizeOf = (m: MessageRecord) => (tokenMode ? tok(messageText(m.message) ?? '') : 1);
+    const c = await this.conv('compact');
 
     for (let guard = 0; guard < 50; guard++) {
+      const st = await c.memory.omState({ ...c.at, threadId });
+      if (!st) return; // no thread record: nothing of it to observe
       const all = await this.allMessages(threadId);
-      const observedSeq = (await this.runs.get<number>(omKey(threadId, 'observedSeq'))) ?? -1;
-      const unobserved = all.filter((m) => m.seq > observedSeq);
+      const unobserved = all.filter((m) => m.seq > st.observedSeq);
       const total = unobserved.reduce((n, m) => n + sizeOf(m), 0);
       if (total <= threshold) break;
-      const seq = (await this.runs.get<number>(omKey(threadId, 'observeSeq'))) ?? 0;
+      const n = st.observeSeq;
       let remaining = total;
       const block: MessageRecord[] = [];
       for (const m of unobserved) {
@@ -663,37 +706,35 @@ export class AgentMemory implements Required<Memory> {
         remaining -= sizeOf(m);
       }
       if (!block.length) block.push(unobserved[0]!);
-      const blockTokens = block.reduce((n, m) => n + tok(messageText(m.message) ?? ''), 0);
-      // JOURNALED (RunJournal): the same seq again → the LLM does not run, identical summary (replayable). Observer token-tier.
-      const summary = await durableProcessorStep(
-        this.runs as any, omRunId(threadId), `observe:${seq}`,
-        () => observe(resolveModel(this.om!.observerModel, blockTokens), block.map((m) => m.message)),
-      );
-      const newObserved = block.reduce((mx, m) => Math.max(mx, m.seq), observedSeq);
-      await this.runs.put(omKey(threadId, 'observedSeq'), newObserved);
-      // Explicit `Observation[]` (the LOCAL, P2-extended shape — see observational.ts): the durable
-      // MemoryStore port's own Observation type has no fromSeq/toSeq/threadId; every durable Observation
-      // structurally satisfies the local (superset, all-optional-extras) type, so this widens the read
-      // without touching @gnldev/durable.
-      const obs: Observation[] = await this.store.getObservations(threadId);
-      // P2-memory `block` is a seq-ascending prefix of `unobserved` (pushed in
-      // order until keepBudget) → its first/last entries ARE the min/max seq — no extra scan needed.
-      const fromSeq = block[0]!.seq;
-      const toSeq = block[block.length - 1]!.seq;
-      const newObs: Observation = { id: `obs-${seq}`, text: summary, createdAt: Date.now(), sourceIds: block.map((m) => String(m.seq)), level: 0, fromSeq, toSeq, threadId };
-      obs.push(newObs);
-      await this.store.putObservations(threadId, obs);
-      await this.runs.put(omKey(threadId, 'observeSeq'), seq + 1);
+      const blockTokens = block.reduce((k, m) => k + tok(messageText(m.message) ?? ''), 0);
+      const step = await builderStep<ObserveRecord>(this.runs, {
+        threadId, builder: 'observe', n, ...(trigger ? { trigger } : {}),
+        call: async () => {
+          const result = await observeCall(resolveModel(this.om!.observerModel, blockTokens), block.map((m) => m.message));
+          // The block runs from the position after the one read (`:p + 1`) to its last message (P5 step 3).
+          return { record: { text: result.text, fromSeq: st.observedSeq + 1, toSeq: block[block.length - 1]!.seq, sourceSeqs: block.map((m) => m.seq) }, result };
+        },
+      });
+      if (step.outcome === 'skipped') return;
+      if (step.outcome === 'moved') continue;
+      const rec = step.record;
+      const committed = await c.memory.commitObservation({ ...c.at, threadId, n, fromSeq: rec.fromSeq, toSeq: rec.toSeq, text: rec.text, sourceSeqs: rec.sourceSeqs });
+      if (committed === 'moved') continue;
+      const newObs: Observation = { id: `obs-${n}`, text: rec.text, createdAt: Date.now(), sourceIds: rec.sourceSeqs.map(String), level: 0, fromSeq: rec.fromSeq, toSeq: rec.toSeq, threadId };
       // D4-om opt-in vector indexing — no-op when omVectors isn't configured.
-      await this.indexObservationVector(threadId, 0, seq, newObs);
-      await this.reflectIfNeeded(threadId);
+      await this.indexObservationVector(threadId, 0, n, newObs);
+      if ((await this.reflectIfNeeded(threadId, trigger)) === 'skipped') return;
     }
   }
 
-  /** Public compaction — callable from an async buffering worker. */
-  async compact(threadId: string): Promise<void> {
+  /**
+   * Public compaction — callable from an async buffering worker. `trigger`: the run `onCompact` named (MB20), so the
+   * builders' spend counts on it; absent, a pass with no run checks no limit and counts on no run.
+   */
+  async compact(threadId: string, trigger?: { runId?: string; requestRootId?: string }): Promise<void> {
+    refuseUnknownNames('compact', trigger, COMPACT_NAMES);
     this.scoped(threadId);
-    return this.compactIfNeeded(threadId);
+    return this.compactIfNeeded(threadId, trigger?.runId ? { runId: trigger.runId, ...(trigger.requestRootId ? { requestRootId: trigger.requestRootId } : {}) } : undefined);
   }
 
   /** Without making an LLM call: has the threshold been exceeded (buffering decision). */
@@ -703,34 +744,64 @@ export class AgentMemory implements Required<Memory> {
     const tokenMode = obsCfg.tokenThreshold != null;
     const threshold = tokenMode ? obsCfg.tokenThreshold! : (obsCfg.messageThreshold ?? 30);
     const tok = this.om.countTokens ?? approxTokens;
-    const observedSeq = (await this.runs.get<number>(omKey(threadId, 'observedSeq'))) ?? -1;
+    const observedSeq = await this.observedSeq(threadId);
     const unobserved = (await this.allMessages(threadId)).filter((m) => m.seq > observedSeq);
     const total = tokenMode ? unobserved.reduce((n, m) => n + tok(messageText(m.message) ?? ''), 0) : unobserved.length;
     return total > threshold;
   }
 
-  protected async reflectIfNeeded(threadId: string): Promise<void> {
+  /**
+   * The reflection (P6): over the threshold of active observations, the reflector runs as the thread's step
+   * `reflect:<m>` (a stored answer is used, no call), and the level-1 row is committed with `om_reflect_seq` moved and the
+   * observations it read condensed, only while the counter still holds what was read; otherwise read again.
+   * `'skipped'`: the triggering run's limit, cancel or deletion stopped the call.
+   */
+  protected async reflectIfNeeded(threadId: string, trigger?: Trigger): Promise<'skipped' | undefined> {
     const obsThreshold = this.om?.reflection?.observationThreshold ?? 40;
-    const obs: Observation[] = await this.store.getObservations(threadId);
-    const active = obs.filter((o) => !o.condensed);
-    if (active.length <= obsThreshold) return;
-    const seq = (await this.runs.get<number>(omKey(threadId, 'reflectSeq'))) ?? 0;
-    const condensedText = await durableProcessorStep(
-      this.runs as any, omRunId(threadId), `reflect:${seq}`,
-      () => reflect(this.om!.reflectionModel ?? this.om!.observerModel, active),
-    );
-    for (const o of obs) if (!o.condensed) o.condensed = true;
-    // P2-memory a reflect-level observation still covers a real source range —
-    // the min/max over the ranges of the observations it condenses. Pre-P2 (range-less) inputs are
-    // skipped so a partial mix never fabricates a bogus range.
-    const ranged = active.filter((o) => o.fromSeq != null && o.toSeq != null);
-    const range = ranged.length ? { fromSeq: Math.min(...ranged.map((o) => o.fromSeq!)), toSeq: Math.max(...ranged.map((o) => o.toSeq!)), threadId } : {};
-    const newObs: Observation = { id: `obs-r${seq}`, text: condensedText, createdAt: Date.now(), sourceIds: active.map((o) => o.id), level: 1, ...range };
-    obs.push(newObs);
-    await this.store.putObservations(threadId, obs);
-    await this.runs.put(omKey(threadId, 'reflectSeq'), seq + 1);
-    // D4-om opt-in vector indexing — no-op when omVectors isn't configured.
-    await this.indexObservationVector(threadId, 1, seq, newObs);
+    const c = await this.conv('reflect');
+    for (let guard = 0; guard < 50; guard++) {
+      const st = await c.memory.omState({ ...c.at, threadId });
+      if (!st) return undefined;
+      const active = (await this.observations(threadId)).filter((o) => !o.condensed);
+      if (active.length <= obsThreshold) return undefined;
+      const m = st.reflectSeq;
+      // A reflect-level observation still covers a real source range — the min/max over the ranges of the observations
+      // it condenses. Range-less (pre-P2) inputs are skipped so a partial mix never fabricates a bogus range.
+      const ranged = active.filter((o) => o.fromSeq != null && o.toSeq != null);
+      const range = ranged.length ? { fromSeq: Math.min(...ranged.map((o) => o.fromSeq!)), toSeq: Math.max(...ranged.map((o) => o.toSeq!)) } : {};
+      const step = await builderStep<ReflectRecord>(this.runs, {
+        threadId, builder: 'reflect', n: m, ...(trigger ? { trigger } : {}),
+        call: async () => {
+          const result = await reflectCall(this.om!.reflectionModel ?? this.om!.observerModel, active);
+          return { record: { text: result.text, sourceIds: active.map((o) => o.id), ...range }, result };
+        },
+      });
+      if (step.outcome === 'skipped') return 'skipped';
+      if (step.outcome === 'moved') continue;
+      const rec = step.record;
+      const committed = await c.memory.commitReflection({
+        ...c.at, threadId, m, text: rec.text, sourceIds: rec.sourceIds,
+        ...(rec.fromSeq !== undefined && rec.toSeq !== undefined ? { fromSeq: rec.fromSeq, toSeq: rec.toSeq } : {}),
+      });
+      if (committed === 'moved') continue;
+      const newObs: Observation = {
+        id: `obs-r${m}`, text: rec.text, createdAt: Date.now(), sourceIds: rec.sourceIds, level: 1,
+        ...(rec.fromSeq !== undefined && rec.toSeq !== undefined ? { fromSeq: rec.fromSeq, toSeq: rec.toSeq, threadId } : {}),
+      };
+      // D4-om opt-in vector indexing — no-op when omVectors isn't configured.
+      await this.indexObservationVector(threadId, 1, m, newObs);
+      return undefined;
+    }
+    return undefined;
+  }
+
+  protected async observations(threadId: string): Promise<Observation[]> {
+    const c = await this.conv('getObservations');
+    return c.memory.getObservations({ ...c.at, threadId }) as Promise<Observation[]>;
+  }
+  protected async putObservations(threadId: string, observations: Observation[]): Promise<void> {
+    const c = await this.conv('putObservations');
+    await c.memory.putObservations({ ...c.at, threadId, observations });
   }
 
   /**
@@ -739,10 +810,11 @@ export class AgentMemory implements Required<Memory> {
    * [level 1] — see both above). No-op if `om.omVectors` isn't configured (the v1 keyword path in
    * `recallObservations` stays the only retrieval mode).
    *
-   * EXACTLY-ONCE / idempotency: the embed call is journal-memoized the SAME way observe/reflect already
-   * are — `durableProcessorStep` under the SAME `om:<threadId>` runId, keyed `vec:<level>:<seqKey>` — so a
-   * replay that re-enters this seq (e.g. the "durable twist" cross-instance-replay scenario tested above)
-   * does NOT re-embed (no duplicate embedding cost/non-determinism). The vector id handed to
+   * EXACTLY-ONCE / idempotency: the embed call is memoized on the store as the THREAD's step
+   * (`observationEmbedding`: the thread-owned `steps` row `proc:vec:<level>:<seqKey>`, IN5) — never under a
+   * pseudo-run, which the run-id grammar refuses (`om:` is a reserved family) — so a replay that re-enters
+   * this seq (e.g. the "durable twist" cross-instance-replay scenario tested above) does NOT re-embed (no
+   * duplicate embedding cost/non-determinism). The vector id handed to
    * `store.upsert` is DETERMINISTIC (`om:<threadId>:<level>:<seqKey>`, stable across re-compactions of the
    * SAME observation) so even if `upsert` itself ran twice (e.g. a crash between the memoized embed
    * completing and the upsert landing, then a retry) it OVERWRITES the same row rather than creating a
@@ -751,15 +823,13 @@ export class AgentMemory implements Required<Memory> {
    * deterministic-id upsert is idempotent without any extra CAS/dedup machinery, so there's nothing
    * further to journal.
    */
-  protected async indexObservationVector(threadId: string, level: number, seqKey: number, o: Observation): Promise<void> {
+  protected async indexObservationVector(threadId: string, level: 0 | 1, seqKey: number, o: Observation): Promise<void> {
     const ov = this.om?.omVectors;
     if (!ov) return;
     const ns = this.omVectorNs;
-    const id = `${omRunId(threadId)}:${level}:${seqKey}`;
-    const [embedding] = await durableProcessorStep(
-      this.runs as any, omRunId(threadId), `vec:${level}:${seqKey}`,
-      () => ov.embed([o.text]),
-    );
+    // The vector's id, stable across re-compactions of the same observation (not a run id).
+    const id = `om:${threadId}:${level}:${seqKey}`;
+    const embedding = await observationEmbedding(this.runs, threadId, level, seqKey, async () => (await ov.embed([o.text]))[0]!);
     // An observation is the model's summary of what the person said, so it is THEIRS: labelled with
     // the thread's owner (the ONE answer, `threadOwnerOf`), which is what `eraseSubject` deletes by.
     // Written ownerless it survived every erasure. A staff or ownerless thread has no end user to
@@ -792,7 +862,7 @@ export class AgentMemory implements Required<Memory> {
     this.scoped(threadId);
     const q = query.trim().toLowerCase();
     if (!q) return [];
-    const obs: Observation[] = await this.store.getObservations(threadId);
+    const obs: Observation[] = await this.observations(threadId);
     return obs
       .filter((o) => o.text.toLowerCase().includes(q))
       .map((o) => ({
@@ -839,7 +909,7 @@ export class AgentMemory implements Required<Memory> {
       warnNamespaceNotReported(this.om.omVectors.store);
       return this.recallObservations(threadId, query);
     }
-    const obsById = new Map((await this.store.getObservations(threadId)).map((o) => [o.id, o as Observation]));
+    const obsById = new Map((await this.observations(threadId)).map((o) => [o.id, o as Observation]));
     // The namespace check is the partition: a root memory's query is not narrowed (the port cannot ask
     // for "no namespace"), so an organization's vector for a thread of the same bare id, carrying the
     // same per-thread `obsId`, would rank here and answer with the root's unrelated observation. ADR-0001:
@@ -881,7 +951,8 @@ export class AgentMemory implements Required<Memory> {
     return this.wm?.scope === 'resource' && resourceId ? workingMemoryScope.resource(resourceId) : workingMemoryScope.thread(threadId);
   }
   protected async readWM(threadId: string, resourceId?: string): Promise<Record<string, unknown>> {
-    const v = await this.store.getWorkingMemory(this.wmKey(threadId, resourceId));
+    const c = await this.conv('getWorkingMemory');
+    const v = await c.memory.getWorkingMemory({ ...c.at, key: this.wmKey(threadId, resourceId) });
     return v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
   }
 
@@ -917,64 +988,80 @@ export class AgentMemory implements Required<Memory> {
   async applyWorkingMemoryUpdate(threadId: string, patch: any, resourceId?: string): Promise<Record<string, unknown>> {
     this.scoped(threadId);
     const key = this.wmKey(threadId, resourceId);
+    // The store's update is a merge retried on a lost race (P7), so two processes lose no update; the lock keeps one
+    // process's own updates from spending those retries on each other.
+    const scope = this.wm?.scope === 'resource' && resourceId ? { kind: 'subject' as const, id: resourceId } : { kind: 'thread' as const, id: threadId };
     return this.withWmLock(key, async () => {
-      const merged = deepMerge(await this.readWM(threadId, resourceId), patch);
-      await this.store.setWorkingMemory(key, merged);
-      return merged;
+      const c = await this.conv('applyWorkingMemoryUpdate');
+      return (await c.memory.updateWorkingMemory({
+        ...c.at, scope, merge: (cur) => deepMerge(cur && typeof cur === 'object' ? (cur as Record<string, unknown>) : {}, patch),
+      })) as Record<string, unknown>;
     });
   }
   /** The THREAD's working memory — never a person's, whatever the thread is called. */
   async getWorkingMemory(threadId: string): Promise<string | undefined> {
     this.scoped(threadId);
-    const data = await this.store.getWorkingMemory(workingMemoryScope.thread(threadId));
-    if (data === undefined) return undefined;
+    const c = await this.conv('getWorkingMemory');
+    const data = await c.memory.getWorkingMemory({ ...c.at, key: workingMemoryScope.thread(threadId) });
+    if (data === undefined || data === null) return undefined;
     return typeof data === 'string' ? data : JSON.stringify(data);
   }
   async setWorkingMemory(threadId: string, value: string): Promise<void> {
     this.scoped(threadId);
-    await this.store.setWorkingMemory(workingMemoryScope.thread(threadId), value);
+    const c = await this.conv('setWorkingMemory');
+    await c.memory.setWorkingMemory({ ...c.at, key: workingMemoryScope.thread(threadId), data: value });
   }
 
   // ── Track 3: thread + resource management ─────────────────────────────────────
+  // The thread's record is the store's `threads` row (design §3b.1): one record, one owner rule, the same rows a run's
+  // admission, the erasure and the thread purge read and write.
   async getThreadResource(threadId: string): Promise<string | undefined> {
     this.scoped(threadId);
-    return threadRecordOwner(await this.store.getThread(threadId));
+    const c = await this.conv('getThreadResource');
+    return c.memory.getThreadResource({ ...c.at, threadId });
   }
+  /**
+   * A thread created by the developer, outside any run, through the store's thread record: its owner is decided as a
+   * run's admission decides it — `resourceId` names the person whose thread it is, `''` names nobody. A thread that
+   * already exists keeps its owner; the title and metadata given are written over it, as before.
+   */
   async createThread(input: { id?: string; resourceId: string; title?: string; metadata?: Record<string, unknown> }): Promise<ThreadRecord> {
     refuseUnknownNames('createThread', input, CREATE_THREAD_NAMES);
     const id = this.scoped(input.id ?? genId('th'));
-    const now = Date.now();
-    const rec: ThreadRecord = { id, resourceId: input.resourceId, title: input.title, metadata: input.metadata, createdAt: now, updatedAt: now };
-    // An organization's thread gets its owner record from the organization's memory view itself
-    // (`withOrgStorage`'s upsertThread → `recordThreadCreated`), for this writer and every other.
-    await this.store.upsertThread(rec);
-    return rec;
+    const c = await this.conv('createThread');
+    const caller = input.resourceId ? { kind: 'user' as const, id: input.resourceId } : { kind: 'unknown' as const };
+    const out = await c.memory.createThread({
+      ...c.at, threadId: id, caller, ...(input.title !== undefined ? { title: input.title } : {}), ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
+    });
+    if (out.created || (input.title === undefined && input.metadata === undefined)) return out.record as ThreadRecord;
+    return this.updateThread(id, { ...(input.title !== undefined ? { title: input.title } : {}), ...(input.metadata !== undefined ? { metadata: input.metadata } : {}) });
   }
   async getThreadById(threadId: string): Promise<ThreadRecord | undefined> {
     this.scoped(threadId);
-    return this.store.getThread(threadId);
+    const c = await this.conv('getThreadById');
+    return c.memory.getThread({ ...c.at, threadId }) as Promise<ThreadRecord | undefined>;
   }
-  /** A resource's threads (createdAt ASC — parity). */
   /** Newest conversation first (createdAt DESC) — the thread-list contract Studio's sidebar renders as-is. */
   async listThreads(opts: { resourceId: string }): Promise<ThreadRecord[]> {
     // '' names nobody: it is not a user whose list would be the ownerless threads.
     if (!opts.resourceId) return [];
-    const page = await this.store.listThreads({ resourceId: opts.resourceId, limit: HUGE });
-    return page.items.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+    const c = await this.conv('listThreads');
+    return ((await c.memory.listThreads({ ...c.at, resourceId: opts.resourceId })) as ThreadRecord[])
+      .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
   }
   /** All threads (studio global) — same createdAt DESC contract as listThreads, independent of adapter order. */
   async listAllThreads(): Promise<ThreadRecord[]> {
-    return (await this.store.listThreads({ limit: HUGE })).items
+    const c = await this.conv('listAllThreads');
+    return ((await c.memory.listAllThreads({ ...c.at })) as ThreadRecord[])
       .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
   }
   async updateThread(threadId: string, patch: { title?: string; metadata?: Record<string, unknown> }): Promise<ThreadRecord> {
     refuseUnknownNames('updateThread', patch, UPDATE_THREAD_NAMES);
     this.scoped(threadId);
-    const rec = await this.store.getThread(threadId);
-    if (!rec) throw new Error(`thread '${threadId}' does not exist`);
-    const next: ThreadRecord = { ...rec, ...patch, updatedAt: Date.now() };
-    await this.store.upsertThread(next);
-    return next;
+    const c = await this.conv('updateThread');
+    return c.memory.updateThread({
+      ...c.at, threadId, ...(patch.title !== undefined ? { title: patch.title } : {}), ...(patch.metadata !== undefined ? { metadata: patch.metadata } : {}),
+    }) as Promise<ThreadRecord>;
   }
   /**
    * Delete a thread WITH ITS RUNS, and everything else it owns — `purgeThread` in @gnldev/durable, the
@@ -1001,56 +1088,26 @@ export class AgentMemory implements Required<Memory> {
     const vectors = ov
       ? { delete: (where: Parameters<NonNullable<typeof ov.store.delete>>[0]) => ov.store.delete!({ ...where, ...(ns ? { namespace: ns, [VECTOR_PARTITION]: ns } : {}) }) }
       : undefined;
+    // The legacy memory store's rows of the thread too, where a storage still has one (a thread written before the
+    // upgrade carried it): the store's own rows go with the thread's purge.
     await purgeThread(toJournal(this.runs), threadId, {
-      memory: this.store,
+      ...(this.storage.memory ? { memory: this.storage.memory } : {}),
       ...(vectors ? { vectors } : {}),
       ...(opts.allowInFlight ? { allowInFlight: true } : {}),
     });
   }
-  /** COPY a thread (messages/WM/OM) into a new thread (common thread-clone semantics + ancestry). */
+  /**
+   * COPY a thread (messages, working memory, observations) into a new thread: the store's resumable copy (P12) — the
+   * new thread's record names the source as its parent; a thread that names a person is copied only to that person.
+   */
   async cloneThread(srcThreadId: string, opts: { newThreadId?: string; resourceId?: string } = {}): Promise<ThreadRecord> {
     refuseUnknownNames('cloneThread', opts, CLONE_THREAD_NAMES);
     this.scoped(srcThreadId);
     if (opts.newThreadId !== undefined) this.scoped(opts.newThreadId);
-    const src = await this.store.getThread(srcThreadId);
-    const resourceId = opts.resourceId ?? threadRecordOwner(src) ?? 'default';
-    const dst = opts.newThreadId ?? genId('th');
-    const msgs = (await this.store.getMessages(srcThreadId, { limit: HUGE })).items;
-    if (msgs.length) await this.store.appendMessages(dst, msgs.map((m) => ({ ...m, threadId: dst })));
-    const wm = await this.store.getWorkingMemory(workingMemoryScope.thread(srcThreadId));
-    if (wm !== undefined) await this.store.setWorkingMemory(workingMemoryScope.thread(dst), wm);
-    const obs = await this.store.getObservations(srcThreadId);
-    if (obs.length) await this.store.putObservations(dst, obs);
-    // Also copy the OM RunJournal counters (observedSeq/observeSeq/reflectSeq). Otherwise the clone
-    // would re-observe the already-copied observations from scratch (double observation) AND the `obs-${seq}`
-    // ids would collide with the copied observations (observeSeq/reflectSeq start at 0 but the obs array is already full).
-    for (const k of OM_LEAVES) {
-      const v = await this.runs.get<number>(omKey(srcThreadId, k));
-      if (v !== undefined) await this.runs.put(omKey(dst, k), v);
-    }
-    const now = Date.now();
-    const rec: ThreadRecord = { id: dst, resourceId, title: src?.title, metadata: src?.metadata, parentThreadId: srcThreadId, createdAt: now, updatedAt: now };
-    await this.store.upsertThread(rec);
-    return rec;
-  }
-
-  /** Minimal record + optional title for an implicit thread (run without calling createThread). */
-  protected async ensureThreadIndexed(threadId: string, resourceId: string, firstText?: string): Promise<void> {
-    const existing = await this.store.getThread(threadId);
-    if (existing) {
-      // An ownerless entry takes its owner the first time a run with one continues the thread; whether
-      // that run may, the gate (`admitThreadRun`) already decided.
-      if (!threadRecordOwner(existing) && resourceId) await this.store.upsertThread({ ...existing, resourceId, updatedAt: Date.now() });
-      return;
-    }
-    const now = Date.now();
-    const title = firstText ? firstText.replace(/\s+/g, ' ').trim().slice(0, 80) : undefined;
-    // No owner record here: this runs inside a run, whose gate (`admitThreadRun`) already wrote it.
-    await this.store.upsertThread({ id: threadId, resourceId, title, createdAt: now, updatedAt: now });
-    if (this.titleGen && firstText) {
-      void Promise.resolve(this.titleGen(firstText))
-        .then((t) => { const s = (t ?? '').trim(); return s ? this.updateThread(threadId, { title: s.slice(0, 80) }) : undefined; })
-        .catch(() => {});
-    }
+    const c = await this.conv('cloneThread');
+    const out = await c.memory.cloneThread({
+      ...c.at, srcThreadId, newThreadId: opts.newThreadId ?? genId('th'), ...(opts.resourceId !== undefined ? { resourceId: opts.resourceId } : {}),
+    });
+    return out.record as ThreadRecord;
   }
 }

@@ -12,11 +12,12 @@
 // version — instead of a spend ceiling going quiet in production six weeks later.
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
 import { withDurableModel } from '../src/durable-model.js';
 import { upgradeFormat, stampFormat, JOURNAL_FORMAT_VERSION } from '../src/format.js';
 import { flattenUsage, finishReasonText } from '../src/sdk-compat.js';
 import { createMockModel, finalTextResult } from './mock.js';
+import { readStepRecord } from './store-seed.js';
 
 const installedAiVersion = (() => {
   try {
@@ -36,7 +37,7 @@ describe(`AI SDK record contract — ai@${installedAiVersion}`, () => {
     const m = withDurableModel(model, { journal, runId: 'contract-1' });
     await (m as any).doGenerate({ prompt: [] });
 
-    const rec: any = await journal.get(runKeys.model('contract-1', 0));
+    const rec: any = await readStepRecord(journal, 'contract-1', 0);
     expect(rec, because('no model record was journaled at all')).toBeDefined();
 
     // Not `rec.usage.inputTokens === 10`: the POINT is that whatever shape the SDK produced, the

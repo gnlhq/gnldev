@@ -1,10 +1,9 @@
 // Greenfield storage contracts — the SAME suite runs against both InMemoryStorage and SqliteStorage
 // → concrete proof of "portability" (every storage satisfies the same contract). + composite/capability verification.
 import { describe, it, expect } from 'vitest';
-import { newDb } from 'pg-mem';
-import { InMemoryStorage, composite, requireCapability, CapabilityError, toJournal } from '../src/index.js';
+import { InMemoryStorage, requireCapability, CapabilityError, toJournal, JOURNAL_GUARANTEES } from '../src/index.js';
+import { seedModelStep } from './store-seed.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
-import { PostgresStorage } from '../src/postgres-storage.js';
 import { memoryConformance } from './memory-conformance.js';
 import type { Storage, MessageRecord, ThreadRecord } from '../src/index.js';
 
@@ -38,9 +37,8 @@ try {
 } catch {
   // node:sqlite unavailable (old Node / flag) → SQLite suite is skipped.
 }
-// Postgres: fresh db per test via pg-mem (in-memory real SQL).
-const pgmemPool = () => { const { Pool } = newDb().adapters.createPg(); return new Pool(); };
-storages.push(['PostgresStorage(pg-mem)', () => new PostgresStorage({ pool: pgmemPool() }), { exactCas: false, serialisesAppends: false }]);
+// Postgres: no cell here. pg-mem is refused by name; the same memory cases (`memoryConformance`) run on a real Postgres in
+// integration-real.test.ts (GNL_INTEGRATION=1 / real-backends), where its CAS answers and its append serialisation are exact.
 
 for (const [name, make, caps] of storages) {
   // The port-skip decision comes from the storage's OWN declaration: capability 'none' (or the port not
@@ -77,30 +75,10 @@ for (const [name, make, caps] of storages) {
       if (caps.exactCas) expect(ack2).toBe(false);
     });
 
-    // 8.2 — the queue's terminal writes (qdone/qfail/qatt) rely on this for in-engine fencing (see
-    // @gnldev/queue createWorker: stillOwns()). EXACTLY the same shape as RunJournal's putIfMatch (H1)
-    // test, adapted to WorkStore's flat key schema (no envelope → direct value comparison).
-    it('WorkStore: putIfMatch — matching expected updates, mismatching (stale token) leaves untouched, missing key false', async () => {
-      const b = make();
-      const w = b.work as unknown as {
-        get<T = unknown>(k: string): Promise<T | undefined>;
-        put(k: string, v: unknown): Promise<void>;
-        putIfMatch(k: string, e: unknown, v: unknown): Promise<boolean>;
-      };
-      const key = 'qown:job-x';
-      await w.put(key, 'token-a');
-      const cur = await w.get(key); // roundtripped expected (as the queue's own CAS gate does)
-      expect(await w.putIfMatch(key, cur, 'token-a')).toBe(true); // matched (same owner re-confirms)
-      expect(await w.get(key)).toBe('token-a');
-      // Takeover simulation: another worker (e.g. claim after lock takeover) switches the key to ITS OWN
-      // token — the stale worker's (still expecting 'token-a') terminal write attempt is REJECTED.
-      await w.put(key, 'token-b');
-      expect(await w.putIfMatch(key, 'token-a', 'STALE-WRITE-SHOULD-NOT-LAND')).toBe(false);
-      expect(await w.get(key)).toBe('token-b'); // value PRESERVED — the stale write never landed
-      // Missing key → false (never writes).
-      expect(await w.putIfMatch('qown:missing', 'token-a', 'x')).toBe(false);
-      expect(await w.get('qown:missing')).toBeUndefined();
-    });
+    // (WorkStore putIfMatch — the stale-token fence of the queue's terminal writes — is removed with the key-value port: CHANGELOG
+    // "No handle, journal or view can be read or written by key (K34)" lists `storage.work` `get`, `getMany`, `put`, `putIfMatch`.
+    // The fence is the store's: a worker whose token went stale ends its job as 'lost' and writes nothing, held by
+    // test/store/queue/rules.test.ts.)
 
     it('CacheStore: set/get + TTL expiry + delete', async () => {
       const b = make();
@@ -126,18 +104,9 @@ for (const [name, make, caps] of storages) {
   });
 }
 
-describe('composite + capability', () => {
-  it('per-store override routes correctly + recomputes the capability matrix', async () => {
-    const def = new InMemoryStorage();
-    const cacheStorage = new InMemoryStorage();
-    const b = composite({ default: def, overrides: { cache: cacheStorage } });
-    await b.cache!.set('k', 1);
-    expect(await cacheStorage.cache.get('k')).toBe(1);
-    expect(await def.cache.get('k')).toBeUndefined();
-    expect(b.runs).toBe(def.runs);
-    expect(b.capabilities.cache).toBe('full');
-  });
-
+// (`composite()` is removed: CHANGELOG "Removed: `composite()`, its `CompositeConfig` type, `journalOf` and `frozenGet`. All data of a part
+// lives in one" database, so a per-store override that routes a port elsewhere is no longer a thing.)
+describe('capability', () => {
   it('requireCapability throws CapabilityError for a missing store', () => {
     const fake = {
       name: 'x',
@@ -149,37 +118,34 @@ describe('composite + capability', () => {
     expect(() => requireCapability(fake, 'runs')).not.toThrow();
   });
 
-  // Bug: toJournal was NOT forwarding optional methods (deletePrefix etc.) → studio's org-delete
-  // path returned a "requires deletePrefix support" 501 (even when the underlying SqliteStorage provided it).
-  it('toJournal: forwards RunJournal optional methods (deletePrefix/putIfMatch/incrBy…)', async () => {
-    const s = new SqliteStorage(':memory:'); // SqliteStorage.runs provides deletePrefix/putIfMatch/incrBy
+  // Bug: toJournal was NOT forwarding optional methods (studio's org-delete path returned a 501 "requires ... support" even when the
+  // underlying SqliteStorage provided it). The journal's members are the store's kept reads and counters since the key methods are gone
+  // (CHANGELOG K34: `readRun`, `listRuns`, `listRunsPaged`, `countRuns`, `incrBy`, `getCounters`, `now` are kept).
+  it('toJournal: forwards the RunJournal members the store keeps (incrBy, getCounters, countRuns, listRunsPaged, now) and they work', async () => {
+    const s = new SqliteStorage(':memory:');
     const j = toJournal(s.runs);
-    expect(typeof j.deletePrefix).toBe('function');
-    expect(typeof j.putIfMatch).toBe('function');
-    expect(typeof j.incrBy).toBe('function');
-    // Verify it actually works: write → delete with deletePrefix → gone (studio's org-delete path).
-    await j.put('org:acme:x', 1);
-    await j.put('org:acme:y', 2);
-    expect(await j.deletePrefix!('org:acme:')).toBe(2);
-    expect(await j.get('org:acme:x')).toBeUndefined();
+    for (const m of ['incrBy', 'getCounters', 'countRuns', 'listRunsPaged', 'now'] as const) expect(typeof j[m], m).toBe('function');
+    for (const gone of ['put', 'get', 'deletePrefix', 'putIfMatch', 'applyBatch', 'listKeys'] as const) expect((j as any)[gone], `${gone} is removed`).toBeUndefined();
+    await j.incrBy!('c:x', { tokens: 2 });
+    await j.incrBy!('c:x', { tokens: 3, runs: 1 });
+    expect(await j.getCounters!('c:x')).toEqual({ tokens: 5, runs: 1 });
+    expect(await j.countRuns!()).toBe(0);
   });
 
-  it('toJournal: a RunJournal without a guarantee is refused, naming it — not bridged into a store that promises less', () => {
+  it('toJournal: a RunJournal without a guarantee is refused, naming each of them — not bridged into a store that promises less', () => {
     const bare = {
-      get: async () => undefined, put: async () => {}, putIfAbsent: async () => true,
-      listKeys: async () => [], readRun: async () => [], listRuns: async () => ({ items: [], total: 0 }),
-    } as any; // NO deletePrefix, putIfMatch, applyBatch, incrBy, getCounters, now
-    expect(() => toJournal(bare)).toThrow(/toJournal \(storage\.runs\) was handed a store without `putIfMatch`, `applyBatch`, `incrBy`, `getCounters`, `deletePrefix`, `now`/);
+      readRun: async () => [], listRuns: async () => ({ items: [], total: 0 }),
+    } as any; // no store port: none of the guarantees is kept
+    const missing = JOURNAL_GUARANTEES.map((m) => `\`${m}\``).join(', ');
+    expect(() => toJournal(bare)).toThrow(`toJournal (storage.runs) was handed a store without ${missing}`);
   });
 
-  // P0.3 (AUDIT-R2): toJournal's listRunsPaged bridge — a straight delegation to the
-  // underlying RunJournal.listRuns(q) (unconditional, since RunJournal.listRuns is MANDATORY, unlike
-  // the optional-methods loop above). Proves the filter+pagination contract survives the bridge intact.
+  // P0.3 (AUDIT-R2): toJournal's listRunsPaged bridge — a straight delegation to the underlying RunJournal.listRuns(q) (unconditional,
+  // since RunJournal.listRuns is MANDATORY). Proves the filter+pagination contract survives the bridge intact.
   it('toJournal: bridges listRunsPaged straight through to RunJournal.listRuns (filters + pagination intact)', async () => {
     const storage = new InMemoryStorage();
-    await storage.runs.put('tj-done:model:0', { ok: true });
-    await storage.runs.put('tj-susp:model:0', { ok: true });
-    await storage.runs.put('tj-susp:tool:t1', { status: 'suspended', output: {} });
+    await seedModelStep(storage.runs, 'tj-done', { ok: true }, { end: 'completed' });
+    await seedModelStep(storage.runs, 'tj-susp', { ok: true }, { end: 'suspended' });
     const j = toJournal(storage.runs);
     expect(typeof j.listRunsPaged).toBe('function');
     const page = await j.listRunsPaged!({ status: 'suspended' });

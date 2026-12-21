@@ -13,7 +13,7 @@ const boom: any = { specificationVersion: 'v2', provider: 'x', modelId: 'm', sup
 const SECRETS = /SUPERSECRETKEY123|sk-abcd[e]fghijklmnop1234/;
 
 async function chat(model: any, id: string) {
-  const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model } } } as any, { identify: () => ({ userId: 'u1' }) as any, allowedHosts: ['localhost'] } as any);
+  const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model } } } as any, { allowOpenAccess: true, identify: () => ({ userId: 'u1' }) as any, allowedHosts: ['localhost'] } as any);
   const res = await app.request('http://localhost/agents/chat/chat', { method: 'POST', headers: { 'content-type': 'application/json', host: 'localhost' }, body: JSON.stringify({ id, messages: [{ id: 'm1', role: 'user', parts: [{ type: 'text', text: 'hi' }] }] }) });
   return res.text();
 }

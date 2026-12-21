@@ -4,7 +4,7 @@
 // every worker and survives restarts).
 //
 // Mechanism mirrors compensation.ts's condemn tombstone exactly: one journaled flag under a
-// `runKeys.proc` key (invisible to parseJournalKey → reader/time-travel/forkRun see the run's timeline
+// `runKeys.proc` key (invisible to RECORD_KEY_RE → reader/time-travel/forkRun see the run's timeline
 // unchanged), checked at the run entry points (resume refusal, next to `assertNotCompensated`) AND
 // before every FRESH model step (durable-model.ts) — so a run in-flight on ANOTHER worker stops at its
 // next model-step boundary. REPLAYED steps deliberately do NOT check the flag: replay is deterministic
@@ -17,14 +17,12 @@
 // safety/compliance reasons and silently reviving the same runId would erase that decision's meaning.
 import type { Journal } from './journal.js';
 import { existingRun } from './run-identity.js';
-import { runKeys } from './journal.js';
-import { runCanceled } from './outcome.js';
+import { scopeOf } from './store-scope.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { CANCEL_RUN_NAMES } from './option-names.js';
 
 /** The cancel flag key — a proc-space record (invisible to the run's timeline), runId-prefixed so
  *  `withOrg` isolates it and run-retention sweeps clean it up with the rest of the run. */
-const cancelKey = (runId: string): string => runKeys.proc(runId, '__gnl_canceled');
 
 /** Thrown when a canceled run is (re)started, resumed, or reaches its next fresh model step. */
 export class RunCanceledError extends Error {
@@ -54,18 +52,16 @@ export async function cancelAgentRun(journal: Journal, runId: string, opts: { re
   refuseUnknownNames('cancelAgentRun', opts, CANCEL_RUN_NAMES);
   // A cancel continues a run; it does not begin one. Absent, nothing is written (run-identity.ts).
   await existingRun(journal, runId);
-  const record = { at: Date.now(), ...(opts.reason !== undefined ? { reason: opts.reason } : {}) };
-  await journal.putIfAbsent(cancelKey(runId), record); // first cancel wins — idempotent
-  // Read back rather than trusting `record`: on a re-cancel this call LOST the claim, and the outcome
-  // must carry the ORIGINAL decision's moment — the same idempotency the flag itself promises. One
-  // extra point-read on a rare operator path.
-  const flag = await agentRunCanceled(journal, runId);
-  await runCanceled(journal, runId, flag?.at ?? record.at);
+  // The store's "cancel" (B5-S2): the flag (first cancel wins, its moment and reason kept), the outcome `canceled` by R5
+  // (never over an ending already written), THE ENDING PACKAGE, and the cascade to its delegated descendants.
+  const s = await scopeOf(journal, 'cancelAgentRun');
+  await s.store.cancel.cancelRun({ ...s.at, runId, ...(opts.reason !== undefined ? { reason: opts.reason } : {}) });
 }
 
 /** Whether the run carries the durable cancel flag (undefined-safe on journals without the record). */
 export async function agentRunCanceled(journal: Journal, runId: string): Promise<{ at: number; reason?: unknown } | undefined> {
-  return journal.get<{ at: number; reason?: unknown }>(cancelKey(runId));
+  const s = await scopeOf(journal, 'agentRunCanceled');
+  return s.store.reads.agentRunCanceled({ ...s.at, runId });
 }
 
 /** Throws RunCanceledError if the run was canceled (used by runDurable/streamDurable entry — parity

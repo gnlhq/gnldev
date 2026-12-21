@@ -31,7 +31,7 @@ async function serve(onRequest: (req: IncomingMessage, res: ServerResponse) => v
 }
 
 function studio() {
-  return toNodeHandler(createStudioApi({ reader: new InMemoryJournal() }));
+  return toNodeHandler(createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() }));
 }
 
 describe('toNodeHandler — binding to a Node server', () => {

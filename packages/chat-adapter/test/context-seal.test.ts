@@ -41,7 +41,7 @@ const MSG = [{ id: 'm1', role: 'user', parts: [{ type: 'text', text: 'selam' }] 
 describe('chat rotası: bağlam mührü', () => {
   it('istemcinin yazdığı ayrılmış anahtar motora ULAŞMAZ', async () => {
     const { gnl, seen } = spyGnl();
-    const app = createChatRoute({ gnl });
+    const app = createChatRoute({ gnl }, { allowOpenAccess: true });
     await post(app, { runId: 'r1', messages: MSG, context: { [GNL_RESOURCE_ID_KEY]: 'KURBAN', musteriNo: 42 } });
     expect(seen).toHaveLength(1);
     // Ayrılmış anahtar silindi — "bilmiyorum", "istemcinin dediği"ne tercih edilir.
@@ -62,7 +62,7 @@ describe('chat rotası: bağlam mührü', () => {
     // Kolay ama yanlış olurdu: özneyi body.resourceId'den okumak. O da istemcinin beyanıdır ve
     // kapatılan deliğin ta kendisini başka bir alan adıyla geri açardı.
     const { gnl, seen } = spyGnl();
-    const app = createChatRoute({ gnl });
+    const app = createChatRoute({ gnl }, { allowOpenAccess: true });
     await post(app, { runId: 'r3', messages: MSG, resourceId: 'gövdeden', context: {} });
     expect(seen[0]!.resourceId).toBeUndefined();
     expect(seen[0]!.caller).toEqual({ kind: 'unknown' });

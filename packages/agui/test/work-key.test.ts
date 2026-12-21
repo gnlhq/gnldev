@@ -12,8 +12,15 @@
 //   deferred to that one (see its own note): both ship with no auth, so both have deployments that
 //   can name nobody, and turning their 200 into a 400 is not a fix.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, derivedRunId } from '@gnldev/durable';
+import { InMemoryJournal, derivedRunId, runOwnerOf, withOrg } from '@gnldev/durable';
 import { createAguiRoute } from '../src/index.js';
+
+/** The run's frozen request as the store reads it (what `:input` used to hold); undefined when the run has no row. */
+async function inputOf(journal: unknown, runId: string, orgId?: string): Promise<any> {
+  const view = orgId === undefined ? journal : withOrg(journal as never, orgId);
+  const o = await runOwnerOf(view as never, runId);
+  return o.state === 'owned' ? o.record : undefined;
+}
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const mkStream = (arr: any[]) => new ReadableStream({ start(c) { for (const p of arr) c.enqueue(p); c.close(); } });
@@ -36,7 +43,7 @@ function textMock(): any {
 
 function mkRoute(opts: Parameters<typeof createAguiRoute>[1] = {}) {
   const journal = new InMemoryJournal();
-  const handler = createAguiRoute({ journal, agents: { pay: { model: textMock() } } }, opts);
+  const handler = createAguiRoute({ journal, agents: { pay: { model: textMock() } } }, { allowOpenAccess: true, ...opts });
   const post = (body: unknown, headers: Record<string, string> = {}) =>
     handler(new Request('http://x/agents/pay/run', {
       method: 'POST',
@@ -53,7 +60,7 @@ describe('agui route — workKey', () => {
     expect(res.status).toBe(200);
     await res.text();
     const id = derivedRunId('agent:pay', 'resource', 'u-ayse', 'invoice-4471');
-    expect(await journal.get<{ workKey?: string }>(`${id}:input`)).toMatchObject({ workKey: 'invoice-4471' });
+    expect(await inputOf(journal, id)).toMatchObject({ workKey: 'invoice-4471' });
   });
 
   it('runId AND workKey together is refused', async () => {
@@ -81,8 +88,8 @@ describe('agui route — workKey', () => {
     const res = await post({ prompt: 'hi' }, { 'Idempotency-Key': 'gateway-key' });
     expect(res.status).toBe(200);
     await res.text();
-    expect(await journal.get(`${derivedRunId('agent:pay', 'resource', 'u-ayse', 'gateway-key')}:input`)).toBeDefined();
-    expect(await journal.get('gateway-key:input')).toBeUndefined();
+    expect(await inputOf(journal, derivedRunId('agent:pay', 'resource', 'u-ayse', 'gateway-key'))).toBeDefined();
+    expect(await inputOf(journal, 'gateway-key')).toBeUndefined();
   });
 
   it('…and stays a raw id when there is not (the FAZ-1 regression pin)', async () => {
@@ -90,7 +97,7 @@ describe('agui route — workKey', () => {
     const res = await post({ prompt: 'hi' }, { 'Idempotency-Key': 'gateway-key' });
     expect(res.status).toBe(200);
     await res.text();
-    expect(await journal.get('gateway-key:input')).toBeDefined();
+    expect(await inputOf(journal, 'gateway-key')).toBeDefined();
   });
 
   it('a raw body.runId is untouched by any of this', async () => {
@@ -98,7 +105,7 @@ describe('agui route — workKey', () => {
     const res = await post({ runId: 'raw-1', prompt: 'hi' }, { 'Idempotency-Key': 'ignored' });
     expect(res.status).toBe(200);
     await res.text();
-    expect(await journal.get('raw-1:input')).toBeDefined();
+    expect(await inputOf(journal, 'raw-1')).toBeDefined();
   });
 });
 
@@ -115,7 +122,7 @@ describe('agui route — the org in the seal reaches the derivation (REST parity
     const journal = new InMemoryJournal();
     const handler = createAguiRoute(
       { journal, agents: { mutabakat: { model: textMock(), workScope: 'org' } } } as never,
-      opts,
+      { allowOpenAccess: true, ...opts },
     );
     const post = (body: unknown, headers: Record<string, string> = {}) =>
       handler(new Request('http://x/agents/mutabakat/run', {
@@ -132,7 +139,7 @@ describe('agui route — the org in the seal reaches the derivation (REST parity
     expect(res.status).toBe(200);
     await res.text();
     const rest = derivedRunId('agent:mutabakat', 'org', 'org-akme', 'gece-mutabakati');
-    expect(await journal.get<{ workScope?: unknown }>(`org:org-akme:${rest}:input` /* the org partition, as REST writes it */))
+    expect(await inputOf(journal, rest, 'org-akme'))
       .toMatchObject({ workKey: 'gece-mutabakati', workScope: { kind: 'org', value: 'org-akme' } });
   });
 
@@ -145,12 +152,12 @@ describe('agui route — the org in the seal reaches the derivation (REST parity
     expect(res.status).toBe(200);
     await res.text();
     const id = derivedRunId('agent:mutabakat', 'org', 'org-akme', 'gece-mutabakati');
-    expect(await journal.get(`org:org-akme:${id}:input`)).toBeDefined();
+    expect(await inputOf(journal, id, 'org-akme')).toBeDefined();
   });
 
   it('a RESOURCE-scoped agent ignores the org — the scope decides the address, not the request', async () => {
     const { journal, post } = mkRoute({ identify: () => ({ kind: 'subject', id: 'u-ayse', roles: [], orgId: 'org-akme' }) });
     await (await post({ workKey: 'invoice-4471', prompt: 'hi' })).text();
-    expect(await journal.get(`org:org-akme:${derivedRunId('agent:pay', 'resource', 'u-ayse', 'invoice-4471')}:input`)).toBeDefined();
+    expect(await inputOf(journal, derivedRunId('agent:pay', 'resource', 'u-ayse', 'invoice-4471'), 'org-akme')).toBeDefined();
   });
 });

@@ -155,7 +155,7 @@ describe('`memory` as a function of the organization', () => {
 describe('a plain memory object at the root / single tenant', () => {
   it('is served unchanged to a caller with no organization', async () => {
     const s = threadStore('solo');
-    const api = createStudioApi({ reader: new InMemoryJournal(), memory: s.memory }) as unknown as Api;
+    const api = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory: s.memory }) as unknown as Api;
     const list = await (await call(api, '/threads')).json() as Array<{ id: string }>;
     expect(list.map((t) => t.id)).toEqual(['solo-t']);
     expect(await (await call(api, '/threads/solo-t/messages')).text()).toContain('SOLO-SECRET-1');
@@ -257,7 +257,7 @@ describe.each(KINDS)('`%s`', (kind) => {
   });
 
   it('as a plain object with no organizations at all: unchanged', async () => {
-    const api = createStudioApi({ reader: new InMemoryJournal(), [kind]: storeFor(kind, 'solo') } as never) as unknown as Api;
+    const api = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), [kind]: storeFor(kind, 'solo') } as never) as unknown as Api;
     const r = await call(api, path, { method, ...(body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}) });
     expect(r.status).toBe(200);
   });

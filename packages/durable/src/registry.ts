@@ -1,5 +1,4 @@
 import { nestedAgentRunId } from './journal.js';
-import { seedLimits } from './limits.js';
 import { randomUUID } from 'node:crypto';
 
 /**
@@ -13,26 +12,58 @@ function effectiveTimeouts(config: CreateGnlConfig['timeouts'], call: CreateGnlC
   return { modelStepMs: DEFAULT_MODEL_STEP_MS, ...config, ...call };
 }
 
+/**
+ * THE ONE PLACE a run's limits meet the instance's: `createGnl({ limits })` is the default of every run
+ * this instance begins — run(), stream(), a network, and every path that goes through them (the doors,
+ * the queue and the scheduler, a takeover by the executor). A per-call value wins, field by field (the
+ * rule `timeouts` follows). A door that lets a request only TIGHTEN a limit (REST) applies that rule
+ * before it calls here, with these limits counted as the server's. A preset's own limits sit below both.
+ * Applied at the two entries a run is born through (`streamArgs`, `runNetwork`); a sub-agent's run and a
+ * network step's inherit their parent's applied limits (CHILD_RUN_POLICY), so `runAgent` applies nothing.
+ */
+function effectiveLimits(config: RunLimits | undefined, call: RunLimits | undefined): RunLimits | undefined {
+  return config || call ? { ...config, ...call } : undefined;
+}
+
+/**
+ * The protection settings the CALLER itself carried, before the instance's defaults (`createGnl({ limits })`, the
+ * preset) are laid under them. A run that already exists is touched by these only: its record holds the rest
+ * (run.ts `CALL_PROTECTIONS`, recorded-protections.ts).
+ */
+function callProtectionsOf(opts: { limits?: RunLimits; toolPolicy?: CallProtections['toolPolicy']; exclusiveModelStep?: CallProtections['exclusiveModelStep']; replayDisclosure?: CallProtections['replayDisclosure'] }): CallProtections {
+  return {
+    ...(opts.limits ? { limits: opts.limits } : {}),
+    ...(opts.toolPolicy ? { toolPolicy: opts.toolPolicy } : {}),
+    ...(opts.exclusiveModelStep ? { exclusiveModelStep: opts.exclusiveModelStep } : {}),
+    ...(opts.replayDisclosure ? { replayDisclosure: opts.replayDisclosure } : {}),
+  };
+}
+
 let wfAnonCounter = 0; // runWorkflow's anon-fallback uniqueness within a process — see the warn below
 import type { ToolSchemaRuleLike } from './types.js';
 import { decodeStepRecord } from './step-record.js';
 import { stepCountIs, tool as aiTool, jsonSchema } from 'ai';
-import { runDurable, streamDurable, CONTINUES_RECORDED_INPUT } from './run.js';
+import { runDurable, streamDurable, CONTINUES_RECORDED_INPUT, CALL_PROTECTIONS, serializableLimits, RUN_ID_NAMED_BY } from './run.js';
+import { stepBound, protectionsOfRecord, tightenLimits, canon, type CallProtections, type RunProtections } from './recorded-protections.js';
+import { scopeOf } from './store-scope.js';
+import { readCallRow, callIdOf } from './call-row.js';
+import { protectionsRecordOf } from './store/admission/rules.js';
+import { frozenRequestOf, limitColumnsOf } from './run-identity.js';
 import type { StreamBreach } from './run.js';
 import { resolveModel, withModelFallback, type FallbackCandidate } from './model-router.js';
-import { attemptStart, runFailed, runSucceeded, classifyRunError } from './outcome.js';
+import { completeRunOnStore, currentAttemptEpoch, failRunOnStore, classifyRunError } from './outcome.js';
 import { delegationTool, runDelegated, type ChildFrame, childOutcome } from './agent-tool.js';
 import { assertNoCallerSystemMessage } from './request-body.js';
-import { runNetworkAdmitted as runNetworkCore, type NetworkResult, type NetworkTarget } from './network.js';
+import { runNetworkAdmitted as runNetworkCore, endsNetworkRun, type NetworkResult, type NetworkTarget } from './network.js';
 import { acquireRunLock } from './run-lock.js';
 import { claim as journalClaim, runKeys, assertJournalGuarantees } from './journal.js';
 import { argsHash, derivedRunId, DEPLOYMENT_SCOPE, type WorkScope, type WorkScopeKind } from './hash.js';
-import { RunBusyError, runBusyMessage, RunSweptError, RunInputMismatchError, RunOwnerMismatchError, ThreadOwnerMismatchError } from './errors.js';
+import { LimitsRecordContendedError, RunBusyError, runBusyMessage, RunInputMismatchError, RunOwnerMismatchError, ThreadOwnerMismatchError } from './errors.js';
 import { admitThreadRun } from './thread-owner.js';
 import { user, staff, callerOf, callerFromResourceId, userIdOf, resolveCaller, sealFieldsOf, identityOf, runIdentity, admitRun, childIdentity, requestOf, type Caller, type RunIdentity } from './run-identity.js';
 import type { Answerer, Approvers } from './approval-authority.js';
 import { recordIdemConflict } from './idem-ledger.js';
-import { runScoreSample, assertDistinctScorerNames, scoreRunMemoized } from './scoring.js';
+import { runScoreSample, assertDistinctScorerNames, scoreRunMemoized, readRunOutputOf } from './scoring.js';
 import { recordRunScores } from './metrics.js';
 import { attachStreamFacts, resolveStreamFeed } from './agent-stream.js';
 import { effectsRanIn } from './pending-work.js';
@@ -59,15 +90,18 @@ import { streamable } from './generate-as-stream.js';
 import { errorOf } from './event-codec.js';
 import { admitAgentRun } from './run.js';
 import { RunCanceledError } from './cancel.js';
-import { runOwnerOf } from './run-identity.js';
+import { runOwnerOf, workflowInputFingerprint, workflowInputChanged, workflowStartRecord, workflowResumeChanged, warnWorkflowInputChanged, type RunOwner, type WorkflowCallDid } from './run-identity.js';
 import { orgScopeOf } from './organization.js';
 import type { ProcessLiveness } from './process-liveness.js';
-import { refuseCreateGnlNames, refuseRunNames, WORKFLOW_RUN_NAMES, TOOL_DURABILITY_NAMES, CANCEL_RUN_NAMES } from './option-names.js';
+import { refuseCreateGnlNames, refuseRunNames, refuseRunLimitNames, WORKFLOW_RUN_NAMES, TOOL_DURABILITY_NAMES, CANCEL_RUN_NAMES } from './option-names.js';
 import { deferredTaskRunId, deferredContinuationRunId } from './journal.js';
-import { minted, withMintOf, runIdFamilyOf, isDerivedRunId, runRecordKey } from './run-id-grammar.js';
+import { minted, withMintOf, runIdFamilyOf, isDerivedRunId, runRecordKey, workflowStepIdOf, workflowStepKey } from './run-id-grammar.js';
 import { erasureBaseline, assertNotErased } from './erasure-fence.js';
 import { encodeTaskSpec, decodeTaskSpec, taskModel, taskOutcome, continuationPrompt, takeThreadTurn, toolCallIdOf, type TaskSpec } from './deferred.js';
 import type { AnyTool } from './types.js';
+import { refuseBadMaxRetries } from './types.js';
+import { refuseKeyValueJournal, unlessPortMissing } from './store/errors.js';
+import { madeKindOf } from './store/link.js';
 import type { GnlToolContext } from './identity-types.js';
 
 // Registry/DI: a single top-level `createGnl({...})` factory. Register agents/tools, run durably by name.
@@ -459,14 +493,15 @@ export function agentVisibleToOrg(cfg: { orgs?: string[] }, callerOrgId: string 
  */
 export interface WorkflowLike {
   build(): { id: string }[];
-  run(input: any, ctx: { runId: string; journal: Journal }): Promise<any>;
+  /** `journal`: an object that carries the store's link (B8: @gnldev/workflow reads the store through it). */
+  run(input: any, ctx: { runId: string; journal: object }): Promise<any>;
   runResumable?(
     input: any,
-    ctx: { runId: string; journal: Journal },
+    ctx: { runId: string; journal: object },
     // P0.4 resume delivers typed HITL payloads (consumed via ctx.resumeData/
     // waitForResume); signal is the in-process cancel/disconnect path, checked between steps.
-    // FLOW-08: workflowName is mirrored into the `wfrun:` status record (see @gnldev/workflow's
-    // runResumable) so the run registry can show which workflow a run belongs to.
+    // FLOW-08: workflowName is kept with the run's status (see @gnldev/workflow's runResumable) so the run
+    // registry can show which workflow a run belongs to.
     opts?: { maxSteps?: number; resume?: Record<string, unknown>; signal?: AbortSignal; workflowName?: string },
   ): Promise<
     | { status: 'completed'; output: any }
@@ -613,7 +648,6 @@ export interface CreateGnlConfig {
    *   lock on                               (auto owner, ttl 300s — a concurrent duplicate 409s)
    *   strictInput + actor binding on        (one runId = one request, one owner)
    *   conflictLedger on                     (every refusal leaves a PII-free trace)
-   *   tombstonePolicy 'reject'              (a swept runId's late retry is refused, not re-run)
    * JOURNAL GUIDANCE (documented, not enforced): prefer Postgres, and if it replicates, run it with
    * `synchronous_commit = on` and a synchronous standby — a claim acknowledged only by a primary that
    * then fails over can be lost, and with it the exactly-once promise.
@@ -690,6 +724,13 @@ export interface CreateGnlConfig {
    * reasoning model, a long non-streamed generation).
    */
   timeouts?: { modelStepMs?: number; toolMs?: number; claimTtlMs?: number };
+  /**
+   * The limits of every run this instance begins (`RunLimits`: cost, tokens, tool calls, loop detection, the
+   * duplicate and taint ladders, …), through every entry — run(), stream(), networks, the doors, the queue,
+   * the scheduler, a takeover. A per-call `RunOptions.limits` wins, field by field. Through REST a request
+   * may only tighten them (@gnldev/server). Unset: no limit beyond a `preset`'s.
+   */
+  limits?: RunLimits;
 }
 
 /**
@@ -711,17 +752,6 @@ export interface NetworkConfig {
 }
 
 /** Derives a kind from a composite step id (parallel(a+b) / branch(..) / foreach(..) / loop(..) → kind). */
-/**
- * A retry's fallback marker, as written by @gnldev/workflow. Structural rather than imported — the
- * dependency only runs one way (see the WorkflowLike note above) — and checked field by field,
- * because a truthy-only test once let an ordinary step output stand in for one.
- */
-function isFallbackMarker(v: unknown): v is { __gnlFallback: true; attempts: number; stepId: string } {
-  if (!v || typeof v !== 'object') return false;
-  const m = v as Record<string, unknown>;
-  return m.__gnlFallback === true && typeof m.attempts === 'number' && typeof m.stepId === 'string';
-}
-
 function workflowStepKind(id: string): string {
   return id.startsWith('parallel(') ? 'parallel'
     : id.startsWith('branch(') ? 'branch'
@@ -773,9 +803,9 @@ export interface RunOptions {
    *
    * HOW LONG A workKey STAYS UNIQUE: as long as the run record lives — not a minute longer.
    * Recognition is a property of the stored run, not of the text. Size your retention window so it is
-   * at least as long as the longest retry your clients can produce, or turn on tombstones
-   * (`tombstones: true` + `tombstonePolicy: 'reject'`) so a late retry is refused with `409 run_swept`
-   * instead of silently starting the job over.
+   * at least as long as the longest retry your clients can produce. Past it a late retry is refused
+   * with `409 run_swept` (the swept run's tombstone, kept indefinitely unless the sweep is given a
+   * `tombstoneTtlMs`) instead of silently starting the job over; a new workKey is new work.
    *
    * Mutually exclusive with `runId` — passing both is refused at the call, because two identities for
    * one call is a question the engine would have to answer by guessing.
@@ -816,7 +846,7 @@ export interface RunOptions {
   /** Playground tool allow-list: if given, only these tool NAMES are exposed to the model this run
    *  (a subset of the agent's resolved tools). Names not in the resolved set are ignored. */
   tools?: string[];
-  /** W1 (opt-in): per-run cost cap + loop detection — INHERITED by sub-agents. */
+  /** W1 (opt-in): per-run cost cap + loop detection — INHERITED by sub-agents. Wins over `createGnl({ limits })`, field by field. */
   limits?: RunLimits;
   /**
    * These protections lived only on the low-level runDurable args and were unreachable through
@@ -1040,7 +1070,7 @@ export function createGnl(config: CreateGnlConfig) {
     );
   }
   const given = config.storage ? undefined : config.journal;
-  if (given !== undefined && given !== null && (typeof given !== 'object' || typeof (given as Partial<Journal>).get !== 'function' || typeof (given as Partial<Journal>).put !== 'function')) {
+  if (given !== undefined && given !== null && typeof given !== 'object') {
     throw new TypeError(
       `createGnl: \`journal\` expects a Journal object (an InMemoryJournal, or a store's own journal), got ${typeOf(given)}. ` +
         'To use MySQL, Postgres, Mongo or SQLite pass the store instead: `storage: new MysqlStorage({ connectionString })`.',
@@ -1048,8 +1078,17 @@ export function createGnl(config: CreateGnlConfig) {
   }
   const journal: Journal = config.storage ? config.storage.runs : config.journal!;
   if (!journal) throw new Error('createGnl: `storage` or `journal` is required');
+  refuseKeyValueJournal(journal, config.storage ? 'createGnl (storage.runs)' : 'createGnl (journal)', (g) => madeKindOf(g) !== undefined);
   assertJournalGuarantees(journal, config.storage ? 'createGnl (storage.runs)' : 'createGnl (journal)');
   const memSource: Storage | Journal = config.storage ?? config.journal!;
+  // A tool's `maxRetries` is refused where the agents' tools are defined (types.ts refuseBadMaxRetries): the shared
+  // toolset and every agent's own, when given as objects (a toolset resolved per request is checked where it is wrapped).
+  for (const tools of [config.tools, ...Object.values(config.agents ?? {}).map((a) => a?.tools)]) {
+    if (!tools || typeof tools !== 'object') continue;
+    for (const [name, tool] of Object.entries(tools as Record<string, unknown>)) {
+      if (tool && typeof tool === 'object') refuseBadMaxRetries('createGnl', tool as { maxRetries?: unknown }, name);
+    }
+  }
   // A declaration nothing reads. `effectClass` is the tool's half of the policy matrix — it says what
   // a REPEAT of this tool costs — and the only thing that ever reads it is a profile
   // (`limits.sideEffectDuplicates.byClass`, which `preset` fills in; see policy-matrix.ts and
@@ -1194,7 +1233,7 @@ export function createGnl(config: CreateGnlConfig) {
    * that run's caller, cancellation and approvals come down in the frame, the protections it runs
    * under come down as options (CHILD_RUN_POLICY), and taint crosses both ways (agent-tool.ts).
    */
-  function buildSubAgentTools(names: string[] | undefined, rc: RequestContext, parentOpts: RunOptions): ToolSet {
+  function buildSubAgentTools(names: string[] | undefined, rc: RequestContext, parentOpts: RunOptions, parentRunId: string): ToolSet {
     const out: ToolSet = {};
     for (const subName of names ?? []) {
       const sub = agent(subName); // early, clear error if not registered
@@ -1203,7 +1242,10 @@ export function createGnl(config: CreateGnlConfig) {
         journal,
         async (task, nestedRunId, frame) => {
           // The sub-agent's id is the engine's (`agent:<parent>:<call>`): begun here, from the parent's call.
-          const r = await runAgent(subName, minted(childRunOptions(parentOpts, { runId: nestedRunId, prompt: task, context: rc })), frame);
+          // What the child is held to is what its parent RUN is held to — its recorded limits and protections — and not
+          // what the call that happens to execute the parent in this process carried (a takeover carries none).
+          const held = await protectionsOfRun(parentRunId);
+          const r = await runAgent(subName, minted(childRunOptions(held ? withRunProtections(parentOpts, held) : parentOpts, { runId: nestedRunId, prompt: task, context: rc })), frame);
           return { text: r.text, interrupts: r.interrupts, steps: r.steps };
         },
         { agent: subName },
@@ -1348,12 +1390,17 @@ export function createGnl(config: CreateGnlConfig) {
   /** The tool a launcher stands for. */
   const BACKGROUND_BODY = Symbol('gnl.backgroundBody');
   /**
-   * The spec a task executes, recorded by its launcher under the PARENT (the run that made the call, and
-   * whose erasure takes it) before the task exists — a key under the task's own id would be a row of a
-   * run with no owner yet. A takeover of the task reads it there; so does every reader of the call's
-   * outcome, for which it makes the call its task's (call-outcome.ts `callRecordKey`).
+   * The spec a task executes, recorded by its launcher on the PARENT's call row (the run that made the call, and
+   * whose erasure takes it; store `recordTaskSpec`) before the task exists — a row under the task's own id would
+   * be a row of a run with no owner yet. A takeover of the task reads it there; so does every reader of the
+   * call's outcome, for which it makes the call its task's (call-outcome.ts `callRecordKey`).
    */
-  const taskSpecKey = runKeys.taskSpec;
+  async function launcherCallId(parentRunId: string, toolCallId: string): Promise<string> {
+    const s = await scopeOf(journal, 'taskSpec');
+    // The launcher's row (its claim is held while it runs); none — the parent gone — names the engine's id, and the
+    // store refuses the start by the parent ("has no owner for its background call", or the parent's erasure).
+    return (await readCallRow(s, parentRunId, toolCallId))?.callId ?? callIdOf(parentRunId, toolCallId);
+  }
 
   function withBackgroundTools(name: string, tools: ToolSet): ToolSet {
     let out: ToolSet | undefined;
@@ -1383,7 +1430,8 @@ export function createGnl(config: CreateGnlConfig) {
     const runId = deferredTaskRunId(parent.runId, options.toolCallId);
     const spec: TaskSpec = { gnlTask: 1, tool: toolName, parentRunId: parent.runId, toolCallId: options.toolCallId, requestRunId: requestOf(parent), input };
     // First writer wins: a repeated or replayed call executes the spec the first one recorded.
-    await journalClaim(journal, taskSpecKey(spec.parentRunId, spec.toolCallId), spec);
+    const s = await scopeOf(journal, 'startTask');
+    await s.store.toolCalls.recordTaskSpec({ ...s.at, runId: spec.parentRunId, callId: await launcherCallId(spec.parentRunId, spec.toolCallId), taskRunId: runId, spec });
     const args = await taskArgs(name, runId, await taskSpecOf(spec.parentRunId, spec.toolCallId));
     const runs = await executor();
     const scope = orgScopeOf(journal);
@@ -1392,9 +1440,70 @@ export function createGnl(config: CreateGnlConfig) {
   }
 
   async function taskSpecOf(parentRunId: string, toolCallId: string): Promise<TaskSpec> {
-    const spec = decodeTaskSpec(JSON.stringify((await journal.get(taskSpecKey(parentRunId, toolCallId))) ?? null));
+    const s = await scopeOf(journal, 'taskSpec');
+    const stored = await s.store.toolCalls.readTaskSpec({ ...s.at, callId: await launcherCallId(parentRunId, toolCallId) });
+    const spec = decodeTaskSpec(JSON.stringify(stored?.spec ?? null));
     if (!spec) throw new Error(`@gnldev/durable: run '${parentRunId}' recorded no background call '${toolCallId}'`);
     return spec;
+  }
+
+  /**
+   * What a run is held to, from its record: its recorded limits and protections, or — for a run born before they were
+   * recorded with it — its legacy `cfg:limits` row. `undefined` when the run has no record to say.
+   */
+  async function protectionsOfRun(runId: string, record?: unknown): Promise<RunProtections | undefined> {
+    let rec = record;
+    if (rec === undefined) {
+      const owner = await runOwnerOf(journal as any, runId);
+      if (owner.state !== 'owned') return undefined;
+      rec = owner.record;
+    }
+    // The record is rebuilt from the run's limit columns (§9g.1 (1b)); a run born before limits were recorded with it
+    // has its legacy row's values there (`limits_source = 'legacy_row'`, moved by the store's upgrade).
+    return protectionsOfRecord(runId, rec);
+  }
+
+  /**
+   * The limits a network run's members are held to: what its record says (written with its birth), tightened by the
+   * call's own limits, and the tightening recorded. A run with no record of limits (born before they were recorded)
+   * keeps this process's limits as before.
+   */
+  async function heldNetworkLimits(runId: string, call: RunLimits | undefined, process: RunLimits | undefined): Promise<RunLimits | undefined> {
+    let tightened: RunLimits;
+    // The tightening is written compare-and-set on the run's `limits_version` (§4.2; "write a run's limits") and retried
+    // from a fresh read until it lands or the record is already at least as tight: two processes re-entering the run at
+    // once keep the stricter of both (K2-24). Only `limits` moves; the other protection columns are written as they read.
+    const s = await scopeOf(journal, 'heldNetworkLimits');
+    for (let attempt = 0; ; attempt++) {
+      const cols = await s.store.admission.readRunLimits({ ...s.at, runId });
+      const rec = protectionsRecordOf(cols);
+      const held = protectionsOfRecord(runId, rec);
+      if (!held) return process;
+      tightened = tightenLimits(held.limits, call);
+      if (canon(serializableLimits(tightened)) === canon(held.limits)) break;
+      const w = await s.store.admission.writeRunLimits({
+        ...s.at, runId, limits: limitColumnsOf({ ...rec, limits: serializableLimits(tightened) } as never), source: 'tightened',
+        ...(cols?.limitsVersion !== undefined ? { expectedVersion: cols.limitsVersion } : {}),
+      });
+      if (w.outcome === 'written') break;
+      if (w.outcome === 'no-run') return process;
+      if (attempt >= 64) throw new LimitsRecordContendedError(runId, attempt + 1);
+    }
+    // The run this process began holds what this process gave it, closures and all (a semantic gate's `embed`).
+    if (process && canon(serializableLimits(process)) === canon(serializableLimits(tightened))) return process;
+    return Object.keys(tightened).length > 0 ? tightened : undefined;
+  }
+
+  /** `opts` with the protections the run is held to laid over what the call carried: the recorded ones win, the call only tightens a limit. */
+  function withRunProtections(opts: RunOptions, held: RunProtections): RunOptions {
+    const limits = tightenLimits(held.limits, opts.limits);
+    return {
+      ...opts,
+      ...(Object.keys(limits).length > 0 ? { limits } : { limits: undefined }),
+      ...((held.toolPolicy ?? opts.toolPolicy) ? { toolPolicy: (held.toolPolicy ?? opts.toolPolicy)! } : {}),
+      ...((held.exclusiveModelStep ?? opts.exclusiveModelStep) ? { exclusiveModelStep: (held.exclusiveModelStep ?? opts.exclusiveModelStep)! } : {}),
+      ...((held.replayDisclosure ?? opts.replayDisclosure) ? { replayDisclosure: (held.replayDisclosure ?? opts.replayDisclosure)! } : {}),
+    };
   }
 
   /** The parent's recorded owner and thread — whom its background call's runs are for, and where they answer. */
@@ -1404,13 +1513,17 @@ export function createGnl(config: CreateGnlConfig) {
     const owner = await runOwnerOf(journal as any, parentRunId);
     if (owner.state !== 'owned') throw new Error(`@gnldev/durable: run '${parentRunId}' has no owner for its background call`);
     const threadId = (owner.record as { threadId?: unknown } | undefined)?.threadId;
-    return { owner: owner.owner, ...(typeof threadId === 'string' ? { threadId } : {}) };
+    // What the parent is held to is what its background call's runs are held to: its recorded protections are
+    // the call's own for them (a task and the continuation it wakes are part of the request that began them).
+    const held = await protectionsOfRun(parentRunId, owner.record);
+    const protections: CallProtections = held ? { limits: held.limits, ...(held.toolPolicy ? { toolPolicy: held.toolPolicy } : {}), ...(held.exclusiveModelStep ? { exclusiveModelStep: held.exclusiveModelStep } : {}), ...(held.replayDisclosure ? { replayDisclosure: held.replayDisclosure } : {}) } : {};
+    return { owner: owner.owner, ...(typeof threadId === 'string' ? { threadId } : {}), protections };
   }
 
   /** The task's run: the agent's run settings, the task model, the one tool, no memory, as the parent's owner. */
   async function taskArgs(name: string, runId: string, spec: TaskSpec): Promise<any> {
-    const { owner, threadId } = await parentRecordOf(spec.parentRunId, runId);
-    const base = await streamArgs(name, { runId, caller: owner, prompt: encodeTaskSpec(spec), ...(threadId ? { threadId } : {}) });
+    const { owner, threadId, protections } = await parentRecordOf(spec.parentRunId, runId);
+    const base = await streamArgs(name, { runId, caller: owner, prompt: encodeTaskSpec(spec), ...(threadId ? { threadId } : {}), ...protections });
     const launcher = base.tools?.[spec.tool] as Record<symbol, unknown> | undefined;
     const t = launcher?.[BACKGROUND_BODY] as AnyTool | undefined;
     if (!t) throw new Error(`@gnldev/durable: agent '${name}' has no background tool '${spec.tool}' to run task '${runId}' with`);
@@ -1423,7 +1536,7 @@ export function createGnl(config: CreateGnlConfig) {
       caller: runIdentity(owner, runId, { ...(threadId ? { threadId } : {}), parentRunId: spec.parentRunId, ...(spec.requestRunId ? { requestRunId: spec.requestRunId } : {}) }),
       // The call was already gated in the parent (guard, confirm); the task speaks to nobody.
       memory: false, system: undefined, guard: undefined, processors: undefined, approvals: undefined,
-      stopWhen: stepCountIs(2),
+      stopWhen: stepBound(2),
     });
   }
 
@@ -1434,12 +1547,9 @@ export function createGnl(config: CreateGnlConfig) {
    * interrupted is done again instead of dropped.
    */
   function taskLaunch(name: string, args: any): Launch {
-    return async (signal) => {
-      const result: any = await streamDurable({ ...args, abortSignal: signal });
-      const spec = decodeTaskSpec(args.prompt)!;
-      const end: LaunchEnd = (_state, s) => wake(name, spec, s);
-      return Object.assign(result, { end });
-    };
+    const spec = decodeTaskSpec(args.prompt)!;
+    const end: LaunchEnd = (_state, s) => wake(name, spec, s);
+    return Object.assign((signal: AbortSignal) => streamDurable({ ...args, abortSignal: signal }), { end });
   }
 
   /**
@@ -1450,11 +1560,11 @@ export function createGnl(config: CreateGnlConfig) {
   async function continuationFor(name: string, parentRunId: string, toolCallId: string) {
     const runId = deferredContinuationRunId(parentRunId, toolCallId);
     const taskRunId = deferredTaskRunId(parentRunId, toolCallId);
-    const { owner, threadId } = await parentRecordOf(parentRunId, runId);
+    const { owner, threadId, protections } = await parentRecordOf(parentRunId, runId);
     const outcome = await taskOutcome(journal, taskRunId, toolCallId);
     if (!outcome) return undefined;
     const spec = await taskSpecOf(parentRunId, toolCallId);
-    const base = await streamArgs(name, { runId, caller: owner, prompt: continuationPrompt(taskRunId, spec.tool, outcome), ...(threadId ? { threadId } : {}) });
+    const base = await streamArgs(name, { runId, caller: owner, prompt: continuationPrompt(taskRunId, spec.tool, outcome), ...(threadId ? { threadId } : {}), ...protections });
     return { runId, threadId, args: minted({ ...base, caller: runIdentity(owner, runId, { ...(threadId ? { threadId } : {}), parentRunId }) }) };
   }
 
@@ -1535,8 +1645,9 @@ export function createGnl(config: CreateGnlConfig) {
     const runId: string = args.runId;
     // Whether this call lands on a run that already had its input (a retry, a resume): a door's
     // `X-Gnl-Idempotency-Status: replay`. Read before the admission writes a new run's owner.
-    const priorInput = await journal.get<{ prompt?: unknown; messages?: unknown }>(runKeys.input(runId)).catch(() => undefined);
-    const priorRun = priorInput !== undefined && (priorInput.prompt !== undefined || priorInput.messages !== undefined);
+    // The frozen request's `run_details.input IS NOT NULL` (§9g.1 (2)); a read that fails is "no prior input", as before;
+    // a journal with no store port is refused loudly.
+    const priorRun = (await frozenRequestOf(journal, runId).catch(unlessPortMissing(undefined)))?.hasInput === true;
     const runs = await executor();
     const scope = orgScopeOf(journal);
     // A STREAM'S READER IS NOT KEPT WAITING IN SILENCE: when the run's holder is gone and its takeover has to
@@ -1573,6 +1684,8 @@ export function createGnl(config: CreateGnlConfig) {
     if (started.state === 'finished' && !(await lastRunEvent(journal, runId))) {
       const replayed: any = await streamDurable({ ...args });
       Object.defineProperty(replayed, '__gnlPriorRun', { value: priorRun });
+      // The replay is read like a followed run: its id is the run's (a stream result carries none of its own).
+      if (replayed.runId === undefined) Object.defineProperty(replayed, 'runId', { value: runId, enumerable: true });
       attachStreamFacts(replayed, { effectsRan: () => effectsRanIn(journal, runId), feed });
       return { args, followed: replayed };
     }
@@ -1625,8 +1738,8 @@ export function createGnl(config: CreateGnlConfig) {
     if (ending?.state === 'waiting-outcome') throw errorOf(ending.error ?? { message: `run '${followed.runId}' waits for a call's outcome`, name: 'OutcomeUnknownError' });
     if (ending?.state === 'canceled') throw ending.error ? errorOf(ending.error) : new RunCanceledError(followed.runId);
     if (ending?.state === 'failed') throw errorOf(ending.error ?? { message: `run '${followed.runId}' failed` });
-    const returned = await journal.get<{ text?: unknown }>(runKeys.output(followed.runId)).catch(() => undefined);
-    const text = typeof returned?.text === 'string' ? returned.text : (steps[steps.length - 1]?.text ?? '');
+    const returned = await readRunOutputOf(journal, followed.runId);
+    const text = returned ?? (steps[steps.length - 1]?.text ?? '');
     const result: any = {
       runId: followed.runId, text, steps, finishReason, usage, totalUsage: usage,
       toolCalls: steps.flatMap((x: any) => x.toolCalls), toolResults: steps.flatMap((x: any) => x.toolResults),
@@ -1643,6 +1756,7 @@ export function createGnl(config: CreateGnlConfig) {
    */
   async function runAgent(name: string, opts: RunOptions, frame?: ChildFrame) {
     refuseRunNames(`run('${name}')`, opts);
+    const call = callProtectionsOf(opts);
     if (config.preset === 'critical') {
       opts = {
         ...opts,
@@ -1653,7 +1767,6 @@ export function createGnl(config: CreateGnlConfig) {
         limits: { sideEffectDuplicates: { byClass: PRESET_MATRIX.critical, default: PRESET_DEFAULT.critical }, ...(opts.limits ?? {}) },
         strictInput: opts.strictInput ?? true,
         conflictLedger: opts.conflictLedger ?? true,
-        tombstonePolicy: opts.tombstonePolicy ?? 'reject',
       };
     } else if (config.preset === 'assistant' || config.preset === 'headless') {
       // Hafif profiller: YALNIZ tekrar-politikası matrisi (+ assistant'ta dürüst anlatım default'u).
@@ -1696,7 +1809,7 @@ export function createGnl(config: CreateGnlConfig) {
     const subTools = buildSubAgentTools(a.agents, rc, {
       ...opts,
       ...((serverIdentity.resourceId ?? opts.actor) ? { actor: serverIdentity.resourceId ?? opts.actor } : {}),
-    });
+    }, runId);
     const wfTools = buildWorkflowTools(a.workflows, {
       ...((serverIdentity.resourceId ?? opts.actor) ? { actor: serverIdentity.resourceId ?? opts.actor } : {}),
     });
@@ -1741,11 +1854,12 @@ export function createGnl(config: CreateGnlConfig) {
       approvals: frame?.approvals ?? opts.approvals,
       ...((frame?.answerer ?? opts.answerer) ? { answerer: frame?.answerer ?? opts.answerer } : {}),
       ...(config.approvers ? { approvers: config.approvers } : {}),
-      stopWhen: stepCountIs(a.maxSteps ?? 12),
+      stopWhen: stepBound(a.maxSteps ?? 12),
       ...(opts.temperature != null ? { temperature: opts.temperature } : {}),
       ...(opts.topP != null ? { topP: opts.topP } : {}),
       ...(processors.length ? { processors } : {}),
       ...(opts.limits ? { limits: opts.limits } : {}),
+      [CALL_PROTECTIONS]: call,
       // Forward the protections that were previously runDurable-only.
       ...(opts.toolPolicy ? { toolPolicy: opts.toolPolicy } : {}),
       // FAZ-4 critical-profile forwards (no-ops unless set — see RunOptions).
@@ -1788,6 +1902,8 @@ export function createGnl(config: CreateGnlConfig) {
   /** Everything `streamDurable` is called with for this agent and call — resolved once, the same way `runAgent` resolves it. */
   async function streamArgs(name: string, opts: RunOptions): Promise<any> {
     refuseRunNames(`stream('${name}')`, opts);
+    const call = callProtectionsOf(opts);
+    opts = { ...opts, limits: effectiveLimits(config.limits, opts.limits) };
     if (config.preset === 'critical') {
       opts = {
         ...opts,
@@ -1798,7 +1914,6 @@ export function createGnl(config: CreateGnlConfig) {
         limits: { sideEffectDuplicates: { byClass: PRESET_MATRIX.critical, default: PRESET_DEFAULT.critical }, ...(opts.limits ?? {}) },
         strictInput: opts.strictInput ?? true,
         conflictLedger: opts.conflictLedger ?? true,
-        tombstonePolicy: opts.tombstonePolicy ?? 'reject',
       };
     } else if (config.preset === 'assistant' || config.preset === 'headless') {
       // Hafif profiller: YALNIZ tekrar-politikası matrisi (+ assistant'ta dürüst anlatım default'u).
@@ -1837,7 +1952,7 @@ export function createGnl(config: CreateGnlConfig) {
     const subTools = buildSubAgentTools(a.agents, rc, {
       ...opts,
       ...((serverIdentity.resourceId ?? opts.actor) ? { actor: serverIdentity.resourceId ?? opts.actor } : {}),
-    });
+    }, runId);
     const wfTools = buildWorkflowTools(a.workflows, {
       ...((serverIdentity.resourceId ?? opts.actor) ? { actor: serverIdentity.resourceId ?? opts.actor } : {}),
     });
@@ -1876,11 +1991,12 @@ export function createGnl(config: CreateGnlConfig) {
       approvals: opts.approvals,
       ...(opts.answerer ? { answerer: opts.answerer } : {}),
       ...(config.approvers ? { approvers: config.approvers } : {}),
-      stopWhen: stepCountIs(a.maxSteps ?? 12),
+      stopWhen: stepBound(a.maxSteps ?? 12),
       ...(opts.temperature != null ? { temperature: opts.temperature } : {}),
       ...(opts.topP != null ? { topP: opts.topP } : {}),
       ...(processors.length ? { processors } : {}),
       ...(opts.limits ? { limits: opts.limits } : {}),
+      [CALL_PROTECTIONS]: call,
       // + B3(a): same protection forwards as run(), now INCLUDING lock (streamDurable enforces
       // it — see the stream lock note above; FAZ-7: heartbeat parity with run() included).
       ...(opts.toolPolicy ? { toolPolicy: opts.toolPolicy } : {}),
@@ -1906,6 +2022,8 @@ export function createGnl(config: CreateGnlConfig) {
       // a person can read. Only present when the id was DERIVED — a raw runId declared nothing.
       ...(identity.work ? { workKey: identity.work.workKey, workScope: identity.work.workScope } : {}),
       ...(opts.messages ? { messages: opts.messages } : { prompt: opts.prompt }),
+      // The door that made the id says what its caller holds instead (run.ts RUN_ID_NAMED_BY): wording only.
+      ...((opts as Record<symbol, unknown>)[RUN_ID_NAMED_BY] !== undefined ? { [RUN_ID_NAMED_BY]: (opts as Record<symbol, unknown>)[RUN_ID_NAMED_BY] } : {}),
     } as any);
   }
 
@@ -1929,6 +2047,11 @@ export function createGnl(config: CreateGnlConfig) {
   ): Promise<NetworkResult> {
     const net = config.networks?.[name];
     if (!net) throw new Error(`network '${name}' is not registered`);
+    refuseRunLimitNames(`runNetwork('${name}'): limits`, opts.limits);
+    // What the CALL itself carried, apart from this process's defaults: a network run that already exists is held to its
+    // record, and the call may only tighten it (decision K-2, K2-19).
+    const callLimits = opts.limits;
+    opts = { ...opts, limits: effectiveLimits(config.limits, opts.limits) };
     const rc = opts.context ?? {};
     // Ajan yollarıyla AYNI öncelik: mühürlü kimlik kazanır, gövdeden gelen ancak mühür yokken.
     const serverIdentity = sealOf(rc, opts);
@@ -1993,43 +2116,50 @@ export function createGnl(config: CreateGnlConfig) {
     // The same entry as every run kind (run-identity.ts admitRun): an existing run — even one whose
     // record is gone but whose rows remain — is refused to a caller who may not act on it, and a
     // re-entry runs as the recorded owner.
-    const { acting } = await admitRun(journal, runId, caller, {
+    const { acting, attemptEpoch } = await admitRun(journal, runId, caller, {
       ...(effectiveActor ? { actor: effectiveActor } : {}),
       ...(effectiveThreadId ? { threadId: effectiveThreadId } : {}),
       ...(identity.work ? { workKey: identity.work.workKey, workScope: identity.work.workScope } : {}),
       network: name,
-    });
-    const netIdentity = runIdentity(acting, runId, effectiveThreadId ? { threadId: effectiveThreadId } : {});
-    // Targets are set up BEFORE the router model → an unregistered agent gives a clear error before model resolution.
-    // A network's sub-agent is born like any agent run (runAgent), one frame below the network run; interrupts propagate upward.
-    const targets: Record<string, NetworkTarget> = {};
-    for (const subName of net.agents) {
-      const sub = agent(subName); // early, clear error if not registered
-      targets[subName] = {
-        description: sub.description,
-        // The same birth as an agent-as-tool child (runAgent), one frame below the network run.
-        // `child` is the network's run arguments for this step: its mark goes on to the member's run.
-        run: (task, nestedRunId, child) =>
-          runDelegated(journal, runId, nestedRunId, requestOf(netIdentity), async () => {
-            const r = await runAgent(subName, withMintOf(childRunOptions(
-              { limits: opts.limits, context: rc, ...(effectiveActor ? { actor: effectiveActor } : {}), ...(opts.channel ? { channel: opts.channel } : {}) },
-              { runId: nestedRunId, prompt: task },
-            ), child), { identity: childIdentity(netIdentity, nestedRunId), parentRunId: runId, ...(opts.approvals ? { approvals: opts.approvals } : {}) });
-            return { text: r.text, interrupts: r.interrupts, ...childOutcome(r.steps) };
-          }),
-      };
-    }
-    const routerModel = await materializeModel(await resolveDyn(net.router, rc), runId);
-    // The network's limits are the request's: its children measure them here (limits.ts registerSubRun).
-    if (opts.limits) await seedLimits(journal, runId);
-    return runNetworkCore({
-      runId,
-      journal,
-      routerModel,
-      agents: targets,
-      task: opts.task,
-      system: net.system ? await resolveDyn(net.system, rc) : undefined,
-      maxIterations: net.maxIterations,
+      // The run's limits are written with its birth, like any run's (recorded-protections.ts): a re-entry in another
+      // process (the same run id called again after a crash) holds its members to them, not to its own defaults.
+      limits: serializableLimits(opts.limits ?? {}),
+    }, { startsBirth: true }); // a network run on a record opened ahead of it (a queued job, a fire) is admitted by this start
+    // Everything after the admission ends the run: a failure in setting it up (an unregistered member, a model that
+    // cannot be resolved) is the run's `failed`, never a `running` left behind.
+    return endsNetworkRun(journal, runId, attemptEpoch, async () => {
+      const netIdentity = runIdentity(acting, runId, effectiveThreadId ? { threadId: effectiveThreadId } : {});
+      const memberLimits = await heldNetworkLimits(runId, callLimits, opts.limits);
+      // Targets are set up BEFORE the router model → an unregistered agent gives a clear error before model resolution.
+      // A network's sub-agent is born like any agent run (runAgent), one frame below the network run; interrupts propagate upward.
+      const targets: Record<string, NetworkTarget> = {};
+      for (const subName of net.agents) {
+        const sub = agent(subName); // early, clear error if not registered
+        targets[subName] = {
+          description: sub.description,
+          // The same birth as an agent-as-tool child (runAgent), one frame below the network run.
+          // `child` is the network's run arguments for this step: its mark goes on to the member's run.
+          run: (task, nestedRunId, child) =>
+            runDelegated(journal, runId, nestedRunId, requestOf(netIdentity), async () => {
+              const r = await runAgent(subName, withMintOf(childRunOptions(
+                { limits: memberLimits, context: rc, ...(effectiveActor ? { actor: effectiveActor } : {}), ...(opts.channel ? { channel: opts.channel } : {}) },
+                { runId: nestedRunId, prompt: task },
+              ), child), { identity: childIdentity(netIdentity, nestedRunId), parentRunId: runId, ...(opts.approvals ? { approvals: opts.approvals } : {}) });
+              return { text: r.text, interrupts: r.interrupts, ...childOutcome(r.steps) };
+            }),
+        };
+      }
+      const routerModel = await materializeModel(await resolveDyn(net.router, rc), runId);
+      // The network's limits are the request's: its children's spend lands on the request's totals (limits.ts storeSpend).
+      return runNetworkCore({
+        runId,
+        journal,
+        routerModel,
+        agents: targets,
+        task: opts.task,
+        system: net.system ? await resolveDyn(net.system, rc) : undefined,
+        maxIterations: net.maxIterations,
+      });
     });
   }
 
@@ -2086,26 +2216,11 @@ export function createGnl(config: CreateGnlConfig) {
    * check that stays derived-only — on a raw id, handing a run between subjects is a host's own
    * business and always has been. A raw id under any other profile never reaches here.
    *
-   * TOMBSTONE IS UNCONDITIONAL HERE, with no `tombstonePolicy` to soften it, because
-   * `WorkflowRunOpts` has no such field to read: the choice is refuse-or-ignore with nobody to ask,
-   * and a swept derived run whose steps would silently re-fire is the wrong side to guess on.
+   * THE TOMBSTONE of a swept run is not one of these rows: it is asked where a run is born (`claimRunOwner`),
+   * for every named run, on every profile, through every door.
    */
-  async function assertWorkflowAdmissible(name: string, wfRunId: string, input: unknown, opts: WorkflowRunOpts | undefined, work: { workKey: string; workScope: WorkScope } | undefined): Promise<Caller> {
+  async function assertWorkflowAdmissible(name: string, wfRunId: string, input: unknown, opts: WorkflowRunOpts | undefined, work: { workKey: string; workScope: WorkScope } | undefined): Promise<{ acting: Caller; inputChanged: boolean }> {
     const derived = isDerivedRunId(wfRunId);
-    // Which sentence the refusal ends with. A derived id was minted by us and the caller cannot
-    // simply "use a fresh runId" — they would have to name different work — so the two cases do not
-    // get one blurred message.
-    const because = derived
-      ? 'this id was DERIVED from a workKey, so the engine vouches for it on every profile'
-      : "the 'critical' profile vouches for a named run";
-    if ((await journal.get(runRecordKey(wfRunId, 'swept'))) !== undefined) {
-      await recordIdemConflict(journal, { runId: wfRunId, code: 'run_swept' });
-      throw new RunSweptError(
-        `@gnldev/durable: workflow run '${wfRunId}' was retention-swept — its dedup window is gone; a late retry must not silently re-run the steps (${because}). ` +
-          (derived ? 'Name the work differently, or verify the external system first.' : 'Use a fresh runId.'),
-        { runId: wfRunId },
-      );
-    }
     // THE OWNER OF A DERIVED WORKFLOW RUN — `assertRunAdmissible`'s §6 row, same both-sides-present
     // rule and same reason. A call with no subject is the org/operator case the ownership rule
     // exempts (the nightly reconciliation names nobody on purpose), and a run with no frozen subject
@@ -2116,7 +2231,8 @@ export function createGnl(config: CreateGnlConfig) {
     // read it), while the second holds this door's input fingerprint. Two keys, two questions.
     if (derived) {
       const asking = userIdOf(workflowCaller(opts));
-      const frozenOwner = (await journal.get<{ resourceId?: string }>(runKeys.input(wfRunId)))?.resourceId;
+      const ownerNow = await runOwnerOf(journal as any, wfRunId);
+      const frozenOwner = ownerNow.state === 'owned' ? (ownerNow.record?.resourceId as string | undefined) : undefined;
       if (frozenOwner && asking && frozenOwner !== asking) {
         await recordIdemConflict(journal, { runId: wfRunId, code: 'run_owner_mismatch', detail: { owner: frozenOwner, requested: asking } });
         throw new RunOwnerMismatchError(
@@ -2128,39 +2244,40 @@ export function createGnl(config: CreateGnlConfig) {
         );
       }
     }
-    // The owner is recorded BEFORE the fingerprint below writes the run's first row: a row with no
-    // owner record reads as an existing, ownerless run (run-identity.ts), i.e. nobody's to start.
-    const acting = await enterWorkflowRun(name, wfRunId, opts, work);
-    const inputHash = argsHash(input);
-    const frozen = await journal.get<{ hash?: string }>(runRecordKey(wfRunId, 'wf', '_input'));
+    // The run's stored fingerprint is read first (the same one read, earlier): it says whether this call starts the run, and so
+    // what its birth record keeps for a later resume to be compared with (K-7b B36, B95, B101).
+    // The fingerprint is the run's `wf_input_hash` on the store (B8; no `<runId>:wf:_input` key).
+    const frozen = await (async () => {
+      const sc = await scopeOf(journal, 'runWorkflow');
+      const h = (await sc.store.admission.readFrozenRequest({ ...sc.at, runId: wfRunId }))?.wfInputHash;
+      return h === undefined ? undefined : { hash: h };
+    })();
     // RESUME ESCAPES (denetçi blokeri — F7'nin K6 dersi, workflow'a taşınmış hali): the REAL resume
     // surfaces (Studio inbox, @gnldev/server's resume route) re-send NO input — `input` arrives
     // undefined and `opts.resume` carries the HITL payload. Both are journal-anchored resume
     // intents, not new content: admit them instead of 409'ing the approval path to death.
     const resumeIntent = frozen !== undefined && (input === undefined || opts?.resume !== undefined);
-    if (frozen === undefined) {
-      // K4: the claim's boolean IS decision data — a same-instant twin with DIFFERENT input can
-      // lose the claim silently and then run as if ITS input were the frozen one. The loser
-      // re-reads and holds itself to the winner's fingerprint.
-      const won = await journalClaim(journal, runRecordKey(wfRunId, 'wf', '_input'), { hash: inputHash, at: Date.now() });
-      if (!won) {
-        const winner = await journal.get<{ hash?: string }>(runRecordKey(wfRunId, 'wf', '_input'));
-        if (winner?.hash !== undefined && winner.hash !== inputHash) {
-          await recordIdemConflict(journal, { runId: wfRunId, code: 'run_input_mismatch', detail: { expectedHash: winner.hash, actualHash: inputHash } });
-          throw new RunInputMismatchError(
-            `@gnldev/durable: workflow run '${wfRunId}' was concurrently started with DIFFERENT input (fingerprint ${winner.hash} != ${inputHash}) — one runId carries one request.`,
-            { runId: wfRunId, expectedHash: winner.hash, actualHash: inputHash },
-          );
-        }
-      }
-    } else if (!resumeIntent && frozen.hash !== undefined && frozen.hash !== inputHash) {
-      await recordIdemConflict(journal, { runId: wfRunId, code: 'run_input_mismatch', detail: { expectedHash: frozen.hash, actualHash: inputHash } });
-      throw new RunInputMismatchError(
-        `@gnldev/durable: workflow run '${wfRunId}' was started with DIFFERENT input (fingerprint ${frozen.hash} != ${inputHash}) — one runId carries one request; use a fresh runId for new content.`,
-        { runId: wfRunId, expectedHash: frozen.hash, actualHash: inputHash },
-      );
-    }
-    return acting;
+    // A resume that brings input carries content (K-7b B77/B87): it is compared with the content the run was STARTED
+    // with, in the form its birth record keeps (B95) — warned about once the call is admitted (B94), never refused.
+    const comparing = resumeIntent && input !== undefined;
+    // The ONE digest a call takes for the guard below (`argsHash`); a start also reads from it whether the input is plain,
+    // and keeps it on the birth record for a later resume to compare with (no second digest, no extra write: B101). A
+    // resume is never refused, so it takes none here (the empty string is never read for one).
+    const form: { plain?: boolean } = {};
+    let inputHash = '';
+    // An input that cannot be digested (a cycle, a top-level function or symbol) fails where the base failed: AFTER the owner
+    // record is written and the caller admitted, with the same error (B106) — so the failure waits for the entry below.
+    let undigestible: { error: unknown } | undefined;
+    if (!resumeIntent) { try { inputHash = argsHash(input, form); } catch (error) { undigestible = { error }; } }
+    // The owner is recorded BEFORE the fingerprint below writes the run's first row: a row with no
+    // owner record reads as an existing, ownerless run (run-identity.ts), i.e. nobody's to start.
+    // A START's fingerprint is decided INSIDE the admission (first wins where none is stored; another one refuses the
+    // whole entry, its ledger line appended): a same-instant twin with DIFFERENT input is held to the winner's (K4).
+    const { acting, owner } = await enterWorkflowRun(name, wfRunId, opts, work, undefined, frozen === undefined && !undigestible ? workflowStartRecord(input, inputHash, form.plain === true) : undefined, !resumeIntent && !undigestible ? inputHash : undefined);
+    if (undigestible) throw undigestible.error;
+    const inputChanged = comparing && workflowResumeChanged(owner, input);
+    // Said by the caller, after the call (it knows the run's state then), and only once the call is admitted.
+    return { acting, inputChanged };
   }
 
   /**
@@ -2168,17 +2285,23 @@ export function createGnl(config: CreateGnlConfig) {
    * owner or not — and a re-entry runs as the RECORDED owner; a caller who may not act on the run is
    * refused. Returns who the run acts for.
    */
-  async function enterWorkflowRun(name: string, runId: string, opts: WorkflowRunOpts | undefined, work: { workKey: string; workScope: WorkScope } | undefined): Promise<Caller> {
+  async function enterWorkflowRun(name: string, runId: string, opts: WorkflowRunOpts | undefined, work: { workKey: string; workScope: WorkScope } | undefined, content?: { input: unknown }, birthExtra?: Record<string, unknown>, wfInputHash?: string): Promise<{ acting: Caller; inputChanged: boolean; owner: RunOwner }> {
     const seal = sealOf(opts?.context ?? {}, opts);
     const actor = seal.resourceId ?? opts?.actor;
     const thread = seal.threadId ?? opts?.threadId;
-    const { acting } = await admitRun(journal, runId, workflowCaller(opts), withMintOf({
+    // `content` is given only by the door that has no fingerprint of its own (a raw id off the critical profile): the
+    // input is fingerprinted ONCE here — into the birth record of a new run (no extra write), or to compare with the
+    // record of a run started earlier. A resume and a call without input bring no content and are neither (B36).
+    const fingerprint = content ? workflowInputFingerprint(content.input) : undefined;
+    const { acting, owner } = await admitRun(journal, runId, workflowCaller(opts), withMintOf({
       ...(actor ? { actor } : {}),
       ...(thread ? { threadId: thread } : {}),
       ...(work ? { workKey: work.workKey, workScope: work.workScope } : {}),
       workflow: name,
-    }, opts));
-    return acting;
+      ...(fingerprint !== undefined ? { inputHash: fingerprint } : {}),
+      ...birthExtra,
+    }, opts), { writesOutcome: false, enters: true, ...(wfInputHash !== undefined ? { wfInputHash } : {}) });
+    return { acting, inputChanged: workflowInputChanged(owner, fingerprint), owner };
   }
 
   /** A workflow's caller: its parent run's (child run), else the call's (callerOfCall). */
@@ -2220,7 +2343,7 @@ export function createGnl(config: CreateGnlConfig) {
     // `del('mem:')` yapıyor — `mem:` ise TÜM kullanıcıların thread hafızasının kökü. Kendi verisini
     // silme hakkı, herkesin verisini silme yetkisine dönüşüyor. `thread`, `om`, `xid` ... aynı sınıf.
     //
-    // Kontrol BURADA, `critical` bloğundan da önce: o blok `<runId>:swept` okuyor ve
+    // Kontrol BURADA, `critical` bloğundan da önce: o blok
     // `<runId>:wf:_input` claim'liyor — reddedilecek bir ad, reddedilmeden önce anahtar yaratamaz.
     // Anonim üretilen `wf-<ad>-<ms>-...` id'leri (runWorkflowInner) süzgeçten doğal geçer: kökleri
     // rezerve ailelerin hiçbiri değil. Beyan edilmemiş runId burada sorgulanmaz — o yol henüz bir ad
@@ -2258,7 +2381,7 @@ export function createGnl(config: CreateGnlConfig) {
     //   runId REQUIRED            (exactly-once without a stable key is a contradiction)
     //   step policy               (a declared sideEffect step must carry recover — strict-critical's analog)
     //   tombstone reject          (a swept id's late retry is refused, not silently re-run)
-    //   input fingerprint         (one runId = one input; frozen first-wins at `<runId>:wf:_input`)
+    //   input fingerprint         (one runId = one input; decided first-wins inside the admission)
     //   run-lock + heartbeat      (a concurrent duplicate of the same workflow run gets RunBusyError)
     // Refusals land in the conflict ledger (best-effort — workflow opts carry no auditOnReject yet).
     if (config.preset === 'critical') {
@@ -2280,7 +2403,7 @@ export function createGnl(config: CreateGnlConfig) {
         }
       }
       const wfRunId = opts.runId;
-      const acting = await assertWorkflowAdmissible(name, wfRunId, input, opts, wfIdentityGate.work);
+      const { acting, inputChanged } = await assertWorkflowAdmissible(name, wfRunId, input, opts, wfIdentityGate.work);
       const lockTtl = 300_000;
       const lockHandle = await acquireRunLock(journal, wfRunId, `critical-wf-${randomUUID()}`, lockTtl);
       if (!lockHandle) {
@@ -2291,7 +2414,7 @@ export function createGnl(config: CreateGnlConfig) {
       const beat = setInterval(() => { hbInflight = lockHandle.renew(lockTtl).catch(() => false); }, Math.floor(lockTtl / 2));
       (beat as { unref?: () => void }).unref?.();
       try {
-        return await runWorkflowInner(name, wf, input, opts, true, wfIdentityGate.work, acting);
+        return await runWorkflowInner(name, wf, input, opts, true, wfIdentityGate.work, acting, inputChanged);
       } finally {
         clearInterval(beat);
         try { await hbInflight; } catch { /* a failed renew changes nothing about release */ }
@@ -2302,13 +2425,13 @@ export function createGnl(config: CreateGnlConfig) {
     // derived carries the engine's own promise, so the three checks follow the ID here, not the
     // preset. A raw runId falls straight through, exactly as it always has: it is the caller's own
     // name for their own key and nothing was ever vouched for it on this path.
-    const acting = opts?.runId !== undefined && isDerivedRunId(opts.runId)
+    const admitted = opts?.runId !== undefined && isDerivedRunId(opts.runId)
       ? await assertWorkflowAdmissible(name, opts.runId, input, opts, wfIdentityGate.work)
       : undefined;
-    return runWorkflowInner(name, wf, input, opts, undefined, wfIdentityGate.work, acting);
+    return runWorkflowInner(name, wf, input, opts, undefined, wfIdentityGate.work, admitted?.acting, admitted?.inputChanged);
   }
 
-  async function runWorkflowInner(name: string, wf: WorkflowLike, input: unknown, opts?: WorkflowRunOpts, strictSideEffects?: boolean, work?: { workKey: string; workScope: WorkScope }, entered?: Caller): Promise<WorkflowRunResult> {
+  async function runWorkflowInner(name: string, wf: WorkflowLike, input: unknown, opts?: WorkflowRunOpts, strictSideEffects?: boolean, work?: { workKey: string; workScope: WorkScope }, entered?: Caller, enteredChanged?: boolean): Promise<WorkflowRunResult> {
     // The generated fallback is the SAME contract as the chat route's anon fallback: LOUD, never
     // silent — a fresh id per call means a retry of this exact call re-runs every step (zero dedup),
     // which is the framework breaking its own rule quietly. The id is returned on the result
@@ -2330,6 +2453,8 @@ export function createGnl(config: CreateGnlConfig) {
       );
     }
     let wfRunIdentity: RunIdentity;
+    // This call brought other input than the run started with: said after the attempt, when the run's state is known.
+    let inputChanged = enteredChanged === true;
     // SAHİP KAYDI — ilk yazan kazanır (koşum kimliği devir boyunca değişmez). `wfrun:` durum
     // kütüğüyle karışmasın diye ayrı: o "iş akışı nerede", bu "kimin işi".
     {
@@ -2344,13 +2469,25 @@ export function createGnl(config: CreateGnlConfig) {
       // suspended workflow, reading its steps, and (first write wins) becoming its owner. A record
       // with no `resourceId` says what the gates need to hear: this run exists and nobody owns it.
       // (enterWorkflowRun — already done when an admission check ran first, see assertWorkflowAdmissible.)
-      const acting = entered ?? (await enterWorkflowRun(name, runId, opts, work));
+      let acting = entered;
+      if (acting === undefined) ({ acting, inputChanged } = await enterWorkflowRun(name, runId, opts, work, isDerivedRunId(runId) ? undefined : { input }));
       // A re-entry runs as the RECORDED owner; a caller who may not act on this run is refused.
       wfRunIdentity = runIdentity(acting, runId, { ...(wfThread ? { threadId: wfThread } : {}), ...(opts?.parent?.runId ? { parentRunId: opts.parent.runId } : {}) });
     }
     // The step context carries the run's identity: a step that calls a tool or starts an agent
     // passes it on (`toolContextFor(ctx.identity)`, `runDurable({ caller: ctx.identity })`).
-    const ctx = { runId, journal: journal, identity: wfRunIdentity, ...(strictSideEffects ? { strictSideEffects: true } : {}), ...(opts?.scheduledFor !== undefined ? { scheduledFor: opts.scheduledFor } : {}) };
+    // `inputCompared`: this door has fingerprinted the input itself (above), so the engine's entry (`beginRun`) does not
+    // again (B37), and the engine tells it the state the run was in before the call (B62) — taken off the context
+    // before any step sees it (B59). Only for the engine's own workflows: a plain `WorkflowLike` keeps no step records.
+    // Every workflow gets the mark (B76): an adapter that hands a derived input to an engine workflow inside is compared
+    // once, here, at the outer identity — never again inside. The sentence follows who owns the step records (B88):
+    // only the engine's own workflow answers through `ended`; any other object keeps B82's sentence.
+    // The sentence is chosen ONCE, here, from the object registered under the name (B97): the engine's own workflow tells
+    // what it knew when the call began (`ended`); any other object keeps B82's sentence, whatever runs inside it — an
+    // adapter that hands this context to an inner engine workflow gets the inner one's `ended`, which changes nothing.
+    const engineOwn = (wf as unknown as Record<symbol, unknown>)[Symbol.for('@gnldev/workflow.stepRecords')] === true;
+    let did: WorkflowCallDid = engineOwn ? 'open' : 'called';
+    const ctx = { runId, journal: journal, identity: wfRunIdentity, inputCompared: { ended: (k: 'canceled' | 'open') => { if (engineOwn) did = k; } }, ...(strictSideEffects ? { strictSideEffects: true } : {}), ...(opts?.scheduledFor !== undefined ? { scheduledFor: opts.scheduledFor } : {}) };
     let output: unknown;
     let suspended = false;
     let paused = false;
@@ -2361,7 +2498,10 @@ export function createGnl(config: CreateGnlConfig) {
     // leave none: no `wfrun:` record either (that one is written only on a terminal/suspend transition), so a
     // failed run listed as `completed` — through the scheduler, a queue and a direct `runWorkflow` alike.
     // Written here because this is where every workflow run starts and ends, whoever called it.
-    const attempt = await attemptStart(journal);
+    // The attempt's epoch on the store as this runner begins: its ending is fenced by it (an entry since writes nothing here).
+    let epoch = await currentAttemptEpoch(journal, runId);
+    // A refusal before the workflow's body runs says nothing about the input and does not use up the warning (B98).
+    let refusedBeforeBody = false;
     try {
       if (wf.runResumable) {
         const rOpts = {
@@ -2378,6 +2518,7 @@ export function createGnl(config: CreateGnlConfig) {
         else if (r.status === 'canceled') { canceled = true; stepId = r.stepId; reason = r.reason; }
         else output = r.output;
       } else {
+        if (opts?.maxSteps != null) refusedBeforeBody = true;
         if (opts?.maxSteps != null) throw new Error(`workflow '${name}' does not support step-through (no runResumable)`);
         try {
           output = await wf.run(input, ctx);
@@ -2387,30 +2528,26 @@ export function createGnl(config: CreateGnlConfig) {
         }
       }
     } catch (err) {
-      if (classifyRunError(err) === 'failure') await runFailed(journal, runId, err, Date.now(), attempt);
+      if (inputChanged && !refusedBeforeBody) warnWorkflowInputChanged(journal, runId, did);
+      if (classifyRunError(err) === 'failure') { epoch ??= await currentAttemptEpoch(journal, runId); if (epoch !== undefined && epoch >= 1) await failRunOnStore(journal, runId, epoch, err); }
       throw err;
     }
+    if (inputChanged) warnWorkflowInputChanged(journal, runId, did);
     // Suspended, paused and canceled runs have not ended; only a finished one is `completed`.
-    if (!suspended && !paused && !canceled) await runSucceeded(journal, runId, Date.now(), attempt);
+    if (!suspended && !paused && !canceled) { epoch ??= await currentAttemptEpoch(journal, runId); if (epoch !== undefined && epoch >= 1) await completeRunOnStore(journal, runId, epoch); }
     const steps: WorkflowRunResult['steps'] = [];
+    // Each top-level step's row on the store (`wf:<step id>`): its output, and THE FALLBACK MARKER beside its counter
+    // when the output came from a retry's fallback (the fallback's stored key and the attempts spent).
+    const sc = await scopeOf(journal, 'runWorkflow');
     for (const s of wf.build()) {
-      // A plain `get`, deliberately: @gnldev/workflow writes this marker with a plain `put` for
-      // exactly this reason. Its retry COUNTER cannot be read here — on a backend with `incrBy` it
-      // lives in a counter map rather than the field, so a naive read would return nothing on
-      // Sqlite/Postgres while looking correct in memory, and the reader that knows the difference is
-      // in @gnldev/workflow, which this file must not import (see the structural-type note above).
-      //
-      // The `_` is that package's reserved-control-key prefix, and the brand is checked rather than
-      // trusted: an unprefixed key was ALSO the key of a nested step named `fallback`, whose ordinary
-      // output then came back as a substitution marker and made a step that never failed report that
-      // it had. The prefix stops that collision; the brand stops any other value from posing as one,
-      // since what is read here is a journal a host also writes to.
-      const raw = await journal.get<unknown>(runRecordKey(runId, 'wf', `${s.id}:_fallback`));
-      const fallback = isFallbackMarker(raw) ? { attempts: raw.attempts, stepId: raw.stepId } : undefined;
+      const row = await sc.store.workflow.readStep({ ...sc.at, runId, stepKey: workflowStepKey(s.id) });
+      const fb = row?.fallbackStepKey;
+      const fallbackStepId = fb !== undefined ? workflowStepIdOf(fb) : undefined;
+      const fallback = fallbackStepId !== undefined ? { attempts: row!.attempts, stepId: fallbackStepId } : undefined;
       steps.push({
         id: s.id,
         kind: workflowStepKind(s.id),
-        output: decodeStepRecord(await journal.get(runRecordKey(runId, 'wf', s.id))),
+        output: row?.output ? decodeStepRecord(row.output.value) : undefined,
         ...(fallback ? { fallback } : {}),
       });
     }
@@ -2455,7 +2592,34 @@ export function createGnl(config: CreateGnlConfig) {
     return followedRun(runs, { runId, ...(scope !== undefined ? { scope } : {}), journal, after: readCursor(opts.after), state: 'following' });
   }
 
-  const gnl = { agent, run, stream, follow, cancel, listWorkflows, runWorkflow, runNetwork, listNetworks, memory: resolvedMemory, suggestions: suggestionsApi };
+  // A RUN IS BORN IN ITS CALLER'S ORGANIZATION (orgId = runs.org_id): a call on ROOT storage whose caller carries an
+  // organization (`user('ayse', 'org-1')`, `staff('org-1')`, or a door's seal) is the organization's run, so it is
+  // served by the registry this config gives that organization (`scopeConfigToOrg`, as every door and the continuation
+  // of an organization's run build it): born, resumed and continued in that scope, its tools told the organization, and
+  // the organization's purge, erasure, quotas and listings include it. A caller with no organization stays at the root;
+  // a registry already bound to an organization is not re-routed (a caller of another organization meets its gates).
+  const orgRegistries = new Map<string, ReturnType<typeof createGnl>>();
+  const orgOfCall = (o: { caller?: unknown; context?: RequestContext } | undefined): string | undefined => {
+    if (orgScopeOf(journal) !== undefined || !o) return undefined;
+    const sealed = o.context ? serverIdentityOf(o.context).orgId : undefined;
+    if (sealed !== undefined) return sealed;
+    const c = o.caller as { kind?: unknown; orgId?: unknown } | undefined;
+    return c && (c.kind === 'user' || c.kind === 'staff') && typeof c.orgId === 'string' && c.orgId !== '' ? c.orgId : undefined;
+  };
+  const registryOf = (orgId: string): ReturnType<typeof createGnl> => {
+    let g = orgRegistries.get(orgId);
+    if (!g) { g = createGnl(scopeConfigToOrg(config, orgId).config); orgRegistries.set(orgId, g); }
+    return g;
+  };
+  const inOrg = <A extends unknown[], R>(f: (...a: A) => R, optsAt: number) => (...a: A): R => {
+    const org = orgOfCall(a[optsAt] as { caller?: unknown; context?: RequestContext } | undefined);
+    if (org === undefined) return f(...a);
+    return (registryOf(org) as unknown as Record<string, (...x: A) => R>)[f.name]!(...a);
+  };
+  const gnl = {
+    agent, run: inOrg(run, 1), stream: inOrg(stream, 1), follow, cancel, listWorkflows, runWorkflow: inOrg(runWorkflow, 2), runNetwork: inOrg(runNetwork, 1),
+    listNetworks, memory: resolvedMemory, suggestions: suggestionsApi,
+  };
   scopeEntries.set(gnl, { journal, resume: resumeLaunch });
   return gnl;
 }

@@ -13,15 +13,15 @@ const nothingElseListed: [Exclude<Listed, keyof RestApiOptions>] extends [never]
 describe('an option given in the wrong argument', () => {
   it('the list matches the interface', () => { expect(everyOptionListed && nothingElseListed).toBe(true); });
   it('a2aSecret in the config → refused, naming it and where it goes', () => {
-    expect(() => createRestApi({ journal: new InMemoryJournal(), agents: {}, a2aSecret: 's' } as any)).toThrow(/`a2aSecret`.*createRestApi\(config, \{ a2aSecret/s);
+    expect(() => createRestApi({ journal: new InMemoryJournal(), agents: {}, a2aSecret: 's' } as any, { allowOpenAccess: true })).toThrow(/`a2aSecret`.*createRestApi\(config, \{ a2aSecret/s);
   });
   it('two at once are named together', () => {
     expect(() => createRestApi({ journal: new InMemoryJournal(), agents: {}, cors: {}, allowOpenAccess: true } as any)).toThrow(/`allowOpenAccess`, `cors`|`cors`.*`allowOpenAccess`/);
   });
   it('a dev config carrying title, auth and surfaces still works (gnl dev passes it whole)', () => {
-    expect(() => createRestApi({ journal: new InMemoryJournal(), agents: {}, title: 't', auth: undefined, surfaces: [] } as any, { protectionsBanner: false })).not.toThrow();
+    expect(() => createRestApi({ journal: new InMemoryJournal(), agents: {}, title: 't', auth: undefined, surfaces: [] } as any, { allowOpenAccess: true, protectionsBanner: false })).not.toThrow();
   });
   it('the same option given in both places is the caller being explicit → accepted', () => {
-    expect(() => createRestApi({ journal: new InMemoryJournal(), agents: {}, a2aSecret: 's' } as any, { a2aSecret: 's', protectionsBanner: false })).not.toThrow();
+    expect(() => createRestApi({ journal: new InMemoryJournal(), agents: {}, a2aSecret: 's' } as any, { allowOpenAccess: true, a2aSecret: 's', protectionsBanner: false })).not.toThrow();
   });
 });

@@ -61,31 +61,34 @@ const res = await runDurable({ runId: 'order-123', journal, model, tools, prompt
 > **What "never charged twice" actually means:** the guarantee is **at-most-once**. If a step
 > already completed, it's replayed and skipped. But if the crash lands in the narrow window *after* the
 > charge executed and *before* its success was journaled, resume can't know whether the charge went
-> through — so for a side-effect tool with no `recover()` and no `idempotent`/approval, it does **not**
-> silently re-run and does **not** silently continue: it **blocks and asks a human**. Safe direction
-> (never a double charge), but resume is not always seamless.
+> through — so for a side-effect tool with no `recover()` and not `idempotent: true`, it does **not**
+> silently re-run and does **not** silently continue: the run **waits** and a person is asked
+> ("did it happen?"). Safe direction (never a double charge), but resume is not always seamless.
 >
-> Concretely, `runDurable` **throws** `SideEffectRetryBlockedError` — it does not come back in
-> `result.interrupts`, which carries approval suspensions only. Catch it:
+> The same holds when the tool's body **throws** (any thrown value, including the `timeouts.toolMs`
+> limit): gnl cannot tell "threw before the effect" from "threw after it". To say "I did not run",
+> throw `ToolDidNotRunError` (see below).
+>
+> Concretely, `runDurable` **throws** `OutcomeUnknownError` (wire code `outcome_unknown`, HTTP 409) —
+> it does not come back in `result.interrupts`, which carries approval suspensions only. Catch it:
 >
 > ```ts
-> import { SideEffectRetryBlockedError } from '@gnldev/durable';
+> import { OutcomeUnknownError } from '@gnldev/durable';
 >
 > try {
 >   await runDurable({ runId: 'order-123', journal, model, tools, prompt });
 > } catch (e) {
->   if (e instanceof SideEffectRetryBlockedError) {
->     // e.detail.key names the tool call that is in doubt. Ask an authorised person (this is an
->     // approve question: the end user whose work it is cannot answer it), then re-run as staff
->     // (`caller: STAFF`) with approvals: { [toolCallId]: true } — a yes sent before this error
->     // existed answers nothing — or give the tool a recover() so this resolves itself.
+>   if (e instanceof OutcomeUnknownError) {
+>     // The call is in doubt. A person answers in `gnl pending`: "It happened" (declareInDoubtDone)
+>     // or "It did not happen — run it again" (declareInDoubtNotDone). Sending an approval does not
+>     // answer it. Or give the tool a recover() so this resolves itself.
 >   } else throw e;
 > }
 > ```
 >
 > `recover()` is the way to avoid the human: it re-checks the provider and must return
-> `{ done: true, output }` or `{ done: false }`. Any other shape is treated as "could not
-> determine" and lands back on this same gate rather than re-running the effect.
+> `{ done: true, output }` or `{ done: false }`. A `recover()` that throws, or returns any other
+> shape, is no answer: the next rung of the ladder decides.
 
 If you know `generateText`, you already know this — same arguments, same return type. The only addition:
 `runId` + `journal`.
@@ -102,9 +105,10 @@ If you know `generateText`, you already know this — same arguments, same retur
 
 > Guarantee: a side effect is **never repeated for the same `toolCallId`** (call-scoped, replay/resume-safe).
 > Not "the LLM always produces the exact same text" — if there's a recorded entry, it's replayed; everything
-> past the crash point runs live. A call whose outcome is unknown (after a crash/timeout) is first checked
-> against the provider via `tool.recover?()`; if it's still unknown, the system **blocks and asks for
-> approval instead of silently retrying** (see "Human-in-the-loop").
+> past the crash point runs live. A call whose outcome is unknown (after a crash, or after a side-effecting
+> body threw, a tool time limit included) is first checked against the provider via `tool.recover?()`;
+> if it's still unknown, the system **waits and asks a person instead of silently retrying** (see
+> "Human-in-the-loop").
 >
 > **Scope caveat (important):** the default dedup is keyed by `toolCallId`. If the model re-plans the *same
 > business action* under a **new** `toolCallId` (with identical or slightly different args — a
@@ -112,8 +116,11 @@ If you know `generateText`, you already know this — same arguments, same retur
 > `limits.sideEffectDuplicates: 'suspend'` stops the repeat and asks a human — without a key nothing can tell
 > "the same work again" from "two of the same, on purpose". With *different* args it is a new call. For
 > "this action happens once" without a question, give the tool its identity: `idempotency: 'args'` /
-> `idempotencyKey` (next section). A tool that declares no `sideEffect` is treated as one — declare
-> `sideEffect: false` on a read tool.
+> `idempotencyKey` (next section). A tool that declares nothing (no `sideEffect`, no `idempotent`) is
+> treated as side-effecting, on both paths where it matters: when its process dies mid-call, and when its
+> body throws — either way the run asks whether the effect happened instead of handing the error to the model
+> or running it again. Declare `sideEffect: false` on a read tool, so its errors simply reach the model. A
+> later release makes the declaration mandatory.
 
 ## A run outlives its caller (`createGnl`)
 
@@ -306,9 +313,10 @@ run, not of the text. The moment a sweep deletes that run, the key is a stranger
 
 So the number to set is not "how long do I want history"; it is a comparison: **your retention window
 should not be shorter than the longest retry your clients can produce.** If you cannot promise that,
-open the tombstones (`tombstones: true` + `tombstonePolicy: 'reject'`) — a late retry is then refused
-with `409 run_swept` instead of quietly starting the job over. A tombstone is a refusal, not an
-answer, and it stores only a **hash** of the key.
+nothing to open: every swept run leaves a tombstone, and a late retry is refused with `409 run_swept`
+instead of quietly starting the job over. A tombstone is a refusal, not an answer, it is found by a digest
+of the id, and it stores only a **hash** of the key. Tombstones are kept until you give the sweep a
+`tombstoneTtlMs`; an id older than that can run again.
 
 ## LLM-aware idempotency (`idempotency: 'args'`)
 
@@ -348,8 +356,10 @@ Every duplicate — including concurrent duplicates inside the same step, which 
 result instead of erroring — collapses into a single execution; the rest receive the journaled output.
 The dedup window is run-scoped by default. Opt into `idempotencyWindow: 'cross-run'` to make the same
 arguments (or logical key) execute once across **all** runs — retried jobs and re-triggered agents
-included. Cross-run records live under the `xrun:` key prefix, outside any run's timeline: run
-retention/sweep never touches them (purge explicitly with `journal.deletePrefix('xrun:')`), and
+included. Cross-run records live in the store's cross-run window, outside any run's timeline: run
+retention/sweep never touches them (purge them on your own schedule with
+`purgeCrossRunClaims(storage)`, or one organization's with `purgeCrossRunClaims(storage, { orgId })`;
+since 0.19 a cross-run record is a row of the store, not a journal record, and no journal has a `deletePrefix`), and
 `withOrg` isolation still applies — including the `options.idempotencyKey` handed to your tool and forwarded to the provider, which carries the org so two organizations using the same `orderId` do NOT collapse into one charge at Stripe. Proof: `test/cross-run-org-key.test.ts`. Proof tests: `test/args-idempotency.test.ts` (reproduces the
 duplicate-toolCallId pattern end-to-end) and `test/cross-run-idempotency.test.ts`.
 
@@ -407,10 +417,49 @@ if (r.interrupts.length) {
 }
 ```
 
-The approval decision is written to the journal as **first-class** (via `claim`, first decision wins):
-even in the "approved but the process crashed before the tool ran" scenario, the decision is durable — the
+The approval decision is written to the journal as **first-class** (via `claim`, first decision wins): the
 next `runDurable` call applies the decision recorded in the journal even if the `approvals` parameter isn't
 passed again.
+
+**An approval answers "may this call run?" — never "did it already run?".** A side-effecting call whose
+outcome is unknown is never run again on the strength of an approval. Its outcome is unknown when its
+process died inside the tool body, and also when its body **threw** (any thrown value, including a tool-level
+time limit, `timeouts.toolMs`). gnl cannot tell "before the effect" from "after the effect" in either case.
+Both causes go through one ladder:
+
+1. The tool's `recover()` is asked. "Happened" → that result is used. "Did not happen" → after a crash
+   the call runs again; after a throw, the thrown error is a plain failure handed to the model now (if a
+   continuation meets the same call again, it is a new attempt within `maxRetries`, `recover()` asked first).
+   A `recover()` that throws, or returns an unreadable shape, is no answer: next rung.
+2. A tool declared `idempotent: true` is attempted again **inside its step**, at once, with the same idempotency
+   key, up to `maxRetries` attempts in total, before anything reaches the model — a `ToolDidNotRunError` too.
+   Before every attempt after the first, its `recover()` (if any) is asked: "happened" ends the call with that
+   result; "did not happen", a throw or an unreadable answer runs the body. Only a body that settled by
+   throwing is attempted again: one whose time limit ran out while it may still be running ends the attempts
+   (its error says it timed out and how many attempts were made), so within one step the attempts of a call never
+   overlap. Between two attempts the engine gives the event loop one turn (no wait, no backoff): an abort or a timer
+   is seen there, and an abort stops the attempts. A later continuation of the run that executes the step again may
+   start an attempt of an `idempotent` tool not declared `sideEffect` while a timed-out body is still alive (a
+   repeat was declared harmless); with `sideEffect: true` the claim the live body holds refuses it.
+   A process that dies between attempts is continued after takeover within the same `maxRetries` (the attempt
+   the kill interrupted counts) on a journal with `readRun`; without it the attempts end and the recorded error
+   answers. Every attempt is visible: one `tool-attempt` event per recorded attempt (`{ toolCallId, toolName,
+   attempt, error?, interrupted? }`) on the executor's event log, 1..N after a kill too, and `attempts` (the
+   bodies that started) on the call's final record, whatever settled it. In the step in which the model receives
+   a success after more than one attempt, a note beside the result says how many attempts the call took (the
+   tool's output is not altered; only this run's own attempts); after a last failure the error it receives says
+   how many attempts were made. A call at its ceiling is a failed call, not a failed run: a continuation of its
+   step answers it with that recorded error. `maxRetries` must be a finite integer >= 1, refused where the tool
+   is defined otherwise.
+3. Otherwise the **outcome question**: the run waits (`OutcomeUnknownError`, wire code `outcome_unknown`,
+   HTTP 409; `waiting-outcome` on the executor), it is not failed, and `gnl pending` lists the call in its
+   "in doubt" group.
+
+A person answers in `gnl pending`: "It happened" (`declareInDoubtDone`: recorded as the result, the tool is
+not run again) or "It did not happen — run it again" (`declareInDoubtNotDone`: the call runs once more as a
+new attempt). The answer covers that one attempt only: if the new attempt dies or throws, the question is
+asked again. Sending an approval again does not answer it. A gate question (guard, taint, repeat) is never
+asked over such a call before the outcome question is answered. A run that never fails asks nothing more.
 
 **`confirm` — the tool's own first-call human gate.** For a tool consequential enough to ask a human
 EVERY fresh call, declare it on the tool itself — no guard factory to remember (a two-step ceremony
@@ -429,8 +478,8 @@ chat `approve()` helper); deny writes a terminal denied record. An approval answ
 was **asked**: a yes sent before the question exists (the id of the next call is predictable) is
 ignored and written nowhere, so it cannot skip the gate — answer the interrupt the run returned. A
 no is kept. Scope: per toolCallId — a model issuing a new call asks again. A
-crashed (`failed`/`running`) attempt is NOT re-asked "confirm before it runs" — that state belongs to
-the recover/reclaim ladder, which knows the effect may already have fired.
+call whose outcome is unknown (its process died, or its body threw) is NOT re-asked "confirm before it
+runs" — that state belongs to the outcome question above, which knows the effect may already have fired.
 
 ### Two questions, two people: `confirm` and `approve`
 
@@ -467,8 +516,9 @@ carry both, one question after the other, and runs only when both are yes (an au
 `taintGuardian` defaults to approve (the requester may be the one who planted the content), `policyGuard`
 rules take `confirm` / `approve`, `mcpFirewall`'s per-run call limit is approve, `limits.taintedSideEffects:
 'suspend'` is approve (`'confirm'` puts that question to the requester), the duplicate and semantic
-questions are confirm, and the question after a crash ("it MAY have already happened") is approve whichever
-gate asked first.
+questions are confirm, and the outcome question ("it MAY have already happened", after a crash or a throw) is
+not a confirm or approve question at all: it is answered in `gnl pending` ("It happened" / "It did not happen
+— run it again"), never by an approval, and it comes before any gate question over that call.
 
 Who is authorised is `createGnl({ approvers })`: absent, staff and the application's own server;
 set, **your rule replaces that default** (it may narrow it, or name an end-user token) and applies to approve
@@ -487,6 +537,63 @@ Calling the engine from your own code: a call that names only `resourceId` is th
 log. Do not forward a browser's `approvals` to the engine blindly from your application server: your server
 is authorised, so what it forwards is a yes from staff. Each approval record names who answered
 (`answeredBy`, `answeredAs: 'staff' | 'requester'`).
+
+## Limits belong to the run
+
+The limits a call gives a run (`limits`), and its `toolPolicy`, `exclusiveModelStep`, `replayDisclosure` and the
+agent's `maxSteps`, are recorded WITH the run: in the same write as its owner record, when it is born. Every later
+way of executing it reads them from there: a takeover by another process, an approval that arrives somewhere else, a
+REST `resume`, `resumeRun`, a background task and the continuation it wakes.
+
+- A call that passes no limits changes nothing: the run continues under the recorded ones.
+- A later call through `createGnl` (a REST request, an approval, `gnl.run` on an existing id) may only **tighten** a recorded limit; the
+  tighter value is recorded and holds from then on. Through REST the server's `limits` still cap whatever was recorded.
+- What a process's own defaults (`createGnl({ limits })`, a `preset`) expand to applies to the runs that process
+  **begins**, never to a run that already exists: a run born under `preset: 'critical'` keeps its protections when a
+  process without a preset takes it over, and the other way round.
+- A host that calls the engine itself (`runDurable`, `streamDurable`, `resumeRun` with `limits`) names the run's
+  limits: what it passes replaces the recorded ones and is recorded (the way to continue a run a limit stopped: raise
+  it, resume). Calls through `createGnl` (`run`, `stream`, so REST and the other doors) can only tighten.
+- A run whose recorded limits cannot be read is refused with `RunLimitsUnreadableError` (`run_limits_unreadable`) and
+  nothing of it runs. On a run born after the upgrade a missing `<runId>:cfg:limits` row changes nothing: the record
+  of the run is the truth, the row is only a copy. **Known limit, runs born before the upgrade:** old code wrote that
+  row only for a run that had limits, so there a missing row cannot be told from "born without limits"; it reads as no
+  limits and the run is not refused. The same holds for a network run born before the upgrade: its record names no limits, so its
+  members take the limits of the process that runs the step. When the old row is there, the first touch copies it into the run's record, and
+  from then on the row does not matter.
+- A limit value that is not a limit — a string (even `"9"`), an object, `NaN`, `Infinity`, zero, a negative number, a
+  fraction where a count belongs (`maxToolCalls`, `maxSteps`, `loopDetection.maxRepeats`), and for every other field of
+  `RunLimits` a value outside its type (an unknown action or scope in `sideEffectDuplicates`, `taintedSideEffects`,
+  `taintScope`, `taintLifetime`, `loopDetection.onRepeat`, a `strict` that is not a boolean, an object form with a part
+  it cannot take) — is refused where it enters
+  (`createGnl`, `run`/`stream`, `runDurable`/`streamDurable`, `resumeRun`, REST birth and resume) with
+  `InvalidLimitsError` (`invalid_limits`, `400` over REST), before anything is written: no run is born, and a run that
+  exists keeps its record exactly as it was.
+- A limits object must be a plain object (`{}`, `JSON.parse`, `Object.create(null)`; no class instance, no inherited or accessor property): its properties must be ordinary enumerable own data properties; the same holds one level down, for `sideEffectDuplicates`, its `byClass`, each spec in it and its `default`. A REST `limits` that is not an
+  object, or that carries an own `__proto__` or `constructor` key, is `400 invalid_limits`; `createAgentTool` validates `maxSteps` like every other entry. A network run records
+  its limits at birth and its members are held to that record; two processes re-entering it at once keep the stricter
+  of both; if its record keeps changing for 65 attempts the call is refused with `LimitsRecordContendedError`
+  (`limits_record_contended`, `503`, retry the same request). A `Proxy` whose values change between reads is the
+  developer's own code and is not defended against.
+- A sub-agent a run delegates to is held to its parent RUN's recorded limits and protections, tightened by its own
+  options: not to the options of the call that happens to execute the parent in this process (a takeover carries none).
+  A new period made by `rolloverRun` carries the run's limit values; its usage starts again.
+- A network run records its limits with its birth like any run; its members are held to that record (tightened only by
+  the call's own limits), not to the limits of the process that happens to run the step after a crash.
+- Not recorded: `strictInput`, `conflictLedger`, `tombstonePolicy` (they judge a caller's new content or id when a
+  call is admitted; a takeover or an approval brings none).
+- **A step cut off by a crash** (a streamed step whose process died before it finished, so its usage is unknown) is
+  charged, for `maxTokens` and `maxCostUsd`, as much as the most expensive step this run recorded before it (tokens and
+  cost each), never as 0; a run's FIRST step has no earlier step to measure by and is charged an estimate (the
+  request's input by the char/4 heuristic plus the recorded output). **Known limit:** when the cut step really cost more
+  than that charge, the run can pass `maxTokens` or `maxCostUsd` by SEVERAL steps, whether the cut step is the first or
+  a later one. Only `maxSteps` bounds it. Measured over every crash point with a model whose steps differ in size
+  (`maxTokens`; the run alone does N side effects, a takeover after a crash did up to): falling usage 120, 60, 30, 15, 5
+  against 220: 4 steps alone, +4; a spike 10, 10, 300, 10, 10 against 100: 3 alone, +5; a large first step 500 then 10
+  against 300: 1 alone, +7; a process that crashes again and again on a cost limit of 2.50 USD at 1.50 USD a step: 2
+  alone, up to +6. A limit that must hold to the step is a limit you also give `maxSteps`.
+- The step bound is recorded for the agent's `maxSteps`. A stop condition you hand `runDurable` yourself
+  (`stopWhen`) is not: pass it again on `resumeRun`, or the engine's default of 12 steps applies there.
 
 ## Streaming: catching blocked/limit protections
 
@@ -588,12 +695,19 @@ npx tsx examples/no-double-charge.ts   # no API key needed (mock model) — at-m
 | | |
 |---|---|
 | `runDurable(args) → DurableResult` | Drop-in `generateText` + `journal`/`runId`/`guard`/`approvals`. Adds `.interrupts`. Optional `timeouts: { modelStepMs, toolMs, claimTtlMs }` — on timeout `StepTimeoutError` flows through the existing failed/retry/recover paths (opt-in, behavior unchanged if not provided). |
-| `resumeRun(runId, opts)` | Resume a suspended run: reads the prompt and the frozen limits back from the journal, so the resumed turn runs under the same bounds as the original — and as its RECORDED owner. Say who is resuming (`caller: STAFF`, or the owner as `user(id)`); with no caller a user's run is refused. NOT an alias for `runDurable` — that name never existed. |
+| `resumeRun(runId, opts)` | Resume a suspended run: reads the prompt and the run's recorded limits back from the journal, so the resumed turn runs under the same bounds as the original (limits you pass replace them; see [Limits belong to the run](#limits-belong-to-the-run)) — and as its RECORDED owner. Say who is resuming (`caller: STAFF`, or the owner as `user(id)`); with no caller a user's run is refused. NOT an alias for `runDurable` — that name never existed. |
 | `withDurableModel(model, ctx)` / `durableTools(tools, ctx)` | Composable wrappers. |
 | `InMemoryJournal` / `SqliteStorage` (`/sqlite`, journal at `.runs`) | Journal adapters. |
 | `LibsqlStorage` (`/libsql`) | The Sqlite store on the libSQL driver, for a local libSQL file — see below. |
 | `Guard`, `Interrupt`, `Journal`, `DurableResult` | Types. |
 | `resolveModel(spec)` / `registerModelProvider(prefix, factory)` | Turns `'provider/model'` into a model, lazily importing the provider package. Four prefixes ship built in (`openai`, `anthropic`, `google`, `mistral`); a host teaches it more — see below. |
+
+### The shared contract (`@gnldev/durable/contract`)
+
+A subpath of this package that exports only the shared vocabulary: the storage and journal ports and their record types, the `Caller` / `RunIdentity` shapes, owner naming (`ownedName`, `orgPrefix`, ...), capability checks, process-liveness types and the errors that go with them (`ExecutionRevokedError`, `LivenessRequiredError`, ...). Packages that sit on this one (`@gnldev/queue`, `@gnldev/scheduler`, `@gnldev/events`) take these names from it and take what runs (`runDurable`, `createPollLoop`, locks, `executionGrant`) from the root entry.
+
+- **What it is for.** One definition of each contract name. The subpath is a subset of the root entry: every name it exports is a root name and the same binding there (`===`, identical types), so a type or an error class from one is the other's. Importing it loads no third-party package and none of the engine's modules.
+- **What it is not.** It does not make a door installable without this package's dependencies: it ships inside `@gnldev/durable`, so installing it installs the package and its peers (measured: a queue-only install saved nothing). It exports no engine (no `runDurable`, no stores, no `executionGrant`) and not `ENGINE_MINT`; the conformance kit stays at `@gnldev/durable/testing`.
 
 ### A libSQL file (`@gnldev/durable/libsql`)
 
@@ -653,7 +767,6 @@ The banking/defense/medical bundle as ONE opt-in switch — explicit opts still 
 const gnl = createGnl({ journal, agents, preset: 'critical' });
 // = toolPolicy 'strict-critical' + sideEffectDuplicates {action:'suspend', scope:'thread'} + exclusiveModelStep
 //   + an automatic per-run lock (ttl 300s) + strictInput + actor binding + conflictLedger
-//   + tombstonePolicy 'reject'
 ```
 
 What each protection answers, in one line each:
@@ -669,8 +782,27 @@ What each protection answers, in one line each:
   time; the same runId arriving with different content gets `409 run_input_mismatch` (Stripe's
   "same key, different payload" semantics — the *rule* is Stripe's, the *status* is ours: Stripe
   answers 400, we answer 409, because a conflict is what this is). Legitimate flows stay open: driving the run with its own
-  frozen content is a replay, and an approval addressing any journaled toolCallId admits the
-  re-POST — even retried after the record turned terminal.
+  frozen content is a replay; an approval answering a question the run asked and has not answered yet admits a
+  re-POST with a grown body; and the exact request that carried an answer, sent again (an at-least-once retry after
+  a lost response), replays — also after the answer was spent. An approval naming a call that asked nothing, or an
+  answered question sent with other content, does not.
+  Without `strictInput` nothing changes for the caller (a finished run still returns its recorded answer, the
+  new input is ignored), but the first time a process sees the same runId with different content it prints one
+  `console.warn` that says what happened, why, and to use a new runId (it never prints the input). It is
+  said where the refusal would be, with the same legitimate-flow exceptions, once per runId per process (a process
+  that has told many other ids since may tell it again). Only a request that carries content is compared: a call
+  with no prompt and no messages (a resume, an answer turn, a takeover) is never compared, warned about or refused
+  for its input. A workflow run (`runWorkflow` with a raw id, or a standalone `wf.run` over a durable journal) says
+  the same when its input differs from the one it began with (compared in its JSON form, once per start; a workflow
+  used as a step is not a start; a resume that brings input is compared too, on a raw id, a `workKey` and the
+  `critical` profile alike — warning only, in the stored form, after the call is admitted: a request refused first, such
+  as a busy run or `maxSteps` on a workflow that cannot step through, says nothing and does not use up the warning; a run
+  that the `critical` profile or a `workKey` started before this change, or a resume whose form cannot be compared for certain, is never warned about). It says only what is
+  certain: a canceled run says no step runs for the new input; any other run continues from its recorded steps — steps
+  already recorded keep their results, and steps that had not completed may run with the new input; a workflow whose
+  steps the engine does not record (chosen from the object registered under the name, whatever runs inside it) receives
+  the new input and decides itself what to do with it; `strictInput` stays agent-only, and the `critical` profile and a `workKey` keep
+  refusing workflow runs as before.
 - **`actor`** — the runId binds to its first caller (first-wins); a different actor re-driving it
   gets `409 run_actor_mismatch`. No actor on either side = no check: an auth-less deployment has no
   protection here, stated rather than silent.
@@ -684,11 +816,12 @@ What each protection answers, in one line each:
 - **`auditOnReject: 'require'`** — the conflict-ledger append becomes a PRECONDITION of the
   refusal: if the audit store cannot record the "no", the caller gets the audit error, never an
   unrecorded 409. Default `'best-effort'` (the refusal always lands; a failed append warns).
-- **`tombstonePolicy: 'reject'`** — a retention-swept runId's late retry is refused
-  (`409 run_swept`) instead of silently re-running side effects whose dedup window died with the
-  journal. Pair with `sweepRuns({ tombstones: true })`; the REAL contract stays: retention window ≥
-  client retry horizon. `sweepRuns({ suspendedTtlMs })` gives abandoned suspended runs an expiry so
-  they stop accumulating forever.
+- **A swept runId is refused** (`409 run_swept`) instead of silently re-running side effects whose dedup
+  window died with the journal — on every profile, with nothing to switch on: `sweepRuns` leaves a
+  digest-keyed tombstone in the same atomic write as the deletion. `tombstonePolicy: 'ignore'` on a call
+  runs a raw id once more, on purpose. Tombstones are kept indefinitely unless the sweep is given a
+  `tombstoneTtlMs`; the REAL contract stays: retention window ≥ client retry horizon.
+  `sweepRuns({ suspendedTtlMs })` gives abandoned suspended runs an expiry so they stop accumulating forever.
 
 Journal guidance: prefer Postgres, run with synchronous replication if it replicates (see Production
 deployment notes below). And the single-home bound, restated where it matters: every
@@ -713,7 +846,7 @@ policy, so nobody writes a policy per tool (`PRESET_MATRIX`, `policy-matrix.ts`)
 | *(no class)* | ask | refuse | ask |
 
 `assistant` also defaults `replayDisclosure` to `'explain'`. `assistant` and `headless` turn on the
-repeat matrix only; the hardening pack above (`strictInput`, lock, ledger, tombstones, `recover`/key
+repeat matrix only; the hardening pack above (`strictInput`, lock, ledger, `recover`/key
 required) is `critical`'s. A tool's `effectClass` is read only through a profile: without `preset` (or
 `limits.sideEffectDuplicates.byClass`) it does nothing and `createGnl` warns, naming the tools. Declare
 `sideEffect: false` on a read tool, or an undeclared one asked twice waits for a person too.
@@ -732,9 +865,46 @@ a **read-before-write** sibling (`createProduct` ↔ `findProduct`) so the agent
 record before acting — and for the same-key half, the framework leg exists: a tool-level
 `lookup(input, { idempotencyKey })` hook is consulted before the FIRST attempt of a side-effect tool
 (`{exists: true, output}` journals the found result without firing; a throw is fail-open with a loud
-warn). `lookup` answers BEFORE the first attempt; `recover` answers the crash window AFTER a failure
+warn). `lookup` answers BEFORE the first attempt; `recover` answers the crash window AFTER a crash or a throw
 — distinct on purpose — the source of truth is never the conversation, and the LAST line of defense
 is always a unique constraint or upsert in the external system itself.
+
+### `ToolDidNotRunError`: "I did not run"
+
+A side-effecting tool that throws leaves its outcome unknown (see the ladder under "Human-in-the-loop").
+When the body knows nothing external was done, it can say so:
+
+```ts
+import { tool } from 'ai';
+import { z } from 'zod';
+import { gnlTool, ToolDidNotRunError } from '@gnldev/durable';
+
+declare function chargeCard(amount: number): Promise<{ chargeId: string }>;
+
+export const charge = gnlTool(tool({
+  description: 'Charges the card.',
+  inputSchema: z.object({ amount: z.number() }),
+  execute: async ({ amount }) => {
+    if (amount <= 0) throw new ToolDidNotRunError('amount must be positive'); // nothing was charged
+    return await chargeCard(amount);
+  },
+}), { sideEffect: true });
+```
+
+The failure is then plain: the model gets the error and nobody is asked. It keeps what a failed call meant
+before: if a continuation of a run that has not ended (a resume, a job's retry) meets the same call again while
+its own model step is still the open one, it is a new attempt within `maxRetries`, and the tool's `recover()`, if it
+has one, is asked first. Once a later model step of the run is recorded — the model received the error and went
+on — the failure is history: every continuation answers the call with the same recorded error, and its body never
+runs again. The same holds when `recover()` answered "did not happen" for a body that threw, for a person's answer
+to the outcome question given after a later step was recorded ("it did not run" runs nothing; "it happened" leaves
+the later steps told the recorded error — the answer stays on the record for operators), for an `idempotent: true`
+tool whose attempts in its step all failed, and for a failed call of a tool with no side effect (`sideEffect: false`):
+its error goes to the model as before, and it is attempted again only while its own step is the open one. A store
+whose journal cannot read a run's entries (no `readRun`) cannot tell whether that step is still open, so such a
+failure is never attempted again there and its recorded error answers; implement `readRun` to have the new attempt.
+Input that fails the tool's schema is also a plain failure, because the body never ran. Throw
+`ToolDidNotRunError` only when it is true. A wrong claim hides a possible double effect.
 
 ## Semantic duplicate-candidate gate (`sideEffectDuplicates.semantic`)
 
@@ -752,6 +922,16 @@ job or one work name into two.
 It does not replace layers 1-4 (hash/claim/confirm/critical); it runs beneath them, and it
 refuses to start where no approvals channel exists. The quality of your `semanticIdentity.keys`
 declaration IS the quality of the protection.
+
+**An attempt whose outcome is open is a candidate too.** The call's semantic record is written when its attempt
+starts (before its body) and is *provisional* while the outcome is open: a later call that asks for the same work in other
+words — while the first is in its body, died there, or threw unanswered — is asked, in words that say the earlier one "has
+not finished and may have run". The record becomes final on success and is removed when the call is settled as not run
+(a plain failure, `ToolDidNotRunError`, `recover()` "not done", a person's "it did not run"). A person's "yes" to the question
+writes the "different work" record for the pair, so neither call of it is asked about the other again. The window of `ttlMs`
+counts from the attempt's start while provisional, from the success once final. The one extra question when the earlier attempt
+in fact did not run and is not settled yet is the accepted cost. Cost: one conditional write at each attempt's start and one
+candidate scan after it, for a call that has the layer on.
 
 **A declaration that cannot identify the call stands its layers down — for that call, and it says
 so.** Checked per call, because the keys are static but the VALUES arrive with the arguments:
@@ -823,11 +1003,13 @@ const embed = async (texts: string[]) => {
 Cost model (documented so the bill is never a surprise): ~1 embed call per guarded side-effect call
 on the happy path (the recall-side vector is cached by args hash and reused for the write). Records
 live in YOUR journal under `xthr:<threadId>:` (~3KB each, no vector DB, no index) and die with the
-thread in the same `purgeThread` sweep as everything else. Not written on failed/suspended work;
-`ttlMs` on the parent block ages records out of consideration. Named TOCTOU bound: two CONCURRENT
-paraphrase twins (different hashes, same identity, in flight together) cannot see each other's
-records — both run; this layer's promise is duplicates SEPARATED IN TIME, concurrency belongs to the
-exact-hash/lock layers below. What this feature is NOT (binding for
+thread in the same `purgeThread` sweep as everything else. Written when an attempt starts (provisional while its outcome is open), final on success, removed when the call is
+settled as not run; `ttlMs` on the parent block ages records out of consideration. Two paraphrase twins that start together
+(different hashes, same identity) are separated by a second scan after each one's own record is written: the one that started
+later is asked, the other runs. That second scan is best-effort against simultaneous arrival: under `suspend`, two
+paraphrase twins that arrive within tens of milliseconds can BOTH run. Measured with forced-simultaneous pairs in separate
+processes (0 to 30 ms apart, 200 rounds per store and variant, two measurement runs): up to about 21% of rounds on MySQL (3% to 21%), and 1% to 9% on SQLite and Postgres. The rate moves with store and machine load. `block` is not affected.
+Work that must never run twice belongs to the deterministic layer: `workKey`, `idempotencyKey` and `critical`. What this feature is NOT (binding for
 docs and marketing alike): not a "meaning engine", not AI-powered duplicate prevention, not intent
 detection, not "semantically exactly-once" — negation and magnitude are solved by the STRUCTURED
 fields, never by the vector.
@@ -1120,7 +1302,7 @@ a deletion that silently did nothing would be the worst possible failure here.
 | `purgeThread(journal, threadId, { memory?, vectors?, allowInFlight? })` | a THREAD, with its runs: every run on it (and their sub-agents), `mem:`, `om:` (observational memory's counters and memoized summaries), `sem:`, the whole `xthr:` family (dedup window, semantic records, tombstones, judge verdicts), the ownership traces naming it and its owner record (last) — plus, given them, the memory store's half (`memory`) and its observation vectors (`vectors`). Refuses while a run on it is in flight (`ThreadRunsInFlightError`) | a conversation must go (`AgentMemory.deleteThread` calls it with its own store) |
 | `purgeResource(journal, resourceId, { vectors?, memory? })` | the JOURNAL's share of a person (and, given the vector store, their documents). It does not reach the memory store or the work log | building your own erasure; for a request, use `eraseSubject` |
 | `purgeBatch(journal, batchId)` | one batch's bookkeeping | a batch must be re-run from scratch |
-| `purgeOrganization(storage, orgId, { erasers?, memory? })` | an ORGANIZATION, from every store the storage holds: its partition `org:<id>:` in the journal (runs, thread state, counters), the memory store (threads, messages, observations, every working memory), the vector store (documents and observation vectors), the work store, the cache and meta; its members' owned jobs and events in the root work log, and what the `erasers` reach; its registration and budget last. Keeps only the purge marker (when) and the root `__audit__` trail. An organization registered again under the id starts empty | a tenant leaves (Studio's `DELETE /organizations/:id` runs it, given `userErasure`) |
+| `purgeOrganization(storage, orgId, { erasers?, memory? })` | an ORGANIZATION, from every store the storage holds: its partition `org:<id>:` in the journal (runs, thread state, counters, and the tombstones and erasure fences of its swept and erased runs), the memory store (threads, messages, observations, every working memory), the vector store (documents and observation vectors), the work store, the cache and meta; its members' owned jobs and events in the root work log, and what the `erasers` reach; its registration and budget last. Keeps only the purge mark (when: the store's `organizations.purged_at`) and the root `__audit__` trail. An organization registered again under the id starts empty | a tenant leaves (Studio's `DELETE /organizations/:id` runs it, given `userErasure`) |
 | `sweepRuns(journal, { olderThanMs })` | runs whose LAST activity is older than the threshold | scheduled retention |
 | `sweepThreads(journal, { olderThanMs })` | threads the memory port knows, by age | scheduled retention |
 | `sweepLog(journal, ns, opts)` | durable-log entries in one namespace | a log namespace grows without bound |
@@ -1211,7 +1393,7 @@ Working memory written by 0.6.0 (`res:<id>` for a person, the bare thread id for
 `org:<id>:` in an organization) is erased too: `eraseSubject` deletes the person's `res:<id>`, and
 `MemoryStore.deleteThread` deletes a thread's bare-id key (`legacyWorkingMemoryScope`) — except for a
 thread id that begins `thread:`, `resource:` or `res:`, whose bare key could be a person's. 0.7 does
-not READ those keys; move them with `migrateWorkingMemoryKeys` from `@gnldev/memory`.
+not READ those keys; `gnl upgrade` moves them to 0.7's keys (step `legacy-working-memory`).
 
 Observational-memory vectors (`omVectors`) carry the thread owner's `owner` label (and, in an
 organization, its namespace), so the documents half of the erasure takes them. A staff or ownerless
@@ -1266,6 +1448,59 @@ number, and a framework that picked one would be picking it for both. What a fra
 make the pile impossible to miss, which is what the count is for: `gnl doctor` prints it, the Studio
 retention panel shows it, and neither requires you to delete anything to find out. Deleting on a
 timer is one line away (`sweepThreads({ olderThanMs })`) the day you decide what the timer should be.
+
+## Guarantees and limits
+
+**The promise.** A tool declared side-effecting runs at most once. When gnl cannot know whether its
+effect happened — its process died in the body, the body threw, or the process lost the store — it does
+not guess: the call is held, the run waits, and the question is asked (the tool's `recover()`, then
+`idempotent: true`, then a person in `gnl pending`).
+
+**Its conditions.**
+
+- The tool declares itself side-effecting (`sideEffect: true`; a tool that declares nothing is treated
+  the same way).
+- Its records are kept: the call's record in the store is what gnl reads to know the call ran (the
+  storage preconditions are in the next section).
+- The person who answers answers truthfully.
+
+**The known limit.** A process is running a payment and loses its connection to the store for longer
+than the call's claim TTL. The store has no process liveness — or it has one, and the process's
+liveness session stays gone for longer than `reconnectGraceMs` (5 s by default). Another process meets
+the call, cannot tell whether the payment happened, and refuses it as outcome-unknown; `gnl pending`
+lists it. But the first body is still running. If a person now answers "it did not run", the call runs
+again, and the first body also finishes: the payment is made twice. Without liveness the window lasts
+until the first process renews its claim after the store comes back (up to a third of the claim TTL);
+with liveness it lasts while the session is gone, and a body that stops on its aborted `abortSignal`
+does not land its effect. Measured on Postgres with real processes: the work ran twice when the wrong
+answer was given inside that window to a body that kept running, and once when the answer was refused
+(given after the renewal) or not given at all. The same holds for a call held by a 0.18 process during a
+rolling upgrade: its claim is judged by its TTL or its liveness, it is listed and answered like any other, and
+wherever the answer is true the outcome is never worse than on 0.18.
+
+The base case is the one above: the holder is cut off from the store for longer than the claim TTL, the store has no
+process liveness, and a person gives a WRONG "it did not run". Three wider cases give the same wrong answer, measured:
+
+1. The holder's liveness session is gone, or comes and goes, while the person answers (the first case above, with liveness).
+2. The store has no process liveness and the holder is frozen (a GC pause, `SIGSTOP`, a paused VM). It is alive and
+   makes no progress, and its claim ages like a dead one's: the two are not told apart.
+3. The operator's tool has no liveness while the store does: its URL is a transaction-mode pooler's, or its liveness
+   session could not be opened. It then answers like a store without liveness. Give `gnl pending` a direct database
+   URL; when it could not establish liveness it says so, once, on stderr, before the list or the answer.
+
+In a terminal the confirmation sentence below is shown before the answer is taken, in every case above. With
+`--not-done <call key> --yes` there is no terminal: `--yes` IS the confirmation, and no sentence is shown.
+
+**What to do.** Answer "it did not run" only when you know: check the outside system (the payment
+provider, the mail log — by the call's idempotency key, which `gnl pending` shows). If you do not know,
+do not answer: the call stays listed, the run waits, and the work is not lost. `gnl pending` asks you
+to confirm "it did not run" with this sentence (exported as `DID_NOT_RUN_CONFIRMATION`):
+
+> Are you sure? If this work did happen, it will be done a second time. If you do not know, do not
+> answer — the work waits and is not lost.
+
+Without a terminal the confirmation is stated explicitly — `gnl pending --not-done <call key> --yes` —
+or the answer is refused with the same sentence.
 
 ## Production deployment notes (exactly-once preconditions)
 
@@ -1415,6 +1650,12 @@ const gnl = createGnl({ storage, agents });
   append and the thread's deletion conflict too (without it, each could keep what the other removed —
   measured). Keys are string `_id`s in byte order, no collation.
 - **One clock:** `now()` is the server's (`hello.localTime`).
+- **Open files: size the limit.** One database of this schema is 65 collections and 236 indexes, about 301 files (the
+  storage engine keeps one file per collection and per index). A server that holds several databases — one per
+  environment, one per tenant — needs the open-file limit to cover all of them: a container with the default soft
+  limit of 1,024 that held three of them refused connections ("Too many open files") while loading, because a
+  dropped database's files are released late. Raise the limit (`ulimit -n`, `LimitNOFILE` in the unit file, or
+  `--ulimit nofile=` on the container) to a multiple of the databases you keep, not to the count of one.
 - **Vectors are scanned.** The community server has no vector index, so every query reads its scope's
   documents and ranks them in the process: fine for thousands of documents, not for millions. At scale,
   keep the documents in a vector database (`@gnldev/rag`'s pgvector store, or Qdrant) and the runs here.
@@ -1475,72 +1716,13 @@ is `{ seconds: null, source: 'operating system' }` with a note stating the requi
 service (MongoDB Atlas and others) the host is the provider's: not measured here — check it with
 `scripts/mongo-partition-probe.mjs`, which measures it, before relying on a takeover time.
 
-## Testing your own journal (`@gnldev/durable/testing`)
+## Testing your own store (`@gnldev/durable/testing`)
 
-A store is refused where it enters unless it has every guarantee the engine builds on —
-`putIfAbsent`, `putIfMatch`, `applyBatch`, `incrBy`, `getCounters`, `listKeys`, `deletePrefix`, `now`
-(`JOURNAL_GUARANTEES`; `missingGuarantees(store)` names what yours lacks). That a method is there says
-nothing about whether it is atomic: a `putIfMatch` that reads, waits and writes lets every racing worker
-win. The scenarios below are how a store shows it keeps them (ADR-0009).
-
-A journal is more than its method signatures. Exactly-once needs a `putIfAbsent` that lets one of many
-racing callers win. A purge needs a prefix that is literal text, not a SQL pattern. Erasure needs a
-person's runs found even when an older writer never placed them. A thread delete must take what the
-dependents model says the thread owns, and nothing else. `journalConformance` registers those
-scenarios with your test runner. InMemory, Sqlite and Postgres run them in this repository, and so
-does a Map-based journal written against the public exports (`test/journal-conformance.test.ts`).
-
-```ts
-import { describe, it } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
-import { journalConformance } from '@gnldev/durable/testing';
-
-// Your journal goes here; InMemoryJournal stands in for it.
-journalConformance('my journal', () => ({ journal: new InMemoryJournal() }), { describe, it });
-```
-
-- **`make`** returns a fresh, empty journal for each scenario: `{ journal, writeAsOlderVersion?, close? }`.
-  `writeAsOlderVersion(key, value)` writes a key the way an earlier version of your store wrote it
-  (for Sqlite and Postgres, without the relation columns). Every lookup must still find those rows.
-  `close` runs when the scenario ends, whether it passed or failed.
-- **Options:** `describe` and `it` come from your runner (vitest, jest, mocha or `node:test`).
-  Assertions use `node:assert`, so no test framework is a dependency of this package. `timeout` (ms)
-  is enforced by the suite itself, on every runner: a scenario still running then fails and its journal
-  is closed. It is also handed to `it` as a third argument (plus a second), for a runner that reads one,
-  so its own default does not end a scenario first. `exactClaim: false` and `pageWalk: false` declare the two limits of the pg-mem test
-  double: it reports a lost `putIfAbsent` as won, and it cannot read a run list's second page. A real
-  store that needs either flag cannot give the guarantee the flag skips. `clock: 'shared'` declares a
-  store several machines reach (its `now()` is its own); the default `'host'` checks `now()` against
-  this machine's clock.
-- **The scenarios:** the key-value contract (K1–K6: values, the racing claim, `putIfMatch`, literal
-  prefixes, exact counters, `applyBatch`/`getMany`); runs (R1–R5: which records name a run, the
-  summary, `readRun` in first-write order — not key or clock order, an older writer's rows too —, the status after each write of a scripted history, paging and filters, and a run after one of its records is deleted — its status, counts, person and thread, and whether it is still a run); relations (L1–L2:
-  a person's and a thread's runs, owner records, rows from older writers); and the dependents model
-  (D1–D7: thread delete, organization isolation, refusal while a run is in flight, a delete killed at
-  every step and then retried, run purge, erasure, cross-run claims that outlive a delete). The
-  guarantees are checked under a race each (G0, K2, K3, K5, K6), a batch that fails part-way must leave
-  nothing (K6c), a value must read back as the store serialization makes it (K1b: `serialize` /
-  `deserialize`, the same answer from every store), and `now()` must be the clock it declares (K7).
-  Accelerators such as `getMany`, `listOwnerRecords` and `listRunsChangedSince` are checked when the
-  journal has them.
-- **What a journal must have:** the `Journal` port with every guarantee (`JOURNAL_GUARANTEES`), plus
-  `readRun` and `listRunsPaged` from `JournalReader`. `readRun` returns a run's records in the order
-  they were first written (an overwrite keeps its place) — a position the store keeps, not a clock. A
-  journal without a paged listing gives
-  `purgeThread` and `purgeResource` no way to find the runs, so they would leave the runs and still
-  report a count. A run is named by any one of its records: a `:model:` or `:tool:` entry
-  (`parseJournalKey`), its stamped `:input` (`runIdOfKey`), or its outcome record (`outcomeStatusOf`);
-  `runRecordOf(key, value)` answers all three at once, and is the rule the shipped stores follow.
-  The outcome record can be the only one, as with a run canceled before it started. A run with no
-  record left is no run, whatever other keys its prefix still holds. Its status is
-  `summarizeRun(runId, entries, outcomeRecord)`, and `pageRunsFromArray` pages the result.
-
-A whole backend — a `Storage` with its run journal and its other ports — runs `storageConformance`:
-the journal scenarios above through `toJournal` (the bridge the engine reads a store by), then each
-port it says it offers: the work store (W1–W3: idempotent append, one acknowledgement of many, a
-compare-and-set under a race), the vector store (V1: a filter compares by `===`), the memory store
-(M1–M2), the process liveness (P1: alive while held, dead to another process once closed) and the
-upgrade (U1: a dry run writes nothing, a second run finds nothing pending).
+A store is refused where it enters unless it is built on the store's contract (`@gnldev/durable/contract`) and its
+connection gives every guarantee the engine builds on: `atomicClaim`, `compareAndSet`, `atomicBatch`,
+`exactCounters`, `storeClock`. That a method is there says nothing about whether it is atomic: a compare-and-set that
+reads, waits and writes lets every racing worker win. `storageConformance` is how a store shows it keeps them
+(ADR-0009): one call registers the scenarios with your test runner, and each scenario gets a fresh store from `make`.
 
 ```ts
 import { describe, it } from 'vitest';
@@ -1551,15 +1733,26 @@ import { storageConformance } from '@gnldev/durable/testing';
 storageConformance('my store', () => new InMemoryStorage(), { describe, it, ports: ['work', 'vectors', 'memory', 'upgrade'] });
 ```
 
+- **The scenarios:** the guarantees (C1–C6: the store is the store layer's; of eight runs racing one cross-run call
+  the effect runs once; of many takers racing one ready entry one holds it; a run's birth killed at any statement
+  leaves nothing; counters exact under a race; the store's clock in epoch milliseconds that does not run back); the
+  deletions (D1–D7: a thread with its runs and nothing else, the organization boundary, a run in flight, a thread's
+  deletion killed at every statement and finished by the next attempt, a run purge, a person's erasure, a cross-run
+  claim that outlives its run); then each port the store offers: the work store (W1–W16, WR1–WR3: the log, the
+  acknowledgement, the ready set's rank and take, `appendMany`, the create's report, `listNamespaces`), the memory
+  store (M1–M2), the process liveness (P1) and the upgrade (U1). The world a deletion scenario deletes from is written
+  by real runs on the store, never by raw rows; a process dying mid-operation is the store layer's own fault injection
+  in the store's connection. The vector store has its own kit, `vectorStoreConformance`.
+- **Options:** `describe` and `it` come from your runner (vitest, jest, mocha or `node:test`). Assertions use
+  `node:assert`, so no test framework is a dependency of this package. `timeout` (ms) is enforced by the kit itself,
+  on every runner: a scenario still running then fails and its store is closed; it is also handed to `it` as a third
+  argument (plus a second), for a runner that reads one.
 - **`ports`** names the ports the store offers (default: `work`, `vectors`, `memory`, `liveness`,
   `upgrade`). A named port the store lacks fails; one left out is not checked and not claimed.
-- **`workCas: false`** declares a work store without `putIfMatch` — a job's owner token is then not
-  fenced. **`serialisesAppends: false`** is pg-mem's: it cannot order two appends to one thread.
 - **`reopen(s)`** opens a second handle on the same data, as another process would; with it the
-  liveness is checked from that other side too.
-- **Not covered:** scenarios that need a memory store, a vector store or the agent engine. These stay in
-  the packages that own them: `AgentMemory` thread deletes, `eraseSubject` over a whole `Storage`,
-  and `adoptIntoOrg`.
+  liveness is checked from that other side too, and racing creates are sent through both handles.
+- **Not covered:** `AgentMemory` thread deletes, `eraseSubject` over a whole `Storage` and `adoptIntoOrg` stay in the
+  packages that own them.
 
 ## License
 

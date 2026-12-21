@@ -36,7 +36,7 @@ describe('buildDevApp', () => {
   // mounts are in the wrong order", which is exactly why it is pinned rather than remembered.
   it('REST /agents + Studio /studio/api/capabilities are served in a single app', async () => {
     const journal = new InMemoryJournal();
-    const app = buildDevApp({ journal, agents: { assistant: { model: echoModel(), maxSteps: 4 } } }, rt);
+    const app = buildDevApp({ journal, agents: { assistant: { model: echoModel(), maxSteps: 4 } } }, rt, undefined, { allowOpenAccess: true });
 
     const agents = (await (await app.request('/agents')).json()) as any[];
     expect(agents[0].name).toBe('assistant');
@@ -50,7 +50,7 @@ describe('buildDevApp', () => {
   });
 
   it('studio:false → /studio is not mounted', async () => {
-    const app = buildDevApp({ journal: new InMemoryJournal(), agents: {}, studio: false }, rt);
+    const app = buildDevApp({ journal: new InMemoryJournal(), agents: {}, studio: false }, rt, undefined, { allowOpenAccess: true });
     expect((await app.request('/studio/api/capabilities')).status).toBe(404);
   });
 });

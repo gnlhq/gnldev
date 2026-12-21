@@ -5,29 +5,19 @@
 // on BEHAVIOR — what a thread read returns, what the model was called with, what `:memctx` promises
 // a replay — and never on an index or on which internal signal fired.
 import { describe, it, expect, vi } from 'vitest';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
+import { readRunMemoryContext } from '../src/store-run-view.js';
+import { DieOnWriteAhead, PlainMemory } from './dying-memory.js';
+import { rewriteMemoryLayout } from './run-details-tamper.js';
+import { turnOfLayout } from '../src/store/admission/rules.js';
+import type { Memory } from '../src/memory.js';
 import { BasicMemory } from '../src/memory.js';
 import { runDurable, streamDurable } from '../src/run.js';
 import { readRunOutcome } from '../src/outcome.js';
 import { RunThreadMismatchError } from '../src/errors.js';
 import type { Processor } from '../src/processor.js';
 import { createMockModel, createMockStreamModel, finalTextResult } from './mock.js';
-
-/**
- * A journal that dies once when the write-ahead tries to CLAIM its append marker — the only way to
- * reach the frozen-input adoption's memory half from a test. With a healthy journal the write-ahead
- * lands on attempt 1 and the retry finds the turn already in the thread, so there is nothing left to
- * locate; failing the memory append instead leaves a fresh `pending` claim behind, which the retry
- * correctly reads as another worker being in flight. Dying before the claim leaves `:input` and
- * `:memctx` frozen and the thread untouched — exactly the window this machinery exists for.
- */
-class DieOnWriteAhead extends InMemoryJournal {
-  armed = true;
-  async putIfAbsent(key: string, value: unknown): Promise<boolean> {
-    if (this.armed && key.startsWith('mem-user-appended:')) { this.armed = false; throw new Error('disk gone'); }
-    return super.putIfAbsent(key, value as any);
-  }
-}
+import { answersOf } from './fixtures/question-seed.js';
 
 const SECRET = 'gizli@ornek.com';
 const MASK = '[MASKED_EMAIL]';
@@ -51,7 +41,7 @@ const redactor: Processor = {
 };
 
 const replyModel = (text = 'ok') => createMockModel(async () => finalTextResult(text));
-const dumpOf = async (memory: BasicMemory, threadId: string) => JSON.stringify(await memory.getMessages(threadId));
+const dumpOf = async (memory: Memory, threadId: string) => JSON.stringify(await memory.getMessages(threadId));
 /** Records every prompt the provider was handed; optionally dies like a 403 would. */
 function capturingModel(seen: any[], text: string, fail = false) {
   return createMockModel(async ({ prompt }: any) => {
@@ -146,7 +136,7 @@ describe('a client that re-POSTs its history WITHOUT a new user row is regenerat
     expect(after.length).toBe(before.length + 1); // only the new answer
     expect(occurrences(JSON.stringify(after), 'second question')).toBe(1);
     expect(occurrences(JSON.stringify(seen[0]), 'second question')).toBe(1);
-    const rec: any = await journal.get(runKeys.memoryContext('c1-c'));
+    const rec: any = await readRunMemoryContext(journal, 'c1-c');
     expect(rec.incomingCount).toBe(0);
     expect(rec.echoTrimmed).toBe(before.length);
   });
@@ -177,7 +167,7 @@ describe('a client that re-POSTs its history WITHOUT a new user row is regenerat
     });
     // Nothing the client sent is a new user turn, so no user row may appear twice.
     expect(occurrences(await dumpOf(memory, 'c6'), 'first question')).toBe(1);
-    const rec: any = await journal.get(runKeys.memoryContext('c6-b'));
+    const rec: any = await readRunMemoryContext(journal, 'c6-b');
     expect(rec.incomingCount).toBe(0);
   });
 
@@ -199,7 +189,7 @@ describe('a client that re-POSTs its history WITHOUT a new user row is regenerat
     expect(dump).toContain('second question');
     expect(dump).toContain('Cevap:');
     expect(occurrences(dump, 'first question')).toBe(1); // the echo is still trimmed
-    const rec: any = await journal.get(runKeys.memoryContext('c7-b'));
+    const rec: any = await readRunMemoryContext(journal, 'c7-b');
     expect(rec.incomingCount).toBe(2);
     expect(rec.echoTrimmed).toBe(before.length);
   });
@@ -272,7 +262,7 @@ describe('a processor that legitimately SHRINKS the turn still stores it', () =>
     const dump = await dumpOf(memory, 'g1');
     expect(dump).toContain('second question');
     expect(dump).toContain('son not');
-    const rec: any = await journal.get(runKeys.memoryContext('g1-b'));
+    const rec: any = await readRunMemoryContext(journal, 'g1-b');
     expect(rec.incomingUnrecoverable).toBeUndefined();
     expect(rec.incomingCount).toBe(1);
     expect(warn).not.toHaveBeenCalled();
@@ -292,7 +282,7 @@ describe('a processor that legitimately SHRINKS the turn still stores it', () =>
       ],
     });
     expect(await dumpOf(memory, 'g2')).toContain('second question');
-    const rec: any = await journal.get(runKeys.memoryContext('g2-a'));
+    const rec: any = await readRunMemoryContext(journal, 'g2-a');
     expect(rec.incomingUnrecoverable).toBeUndefined();
     expect(rec.incomingCount).toBe(1);
     expect(warn).not.toHaveBeenCalled();
@@ -310,7 +300,7 @@ describe('a processor that legitimately SHRINKS the turn still stores it', () =>
       messages: [{ role: 'user', content: 'second question' }, { role: 'system', content: 'answer briefly' }],
     });
     expect(await dumpOf(memory, 'g3')).toContain('second question');
-    const rec: any = await journal.get(runKeys.memoryContext('g3-b'));
+    const rec: any = await readRunMemoryContext(journal, 'g3-b');
     expect(rec.incomingUnrecoverable).toBeUndefined();
     expect(rec.incomingCount).toBe(1);
     expect(warn).not.toHaveBeenCalled();
@@ -328,7 +318,7 @@ describe('a processor that legitimately SHRINKS the turn still stores it', () =>
       messages: [{ role: 'user', content: 'second question' }, { role: 'user', content: '   ' }],
     });
     expect(await dumpOf(memory, 'g4')).toContain('second question');
-    const rec: any = await journal.get(runKeys.memoryContext('g4-b'));
+    const rec: any = await readRunMemoryContext(journal, 'g4-b');
     expect(rec.incomingUnrecoverable).toBeUndefined();
     expect(rec.incomingCount).toBe(1);
     expect(warn).not.toHaveBeenCalled();
@@ -347,7 +337,7 @@ describe('a processor that legitimately SHRINKS the turn still stores it', () =>
     });
     // The survivor is what the model actually saw, so the survivor is what the thread must hold.
     expect(await dumpOf(memory, 'g5')).toContain('son satir');
-    const rec: any = await journal.get(runKeys.memoryContext('g5-b'));
+    const rec: any = await readRunMemoryContext(journal, 'g5-b');
     expect(rec.incomingUnrecoverable).toBeUndefined();
     expect(rec.incomingCount).toBe(1);
     expect(warn).not.toHaveBeenCalled();
@@ -480,7 +470,7 @@ describe('the whole frozen input is adopted — system and prompt as well as mes
 describe('`:memctx` locates the turn inside the frozen input, and only within its bounds', () => {
   it('a chain-appended note is not re-persisted when the run is re-entered', async () => {
     const journal = new DieOnWriteAhead();
-    const memory = new BasicMemory(journal);
+    const memory = new PlainMemory();
     /** Appends a policy reminder BEHIND the turn — the `chainAppended` shape. */
     const noteAppender: Processor = {
       name: 'policy-note',
@@ -502,7 +492,7 @@ describe('`:memctx` locates the turn inside the frozen input, and only within it
 
   it('a `:memctx` that claims more rows than the frozen input HAS refuses instead of storing history', async () => {
     const journal = new DieOnWriteAhead();
-    const memory = new BasicMemory(journal);
+    const memory = new PlainMemory();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const opts = { journal, memory, threadId: 'u6', processors: [redactor] } as const;
     journal.armed = false;
@@ -513,11 +503,10 @@ describe('`:memctx` locates the turn inside the frozen input, and only within it
     ).rejects.toThrow('disk gone');
     // Corrupt the record the way a stale/partially-written one would be: a count larger than the
     // frozen input's own length. Believing it would slice history rows in as "the turn".
-    const rec: any = await journal.get(runKeys.memoryContext('u6-1'));
+    const rec: any = await readRunMemoryContext(journal, 'u6-1');
     expect(rec.incomingCount).toBe(1);
-    await journal.put(runKeys.memoryContext('u6-1'), { ...rec, incomingCount: 99 });
-    // An input frozen before `:input.turn` existed: `:memctx` is then the only locator (adoptFrozenInput).
-    { const { turn, ...legacy }: any = await journal.get(runKeys.input('u6-1')); await journal.put(runKeys.input('u6-1'), legacy); }
+    await rewriteMemoryLayout(journal, 'u6-1', (l) => ({ ...l, incomingCount: 99 }));
+    // (The frozen input's `turn` is derived from the memory context on the store, so this is the only locator.)
 
     await runDurable({ ...opts, runId: 'u6-1', model: replyModel('ok'), prompt: 'second question' });
     // `first question` is turn 1's question: it may appear ONCE (its own row), never a second time as part
@@ -529,16 +518,19 @@ describe('`:memctx` locates the turn inside the frozen input, and only within it
 
   it('an `:input.turn` that claims more rows than the frozen input HAS refuses instead of storing history', async () => {
     const journal = new DieOnWriteAhead();
-    const memory = new BasicMemory(journal);
+    const memory = new PlainMemory();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const opts = { journal, memory, threadId: 'u6t', processors: [redactor] } as const;
     journal.armed = false;
     await runDurable({ ...opts, runId: 'u6t-a', model: replyModel('one'), prompt: 'first question' });
     journal.armed = true;
     await expect(runDurable({ ...opts, runId: 'u6t-1', model: replyModel('x'), prompt: 'second question' })).rejects.toThrow('disk gone');
-    const inp: any = await journal.get(runKeys.input('u6t-1'));
-    expect(inp.turn).toMatchObject({ count: 1 });
-    await journal.put(runKeys.input('u6t-1'), { ...inp, turn: { count: 99 } });
+    // The frozen input's `turn` is read from the memory context on the store (`turn.count` = `incomingCount`): the
+    // same claim made through the turn's own count.
+    const rec: any = await readRunMemoryContext(journal, 'u6t-1');
+    expect(rec.incomingCount).toBe(1);
+    expect(turnOfLayout(rec), "the turn as the store derives it from the layout").toMatchObject({ count: 1 });
+    await rewriteMemoryLayout(journal, 'u6t-1', (l) => ({ ...l, incomingCount: 99 }));
     await runDurable({ ...opts, runId: 'u6t-1', model: replyModel('ok'), prompt: 'second question' });
     expect(occurrences(await dumpOf(memory, 'u6t'), 'first question')).toBe(1);
     expect(warn.mock.calls.flat().join(' ')).toContain('no recoverable copy of this turn');
@@ -550,7 +542,7 @@ describe('`:memctx` locates the turn inside the frozen input, and only within it
     // against a record where they DISAGREE — a legacy or half-written one. Believing its count would
     // resurrect exactly the turn the first attempt refused to guess at.
     const journal = new DieOnWriteAhead();
-    const memory = new BasicMemory(journal);
+    const memory = new PlainMemory();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const opts = { journal, memory, threadId: 'u5b', processors: [redactor] } as const;
     journal.armed = false;
@@ -559,10 +551,9 @@ describe('`:memctx` locates the turn inside the frozen input, and only within it
     await expect(
       runDurable({ ...opts, runId: 'u5b-1', model: replyModel('x'), prompt: 'second question' }),
     ).rejects.toThrow('disk gone');
-    const rec: any = await journal.get(runKeys.memoryContext('u5b-1'));
-    await journal.put(runKeys.memoryContext('u5b-1'), { ...rec, incomingUnrecoverable: 'boundary-lost', incomingCount: 2 });
-    // An input frozen before `:input.turn` existed: `:memctx` is then the only locator (adoptFrozenInput).
-    { const { turn, ...legacy }: any = await journal.get(runKeys.input('u5b-1')); await journal.put(runKeys.input('u5b-1'), legacy); }
+    const rec: any = await readRunMemoryContext(journal, 'u5b-1');
+    await rewriteMemoryLayout(journal, 'u5b-1', (l) => ({ ...l, incomingUnrecoverable: 'boundary-lost', incomingCount: 2 }));
+    // (The frozen input's `turn` is derived from the memory context on the store, so this is the only locator.)
 
     await runDurable({ ...opts, runId: 'u5b-1', model: replyModel('ok'), prompt: 'second question' });
     // A count of 2 against a 3-row frozen input would have sliced turn 1's answer in as the question.
@@ -573,19 +564,19 @@ describe('`:memctx` locates the turn inside the frozen input, and only within it
 
   it('a `:memctx` written for ANOTHER thread never locates this turn', async () => {
     const journal = new DieOnWriteAhead();
-    const memory = new BasicMemory(journal);
+    const memory = new PlainMemory();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const opts = { journal, memory, threadId: 'u5', processors: [redactor] } as const;
     await expect(
       runDurable({ ...opts, runId: 'u5-1', model: replyModel('x'), prompt: 'second question' }),
     ).rejects.toThrow('disk gone');
-    const rec: any = await journal.get(runKeys.memoryContext('u5-1'));
-    await journal.put(runKeys.memoryContext('u5-1'), { ...rec, threadId: 'BASKA-THREAD' });
+    const rec: any = await readRunMemoryContext(journal, 'u5-1');
+    await rewriteMemoryLayout(journal, 'u5-1', (l) => ({ ...l, threadId: 'BASKA-THREAD' }));
 
     await runDurable({ ...opts, runId: 'u5-1', model: replyModel('ok'), prompt: 'second question' });
     // The record describes a conversation this run is not having, so it cannot say where the turn is.
     expect(warn.mock.calls.flat().join(' ')).toContain('no recoverable copy of this turn');
-    expect(((await journal.get(runKeys.memoryContext('u5-1'))) as any).threadId).toBe('BASKA-THREAD');
+    expect(((await readRunMemoryContext(journal, 'u5-1')) as any).threadId).toBe('BASKA-THREAD');
     warn.mockRestore();
   });
 });
@@ -602,7 +593,7 @@ describe('a run frozen WITHOUT memory, re-entered WITH memory', () => {
     await expect(
       runDurable({ journal, processors: [redactor], runId: 'g5p-1', model: capturingModel([], 'x', true), prompt: `question ${SECRET}` }),
     ).rejects.toThrow('403');
-    expect(await journal.get(runKeys.memoryContext('g5p-1'))).toBeUndefined();
+    expect(await readRunMemoryContext(journal, 'g5p-1')).toBeUndefined();
 
     // Attempt 2 lands on a worker that DOES have memory wired up.
     const seen: any[] = [];
@@ -689,7 +680,7 @@ describe('G1 thread-ownership rejection: a HARD reject must not corrupt state it
     ).rejects.toThrow(/owns one conversation/);
 
     // A decision recorded here would be a decision for a tool call this attempt never reached.
-    expect(await journal.get(runKeys.approval('g6-3', 'never-evaluated-call'))).toBeUndefined();
+    expect(await answersOf(journal, 'g6-3'), 'an answer of a rejected call was recorded').toEqual([]);
   });
 
   it('K4: the rejection is a typed RunThreadMismatchError (name + detail), not a bare Error', async () => {
@@ -766,8 +757,8 @@ describe('the echo view survives a processor that uses ctx.journal', () => {
   it('a processor calling a journal method beyond get/put still gets the fixed cost', async () => {
     // The dry run is handed a journal that swallows the report write, and how that stand-in is BUILT
     // matters. Spreading the real one (`{...journal, get, put}`) copies own fields only, so every
-    // prototype method is left behind — measured on `InMemoryJournal`: `get`/`put` survive because
-    // they are written here, and `putIfAbsent`/`putIfMatch`/`incrBy` do not. `ctx.step` is NOT the way
+    // prototype method is left behind — measured on `InMemoryJournal`: a stand-in written by hand keeps
+    // only what it names, and prototype methods such as `readRun` do not survive a spread (the key-value ports `get`/`put`/`putIfAbsent` are gone). `ctx.step` is NOT the way
     // in (it is a get+put memoize, so it works either way — an earlier version of this comment claimed
     // otherwise and the mutation proved it wrong); `ctx.journal` is, because it is public API and a
     // processor may call anything on it. Such a processor would throw, the view's catch would swallow
@@ -776,7 +767,7 @@ describe('the echo view survives a processor that uses ctx.journal', () => {
     const journaling: Processor = {
       name: 'journaling',
       processInput: async (i, ctx) => {
-        await ctx.journal.putIfAbsent!(`probe:${ctx.runId}:${reached++}`, { seen: true });
+        await ctx.journal.readRun(ctx.runId); reached++; // a prototype method of the journal (the key-value ports are gone)
         return {
           system: typeof i.system === 'string' ? redactText(i.system) : i.system,
           prompt: typeof i.prompt === 'string' ? redactText(i.prompt) : i.prompt,

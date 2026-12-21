@@ -15,6 +15,13 @@ import { describe, it, expect } from 'vitest';
 import { workflow, step, retry, asStep, forkWorkflowRun } from '@gnldev/workflow';
 import { InMemoryJournal } from '../src/journal.js';
 import { createGnl } from '../src/registry.js';
+import { scopeOf } from '../src/store-scope.js';
+
+// A workflow step's row as the store holds it (`wf:<keyPrefix><step id>`): its output and its fallback marker.
+async function stepRow(journal: object, runId: string, stepKey: string) {
+  const s = await scopeOf(journal, 'test');
+  return s.store.workflow.readStep({ ...s.at, runId, stepKey } as never);
+}
 
 const boom = step('charge', async () => { throw new Error('provider A is down'); });
 
@@ -88,18 +95,19 @@ describe('the marker cannot be fabricated', () => {
     expect(res.steps[0].output).toEqual({ via: 'B' });
     expect(res.steps[0].fallback, 'the outer step was never retried; the inner one was').toBeUndefined();
     // The record exists — a reader that walks inner keys can find it.
-    expect(await journal.get('wf-nested:wf:payment:charge:_fallback')).toMatchObject({ stepId: 'viaB' });
+    expect(await stepRow(journal, 'wf-nested', 'wf:payment:charge')).toMatchObject({ fallbackStepKey: expect.stringContaining('viaB') });
   });
 
-  it('an arbitrary value parked at the marker key is not read as a marker', async () => {
+  it('an output that merely looks like a marker is not read as one', async () => {
     const journal = new InMemoryJournal();
-    const gnl = createGnl({ journal, workflows: { pay: workflow().then(step('charge', async () => 'ok')) as any } });
-    await gnl.runWorkflow('pay', {}, { runId: 'wf-forge-2' });
-    // The journal is a store the host writes to as well; a truthy-only test trusted whatever it found.
-    await journal.put('wf-forge-2:wf:charge:_fallback', { attempts: 9, stepId: 'somethingElse' });
+    const looksLikeAMarker = { attempts: 9, stepId: 'somethingElse' };
+    const gnl = createGnl({ journal, workflows: { pay: workflow().then(step('charge', async () => looksLikeAMarker)) as any } });
+    const first = await gnl.runWorkflow('pay', {}, { runId: 'wf-forge-2' });
+    expect(first.steps[0].output).toEqual(looksLikeAMarker);
+    expect((await stepRow(journal, 'wf-forge-2', 'wf:charge'))?.output, 'precondition: the output is stored').toEqual({ value: looksLikeAMarker });
 
     const again = await gnl.runWorkflow('pay', {}, { runId: 'wf-forge-2' });
-    expect(again.steps[0].fallback, 'unbranded values are not markers').toBeUndefined();
+    expect(again.steps[0].fallback, 'only the store\'s marker column is a marker').toBeUndefined();
   });
 
   it('a fork does not claim a substitution for an output it never copied', async () => {
@@ -109,18 +117,22 @@ describe('the marker cannot be fabricated', () => {
         attempts: 2, fallback: step('chargeViaB', async () => ({ via: 'B' })),
       }))
       .then(step('ship', async () => 'shipped'));
-    const gnl = createGnl({ journal, workflows: { pay: wf as any } });
-    await gnl.runWorkflow('pay', {}, { runId: 'src' });
+    const gnl = createGnl({ journal, workflows: { pay: wf as any, shipOnly: workflow().then(step('ship', async () => 'shipped')) as any } });
+    await gnl.runWorkflow('shipOnly', {}, { runId: 'src' });
 
     // The source crashed between writing the marker and writing the step output — the state a fork
-    // can legitimately find. The marker must not be copied on its own: the fork would then run
-    // `charge` itself, succeed, and still report that it had fallen back.
-    await journal.put('src:wf:charge', undefined as any);
-    const orphaned = await journal.get('src:wf:charge');
-    expect(orphaned, 'precondition: the output is gone, the marker is not').toBeUndefined();
-    expect(await journal.get('src:wf:charge:_fallback')).toBeTruthy();
+    // can legitimately find: a claimed `charge` row with the marker and no output. The marker must not
+    // be copied on its own: the fork would then run `charge` itself, succeed, and still report that it
+    // had fallen back.
+    const s = await scopeOf(journal, 'test');
+    const ref = { ...s.at, runId: 'src', stepKey: 'wf:charge' } as never;
+    expect(await s.store.workflow.claimStep({ ...(ref as object), claimTtlMs: 60_000 } as never)).toEqual({ outcome: 'claimed' });
+    expect(await s.store.workflow.markFallback({ ...(ref as object), fallbackStepKey: 'wf:chargeViaB' } as never)).toBe(true);
+    const orphaned = await stepRow(journal, 'src', 'wf:charge');
+    expect(orphaned?.output, 'precondition: the output is gone, the marker is not').toBeUndefined();
+    expect(orphaned?.fallbackStepKey).toBe('wf:chargeViaB');
 
     await forkWorkflowRun(journal as any, wf as any, 'src', 'ship', 'dst');
-    expect(await journal.get('dst:wf:charge:_fallback'), 'a marker must not outlive its subject').toBeUndefined();
+    expect((await stepRow(journal, 'dst', 'wf:charge'))?.fallbackStepKey, 'a marker must not outlive its subject').toBeUndefined();
   });
 });

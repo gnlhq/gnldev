@@ -38,7 +38,7 @@ export function buildApi(storage: any, effectsFile: string, role: string, _calls
       },
     } } } },
   };
-  return createRestApi(config, { surfaces: [chatSurface()], protectionsBanner: false } as any);
+  return createRestApi(config, { allowOpenAccess: true, surfaces: [chatSurface()], protectionsBanner: false } as any);
 }
 
 export const runRequest = (path: 'run' | 'resume', body: Record<string, unknown>) =>

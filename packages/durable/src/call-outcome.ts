@@ -28,12 +28,12 @@
 //   (durable-tool.ts settleSuccess) — nothing else reads the value's shape.
 //
 //   A BACKGROUND CALL — `callRecordKey`: the call `<runId>`/`<toolCallId>` whose launcher recorded a task
-//   spec (`runKeys.taskSpec`) is its TASK's call. The parent's own record is the launcher's answer
+//   spec (on its row, store `recordTaskSpec`) is its TASK's call. The parent's own record is the launcher's answer
 //   (`{ status: 'started', taskId }`), what the model was told — not the effect. Its outcome, its
 //   effect and its unwind are the task's call's, under the task's keys: unwinding the parent or the task
 //   is one compensation (compensation.ts).
 //
-//   WRITE — `keepLateReport`: the late report is written, THEN the fence is read — the writer's run
+//   WRITE — the store's `endCall` (Attempt.succeed through its port): the late report is written, THEN the fence is read — the writer's run
 //   deleted (its own fence, its parent's, its organization's purge: erasure-fence.ts `runErasedSince`)
 //   or the call's record gone (a thread's or request's deletion took it) — and a report written for an
 //   erased owner is taken back. The write comes first and the read last, so a report either lands before
@@ -44,14 +44,12 @@
 //   what was deleted — the call's record is gone, or the row is the erased run's own (under its id). It
 //   used to go whole always, and erasing one run of a thread took another live run's proof that the
 //   effect happened: the call read 'in-doubt' and fell to `recover` or a person (audit R2-3).
-import { runKeys, deferredTaskRunId } from './journal.js';
+import { runKeys } from './journal.js';
 import type { Journal, ToolJournalRecord } from './journal.js';
-import { upgradeFormat } from './format.js';
-import { journalNow } from './liveness.js';
-import { compareAndSet } from './attempt.js';
-import { runErasedSince, type ErasureBaseline } from './erasure-fence.js';
-import { deleteExactKey } from './model.js';
-import { randomUUID } from 'node:crypto';
+import { callKeyParts, readCallRow, recordOfRow } from './call-row.js';
+import { scopeOf } from './store-scope.js';
+import { parseWindowKey } from './store/tool-calls/window-rules.js';
+import { recordOfWindow } from './window-row.js';
 
 /**
  * One late report: the attempt that finished after it lost the call, and what its body returned. `id`
@@ -103,11 +101,6 @@ export interface CallOutcome {
   effect: CallEffect;
 }
 
-/** The late reports kept beside the record `recordKey`. */
-export async function lateReportsOf(journal: Journal, recordKey: string): Promise<LateReport[]> {
-  return (await journal.get<{ late?: LateReport[] }>(runKeys.lateOf(recordKey)))?.late ?? [];
-}
-
 /** The effect, by the order at the head of this file. */
 export function callEffect(record: ToolJournalRecord | undefined, late: LateReport[]): CallEffect {
   if (record?.status === 'succeeded') return { state: 'happened', output: record.output, by: 'record' };
@@ -118,57 +111,46 @@ export function callEffect(record: ToolJournalRecord | undefined, late: LateRepo
   return { state: 'none' };
 }
 
-/** A call's outcome from all its records. `raw`: the record as the caller already read it. */
-export async function readCallOutcome(journal: Journal, recordKey: string, raw?: { value: unknown }): Promise<CallOutcome> {
-  const value = raw ? raw.value : await journal.get(recordKey);
-  const released = (value as { status?: unknown } | undefined)?.status === 'released';
-  const record = released ? undefined : (upgradeFormat(value as ToolJournalRecord | undefined, recordKey) as ToolJournalRecord | undefined);
-  // A success is the call's result and its effect: nothing beside it changes either.
-  const late = record?.status === 'succeeded' ? [] : await lateReportsOf(journal, recordKey);
+/**
+ * A call's outcome from all its records: the store's call row or window row, and their late reports. `given`: the
+ * record the caller already read from the store under a key that names no row by its provider id (an upgraded 0.18
+ * args-mode row, listed among the run's entries as `<run>:tool:args-<tool>-<hash>`), with its row's `call_id`.
+ */
+export async function readCallOutcome(journal: Journal, recordKey: string, given?: { record: ToolJournalRecord | undefined; callId?: string }): Promise<CallOutcome> {
+  const s = await scopeOf(journal, 'readCallOutcome');
+  if (given) {
+    const { record, callId } = given;
+    const late: LateReport[] = callId === undefined || record?.status === 'succeeded' ? [] : (await s.store.toolCalls.readLateReports({ ...s.at, callId }))
+      .filter((r) => r.outcome === 'succeeded').map((r) => ({ id: r.reportId, ...(r.attempt !== null ? { attempt: r.attempt } : {}), output: r.result }));
+    return { record, late, effect: callEffect(record, late) };
+  }
+  // A WINDOW'S RECORD is its window row, its late reports the row's (B4 S4).
+  const window = parseWindowKey(recordKey);
+  if (window) {
+    const record = recordOfWindow(await s.store.toolCalls.readWindow({ ...s.at, key: window }));
+    const late: LateReport[] = record?.status === 'succeeded' ? [] : (await s.store.toolCalls.readWindowLateReports({ ...s.at, key: window }))
+      .filter((r) => r.outcome === 'succeeded').map((r) => ({ id: r.reportId, ...(r.attempt !== null ? { attempt: r.attempt } : {}), output: r.result }));
+    return { record, late, effect: callEffect(record, late) };
+  }
+  // A call-mode call's record and late reports are the store's rows (call-row.ts). No row: no record (a 0.18 journal
+  // record is the upgrade's to convert).
+  const parts = callKeyParts(recordKey);
+  const row = parts ? await readCallRow(s, parts.runId, parts.toolCallId) : undefined;
+  const record = row ? recordOfRow(row) : undefined;
+  const late: LateReport[] = !row || record?.status === 'succeeded' ? [] : (await s.store.toolCalls.readLateReports({ ...s.at, callId: row.callId }))
+    .filter((r) => r.outcome === 'succeeded').map((r) => ({ id: r.reportId, ...(r.attempt !== null ? { attempt: r.attempt } : {}), output: r.result }));
   return { record, late, effect: callEffect(record, late) };
 }
 
 /**
- * Whose records answer the call `toolCallId` of run `runId`: its own, or — a background call — its task's
- * (the head of this file). `taskRunId` is set for a background call.
+ * Whose records answer the call `toolCallId` of run `runId`: its own, or — a background call, whose launcher's
+ * row holds a task spec (store `readTaskSpec`) — its task's (the head of this file). `taskRunId` and
+ * `launcherCallId` (the launcher's row) are set for a background call.
  */
-export async function callRecordKey(journal: Journal, runId: string, toolCallId: string): Promise<{ runId: string; key: string; taskRunId?: string }> {
-  if ((await journal.get(runKeys.taskSpec(runId, toolCallId))) === undefined) return { runId, key: runKeys.tool(runId, toolCallId) };
-  const taskRunId = deferredTaskRunId(runId, toolCallId);
-  return { runId: taskRunId, key: runKeys.tool(taskRunId, toolCallId), taskRunId };
-}
-
-/** The run whose attempt writes a late report, and what it remembered of the erasure fence at its entry. */
-export interface LateWriter { runId: string; baseline?: ErasureBaseline }
-
-/**
- * Keeps one late report beside the record `recordKey`, behind the erasure fence (the head of this file).
- * `kept`: it stands; `erased`: its owner was deleted, and nothing of it stays; `not-written`: three
- * compare-and-set rounds lost to other writers.
- */
-export async function keepLateReport(journal: Journal, recordKey: string, writer: LateWriter, report: Omit<LateReport, 'at' | 'id'>): Promise<'kept' | 'erased' | 'not-written'> {
-  const key = runKeys.lateOf(recordKey);
-  const id = randomUUID();
-  let written = false;
-  for (let round = 0; round < 3 && !written; round++) {
-    const raw = await journal.get<{ late?: LateReport[] }>(key);
-    written = await compareAndSet(journal, key, raw, { late: [...(raw?.late ?? []), { ...report, id, at: await journalNow(journal) }] });
-  }
-  if (!written) return 'not-written';
-  const recordGone = (await journal.get(recordKey)) === undefined;
-  if (!recordGone && !(await runErasedSince(journal, writer.runId, writer.baseline))) return 'kept';
-  // Everything on the row went with what was deleted — the record it reports on, or the erased run whose
-  // own row it is: the row goes. Exactly this key: a key is a prefix of its neighbours' too
-  // (`<run>:proc:late-call-1` of `…-call-10`).
-  if (recordGone || key.startsWith(`${writer.runId}:`)) {
-    await deleteExactKey(journal, key);
-    return 'erased';
-  }
-  // A row other runs report on: only this report goes.
-  for (;;) {
-    const raw = await journal.get<{ late?: LateReport[] }>(key);
-    const late = raw?.late ?? [];
-    if (!late.some((r) => r.id === id)) return 'erased';
-    if (await compareAndSet(journal, key, raw, { ...raw, late: late.filter((r) => r.id !== id) })) return 'erased';
-  }
+export async function callRecordKey(journal: Journal, runId: string, toolCallId: string): Promise<{ runId: string; key: string; taskRunId?: string; launcherCallId?: string }> {
+  const s = await scopeOf(journal, 'callRecordKey');
+  const row = await readCallRow(s, runId, toolCallId);
+  const task = row ? await s.store.toolCalls.readTaskSpec({ ...s.at, callId: row.callId }) : undefined;
+  if (!row || !task) return { runId, key: runKeys.tool(runId, toolCallId) };
+  return { runId: task.taskRunId, key: runKeys.tool(task.taskRunId, toolCallId), taskRunId: task.taskRunId, launcherCallId: row.callId };
 }

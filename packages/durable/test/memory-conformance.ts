@@ -25,8 +25,11 @@ const thread = (id: string, resourceId: string, updatedAt: number): ThreadRecord
 export function memoryConformance(make: () => Storage, caps: { serialisesAppends: boolean }): void {
     it('MemoryStore: thread upsert + listThreads (resource filter + DESC + paginated)', async () => {
       const b = make();
-      await b.memory!.upsertThread(thread('t1', 'u1', 100));
-      await b.memory!.upsertThread(thread('t2', 'u1', 300));
+      // A thread's times are the store's clock (CHANGELOG: `memory.upsertThread` keeps no `createdAt`/`updatedAt` of the record), so
+      // "newest first" is the order the store wrote them: the clock moves between the writes, so no two share a millisecond.
+      const tick = () => new Promise((r) => setTimeout(r, 5));
+      await b.memory!.upsertThread(thread('t1', 'u1', 100)); await tick();
+      await b.memory!.upsertThread(thread('t2', 'u1', 300)); await tick();
       await b.memory!.upsertThread(thread('t3', 'u2', 200));
       const u1 = await b.memory!.listThreads({ resourceId: 'u1' });
       expect(u1.items.map((t) => t.id)).toEqual(['t2', 't1']);
@@ -42,12 +45,12 @@ export function memoryConformance(make: () => Storage, caps: { serialisesAppends
     it('MemoryStore: appendMessages PER-MESSAGE IDEMPOTENT (explicit seq = replay)', async () => {
       const b = make();
       await Promise.all([
-        b.memory!.appendMessages('t1', [msg('t1', 0, 'a'), msg('t1', 1, 'b')]),
-        b.memory!.appendMessages('t1', [msg('t1', 0, 'a'), msg('t1', 1, 'b')]),
-        b.memory!.appendMessages('t1', [msg('t1', 2, 'c')]),
+        b.memory!.appendMessages('t1', [msg('t1', 1, 'a'), msg('t1', 2, 'b')]),
+        b.memory!.appendMessages('t1', [msg('t1', 1, 'a'), msg('t1', 2, 'b')]),
+        b.memory!.appendMessages('t1', [msg('t1', 3, 'c')]),
       ]);
       const page = await b.memory!.getMessages('t1');
-      expect(page.items.map((m) => m.seq)).toEqual([0, 1, 2]);
+      expect(page.items.map((m) => m.seq)).toEqual([1, 2, 3]);
     });
 
     // The store-assigned path. Until this existed, NO test in the repo reached it: every caller in the
@@ -60,7 +63,7 @@ export function memoryConformance(make: () => Storage, caps: { serialisesAppends
       ]);
       await append('a'); await append('b'); await append('c');
       const page = await b.memory!.getMessages('t1');
-      expect(page.items.map((m) => m.seq)).toEqual([0, 1, 2]);
+      expect(page.items.map((m) => m.seq)).toEqual([1, 2, 3]);
       expect(page.items.map((m) => m.text)).toEqual(['a', 'b', 'c']);
     });
 
@@ -72,9 +75,9 @@ export function memoryConformance(make: () => Storage, caps: { serialisesAppends
       await Promise.all([append('a'), append('b'), append('c'), append('d')]);
 
       const page = await b.memory!.getMessages('t1');
-      // Four distinct messages, four distinct positions, densely packed from zero. Under the old
+      // Four distinct messages, four distinct positions, densely packed from one (positions start at 1). Under the old
       // caller-assigned scheme these four raced for one position and only one survived.
-      expect(page.items.map((m) => m.seq)).toEqual([0, 1, 2, 3]);
+      expect(page.items.map((m) => m.seq)).toEqual([1, 2, 3, 4]);
       expect(page.items.map((m) => m.text).sort()).toEqual(['a', 'b', 'c', 'd']);
     });
 
@@ -85,15 +88,19 @@ export function memoryConformance(make: () => Storage, caps: { serialisesAppends
       await expect(b.memory!.appendMessages('t1', [
         msg('t1', 2, 'explicit'),
         { threadId: 't1', role: 'user', text: 'implicit', ts: 1, message: { role: 'user', content: 'implicit' } },
-      ])).rejects.toThrow(/every row or on none/);
+      ])).rejects.toMatchObject({
+        // The refusal class (the store's value error, naming the field) and the one-line way out its message gives (CHANGELOG: "A batch must
+        // supply `seq` on every row or on none; a mixed batch throws"; the message names the fix, not the rule's old wording).
+        name: 'StoreValueError', field: 'messages', message: expect.stringMatching(/name it on every message or on none/),
+      });
     });
 
     it('MemoryStore: recall thread + resource scope + threshold', async () => {
       const b = make();
       await b.memory!.upsertThread(thread('t1', 'u1', 1));
       await b.memory!.upsertThread(thread('t2', 'u1', 1));
-      await b.memory!.appendMessages('t1', [msg('t1', 0, 'cats', [1, 0]), msg('t1', 1, 'dogs', [0, 1])]);
-      await b.memory!.appendMessages('t2', [msg('t2', 0, 'felines', [0.9, 0.1])]);
+      await b.memory!.appendMessages('t1', [msg('t1', 1, 'cats', [1, 0]), msg('t1', 2, 'dogs', [0, 1])]);
+      await b.memory!.appendMessages('t2', [msg('t2', 1, 'felines', [0.9, 0.1])]);
       const r1 = await b.memory!.recall('t1', [1, 0], { topK: 1, scope: 'thread' });
       expect(r1.map((m) => m.text)).toEqual(['cats']);
       const r2 = await b.memory!.recall('t1', [1, 0], { topK: 2, scope: 'resource', resourceId: 'u1' });
@@ -107,9 +114,9 @@ export function memoryConformance(make: () => Storage, caps: { serialisesAppends
       const b = make();
       const acme = withOrgStorage(b, 'acme').memory!;
       await acme.upsertThread(thread('t-acme', 'u-shared', 1));
-      await acme.appendMessages('t-acme', [msg('t-acme', 0, 'ACME-SECRET', [1, 0])]);
+      await acme.appendMessages('t-acme', [msg('t-acme', 1, 'ACME-SECRET', [1, 0])]);
       await b.memory!.upsertThread(thread('t-root', 'u-shared', 1));
-      await b.memory!.appendMessages('t-root', [msg('t-root', 0, 'root own', [0.5, 0.5])]);
+      await b.memory!.appendMessages('t-root', [msg('t-root', 1, 'root own', [0.5, 0.5])]);
       const hits = await b.memory!.recall('t-root', [1, 0], { topK: 5, scope: 'resource', resourceId: 'u-shared' });
       expect(hits.map((m) => m.threadId)).toEqual(['t-root']);
     });
@@ -122,11 +129,11 @@ export function memoryConformance(make: () => Storage, caps: { serialisesAppends
       const acme = withOrgStorage(b, 'acme').memory!;
       const globex = withOrgStorage(b, 'globex').memory!;
       await globex.upsertThread(thread('t-g', 'u-shared', 1));
-      await globex.appendMessages('t-g', [msg('t-g', 0, 'GLOBEX-SECRET', [1, 0])]);
+      await globex.appendMessages('t-g', [msg('t-g', 1, 'GLOBEX-SECRET', [1, 0])]);
       await b.memory!.upsertThread(thread('t-root', 'u-shared', 1));
-      await b.memory!.appendMessages('t-root', [msg('t-root', 0, 'ROOT-SECRET', [1, 0])]);
+      await b.memory!.appendMessages('t-root', [msg('t-root', 1, 'ROOT-SECRET', [1, 0])]);
       await acme.upsertThread(thread('t-a', 'u-shared', 1));
-      await acme.appendMessages('t-a', [msg('t-a', 0, 'acme own', [0.6, 0.4])]);
+      await acme.appendMessages('t-a', [msg('t-a', 1, 'acme own', [0.6, 0.4])]);
       // The root store, even handed acme's physical thread id, is the root's scope: the partition is
       // who asks, never a thread id (a client-chosen `org:acme:…` id used to open acme's rows).
       const raw = await b.memory!.recall('org:acme:t-a', [1, 0], { topK: 1, scope: 'resource', resourceId: 'u-shared' });
@@ -150,12 +157,12 @@ export function memoryConformance(make: () => Storage, caps: { serialisesAppends
     it('MemoryStore: recall messageRange expands + dedups overlapping windows, seq order', async () => {
       const b = make();
       await b.memory!.upsertThread(thread('t1', 'u1', 1));
-      // seq 2 and 5 match the query ([1,0], score 1); every other seq is orthogonal (score 0 → excluded).
-      const rows = Array.from({ length: 10 }, (_, seq) => msg('t1', seq, `m${seq}`, seq === 2 || seq === 5 ? [1, 0] : [0, 1]));
+      // seq 3 and 6 match the query ([1,0], score 1); every other seq is orthogonal (score 0 → excluded). Positions start at 1.
+      const rows = Array.from({ length: 10 }, (_, i) => msg('t1', i + 1, `m${i + 1}`, i + 1 === 3 || i + 1 === 6 ? [1, 0] : [0, 1]));
       await b.memory!.appendMessages('t1', rows);
       const r = await b.memory!.recall('t1', [1, 0], { topK: 2, messageRange: { before: 1, after: 2 } });
-      // hit@2 window = seq[1..4], hit@5 window = seq[4..7] → union deduped at seq4, ASC seq order.
-      expect(r.map((m) => m.seq)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      // hit@3 window = seq[2..5], hit@6 window = seq[5..8] → union deduped at seq5, ASC seq order.
+      expect(r.map((m) => m.seq)).toEqual([2, 3, 4, 5, 6, 7, 8]);
     });
 
     // P1.5 (AUDIT-R2): filter operators ($eq sugar/$in/$gt) + "filter runs BEFORE topK" — a
@@ -165,9 +172,9 @@ export function memoryConformance(make: () => Storage, caps: { serialisesAppends
       const b = make();
       await b.memory!.upsertThread(thread('t1', 'u1', 1));
       await b.memory!.appendMessages('t1', [
-        { ...msg('t1', 0, 'A', [1, 0]), metadata: { lang: 'en', tier: 1, priority: 1 } }, // score 1.0 — highest, but lang 'en' (filtered out below)
-        { ...msg('t1', 1, 'B', [0.8, 0.6]), metadata: { lang: 'tr', tier: 2, priority: 5 } }, // score 0.8 — lang 'tr'
-        { ...msg('t1', 2, 'C', [0.6, 0.8]), metadata: { lang: 'tr', tier: 3, priority: 9 } }, // score 0.6 — lang 'tr'
+        { ...msg('t1', 1, 'A', [1, 0]), metadata: { lang: 'en', tier: 1, priority: 1 } }, // score 1.0 — highest, but lang 'en' (filtered out below)
+        { ...msg('t1', 2, 'B', [0.8, 0.6]), metadata: { lang: 'tr', tier: 2, priority: 5 } }, // score 0.8 — lang 'tr'
+        { ...msg('t1', 3, 'C', [0.6, 0.8]), metadata: { lang: 'tr', tier: 3, priority: 9 } }, // score 0.6 — lang 'tr'
       ]);
 
       // topK:1 + {lang:'tr'} (bare-value $eq sugar): A (score 1.0, highest) is filtered OUT before topK
@@ -186,9 +193,10 @@ export function memoryConformance(make: () => Storage, caps: { serialisesAppends
 
     it('MemoryStore: working memory + observations', async () => {
       const b = make();
-      await b.memory!.setWorkingMemory('t1', { plan: 'x' });
-      expect(await b.memory!.getWorkingMemory('t1')).toEqual({ plan: 'x' });
-      await b.memory!.putObservations('t1', [{ id: 'o1', text: 'obs', createdAt: 1, sourceIds: [], level: 0 }]);
+      await b.memory!.upsertThread(thread('t1', 'u1', 1)); // working memory is of a thread that exists
+      await b.memory!.setWorkingMemory(workingMemoryScope.thread('t1'), { plan: 'x' });
+      expect(await b.memory!.getWorkingMemory(workingMemoryScope.thread('t1'))).toEqual({ plan: 'x' });
+      await b.memory!.putObservations('t1', [{ id: 'obs-1', text: 'obs', createdAt: 1, sourceIds: [], level: 0 }]);
       expect((await b.memory!.getObservations('t1')).map((o) => o.text)).toEqual(['obs']);
     });
 
@@ -200,31 +208,31 @@ export function memoryConformance(make: () => Storage, caps: { serialisesAppends
       const b = make();
       if (typeof b.memory!.deleteMessagesAfter !== 'function') return; // optional capability absent → N/A
       await b.memory!.upsertThread(thread('t1', 'u1', 1));
-      await b.memory!.appendMessages('t1', [msg('t1', 0, 'a'), msg('t1', 1, 'b'), msg('t1', 2, 'c'), msg('t1', 3, 'd')]);
+      await b.memory!.appendMessages('t1', [msg('t1', 1, 'a'), msg('t1', 2, 'b'), msg('t1', 3, 'c'), msg('t1', 4, 'd')]);
 
-      const removed = await b.memory!.deleteMessagesAfter!('t1', 1);
-      expect(removed).toBe(2); // seq 2 and 3 removed
+      const removed = await b.memory!.deleteMessagesAfter!('t1', 2);
+      expect(removed).toBe(2); // seq 3 and 4 removed
 
       const page = await b.memory!.getMessages('t1');
-      expect(page.items.map((m) => m.seq)).toEqual([0, 1]); // anchor (1) and everything before it kept, in order
+      expect(page.items.map((m) => m.seq)).toEqual([1, 2]); // anchor (2) and everything before it kept, in order
     });
 
     it('MemoryStore: deleteMessagesAfter — unknown thread and out-of-range seq are no-ops (0, never throws)', async () => {
       const b = make();
       if (typeof b.memory!.deleteMessagesAfter !== 'function') return;
       // Unknown thread → 0, no throw.
-      await expect(b.memory!.deleteMessagesAfter!('does-not-exist', 0)).resolves.toBe(0);
+      await expect(b.memory!.deleteMessagesAfter!('does-not-exist', 1)).resolves.toBe(0);
 
       await b.memory!.upsertThread(thread('t2', 'u1', 1));
-      await b.memory!.appendMessages('t2', [msg('t2', 0, 'a'), msg('t2', 1, 'b')]);
+      await b.memory!.appendMessages('t2', [msg('t2', 1, 'a'), msg('t2', 2, 'b')]);
 
       // afterSeq at/above the highest existing seq → nothing to remove.
-      expect(await b.memory!.deleteMessagesAfter!('t2', 1)).toBe(0);
+      expect(await b.memory!.deleteMessagesAfter!('t2', 2)).toBe(0);
       expect(await b.memory!.deleteMessagesAfter!('t2', 99)).toBe(0);
-      expect((await b.memory!.getMessages('t2')).items.map((m) => m.seq)).toEqual([0, 1]);
+      expect((await b.memory!.getMessages('t2')).items.map((m) => m.seq)).toEqual([1, 2]);
 
       // afterSeq below the lowest existing seq → removes everything.
-      const removedAll = await b.memory!.deleteMessagesAfter!('t2', -1);
+      const removedAll = await b.memory!.deleteMessagesAfter!('t2', 0);
       expect(removedAll).toBe(2);
       expect((await b.memory!.getMessages('t2')).items).toEqual([]);
     });

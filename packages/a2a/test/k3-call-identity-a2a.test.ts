@@ -43,7 +43,7 @@ describe('k3 A2A — two delegations of one run with a repeated id are two remot
       const tasks: string[] = [];
       let fetchImpl: typeof fetch;
       if (remote === 'gnl') {
-        const serve = createA2AServer({ journal: new InMemoryJournal(), agents: { helper: { model: gen((prompt) => { const t = JSON.stringify(prompt).includes('globex') ? 'globex' : 'acme'; tasks.push(t); return { content: [{ type: 'text', text: `${t}-answer` }], finishReason: 'stop' }; }) } } } as never);
+        const serve = createA2AServer({ journal: new InMemoryJournal(), agents: { helper: { model: gen((prompt) => { const t = JSON.stringify(prompt).includes('globex') ? 'globex' : 'acme'; tasks.push(t); return { content: [{ type: 'text', text: `${t}-answer` }], finishReason: 'stop' }; }) } } } as never, { allowOpenAccess: true });
         fetchImpl = (async (u: string, i?: RequestInit) => serve(new Request(u, i))) as typeof fetch;
       } else {
         fetchImpl = (async (url: string, init?: RequestInit) => {
