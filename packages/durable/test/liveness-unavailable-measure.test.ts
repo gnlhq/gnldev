@@ -29,6 +29,9 @@ import { newStore, startNode, post, sleep, linesOf, stopNode, PG_BASE, type Node
 import { FreezeProxy, type Selector } from './detached/freeze-proxy.js';
 import { helperPool } from '../../../test/support/pg-admin.js';
 import { derivedRunId } from '../src/index.js';
+import { PostgresStorage } from '../src/postgres-storage.js';
+import { storeRowsOf } from './fixtures/store-rows.js';
+import { execRowOf } from './fixtures/exec-store.js';
 
 const on = process.env.LU_MEASURE === '1' && !!PG_BASE;
 const moment = process.env.LU_MOMENT ?? 'body';
@@ -47,15 +50,9 @@ const name = process.env.LU_NAME ?? `${moment}-${variant}-${freezeMs}${dropMs !=
 const outDir = join(process.env.LU_OUT ?? '.', name);
 const toolMs = Number(process.env.LU_TOOL_MS ?? (moment === 'body' ? 4000 : 300));
 
-/** Every journal row of the run, by key (values decoded from the store's superjson text). */
+/** Everything the run left on the store, by the keys the fixtures read (events, outcome, calls, the executor's record). */
 async function rowsOf(where: string, runId: string): Promise<Record<string, any>> {
-  const pool = helperPool(where);
-  try {
-    const r = await pool.query(`SELECT key, value FROM gnl_run_journal WHERE position($1 in key) > 0 ORDER BY key`, [runId]);
-    const out: Record<string, any> = {};
-    for (const row of r.rows) { try { const v = JSON.parse(row.value); out[row.key] = v?.json ?? v; } catch { out[row.key] = row.value; } }
-    return out;
-  } finally { await pool.end(); }
+  return Object.fromEntries(await storeRowsOf(where, [runId]));
 }
 
 function summarize(rows: Record<string, any>, runId: string) {
@@ -99,7 +96,6 @@ describe.skipIf(!on)(`liveness unavailable: ${name}`, () => {
         // Every process warm before the run: its store booted (schema check) by its first sweep. A process
         // booting DURING a freeze queues DDL behind A's open transaction (a harness artifact here, a real
         // effect of a deploy that starts a process while another one is stalled — observed and noted apart).
-        for (const n of nodes) { const end = Date.now() + 15_000; while (Date.now() < end && !((await (await fetch(n.url('/stats'))).json()).store > 0)) await sleep(50); }
         await sleep(400);
         rec.pids = { A: nodes[0]!.pid, B: nodes[1]!.pid, C: nodes[2]!.pid };
         const who = (pid: number) => (Object.entries(rec.pids).find(([, p]) => p === pid)?.[0] ?? String(pid));
@@ -108,21 +104,21 @@ describe.skipIf(!on)(`liveness unavailable: ${name}`, () => {
         const ids: Record<string, string> = {};
         for (const [i, n] of nodes.entries()) ids[(await (await fetch(n.url('/stats'))).json()).livenessId] = ['A', 'B', 'C'][i]!;
         rec.execHistory = [] as string[];
-        const watchPool = helperPool(s.where);
+        const watchStore = new PostgresStorage({ connectionString: s.where });
         let watching = true;
         const watcher = (async () => {
           let last = '';
           while (watching) {
             try {
-              const r = await watchPool.query(`SELECT value FROM gnl_run_journal WHERE key LIKE '__exec__%' AND position($1 in key) > 0`, [runId]);
-              const v = r.rows[0] ? (JSON.parse(r.rows[0].value).json ?? {}) : undefined;
+              const x = await execRowOf(watchStore.runs, runId);
+              const v = x ? { owner: x.holderProcessId ?? x.lastHolder ?? undefined, status: x.execStatus, reason: x.parkedReason ?? undefined } : undefined;
               const cur = v ? `${ids[v.owner] ?? v.owner}:${v.status}${v.reason ? `(${String(v.reason).slice(0, 60)})` : ''}` : 'none';
               if (cur !== last) { rec.execHistory.push(`${Date.now() - t0} ${cur}`); last = cur; }
             } catch { /* keep watching */ }
             await sleep(25);
           }
         })();
-        stopWatch = async () => { watching = false; await watcher; await watchPool.end(); };
+        stopWatch = async () => { watching = false; await watcher; await watchStore.close(); };
         const sel: Selector = variant === 'a-liveness' ? 'liveness' : 'all';
         pa.triggerSelector = sel;
         let frozenAt: number | undefined;

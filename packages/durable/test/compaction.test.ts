@@ -5,6 +5,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { purgeRun } from '../src/retention.js';
+import { seedModelStep } from './store-seed.js';
+import { scopeOf } from '../src/store-scope.js';
+import { engineOf } from '../src/store/port.js';
+
+/** The file's own free-page count, read through the store's engine (the pages a purge leaves idle). */
+const freePages = async (st: SqliteStorage): Promise<number> => {
+  const e = engineOf((await scopeOf(st.runs, 'compaction')).store);
+  if (e.family !== 'sql') throw new Error('a SQLite store is a sql engine');
+  return Number((await e.query('PRAGMA freelist_count')).rows[0]!.freelist_count);
+};
 
 const fileBytes = (base: string) =>
   ['', '-wal', '-shm'].reduce((t, e) => t + (existsSync(base + e) ? statSync(base + e).size : 0), 0);
@@ -18,14 +28,16 @@ describe('H12 — SQLite compaction (disk reclamation)', () => {
       // 40 runs × 100 steps, ~300B content → a measurable file.
       for (let k = 0; k < 40; k++)
         for (let i = 0; i < 100; i++)
-          await st.runs.put(`run-${k}:model:${i}`, { step: i, content: [{ type: 'text', text: 'x'.repeat(300) }] });
+          await seedModelStep(st.runs, `run-${k}`, { step: i, content: [{ type: 'text', text: 'x'.repeat(300) }] }, { step: i, end: 'none' });
+      // The rows exist before the purge (so the purge's "gone" below is a deletion, not an absence).
+      expect((await st.runs.readRun('run-5')).length).toBeGreaterThan(0);
 
-      const free0 = (st as any).db.prepare('PRAGMA freelist_count').get().freelist_count as number;
+      const free0 = await freePages(st);
       expect(free0).toBe(0); // full DB: no waste
 
       // Purge half of them.
       for (let k = 0; k < 20; k++) await purgeRun(st.runs, `run-${k}`);
-      const freeAfterPurge = (st as any).db.prepare('PRAGMA freelist_count').get().freelist_count as number;
+      const freeAfterPurge = await freePages(st);
       expect(freeAfterPurge).toBeGreaterThan(0); // 🔑 rows are gone but PAGES are still idle (bloat)
 
       const beforeCompact = fileBytes(path);
@@ -34,7 +46,7 @@ describe('H12 — SQLite compaction (disk reclamation)', () => {
 
       expect(reclaimedBytes).toBeGreaterThan(0);      // bytes were actually reclaimed
       expect(afterCompact).toBeLessThan(beforeCompact); // the file SHRANK
-      expect((st as any).db.prepare('PRAGMA freelist_count').get().freelist_count).toBe(0); // waste cleared
+      expect(await freePages(st)).toBe(0); // waste cleared
 
       // data intact AFTER compact: remaining runs are readable, deleted ones are gone.
       expect((await st.runs.readRun('run-25')).length).toBe(100);
@@ -49,7 +61,7 @@ describe('H12 — SQLite compaction (disk reclamation)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gnl-wal-'));
     const path = join(dir, 'w.db');
     const st = new SqliteStorage(path);
-    for (let i = 0; i < 500; i++) await st.runs.put(`r:model:${i}`, { i });
+    for (let i = 0; i < 500; i++) await seedModelStep(st.runs, 'r', { i }, { step: i, end: 'none' });
     expect(existsSync(path + '-wal') && statSync(path + '-wal').size > 0).toBe(true); // WAL is full during writes
     await st.close();
     // Close does checkpoint(TRUNCATE) → the WAL is either gone or 0 bytes.

@@ -13,7 +13,7 @@ import { InMemoryStorage, createGnl, runDurable, durableTool, RUN_ID_FAMILIES, t
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { workflow, step } from '@gnldev/workflow';
-import { user } from '../src/run-identity.js';
+import { runOwnerOf, user } from '../src/run-identity.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
 const ends: Array<() => Promise<unknown>> = [];
@@ -42,7 +42,7 @@ const PATHS: Array<[string, Path]> = [
   ['an agent run', (storage, runId) => createGnl({ storage, agents: { a: { model: createMockModel(async () => finalTextResult('x')) } } }).run('a', { runId, prompt: 'x', caller: user('mallory') })],
   ['a workflow run', (storage, runId) => createGnl({ storage, workflows: { w: workflow<{ n: number }>().then(step('s', async () => ({ ok: true }))) } } as never).runWorkflow('w', { n: 1 }, { runId, caller: user('mallory') })],
   ['runDurable', (storage, runId) => runDurable({ journal: storage.runs, runId, model: createMockModel(async () => finalTextResult('x')), prompt: 'x', caller: user('mallory') } as never)],
-  ['a durable tool', (storage, runId) => durableTool({ description: 't', sideEffect: true, recover: async () => ({ done: false as const }), execute: async () => ({ ok: 1 }) } as never, { journal: storage.runs, runId, identity: user('mallory') } as never, 't').execute!({}, { toolCallId: 'c1' } as never)],
+  ['a durable tool', (storage, runId) => durableTool({ description: 't', sideEffect: true, recover: async () => ({ done: false as const }), execute: async () => ({ ok: 1 }) } as never, { journal: storage.runs, runId, identity: { ...user('mallory'), runId } } as never, 't').execute!({}, { toolCallId: 'c1' } as never)],
 ];
 
 describe.each(STORES)('a composed run is born by its composer, %s', (_n, make) => {
@@ -57,7 +57,9 @@ describe.each(STORES)('a composed run is born by its composer, %s', (_n, make) =
         const storage = await make();
         const runId = `${root}:~o~:alice-${unique()}:x:0`;
         await expect(begin(storage, runId)).rejects.toThrow(/composed by/);
-        expect(await storage.runs.listKeys(`${runId}:`)).toEqual([]);
+        // Nothing was written: the run has no row on the store, and no entry (call, step, record) under it.
+        expect((await runOwnerOf(storage.runs, runId)).state).toBe('missing');
+        expect(await storage.runs.readRun(runId)).toEqual([]);
       });
     }
   }
@@ -66,6 +68,7 @@ describe.each(STORES)('a composed run is born by its composer, %s', (_n, make) =
     const storage = await make();
     const runId = `eval:ds-${unique()}:c1`;
     await PATHS[0]![1](storage, runId);
-    expect((await storage.runs.listKeys(`${runId}:`)).length).toBeGreaterThan(0);
+    expect((await runOwnerOf(storage.runs, runId)).state).toBe('owned');
+    expect((await storage.runs.readRun(runId)).length).toBeGreaterThan(0);
   });
 });

@@ -16,7 +16,9 @@ describe('job ids belong to their owner', () => {
     expect(b).not.toBe(a);
     const seen: unknown[] = [];
     await createWorker(storage, { report: async (p, ctx) => { seen.push([p, ctx.orgId, userIdOf(ctx.caller)]); } }).drain();
-    expect(seen).toEqual([[{ who: 'acme' }, 'acme', 'ayse'], [{ who: 'globex' }, 'globex', 'bora']]);
+    // Which organization's lane the worker begins on is picked at random (CHANGELOG "The queue takes the next fair job in one store call"): each job runs once, as its own owner, in either order.
+    expect(seen).toHaveLength(2);
+    expect(seen).toEqual(expect.arrayContaining([[{ who: 'acme' }, 'acme', 'ayse'], [{ who: 'globex' }, 'globex', 'bora']]));
   });
 
   it('two users in one organization with the same id get two jobs; one user repeating it gets one', async () => {

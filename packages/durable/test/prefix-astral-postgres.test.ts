@@ -1,24 +1,17 @@
 // The astral prefix bound, against a REAL Postgres in a REAL collation.
 //
-// `key < prefix + '￿'` is a prefix range only under BYTE ordering. Managed Postgres is
-// `en_US.utf8`, where U+FFFF is a noncharacter that collates as absent — so the bound sorts BELOW keys
-// it is supposed to include, and `listKeys` / `deletePrefix` silently match nothing. They return 0 with
-// no error, so an org purge, a retention sweep and `deletePrefix('xrun:')` all report success while
-// the rows stay.
+// A range `key >= prefix AND key < prefixEnd(prefix)` is a prefix range only under BYTE ordering, and managed
+// Postgres is `en_US.utf8`, where an ordering by collation rules can place a key outside its own prefix range:
+// the scan then returns fewer rows than exist with no error. The store's range scans (`prefixEnd`: an extension
+// record's `keyPrefix`, the facts' prefix) must hold in the server's collation, so they are read here on the real
+// server. (0.18's `listKeys` / `deletePrefix` and their three-table sweep went with the key-value port.)
 //
-// prefix-astral.test.ts pins this for SQLite, which is the one engine that CANNOT reproduce it: its
-// default collation IS byte order. Nothing exercised the Postgres half, and pg-mem cannot stand in —
-// it does not implement collation-sensitive comparison, so it would agree with whatever the code did.
-//
-// This file also covers all THREE tables deletePrefix touches. The SQLite test only looks at the
-// journal; `gnl_runs` (the derived run index) and `gnl_counters` (incrBy totals) are swept by separate
-// statements with separate range expressions, and a bound that was fixed in one and not the others
-// would leave a purge that reports success and leaves a tenant's run list and usage totals behind.
-//
+// prefix-astral.test.ts pins the bound and the scan on every configured leg; this file adds what only a real
+// server has: the collation the environment claims, and the scan under it.
 // Skipped unless GNL_PG_URL is set, like integration-real.test.ts. CI runs it in both collations.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { PostgresStorage } from '../src/postgres-storage.js';
-import { listRunsArray } from '../src/journal.js';
+import { scopeOf } from '../src/store-scope.js';
 
 const URL = process.env.GNL_PG_URL;
 const d = URL ? describe : describe.skip;
@@ -52,62 +45,35 @@ d('prefix ranges on a real Postgres', () => {
     else expect(collation.length).toBeGreaterThan(0);
   });
 
-  it('listKeys returns a key whose prefix segment ends in an astral character', async () => {
-    const j = storage.runs;
-    await j.put('org:acme:plain:model:0', { a: 1 });
-    await j.put(ASTRAL, { a: 2 });
+  const owners = async () => (await scopeOf(storage.runs, 'prefix-astral-postgres')).store.owners;
+  const listed = async (org: string, keyPrefix: string) =>
+    (await (await owners()).listRecords({ orgId: org, namespace: 'astral', keyPrefix })).map((r) => r.key).sort();
 
-    const keys = await j.listKeys('org:acme');
-    expect(keys, 'the astral key sorted outside its own prefix range').toContain(ASTRAL);
+  it('a record range returns a key whose prefix segment ends in an astral character', async () => {
+    const org = `acme${Date.now().toString(36)}`;
+    const o = await owners();
+    await o.putRecord({ orgId: org, namespace: 'astral', key: 'org:acme:plain:model:0', value: { a: 1 } });
+    await o.putRecord({ orgId: org, namespace: 'astral', key: ASTRAL, value: { a: 2 } });
+
+    expect(await listed(org, 'org:acme'), 'the astral key sorted outside its own prefix range').toContain(ASTRAL);
   });
 
-  it('deletePrefix removes it, and the count it reports is the truth', async () => {
-    const j = storage.runs;
-    const pre = `org:del${Date.now().toString(36)}`;
-    await j.put(`${pre}:plain:model:0`, { a: 1 });
-    await j.put(`${pre}\u{1F600}:run-1:model:0`, { a: 2 });
-
-    const n = await j.deletePrefix(pre);
-    expect(n, 'the count a GDPR caller is handed').toBe(2);
-    expect(await j.get(`${pre}\u{1F600}:run-1:model:0`), 'an erasure reported success and left this row').toBeUndefined();
-  });
-
-  it('stops at the prefix boundary — a neighbour is not swept', async () => {
+  it('stops at the prefix boundary — a neighbour is not listed', async () => {
     // The failure an over-wide bound produces while fixing the under-wide one.
-    const j = storage.runs;
-    const pre = `org:b${Date.now().toString(36)}`;
-    await j.put(`${pre}:mine:model:0`, { a: 1 });
-    await j.put(`${pre}X:theirs:model:0`, { a: 2 });
+    const org = `b${Date.now().toString(36)}`;
+    const o = await owners();
+    await o.putRecord({ orgId: org, namespace: 'astral', key: 'pre:mine:model:0', value: { a: 1 } });
+    await o.putRecord({ orgId: org, namespace: 'astral', key: 'preX:theirs:model:0', value: { a: 2 } });
 
-    await j.deletePrefix(`${pre}:`);
-    expect(await j.get(`${pre}X:theirs:model:0`), 'a neighbouring org was swept').toBeDefined();
+    expect(await listed(org, 'pre:')).toEqual(['pre:mine:model:0']);
   });
 
-  it('sweeps gnl_runs too, not only the journal', async () => {
-    // deletePrefix touches three tables with three separate range expressions. A bound fixed in one
-    // and not the others leaves a purge that reports success and leaves the tenant's run list behind.
-    const j = storage.runs;
-    const pre = `org:r${Date.now().toString(36)}`;
-    const runId = `${pre}\u{1F600}:run-1`;
-    await j.put(`${runId}:input`, { prompt: 'x' });
-    await j.put(`${runId}:model:0`, { usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } });
-    const before = await listRunsArray(j as never);
-    expect(before.some((r) => r.runId === runId), 'the run was never indexed').toBe(true);
+  it('a prefix that is itself astral lists what follows it, and not its astral neighbour', async () => {
+    const org = `c${Date.now().toString(36)}`;
+    const o = await owners();
+    await o.putRecord({ orgId: org, namespace: 'astral', key: 'x\u{1F600}:a', value: { a: 1 } });
+    await o.putRecord({ orgId: org, namespace: 'astral', key: 'x\u{1F601}:b', value: { a: 2 } });
 
-    await j.deletePrefix(pre);
-    const after = await listRunsArray(j as never);
-    expect(after.some((r) => r.runId === runId), 'the run index kept a purged tenant\'s run').toBe(false);
-  });
-
-  it('sweeps gnl_counters too', async () => {
-    const j = storage.runs;
-    const pre = `org:c${Date.now().toString(36)}`;
-    const key = `${pre}\u{1F600}:__usage__`;
-    await j.incrBy!(key, { runs: 1, tokens: 100, costUsd: 0.5 });
-    expect(await j.getCounters!(key), 'the counter was never written').toBeTruthy();
-
-    await j.deletePrefix(pre);
-    const remaining = await j.getCounters!(key);
-    expect(remaining == null || Object.keys(remaining).length === 0, 'usage totals survived the purge').toBe(true);
+    expect(await listed(org, 'x\u{1F600}')).toEqual(['x\u{1F600}:a']);
   });
 });

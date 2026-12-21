@@ -7,7 +7,7 @@
 // answered with acme's documents.
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage, withOrgStorage, VECTOR_ALL_PARTITIONS } from '@gnldev/durable';
-import { SqliteStorage } from '../../durable/src/sqlite-storage.js';
+import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { ingestDocuments, deleteDocuments, createRagTool, type VectorStore } from '../src/index.js';
 
 const embed = async (_t: string) => [1, 1, 1];

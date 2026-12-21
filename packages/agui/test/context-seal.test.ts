@@ -18,9 +18,16 @@
 // Ölçüm noktası journal'ın `:input`'u — yani motorun GERÇEKTEN ne kaydettiği. Sahte bir gnl'e
 // bakmak, rotanın ne gönderdiğini ölçerdi; kaydedilen şey ise sahipliğin sonradan okunduğu yer.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, GNL_RESOURCE_ID_KEY } from '@gnldev/durable';
+import { InMemoryJournal, GNL_RESOURCE_ID_KEY, runOwnerOf, withOrg } from '@gnldev/durable';
 import { createAguiRoute } from '../src/route.js';
 import { call } from './call.js';
+
+/** The run's frozen request as the store reads it (what `:input` used to hold); undefined when the run has no row. */
+async function inputOf(journal: unknown, runId: string, orgId?: string): Promise<any> {
+  const view = orgId === undefined ? journal : withOrg(journal as never, orgId);
+  const o = await runOwnerOf(view as never, runId);
+  return o.state === 'owned' ? o.record : undefined;
+}
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const mkStream = (arr: any[]) => new ReadableStream({ start(c) { for (const p of arr) c.enqueue(p); c.close(); } });
@@ -44,13 +51,13 @@ function textMock(): any {
 /** Rotayı koştur, sonra motorun DONDURDUĞU girdiyi oku. */
 async function drive(body: unknown, opts: Record<string, unknown> = {}) {
   const journal = new InMemoryJournal();
-  const app = createAguiRoute({ journal, agents: { a: { model: textMock() } } } as never, opts as never);
+  const app = createAguiRoute({ journal, agents: { a: { model: textMock() } } } as never, { allowOpenAccess: true, ...opts } as never);
   const res = await call(app, '/agents/a/run', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
   await res.text(); // akışı tüket → koşum bitsin
   const runId = (body as { runId: string }).runId;
-  return await journal.get<{ resourceId?: string; threadId?: string; actor?: string }>(`${runId}:input`);
+  return await inputOf(journal, runId);
 }
 
 describe('agui: bağlam mührü', () => {

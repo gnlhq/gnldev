@@ -1,10 +1,9 @@
 // 8.7 — Processor pipeline (durability-infused). Input/output/tool transformers.
 // Principle: input processors run BEFORE persistInput → the transformed input is journaled →
 // it does NOT RUN AGAIN on resume (drift impossible). Non-deterministic processors journal via `ctx.step`.
-import { runRecordKey, runRecordPrefix } from './run-id-grammar.js';
-import { runKeys, frozenGet, claim } from './journal.js';
 import type { Journal } from './journal.js';
-import { bornOnFirstWrite } from './run-identity.js';
+import { bornOnFirstWrite, birthBeforeStoreWrite } from './run-identity.js';
+import { scopeOf } from './store-scope.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { PROCESSOR_RETRY_NAMES } from './option-names.js';
 
@@ -289,12 +288,13 @@ export class RetryExhaustedByProcessorError extends Error {
 }
 
 /**
- * Journals a non-deterministic processor step: `${runId}:proc:${name}` (invisible to
- * parseJournalKey). Replays if a record exists → same decision on resume, no duplicate LLM-judge
- * call. The `{ v }` wrapper also makes `undefined` results distinguishable.
- * The decision is made once (journal.ts `frozenGet`): two attempts computing it together both return
- * the one recorded first. It was a get+put of its own, and the later writer replaced the decision the
- * earlier attempt had already acted on.
+ * Records a non-deterministic processor step: the run's `steps` row `proc:<name>` on the store ("a processor's step",
+ * store/records). Replays if the row exists → same decision on resume, no duplicate LLM-judge call. The `{ v }` wrapper
+ * also makes `undefined` results distinguishable.
+ * The decision is made once: the compute runs with no row held, then ONE first-wins insert under the run's row; two
+ * attempts computing it together both return the one inserted first (a lost insert reads the winner's). A journal
+ * with no store port is refused (StorePortMissingError). A 0.18 store's `<runId>:proc:<name>` keys are moved by
+ * `gnl upgrade`; nothing here reads them.
  */
 export async function durableProcessorStep<T>(
   journal: Journal,
@@ -302,7 +302,14 @@ export async function durableProcessorStep<T>(
   name: string,
   compute: () => Promise<T> | T,
 ): Promise<T> {
-  return frozenGet(journal, runKeys.proc(runId, name), async () => compute());
+  const s = await scopeOf(journal, 'durableProcessorStep');
+  // A primitive's run is born at its first record (run-identity.ts `bornOnFirstWrite`): the store keeps a record only
+  // under a run it holds, so a step called for an id nobody began births it first, as a processor ctx's does; a run
+  // that exists is left as it is.
+  const ctx = { journal, runId };
+  bornOnFirstWrite(ctx);
+  await birthBeforeStoreWrite(ctx.journal, runId);
+  return s.store.records.processorStep<T>({ ...s.at, runId, name, compute: async () => compute() });
 }
 
 /** Builds a ProcessorCtx (binds journal + runId; wraps step with the memoize helper). */
@@ -335,21 +342,17 @@ export interface ProcessorReport {
 }
 
 /**
- * Records a processor finding into the journal: `${runId}:procreport:${name}:${phase}`. Because
- * this key pattern does NOT CONTAIN `:model:`/`:tool:`, it is INVISIBLE to `parseJournalKey` (same
- * principle as proc/cfgModel/input — does not leak into reader/time-travel).
+ * Records a processor finding: the run's `steps` row `procreport:<name>:<phase>` on the store ("a processor's report",
+ * store/records). Invisible to `readRun` (not a model or tool step), so it does not leak into reader/time-travel.
  *
- * OVERWRITE-SAFE: SAME get-first pattern as `durableProcessorStep` — returns WITHOUT WRITING
- * ANYTHING if the key already exists. In the scenario where processOutput/processToolResult CAN BE
- * CALLED AGAIN on resume (runDurableInner re-runs generateText on replay, replaying the steps
- * already recorded in the journal), this skips the second write on the same replay (get-first, so
- * not atomic under concurrency — same caveat journal.ts states for the pattern) — the caller
- * can freely call recordProcessorReport on EVERY processOutput/processToolResult call, trusting
- * that findings are deterministic (same input → same finding).
+ * FIRST WINS: one insert under the run's row; a row already there is left as it is. In the scenario where
+ * processOutput/processToolResult CAN BE CALLED AGAIN on resume (runDurableInner re-runs generateText on replay), the
+ * second report of the same name and phase writes nothing — the caller can freely call recordProcessorReport on EVERY
+ * processOutput/processToolResult call, trusting that findings are deterministic (same input → same finding).
  *
- * BEST-EFFORT: even if the journal is missing/broken (e.g. a minimal fake ctx in tests), the error
- * is SWALLOWED — this is an audit/observability side-record and must NEVER break the main processor
- * flow (redaction/tripwire) (same best-effort principle as `recordRunUsage` in run.ts).
+ * BEST-EFFORT: even if the store is missing (e.g. a minimal fake ctx in tests, a journal with no store port), the
+ * error is SWALLOWED — this is an audit/observability side-record and must NEVER break the main processor flow
+ * (redaction/tripwire) (same best-effort principle as `recordRunUsage` in run.ts).
  */
 export async function recordProcessorReport(
   ctx: ProcessorCtx,
@@ -358,26 +361,21 @@ export async function recordProcessorReport(
   findings: unknown,
 ): Promise<void> {
   try {
-    const key = runRecordKey(ctx.runId, 'procreport', `${name}:${phase}`);
-    await claim(ctx.journal, key, { v: { name, phase, findings, ts: Date.now() } satisfies ProcessorReport });
+    const s = await scopeOf(ctx.journal, 'recordProcessorReport');
+    await birthBeforeStoreWrite(ctx.journal, ctx.runId);
+    await s.store.records.recordProcessorReport({ ...s.at, runId: ctx.runId, name, phase, findings, ts: Date.now() });
   } catch {
     // Audit reports are optional observability — if journal/ctx is missing, it does NOT AFFECT the main flow.
   }
 }
 
 /**
- * Reads ALL processor reports recorded for a run (if the journal supports `listKeys`).
- * Returns an empty array if `listKeys` is absent (the adapter doesn't support it) — the SAME
- * "optional capability" fallback pattern as the audit/scores read APIs.
+ * Reads ALL processor reports recorded for a run, from the store (`records.readProcessorReports`). A journal with no
+ * store port is refused (StorePortMissingError).
  */
 export async function readProcessorReports(journal: Journal, runId: string): Promise<ProcessorReport[]> {
-  const prefix = runRecordPrefix(runId, 'procreport');
-  const keys = await journal.listKeys(prefix);
-  const out: ProcessorReport[] = [];
-  for (const key of keys) {
-    const hit = await journal.get<{ v: ProcessorReport }>(key);
-    if (hit && typeof hit === 'object' && 'v' in hit) out.push(hit.v);
-  }
+  const s = await scopeOf(journal, 'readProcessorReports');
+  const out = (await s.store.records.readProcessorReports({ ...s.at, runId })) as ProcessorReport[];
   out.sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0) || a.name.localeCompare(b.name) || a.phase.localeCompare(b.phase));
   return out;
 }

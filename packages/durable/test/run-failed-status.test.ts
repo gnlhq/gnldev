@@ -12,16 +12,16 @@
 //   - a SUSPENDED run is not a failed one — it returns normally, awaiting a human
 //   - a run that failed, was fixed, and resumed to success stops being failed
 import { describe, it, expect } from 'vitest';
-import { newDb } from 'pg-mem';
 import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
 import {
-  runDurable, InMemoryStorage, InMemoryJournal, listRunsArray, readRunOutcome, runKeys,
+  runDurable, InMemoryStorage, InMemoryJournal, listRunsArray, readRunOutcome,
   RunLimitExceededError,
 } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { streamFromGenerate } from './mock.js';
+import { freshPostgresDatabase } from './real-backends.js';
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const base = { specificationVersion: 'v2', provider: 'scripted', modelId: 'm', supportedUrls: {}, doStream: async function (this: any, o: any) { return streamFromGenerate(this, o); } };
@@ -31,17 +31,19 @@ const dead = { ...base, doGenerate: async () => { throw new Error('401 invalid a
 const statusOf = async (journal: any, runId: string) =>
   (await listRunsArray(journal)).find((r) => r.runId === runId)?.status;
 
+// pg-mem is refused by name: the Postgres cell is a real server's (GNL_PG_URL, a fresh database per case), the rest are local.
+const PG_URL = process.env.GNL_PG_URL;
 const adapters: [string, () => any][] = [
   ['InMemoryStorage.runs', () => new InMemoryStorage().runs],
   ['InMemoryJournal', () => new InMemoryJournal()],
   ['SqliteStorage.runs', () => new SqliteStorage().runs],
-  ['PostgresStorage.runs (pg-mem)', () => new PostgresStorage({ pool: new (newDb().adapters.createPg().Pool)() }).runs],
+  ...(PG_URL ? [['PostgresStorage.runs (real)', async () => new PostgresStorage({ connectionString: await freshPostgresDatabase(PG_URL) }).runs] as [string, () => any]] : []),
 ];
 
 for (const [name, make] of adapters) {
   describe(`run outcome — ${name}`, () => {
     it('reports a run that threw as failed, and one that finished as completed', async () => {
-      const journal = make();
+      const journal = await make();
       await runDurable({ runId: 'lived', journal, model: good, prompt: 'x' } as any);
       await runDurable({ runId: 'died', journal, model: dead, prompt: 'x' } as any).catch(() => {});
 
@@ -50,7 +52,7 @@ for (const [name, make] of adapters) {
     });
 
     it('keeps the reason, so an operator does not have to guess', async () => {
-      const journal = make();
+      const journal = await make();
       await runDurable({ runId: 'died', journal, model: dead, prompt: 'x' } as any).catch(() => {});
       const outcome = await readRunOutcome(journal, 'died');
       expect(outcome?.status).toBe('failed');
@@ -58,7 +60,7 @@ for (const [name, make] of adapters) {
     });
 
     it('stops being failed once a resume succeeds', async () => {
-      const journal = make();
+      const journal = await make();
       await runDurable({ runId: 'r', journal, model: dead, prompt: 'x' } as any).catch(() => {});
       expect(await statusOf(journal, 'r')).toBe('failed');
       // Same runId, working model — the operator fixed the key and re-ran.
@@ -73,7 +75,7 @@ for (const [name, make] of adapters) {
 describe('the status filter', () => {
   for (const [name, make] of adapters.filter(([n]) => n !== 'InMemoryJournal')) {
     it(`partitions runs three ways — ${name}`, async () => {
-      const journal = make();
+      const journal = await make();
       await runDurable({ runId: 'ok1', journal, model: good, prompt: 'x' } as any);
       await runDurable({ runId: 'ok2', journal, model: good, prompt: 'x' } as any);
       await runDurable({ runId: 'bad', journal, model: dead, prompt: 'x' } as any).catch(() => {});
@@ -119,7 +121,7 @@ describe('what is NOT a failure', () => {
     // The write-ahead start exists (the run DID start) but no TERMINAL verdict does — the run has
     // not ended. The original form of this assertion predates the 'running' vocabulary and asserted
     // total absence; what it was actually guarding is that suspension is never recorded as an ending.
-    const outcome = await journal.get<{ status?: string }>(runKeys.outcome('waiting'));
+    const outcome = await readRunOutcome(journal, 'waiting');
     expect(outcome?.status).toBe('running');
     expect(outcome?.status).not.toBe('completed');
     expect(outcome?.status).not.toBe('failed');

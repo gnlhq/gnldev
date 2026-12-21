@@ -17,6 +17,8 @@ import { forkRun } from '../src/time-travel.js';
 import { rolloverRun } from '../src/rollover.js';
 import { replayRun } from '../src/regression.js';
 import { runOwnerOf, user, STAFF, UNKNOWN, type Caller } from '../src/run-identity.js';
+import { scopeOf } from '../src/store-scope.js';
+import { engineOf } from '../src/store/port.js';
 import { createMockModel, createMockStreamAgent, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 const text = () => createMockModel(async () => finalTextResult('ok'));
@@ -28,6 +30,11 @@ async function ownerOf(j: InMemoryJournal, runId: string): Promise<string> {
   if (o.state !== 'owned') return o.state;
   expect(o.recorded, `${runId} is recorded (stamped), not inferred`).toBe(true);
   return o.owner.kind === 'user' ? `user:${o.owner.id}` : o.owner.kind;
+}
+/** The runs the store holds a row for (a run's birth is its `runs` row now, not a `:input` key). */
+async function bornRuns(j: InMemoryJournal): Promise<string[]> {
+  const engine = engineOf((await scopeOf(j, 'test')).store) as unknown as { query(sql: string, p?: readonly unknown[]): Promise<{ rows: Array<{ run_id: string }> }> };
+  return (await engine.query('SELECT run_id FROM "gnl_runs" WHERE org_id = $1 ORDER BY run_id', [''])).rows.map((r) => r.run_id);
 }
 const expected = (c: Caller) => (c.kind === 'user' ? `user:${c.id}` : c.kind);
 
@@ -54,13 +61,13 @@ const BIRTHS: Record<string, (j: InMemoryJournal, caller: Caller) => Promise<str
     const b = createBatch(j, { tool: t as never, toolName: 'echo', itemKey: (i: any) => i.id, caller, onDuplicate: 'skip' });
     const plan = await b.preflight('b1', [{ id: 'x' }]);
     await b.run('b1', [{ id: 'x' }], { planToken: plan.token });
-    return (await j.listKeys('batch:b1:')).find((k) => k.endsWith(':input'))!.slice(0, -':input'.length);
+    return (await bornRuns(j)).find((id) => id.startsWith('batch:b1:'))!;
   },
   'agent-tool child': async (j, caller) => {
     const helper = createAgentTool({ journal: j, model: text() } as never);
     const model = createMockModel(async ({ prompt }: any) => (countToolResults(prompt) === 0 ? toolCallResult('helper', 'c1', { task: 't' }) : finalTextResult('ok')));
     await runDurable({ runId: 'p', journal: j, model, tools: { helper }, prompt: 'x', stopWhen: stepCountIs(4), caller });
-    return (await j.listKeys('')).find((k) => k.endsWith(':input') && k !== 'p:input')!.slice(0, -':input'.length);
+    return (await bornRuns(j)).find((id) => id !== 'p')!;
   },
   fork: async (j, caller) => {
     await runDurable({ runId: 'src', journal: j, model: text(), prompt: 'x', caller });
@@ -111,9 +118,20 @@ describe('ONE start point: nothing outside it writes a run\'s owner record', () 
   }
 
   it('the scan sees the writers that exist (it is not vacuous)', () => {
-    for (const f of ['run-identity.ts', 'run.ts', 'time-travel.ts']) {
-      expect(inputWrites(readFileSync(join(root, 'durable', 'src', f), 'utf8')).length, f).toBeGreaterThan(0);
-    }
+    // No source writes the key any more (a fork's copy of its source's input is the store's `lineage.forkRun`), so the
+    // scan is proven on text that does write it, in each way it looks for: directly, and through a variable.
+    expect(inputWrites("await journal.put(runKeys.input(runId), record);")).toHaveLength(1);
+    expect(inputWrites("const k = `${runId}:input`;\nawait journal.put(k, record);")).toHaveLength(1);
+    expect(inputWrites("await journal.put(runKeys.output(runId), record);")).toHaveLength(0);
+    // and a fork is the store's: time-travel.ts copies the source's input through `lineage.forkRun`, not a write of the key.
+    expect(readFileSync(join(root, 'durable', 'src', 'time-travel.ts'), 'utf8'), 'time-travel.ts forks through the store').toMatch(/store\.lineage\.forkRun\(/);
+    // `run-identity.ts` is the start point and `run.ts` freezes the content; neither writes the key itself (B3):
+    // the birth is the store's `admission` operations (its `runs` row, stamped), which `claimRunOwner` and
+    // `birthIfMissing` call, and the content is `messages.freezeInput`.
+    expect(readFileSync(join(root, 'durable', 'src', 'run.ts'), 'utf8'), 'run.ts freezes the input through the store').toMatch(/store\.messages\.freezeInput\(/);
+    const startPoint = readFileSync(join(root, 'durable', 'src', 'run-identity.ts'), 'utf8');
+    expect(startPoint, 'run-identity.ts births through the store\'s admission').toMatch(/store\.admission\.admit\(/);
+    expect(startPoint, 'run-identity.ts births through the store\'s admission').toMatch(/store\.admission\.birthIfMissing\(/);
   });
 
   it('every package source is scanned, and only the allowed files write `:input`', () => {

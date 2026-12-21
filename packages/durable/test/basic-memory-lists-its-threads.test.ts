@@ -27,6 +27,9 @@ describe('BasicMemory lists its threads', () => {
     await new BasicMemory(j).append('loose', [{ role: 'user', content: 'x' }]);
     await new BasicMemory(withOrg(j as any, 'globex') as any).append('theirs', [{ role: 'user', content: 'y' }]);
     expect(await new BasicMemory(withOrg(j as any, 'acme') as any).listAllThreads()).toEqual([]);
-    expect((await new BasicMemory(j).listAllThreads()).find((t) => t.id === 'loose')).toEqual({ id: 'loose', createdAt: 0 });
+    const loose = (await new BasicMemory(j).listAllThreads()).find((t) => t.id === 'loose');
+    expect(loose).toMatchObject({ id: 'loose', createdAt: expect.any(Number) });
+    expect(loose!.createdAt).toBeGreaterThan(0); // the row's own start time, no longer "unknown (0)"
+    expect(loose!.resourceId).toBeUndefined(); // nobody owns it
   });
 });

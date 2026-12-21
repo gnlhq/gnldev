@@ -19,7 +19,7 @@
 // asks it for the caller's store. Refusing an object by default is the only side that fails safe: a
 // wrong refusal costs a config line, a wrong service lets one tenant read another's data.
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { InMemoryJournal, recordsOf, withOrg } from '@gnldev/durable';
 import { roleAuth } from '@gnldev/auth';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
@@ -91,7 +91,7 @@ describe('host objects with no organization boundary', () => {
 
   it('leaves a single-organization deployment alone', async () => {
     // No org anywhere: there is nothing to isolate from, and refusing would break every such deployment.
-    const app = createStudioApi({ reader: new InMemoryJournal(), ...blindHosts() } as never);
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), ...blindHosts() } as never);
     const res = await call(app as never, '/knowledge/search', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: 'x' }),
     });
@@ -100,7 +100,7 @@ describe('host objects with no organization boundary', () => {
 
   it('says it at boot, where a host can act on it', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    createStudioApi({ reader: new InMemoryJournal(), org: {}, ...blindHosts() } as never);
+    createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), org: {}, ...blindHosts() } as never);
 
     const said = warn.mock.calls.map((c) => String(c[0])).join('\n');
     for (const what of ['vectors', 'cache', 'queue', 'events']) {
@@ -213,11 +213,13 @@ describe('a host-supplied workflow store', () => {
     // acme-bound admin sees an empty list, gets 404 for the name, and globex's key is untouched by a
     // delete. Refusing it would break the working configuration to punish the broken one.
     const journal = new InMemoryJournal();
-    await journal.put('org:globex:__studio_wf__secret', { name: 'secret', steps: [] });
+    // Globex's definition is the store's `studio:workflow` record in globex's organization (no journal key any more).
+    const globex = recordsOf(withOrg(journal, 'globex'), 'unscopeable-hosts test');
+    await globex.putRecord('studio:workflow', 'secret', { name: 'secret', steps: [] });
     const app = createStudioApi({ reader: journal, auth: boundAdmin, org: {} } as never);
 
     expect((await as(app, '/workflows')).status).toBe(200);
     expect((await as(app, '/workflows/secret/def')).status).toBe(404);
-    expect(await journal.get('org:globex:__studio_wf__secret'), 'the other org\'s definition was touched').toBeTruthy();
+    expect((await globex.getRecord('studio:workflow', 'secret'))?.value, 'the other org\'s definition was touched').toBeTruthy();
   });
 });

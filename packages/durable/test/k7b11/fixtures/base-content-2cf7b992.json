@@ -1,0 +1,31 @@
+{
+ "writtenBy": "make-base-content.ts at 2cf7b992",
+ "expected": {
+  "promptNullWithMessages": {
+   "model": {
+    "prompt": "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"K7B11 hi\"}]}]"
+   },
+   "record": "{\"prompt\":null,\"messages\":[{\"role\":\"user\",\"content\":\"K7B11 hi\"}],\"ownerKind\":\"unknown\",\"hash\":\"a6c41d60b826f100\",\"origin\":\"host\",\"_v\":2}"
+  },
+  "messagesNullWithPrompt": {
+   "model": {
+    "prompt": "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"K7B11 hi\"}]}]"
+   },
+   "record": "{\"prompt\":\"K7B11 hi\",\"messages\":null,\"ownerKind\":\"unknown\",\"hash\":\"261be932f7a4c178\",\"origin\":\"host\",\"_v\":2}"
+  },
+  "allNullButPrompt": {
+   "model": {
+    "prompt": "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"K7B11 hi\"}]}]"
+   },
+   "record": "{\"prompt\":\"K7B11 hi\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"8e3d0d06da6b9c52\",\"origin\":\"host\",\"_v\":2}"
+  },
+  "classInstanceWithToJSON": {
+   "model": {
+    "prompt": "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"K7B11 x\"}],\"providerOptions\":{\"meta\":{\"kind\":\"custom\",\"v\":\"a\"}}}]",
+    "metaCtor": "WithToJSON",
+    "metaHasMethod": "function"
+   },
+   "record": "{\"messages\":[{\"role\":\"user\",\"content\":\"K7B11 x\",\"providerOptions\":{\"meta\":{\"kind\":\"custom\",\"v\":\"a\"}}}],\"ownerKind\":\"unknown\",\"hash\":\"56573e8ce3b2d962\",\"origin\":\"host\",\"_v\":2}"
+  }
+ }
+}

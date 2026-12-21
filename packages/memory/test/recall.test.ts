@@ -1,6 +1,6 @@
 // Track 1 rich recall: messageRange + threshold + metadata filter + resource scope + freeze.
 import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, runDurable } from '@gnldev/durable';
+import { InMemoryStorage, runDurable, runOwnerOf } from '@gnldev/durable';
 import { AgentMemory } from '../src/index.js';
 
 const DIMS = ['refund', 'shipping', 'weather', 'joke'];
@@ -89,16 +89,21 @@ describe('Track 1 rich recall', () => {
   it('freeze: recall freezes into runDurable :input (resume replay)', async () => {
     const storage = new InMemoryStorage();
     const mem = new AgentMemory({ storage, embed, recentN: 1, recall: { topK: 1 } });
+    await mem.createThread({ id: 'th', resourceId: 'u1' }); // the run's caller owns the thread (an append alone makes it staff's)
     await mem.append('th', [u('refund policy old'), u('filler'), u('filler2')]);
     const model = () => ({
       specificationVersion: 'v2' as const, provider: 'mock', modelId: 'm', supportedUrls: {},
       doGenerate: async () => ({ content: [{ type: 'text', text: 'ok' }], finishReason: 'stop' as const, usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, warnings: [] }),
       doStream: async () => { throw new Error('no'); },
     });
-    await runDurable({ runId: 'r', journal: storage.runs, model: model(), memory: mem, threadId: 'th', prompt: 'about refund' });
-    const input1 = await storage.runs.get<any>('r:input');
-    await runDurable({ runId: 'r', journal: storage.runs, model: model(), memory: mem, threadId: 'th', prompt: 'about refund' });
-    const input2 = await storage.runs.get<any>('r:input');
+    await runDurable({ runId: 'r', journal: storage.runs, model: model(), memory: mem, threadId: 'th', resourceId: 'u1', prompt: 'about refund' });
+    // The frozen `:input` is the run's store rows (`run_details.input`); `runOwnerOf` rebuilds today's record from them.
+    const frozen = async () => { const o = await runOwnerOf(storage.runs, 'r'); if (o.state !== 'owned') throw new Error('run is not owned'); return o.record; };
+    const input1 = await frozen();
+    expect(input1).toBeDefined();
+    expect(JSON.stringify(input1)).toContain('refund policy old');
+    await runDurable({ runId: 'r', journal: storage.runs, model: model(), memory: mem, threadId: 'th', resourceId: 'u1', prompt: 'about refund' });
+    const input2 = await frozen();
     expect(input2).toEqual(input1);
   });
 });

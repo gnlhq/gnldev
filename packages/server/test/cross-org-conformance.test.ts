@@ -8,9 +8,19 @@
 //
 // The probe drives every route as globex while substituting ACME's identifiers into every parameter,
 // then checks two directions: no acme marker in any response, and no acme journal key changed.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, withOrg, completeRunOnStore, listRunsArray, workflowRunStatusOf } from '@gnldev/durable';
+import { workflow, step, waitForResume } from '@gnldev/workflow';
+import { frozenRequestOf } from '../../durable/src/run-identity.js';
+import { seedModelStep } from '../../durable/test/store-seed.js';
+import { scopeOf } from '../../durable/src/store-scope.js';
 import { createRestApi } from '../src/index.js';
+
+// ONE copy of durable: the journal this file makes, the helper that seeds it and the code under test that reads it
+// must share one store link (a second copy refuses the first copy's journal by design), so `@gnldev/durable` is the
+// source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
 
 const MARKER = 'ACME-CONFIDENTIAL-PAYLOAD';
 const ACME_AGENT = 'acme-only-agent';
@@ -86,34 +96,49 @@ const AS = { acme: { authorization: 'Bearer acme' }, globex: { authorization: 'B
 /** `:name` means an AGENT under `/agents/*` and a WORKFLOW under `/workflows/*` — one mapping asked
  *  the workflow routes for an agent, so they 404'd for both callers and read as isolation. */
 const concrete = (p: string) => p.replace(/:([A-Za-z_]\w*)/g, (m) => {
-  if (m === ':runId' || m === ':id') return 'r-acme';
+  // A run id belongs to one target: acme's workflow run has its own id next to its agent run's.
+  if (m === ':runId' || m === ':id') return p.startsWith('/workflows/runs') ? 'wf-acme' : 'r-acme';
   if (m === ':name') return p.startsWith('/workflows') ? 'code-wf' : ACME_AGENT;
   return 'r-acme';
 });
+
+/** A run's input as the engine freezes it on the store (what a real run has once it was started). */
+async function freeze(view: object, runId: string, epoch: number, prompt: string) {
+  const s = await scopeOf(view, 'freeze');
+  await s.store.messages.freezeInput({ ...s.at, runId, attemptEpoch: epoch, freeze: { input: { prompt }, origin: 'host' } } as never);
+}
+
+/** A completed run as the engine ends it: the step, the frozen input, then the ending with the run's returned output. */
+async function seedCompletedRun(view: object, runId: string, text: string, input: string) {
+  const epoch = await seedModelStep(view, runId, { content: [{ type: 'text', text }], finishReason: { unified: 'stop', raw: 'stop' }, usage }, { end: 'open', details: { limits: { limitsSource: 'birth' } } });
+  await freeze(view, runId, epoch, input);
+  await completeRunOnStore(view as never, runId, epoch, { output: { text, processed: false } });
+}
+
+/** The workflow both organizations run: one step, then a wait for a person's answer. */
+const codeWf = () => workflow<any>().then(step('s1', async () => ({ ok: true }))).then(waitForResume<{ ok: boolean }>('approve'));
 
 async function makeApi() {
   const journal = new InMemoryJournal();
   // `usage` included: the run routes REPLAY this record, and a journaled step without it made
   // `POST /agents/:name/run` answer 400 "reading 'inputTokens'" to both callers — the route was
   // uncontrollable because of the seed, not because of anything about organizations.
-  await journal.put('org:acme:r-acme:model:0', { content: [{ type: 'text', text: MARKER }], finishReason: { unified: 'stop', raw: 'stop' }, usage });
-  await journal.put('org:acme:r-acme:input', { prompt: MARKER, at: Date.now() });
-  await journal.put('org:acme:r-acme:outcome', { status: 'completed', at: Date.now() });
-  await journal.put('org:acme:__metrics__run:r-acme', { runId: 'r-acme', agentName: MARKER, status: 'completed', costUsd: 3, totalTokens: 7 });
-  await journal.put('org:globex:r-globex:model:0', { content: [{ type: 'text', text: 'GLOBEX-OWN' }], finishReason: { unified: 'stop', raw: 'stop' }, usage });
-  await journal.put('org:globex:r-globex:input', { prompt: 'GLOBEX-OWN', at: 1 });
-  await journal.put('org:globex:r-globex:outcome', { status: 'completed', at: 3 });
-  await journal.put('org:globex:__metrics__run:r-globex', { runId: 'r-globex', agentName: 'GLOBEX-OWN', status: 'completed', costUsd: 1, totalTokens: 2 });
-  // Workflow run registry records, so the workflow read surface has something to differ about.
-  await journal.put('org:acme:wfrun:r-acme', { runId: 'r-acme', workflowName: MARKER, status: 'completed', at: 1 });
-  await journal.put('org:globex:wfrun:r-globex', { runId: 'r-globex', workflowName: 'GLOBEX-OWN', status: 'completed', at: 1 });
+  // The run and its answer are the store's (the step's record, then its completed ending).
+  await seedCompletedRun(withOrg(journal, 'acme'), 'r-acme', MARKER, MARKER);
+  // Workflow runs, so the workflow read surface has something to differ about: the real workflow, started once in each
+  // organization's scope (it suspends on a wait for a person, so each org has a suspended run of its own).
+  const starter = createRestApi({ journal, workflows: { 'code-wf': codeWf() } } as never, { allowOpenAccess: true, org: {}, protectionsBanner: false } as never) as (r: Request) => Promise<Response>;
+  for (const [org, run] of [['acme', 'wf-acme'], ['globex', 'wf-globex']] as const) {
+    const r = await starter(new Request('http://x/workflows/code-wf/run', { method: 'POST', headers: { 'content-type': 'application/json', 'x-gnl-org': org }, body: JSON.stringify({ runId: run, input: {} }) }));
+    expect(r.status, `the ${org} workflow run was not started: ${await r.clone().text()}`).toBe(200);
+  }
 
   const api = createRestApi(
     {
       journal,
       // One agent owned by acme — its NAME is the thing agentGate withholds — and one global agent.
       agents: { [ACME_AGENT]: { model, orgs: ['acme'] }, shared: { model } },
-      workflows: { 'code-wf': { build: () => [{ id: 's1' }], run: async () => ({ ok: true }) } },
+      workflows: { 'code-wf': codeWf() },
       // A conversation store, so the thread routes have something to DIFFER about. A factory, not an
       // object: an org-scoped host drops a shared object on purpose (one store cannot carry an org
       // boundary), so an object here would leave both callers with no store and park the two routes in
@@ -121,17 +146,16 @@ async function makeApi() {
       // the `usage` note above records. Keyed by the scoped journal identity, which is what makes acme's
       // and globex's threads distinct without the fixture faking the boundary itself.
       memoryFactory: (scoped: never) => {
-        // Reads THROUGH the org-scoped journal it was handed, so the answer differs per organization
-        // because the scope differs — not because the fixture wrote `org:acme:` anywhere. A fixture
-        // that hard-coded the prefix would keep passing after the host stopped scoping, which is the
+        // Reads THROUGH the org-scoped journal it was handed (the store's run listing and each run's frozen request), so the
+        // answer differs per organization because the scope differs — not because the fixture wrote an organization anywhere.
+        // A fixture that hard-coded the organization would keep passing after the host stopped scoping, which is the
         // failure this whole file exists to catch.
-        const j = scoped as unknown as { listKeys(p: string): Promise<string[]>; get(k: string): Promise<unknown> };
         const own = async () => {
-          const ids = (await j.listKeys('')).filter((k) => k.endsWith(':input')).map((k) => k.slice(0, -':input'.length));
+          const ids = (await listRunsArray(scoped as never)).map((r: { runId: string }) => String(r.runId));
           return Promise.all(ids.map(async (id) => ({
             id: `t-${id}`,
             resourceId: `u-${id}`,
-            marker: ((await j.get(`${id}:input`)) as { prompt?: string })?.prompt ?? '',
+            marker: String(((await frozenRequestOf(scoped as never, id)) as { input?: { prompt?: string } } | undefined)?.input?.prompt ?? ''),
           })));
         };
         return {
@@ -168,9 +192,18 @@ async function drive(api: any, route: { method: string; path: string }, who: Rec
   return { status: res.status, body: await bodyOf(res) };
 }
 
+/** What acme's scope holds on the store: each run's entries, its frozen request and its workflow status. */
 const snapshot = async (j: InMemoryJournal) => {
   const out: Record<string, string> = {};
-  for (const k of (await j.listKeys('')).filter((x) => x.startsWith('org:acme:')).sort()) out[k] = JSON.stringify(await j.get(k));
+  const view = withOrg(j, 'acme');
+  const str = (v: unknown) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? String(x) : x));
+  for (const r of (await listRunsArray(view as never)).sort((x: any, y: any) => String(x.runId).localeCompare(String(y.runId)))) {
+    const id = String((r as { runId: string }).runId);
+    out[`run:${id}`] = str(r);
+    out[`entries:${id}`] = str(await (view as any).readRun(id));
+    out[`frozen:${id}`] = str(await frozenRequestOf(view as never, id));
+    out[`workflow:${id}`] = str(await workflowRunStatusOf(view as never, id));
+  }
   return out;
 };
 
@@ -218,6 +251,7 @@ describe("one organization's request cannot reach another's data", () => {
   it('no globex request modifies an acme journal key', async () => {
     const { api, journal } = await makeApi();
     const before = await snapshot(journal);
+    expect(Object.keys(before).length, 'acme holds nothing on the store, so "unchanged" would prove nothing').toBeGreaterThan(0);
     for (const r of api.routeTable) await drive(api, r, AS.globex);
     const after = await snapshot(journal);
 
@@ -252,7 +286,7 @@ describe('the ownership control — acme must SEE what globex must not', () => {
     const owner = await drive(api, route, AS.acme);
     const stranger = await drive(api, route, AS.globex);
 
-    expect(owner.status, `${key} refused the organization that owns the data`).toBeLessThan(400);
+    expect(owner.status, `${key} refused the organization that owns the data: ${owner.body}`).toBeLessThan(400);
     // A body that never ended is not an answer. Without this, two timed-out streams compare as
     // "different from nothing" or, worse, equal — and the control passes having compared nothing.
     // `POST /agents/:name/stream` is in this list precisely because its stream DOES end (the mock

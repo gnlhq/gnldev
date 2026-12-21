@@ -7,7 +7,7 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal, InMemoryStorage, withOrg, withSubjectJournal, createGnl, scopeConfigToOrg, runOwnerOf, user, staff, UNKNOWN, type Caller } from '@gnldev/durable';
 import { workflow, step } from '@gnldev/workflow';
-import { scheduleWorkflow, pollScheduler, listTriggers, createScheduler, createWorkflowWaker, moveTrigger, type WorkflowRunner } from '../src/index.js';
+import { scheduleWorkflow, pollScheduler, listTriggers, createScheduler, createWorkflowWaker, unscheduleWorkflow, type WorkflowRunner } from '../src/index.js';
 
 const recorder = (calls: Array<[string, Caller | undefined]>): WorkflowRunner => ({
   async runWorkflow(name, _input, o) { calls.push([name, o?.caller]); return { runId: o?.runId ?? 'x' }; },
@@ -60,41 +60,23 @@ describe('each fire runs as the trigger\'s recorded owner', () => {
   });
 });
 
-describe('moving a pre-upgrade trigger to its owner', () => {
-  it('the post-upgrade boot finds the moved trigger: one trigger fires, as the owner', async () => {
+// CHANGELOG: "`moveTrigger` and `TriggerInfo.movedTo` are removed: `unscheduleWorkflow`, then `scheduleWorkflow` with the owner (D8)."
+// The cases of the removed `moveTrigger`: its "one trigger fires, as the owner" holds through the replacement below. Its "the fire count
+// and the next time carry over" and "refuses an owned trigger / an ownerless target / null for none" are removed with it; what they
+// guarded is held elsewhere: a re-registered id's first run is one no run used (trigger-lifecycle.test.ts "scheduling the id again after
+// removal is a new trigger, and its first run id is one no run used") and one owner per trigger (this file, "caller and a different
+// resourceId are refused: one owner per trigger").
+describe('giving a pre-upgrade trigger its owner: unschedule, then schedule with the owner', () => {
+  it('the post-upgrade boot finds one trigger: it fires once, as the owner', async () => {
     const j = new InMemoryJournal();
-    await scheduleWorkflow(j, { name: 'nightly', every: 1000 }, 0); // pre-upgrade boot
-    const moved = await moveTrigger(j, 'nightly', { orgId: 'acme' });
+    await scheduleWorkflow(j, { name: 'nightly', every: 1000 }, 0); // pre-upgrade boot: no owner
+    expect(await unscheduleWorkflow(j, { id: 'nightly' })).toBe(true);
     const after = await scheduleWorkflow(j, { name: 'nightly', every: 1000, orgId: 'acme' }, 0); // post-upgrade boot
-    expect(after).toBe(moved);
+    expect(after).not.toBe('nightly'); // the owned trigger is named by its owner
     const calls: Array<[string, Caller | undefined]> = [];
     const r = await pollScheduler(j, recorder([]), 5000, { runnerForOrg: () => recorder(calls) });
     expect(r.fired).toBe(1);
     expect(calls).toHaveLength(1);
-    const listed = await listTriggers(j);
-    expect(listed.map((t) => [t.id, t.status, t.movedTo])).toEqual([
-      ['nightly', 'done', moved],
-      [moved, 'pending', undefined],
-    ].sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
-  });
-
-  it('the fire count and the next time carry over, so no fire repeats an old run id', async () => {
-    const j = new InMemoryJournal();
-    await scheduleWorkflow(j, { name: 'nightly', every: 1000 }, 0);
-    await pollScheduler(j, recorder([]), 1000);
-    await pollScheduler(j, recorder([]), 2000);
-    const before = (await listTriggers(j)).find((t) => t.id === 'nightly')!;
-    const moved = await moveTrigger(j, 'nightly', { caller: user('ayse') });
-    const after = (await listTriggers(j)).find((t) => t.id === moved)!;
-    expect({ fc: after.fireCount, next: after.nextRunAt, owner: after.resourceId }).toEqual({ fc: before.fireCount, next: before.nextRunAt, owner: 'ayse' });
-  });
-
-  it('refuses an owned trigger and an ownerless target; null for no such trigger', async () => {
-    const j = new InMemoryJournal();
-    const owned = await scheduleWorkflow(j, { name: 'w', every: 1000, orgId: 'acme' }, 0);
-    await expect(moveTrigger(j, owned, { orgId: 'globex' })).rejects.toThrow(/already has an owner/);
-    await scheduleWorkflow(j, { name: 'old', every: 1000 }, 0);
-    await expect(moveTrigger(j, 'old', {})).rejects.toThrow(/needs an owner/);
-    expect(await moveTrigger(j, 'missing', { orgId: 'acme' })).toBeNull();
+    expect((await listTriggers(j)).map((t) => [t.id, t.status, t.orgId])).toEqual([[after, 'pending', 'acme']]);
   });
 });

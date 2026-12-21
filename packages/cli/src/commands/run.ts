@@ -6,7 +6,7 @@ import type { Command } from './types.js';
 import { flag, flagBool, positional } from '../args.js';
 import { loadConfig } from '../config.js';
 import type { GnlDevConfig } from '../config.js';
-import { getJournal } from '../journal-util.js';
+import { getJournal, portJournal } from '../journal-util.js';
 import { loadDurable, projectDirOf } from '../runtime.js';
 import { bold, colorStatus, dim } from '../ansi.js';
 
@@ -26,16 +26,18 @@ export interface RunTimeline {
 /** Throws a clear "run not found" error if the runId has no trace in the journal. */
 export async function getRunCore(config: GnlDevConfig, d: typeof Durable, runId: string): Promise<RunTimeline> {
   const journal = getJournal(config, d);
+  // The cost reads the stored price table through the store's port: the configured journal, not the reader Proxy.
+  const priced = portJournal(config, d);
   const entries = await journal.readRun(runId);
   if (entries.length === 0) {
     // `runs` lists a run that is recorded without steps, so `run` opens it too — by its outcome.
     if (!(await d.isRunRecorded(journal, runId))) throw new Error(`run not found: '${runId}'`);
     const outcome = await d.readRunOutcome(journal, runId);
     const summary = d.summarizeRun(runId, entries, outcome as never);
-    return { summary, cost: await d.getRunCost(journal, runId), entries, state: d.reconstructState(entries), ...(outcome ? { outcome } : {}) };
+    return { summary, cost: await d.getRunCost(priced, runId), entries, state: d.reconstructState(entries), ...(outcome ? { outcome } : {}) };
   }
   const summary = d.summarizeRun(runId, entries);
-  const cost = await d.getRunCost(journal, runId);
+  const cost = await d.getRunCost(priced, runId);
   const state = d.reconstructState(entries);
   return { summary, cost, entries, state };
 }

@@ -7,6 +7,11 @@
 A tool failed, was retried, and reached its `maxRetries` limit. Its journal record is now permanently
 `failed`. Re-running the same `runId` will not attempt it again.
 
+A run does not end with this error for an `idempotent: true` tool whose attempts all ran inside its step: that call
+is a failed call, and the run goes on — the model receives the recorded final error (with the attempt count), also
+when the step is executed again after a sibling's approval, an outcome answer or a takeover. A direct caller of the
+tool (`durableTool(...).execute`) calling again after the ceiling gets this error, the recorded failure as its `cause`.
+
 ## Why
 
 Automatic retry is bounded on purpose. An unbounded one turns a permanent fault — a bad credential,

@@ -80,6 +80,11 @@ jobs:
       # and this holds the rule to every exported options type, function, constructor and method — a new
       # one without the check fails here instead of shipping silent.
       - run: pnpm check:option-names
+      # MariaDB 11.7 made `vector` a reserved word, and the one SELECT list naming the suggestions' `vector`
+      # column bare failed every suggestion read on 11.8 while every other server passed. A column whose
+      # name is reserved on MySQL 8.4, MariaDB or Postgres must go through the dialect's quoting; this
+      # finds one named bare in the store's SQL.
+      - run: pnpm check:sql-reserved
 
   # The lockfile pins one AI SDK; a user installs the newest one the ranges allow. ai@7.0.132 added two
   # UI stream options, and the build broke on them only when a lockfile happened to be regenerated
@@ -108,7 +113,7 @@ jobs:
 
 
   integration:
-    name: real backend (${{ matrix.pg.label }})
+    name: real backend (${{ matrix.pg.label }}, part ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     # Two Postgres string orderings, because the prefix-range fix is invisible under one of them.
     #
@@ -127,6 +132,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The shared group in three parts (vitest --shard, by file), each its own job with its own servers: one
+        # job ran every real-backend file in turn for over three hours. The alone group runs in part 1 only.
+        shard: [1, 2, 3]
         pg:
           - label: 'Postgres en_US.utf8'
             image: 'postgres:16'
@@ -272,6 +280,21 @@ jobs:
       # it does not have -- the same failure this matrix exists to fix.
       GNL_PG_EXPECT_COLLATION: ${{ matrix.pg.collation }}
     steps:
+      # The parked-run cost test counts the SQL a waiting run issues through pg_stat_statements, which a server
+      # reads only when it is preloaded -- and a service container takes no server arguments. So the job's own
+      # Postgres is told to preload it and restarted (its published port and data stay), before anything connects.
+      # Without it the test skipped itself in CI and said so only in its own output.
+      - name: Preload pg_stat_statements into the job's Postgres
+        run: |
+          id=$(docker ps --filter "publish=5432" --filter "ancestor=${{ matrix.pg.image }}" --format '{{.ID}}' | head -n1)
+          test -n "$id"
+          docker exec "$id" psql -U postgres -c "ALTER SYSTEM SET shared_preload_libraries = 'pg_stat_statements'"
+          docker restart "$id"
+          for i in $(seq 1 30); do
+            docker exec "$id" pg_isready -U postgres && break
+            sleep 1
+          done
+          docker exec "$id" psql -U postgres -tAc "SHOW shared_preload_libraries" | grep -q pg_stat_statements
       - run: echo "GNL_QDRANT_URL=http://localhost:${{ job.services.qdrant.ports['6333'] }}" >> "$GITHUB_ENV"
       - run: echo "GNL_CHROMA_URL=http://localhost:${{ job.services.chroma.ports['8000'] }}" >> "$GITHUB_ENV"
       - run: echo "GNL_WEAVIATE_URL=http://localhost:${{ job.services.weaviate.ports['8080'] }}" >> "$GITHUB_ENV"
@@ -347,12 +370,13 @@ jobs:
       # The MySQL / MariaDB / standalone MongoDB / PgBouncer URLs are set per step: `job.services` (the host
       # ports) is not available to the job's own `env`. GNL_MONGO_URL comes from the step above.
       - run: node scripts/real-backend-tests.mjs --run alone
+        if: matrix.shard == 1
         env:
           GNL_MYSQL_URL: mysql://root:gnl@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/gnl
           GNL_MARIADB_URL: mysql://root:gnl@127.0.0.1:${{ job.services.mariadb.ports['3306'] }}/gnl
           GNL_MONGO_STANDALONE_URL: mongodb://127.0.0.1:${{ job.services.mongostandalone.ports['27017'] }}/gnl
           GNL_PG_TXPOOL_URL: postgresql://postgres:postgres@127.0.0.1:${{ job.services.pgbouncer.ports['6432'] }}/postgres
-      - run: node scripts/real-backend-tests.mjs --run shared -- --maxWorkers=3 --minWorkers=1
+      - run: node scripts/real-backend-tests.mjs --run shared -- --maxWorkers=3 --minWorkers=1 --shard=${{ matrix.shard }}/3
         env:
           GNL_MYSQL_URL: mysql://root:gnl@127.0.0.1:${{ job.services.mysql.ports['3306'] }}/gnl
           GNL_MARIADB_URL: mysql://root:gnl@127.0.0.1:${{ job.services.mariadb.ports['3306'] }}/gnl
@@ -360,7 +384,7 @@ jobs:
           GNL_PG_TXPOOL_URL: postgresql://postgres:postgres@127.0.0.1:${{ job.services.pgbouncer.ports['6432'] }}/postgres
 
   upgrade-from-0-9-0:
-    name: upgrade from 0.9.0, 0.10.0 and 0.16.0
+    name: upgrade from 0.9.0, 0.10.0, 0.16.0 and 0.18.0
     runs-on: ubuntu-latest
     # Opens databases earlier releases wrote with this code: 0.9.0's SQLite files and Postgres dump, 0.10.0's
     # runs, 0.16.0's queue and runs (packages/upgrade-tests/fixtures), plus two windows where the old code
@@ -394,6 +418,11 @@ jobs:
       - run: |
           echo "GNL_090_ROOT=$RUNNER_TEMP/gnl-090" >> "$GITHUB_ENV"
           node packages/upgrade-tests/generate/load-0.9.0.mjs "$RUNNER_TEMP/gnl-090"
+      # The published 0.18.0, outside the workspace for the same reason: `mixed-0.18.0` runs a 0.18.0 process on a store
+      # this version upgraded (without GNL_018_ROOT it is skipped; `from-0.18.0` reads the committed fixtures only).
+      - run: |
+          echo "GNL_018_ROOT=$RUNNER_TEMP/gnl-018" >> "$GITHUB_ENV"
+          node packages/upgrade-tests/generate/load-0.18.0.mjs "$RUNNER_TEMP/gnl-018"
       - run: pnpm test:legacy --reporter=default --reporter=junit --outputFile.junit=upgrade-results.xml
       # The published 0.16.0, installed outside the workspace for the same reason. The queue's upgrade test
       # runs 0.16.0's own worker and producer beside this version's on SQLite and the Postgres service above

@@ -8,21 +8,17 @@
 //     resumes → the tool's charge must remain EXACTLY 1, the lock fencing token must change (a real
 //     takeover), and after resume the lock must be released cleanly (NO permanent deadlock).
 //
-//  B) In-process "payment gateway error + operator approval" flow: a sideEffect:true tool fails on
-//     the first attempt (unapproved) (K: SideEffectRetryBlockedError blocks an unapproved retry).
-//     After K1: an unapproved resume no longer finishes NORMALLY — the block sentinel halts the
-//     loop and runDurable THROWS SideEffectRetryBlockedError (previously the AI SDK swallowed the
+//  B) In-process "payment gateway error + operator answer" flow: a sideEffect:true tool THROWS on
+//     the first attempt (R12: a side-effecting body that throws is an unknown outcome — the outcome
+//     question, OutcomeUnknownError). The run does not finish normally — the sentinel halts the
+//     loop and runDurable THROWS OutcomeUnknownError (previously the AI SDK swallowed the
 //     error and the model would finish with "ordinary" text → the model could produce a NEW
-//     toolCallId and slip past the guard). The operator resumes with approvals (SAME runId) → this
+//     toolCallId and slip past the guard). An approval does not answer the question. The operator
+//     answers "it did not happen" (declareInDoubtNotDone) and resumes (SAME runId) → this
 //     time the tool
 //     ACTUALLY runs and SUCCEEDS (exactly-once: the total real charge is exactly 1). Throughout the
-//     run, M4 lock (J) wraps it. NOTE (a finding carried over into uncertainty): since the tool
-//     result was 'failed' in run1, and run1's NEXT model step is also journaled (the AI SDK moves
-//     to the next step without canceling the tool error), that step's text is replayed UNCHANGED
-//     (stale) in run2 — this becomes visible via I's 4.1(b) `replay:'strict'` divergence warning
-//     (only a console.warn, NEVER a throw). This is a PRE-EXISTING boundary arising at the
-//     intersection of the current "model step is cached by index" design with K's approval-based
-//     retry — NOT a regression.
+//     run, M4 lock (J) wraps it. Because the run stops on the question before the model's next step is
+//     journaled, no stale step text is replayed in run2 (the old failed-then-approved flow had one).
 import { describe, it, expect, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
@@ -33,12 +29,15 @@ import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
 import { runDurable } from '../src/run.js';
 import { acquireRunLock } from '../src/run-lock.js';
-import { SideEffectRetryBlockedError } from '../src/errors.js';
+import { OutcomeUnknownError } from '../src/errors.js';
+import { declareInDoubtNotDone } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { InMemoryJournal } from '../src/journal.js';
 import { createMockModel } from './mock.js';
+import { readModelStep, readToolEntry } from './store-seed.js';
 import { mintCallId } from '../src/call-identity.js';
 import { spawnFixtureEnv } from './fixtures/watchdog.js';
+import { runLockRow } from './fixtures/run-lock-row.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const tsxBin = join(here, '..', '..', '..', 'node_modules', '.bin', 'tsx');
@@ -52,7 +51,6 @@ describe('INTERSECTION — I (model-claim) + J (lock fencing) + K (tool retry): 
     const dbPath = join(dir, 'runs.db');
     const sePath = join(dir, 'charges.txt');
     const runId = 'order-intersect';
-    const lockKey = `${runId}:lock`;
     try {
       // Run 1 — child process: acquires the lock (ttl=150ms), performs the charge (succeeded), then process.exit(1).
       // process.exit does NOT run the finally block → the lock stays 'alive' in the journal (owner=child).
@@ -67,17 +65,16 @@ describe('INTERSECTION — I (model-claim) + J (lock fencing) + K (tool retry): 
       const b = new SqliteStorage(dbPath);
 
       // Does the lock still appear owned by 'child' after the crash? (real crash → release never ran)
-      const lockAfterCrash = await b.runs.get<{ owner: string; token: string; expires: number }>(lockKey);
+      const lockAfterCrash = await runLockRow(b.runs, runId);
       expect(lockAfterCrash?.owner).toBe('child');
-      const childToken = lockAfterCrash?.token;
 
       // Model step 1's claim (AFTER the charge, AT the moment of the crash) must remain 'running' — the crash is VISIBLE (I).
-      const claim1 = await b.runs.get<{ status: string }>(`${runId}:proc:__gnl_model_claim:1`);
-      expect(claim1?.status).toBe('running');
+      const claim1 = await readModelStep(b.runs, runId, 1);
+      expect(claim1?.state).toBe('running');
 
       // spawnSync itself (process start/end) typically takes much longer than the lock TTL (150ms)
       // (see process-kill.test.ti ~500ms) — but wait until the TTL expires anyway, to be safe.
-      const remaining = (lockAfterCrash?.expires ?? 0) - Date.now();
+      const remaining = (lockAfterCrash?.expiresMs ?? 0) - Date.now();
       if (remaining > 0) await new Promise((r) => setTimeout(r, remaining + 20));
 
       // Parent — resumes with the SAME file + runId, with a NEW lock owner (representing a real "new process").
@@ -112,15 +109,13 @@ describe('INTERSECTION — I (model-claim) + J (lock fencing) + K (tool retry): 
       expect(Number(readFileSync(sePath, 'utf8'))).toBe(1);
       expect(res.text).toContain('Charged');
 
-      // Fencing really took over: the lock token CHANGED (child's old token is now invalid).
-      const lockAfterResume = await b.runs.get<{ owner: string; token: string; expires: number }>(lockKey);
-      // resume finished normally → runDurable's finally released the lock CLEANLY (expires:0).
-      expect(lockAfterResume?.expires).toBe(0);
-      expect(lockAfterResume?.token).not.toBe(childToken);
+      // Fencing really took over (the parent got in: the child's row was taken over, its token is invalid), and the
+      // resume finished normally → runDurable's finally released the lock CLEANLY (its row deleted).
+      expect(await runLockRow(b.runs, runId)).toBeUndefined();
 
       // Model claim step1 is now 'succeeded' (it ran again during resume and SUCCEEDED).
-      const claim1After = await b.runs.get<{ status: string }>(`${runId}:proc:__gnl_model_claim:1`);
-      expect(claim1After?.status).toBe('succeeded');
+      const claim1After = await readModelStep(b.runs, runId, 1);
+      expect(claim1After?.state).toBe('succeeded');
 
       // NO permanent deadlock: the released lock can immediately be acquired by someone else.
       const nextLock = await acquireRunLock(b.runs, runId, 'someone-else', 5000);
@@ -135,7 +130,7 @@ describe('INTERSECTION — I (model-claim) + J (lock fencing) + K (tool retry): 
 });
 
 describe('INTERSECTION — I (model-claim divergence) + J (lock) + K (approval-gated retry): no crash, approval flow', () => {
-  it('sideEffect tool fails without approval → run finishes normally → resume with approvals produces exactly 1 real charge (total always 1)', async () => {
+  it('sideEffect tool throws → the run stops on the outcome question → an approval does not answer it → "it did not happen" re-runs it: exactly 1 real charge (total always 1)', async () => {
     const journal = new InMemoryJournal();
     const runId = 'combo-approval';
     let charges = 0;
@@ -179,57 +174,50 @@ describe('INTERSECTION — I (model-claim divergence) + J (lock) + K (approval-g
       });
     }
 
-    // Run 1 — NO approval: the tool errors on the first attempt (no real charge), the run finishes NORMALLY (no crash).
-    const res1 = await runDurable({
+    // Run 1: the side-effecting tool THROWS on its first attempt (no real charge). R12: that is an unknown
+    // outcome — the run stops on the outcome question and runDurable rejects with OutcomeUnknownError.
+    const run = (owner: string, extra: Record<string, unknown> = {}) => runDurable({
       runId,
       journal,
       model: makeModel(),
       tools: { paymentTool },
       prompt: 'pay',
       stopWhen: stepCountIs(4),
-      lock: { owner: 'r1', ttlMs: 5000 },
+      lock: { owner, ttlMs: 5000 },
+      ...extra,
     } as any);
+    await expect(run('r1')).rejects.toThrow(OutcomeUnknownError);
     expect(charges).toBe(0); // the first attempt failed WITHOUT creating a charge
-    expect(res1.text).toContain('Waiting for approval');
-    const toolRec1 = await journal.get<any>(`${runId}:tool:${mintCallId('call-1', runId, 0, 0)}`);
+    const toolKey = `${runId}:tool:${mintCallId('call-1', runId, 0, 0)}`;
+    const toolRec1 = await readToolEntry(journal, runId, toolKey);
     expect(toolRec1?.status).toBe('failed');
     expect(toolRec1?.attempts).toBe(1);
 
-    // Did the lock release cleanly at the end of run1? (normal completion → finally release)
-    const lockAfterRun1 = await journal.get<any>(`${runId}:lock`);
-    expect(lockAfterRun1?.expires).toBe(0);
+    // Did the lock release cleanly at the end of run1? (the throw path → finally release)
+    expect(await runLockRow(journal, runId)).toBeUndefined();
 
-    // Run 2a — approval is STILL missing: retry is BLOCKED. After K1: the sentinel halts the loop,
-    // runDurable THROWS SideEffectRetryBlockedError (the run does not finish normally — the model can
-    // never get to a turn where it circumvents the guard) → the charge is still 0, attempts UNCHANGED
-    // (the block never counts as an attempt).
-    await expect(
-      runDurable({
-        runId,
-        journal,
-        model: makeModel(),
-        tools: { paymentTool },
-        prompt: 'pay',
-        stopWhen: stepCountIs(4),
-        lock: { owner: 'r2a', ttlMs: 5000 },
-      } as any),
-    ).rejects.toThrow(SideEffectRetryBlockedError);
+    // Run 2a — no answer yet: the question is asked again, WITH or WITHOUT an approval (an approval is no
+    // answer). The sentinel halts the loop — the model can never get to a turn where it circumvents the
+    // guard — the charge is still 0, attempts UNCHANGED (the question never counts as an attempt).
+    await expect(run('r2a')).rejects.toThrow(OutcomeUnknownError);
+    await expect(run('r2a2', { approvals: { [mintCallId('call-1', runId, 0, 0)]: true } })).rejects.toThrow(OutcomeUnknownError);
     expect(charges).toBe(0);
-    const toolRecBlocked = await journal.get<any>(`${runId}:tool:${mintCallId('call-1', runId, 0, 0)}`);
+    const toolRecBlocked = await readToolEntry(journal, runId, toolKey);
     expect(toolRecBlocked?.status).toBe('failed');
-    expect(toolRecBlocked?.attempts).toBe(1); // the block never wrote an attempt to the journal
+    expect(toolRecBlocked?.attempts).toBe(1); // the question never wrote an attempt to the journal
     // J: even on the throw path, the lock was released cleanly via finally (no permanent deadlock).
-    const lockAfterRun2a = await journal.get<any>(`${runId}:lock`);
-    expect(lockAfterRun2a?.expires).toBe(0);
+    expect(await runLockRow(journal, runId)).toBeUndefined();
 
-    // Run 2b — approvals GRANTED + replay:'strict' (let's also observe I's divergence detector).
+    // The operator answers "it did not happen" (declareInDoubtNotDone) — the one deliberate re-run.
+    expect(await declareInDoubtNotDone(journal, { runId, key: toolKey, status: 'failed', attempts: 1, record: toolRecBlocked }, { by: 'operator' })).toBe(true);
+
+    // Run 2b — the answer is given + replay:'strict' (let's also observe I's divergence detector).
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const res2b = await runDurable({
       runId,
       journal,
       model: makeModel(),
       tools: { paymentTool },
-      approvals: { [mintCallId('call-1', runId, 0, 0)]: true },
       prompt: 'pay',
       stopWhen: stepCountIs(4),
       replay: 'strict',
@@ -241,20 +229,18 @@ describe('INTERSECTION — I (model-claim divergence) + J (lock) + K (approval-g
     // matter HOW MANY more times the run is invoked, it is now 'succeeded' → it never runs again).
     expect(charges).toBe(1);
     expect(attempt).toBe(2); // total real execute calls: 1 failed + 1 succeeded
-    const toolRecFinal = await journal.get<any>(`${runId}:tool:${mintCallId('call-1', runId, 0, 0)}`);
+    const toolRecFinal = await readToolEntry(journal, runId, `${runId}:tool:${mintCallId('call-1', runId, 0, 0)}`);
     expect(toolRecFinal?.status).toBe('succeeded');
 
-    // KNOWN LIMIT (NOT a regression — see the file-header note): since model step-1 (the text AFTER
-    // the tool) was already journaled in run1, the SAME (stale) text is replayed here too — the tool
-    // ACTUALLY succeeding this time does not invalidate that cache. `replay:'strict'` ONLY informs
-        // about this via a divergence warning (it NEVER throws) — this legitimate resume is NOT broken.
-    expect(res2b.text).toContain('Waiting for approval'); // stale replay — known limit, documented
-    expect(warn).toHaveBeenCalled(); // I's divergence warning makes this intersection VISIBLE
+    // The run stopped on the question BEFORE the model's step after the tool, so nothing stale was journaled:
+    // the model sees the real (successful) tool result — the stale-replay limit of the old failed-then-approved
+    // flow no longer applies, and `replay:'strict'` has no divergence to warn about.
+    expect(res2b.text).toContain('Payment completed.');
+    expect(warn).not.toHaveBeenCalled();
     warn.mockRestore();
 
     // Lock (J): run2b also finished normally → released cleanly; none of the 3 consecutive different
     // owners (r1/r2a/r2b) CAUSED a permanent deadlock.
-    const lockFinal = await journal.get<any>(`${runId}:lock`);
-    expect(lockFinal?.expires).toBe(0);
+    expect(await runLockRow(journal, runId)).toBeUndefined();
   });
 });

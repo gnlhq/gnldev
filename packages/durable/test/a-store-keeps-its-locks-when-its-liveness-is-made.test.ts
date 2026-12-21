@@ -25,6 +25,7 @@ import { fileURLToPath } from 'node:url';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { LibsqlStorage } from '../src/libsql-storage.js';
 import { sqliteLiveness } from '../src/process-liveness.js';
+import { seedRun } from './store-seed.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ends: Array<() => unknown> = [];
@@ -65,15 +66,17 @@ describe.each(STORES)('a store keeps its locks when its liveness is made — %s'
     const path = join(dir, 'runs.db');
     const storage = open(path);
     ends.push(() => storage.close());
-    await storage.runs.put('before-liveness', { n: 1 });
+    await seedRun(storage.runs, 'before-liveness'); // a run admitted through the store: its rows carry the id
     expect(existsSync(`${path}-wal`)).toBe(true);
     // The store's own liveness, as the store makes it on first use (sqlite-storage.ts livenessSlot).
     const live = sqliteLiveness(path);
     ends.push(() => live.close());
-    expect(otherProcessReads(path, 'before-liveness')).toBe(1);
+    // The rows one admitted run leaves (however many cells name it) are what the other process must see for the second run too.
+    const rowsOfOneRun = otherProcessReads(path, 'before-liveness');
+    expect(rowsOfOneRun, 'another process reads what the store wrote before').toBeGreaterThan(0);
     expect(existsSync(`${path}-wal`), 'the -wal under the open store').toBe(true);
     expect(existsSync(`${path}-shm`), 'the -shm under the open store').toBe(true);
-    await storage.runs.put('after-liveness', { n: 2 });
-    expect(otherProcessReads(path, 'after-liveness'), 'what the store wrote after, read by another process').toBe(1);
+    await seedRun(storage.runs, 'after-liveness');
+    expect(otherProcessReads(path, 'after-liveness'), 'what the store wrote after, read by another process').toBe(rowsOfOneRun);
   });
 });

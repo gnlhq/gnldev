@@ -84,10 +84,10 @@ either way. `gnl studio` then exits 1; `gnl dev` prints the refusal but does NOT
 in a `tsx watch` child, and a watcher stays up waiting for a file change. Nothing is listening, but a
 supervisor or CI step waiting on an exit code waits forever, so use `gnl studio` where an exit code is
 what you are checking. `createStudioApp`/`createStudioApi` without `auth`
-can only be set up open in `NODE_ENV=production` DELIBERATELY, via the `allowOpenAccess: true` option — if
-the flag is missing, setup throws with a clear error; outside production it warns once via `console.warn`
-on the first request, so a silent fail-open cannot survive a deploy unnoticed. The CLI treats binding to loopback as an
-intentional choice for open access.
+can only be set up open DELIBERATELY, via the `allowOpenAccess: true` option, in every environment — if
+the flag is missing, setup throws `OpenAccessNotChosenError` naming both ways out; with it, Studio warns
+once via `console.warn` when it is built. The CLI treats binding to loopback as an
+intentional choice for open access (and still warns).
 
 ## API
 

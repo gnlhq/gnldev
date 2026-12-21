@@ -26,7 +26,7 @@ function mkApi(resourceAuth?: (p: any, r: ResourceAuthResource, a: ResourceAuthA
   const journal = new InMemoryJournal();
   return createRestApi(
     { journal, agents: { a: { model: mkModel() } }, workflows: {} },
-    resourceAuth ? { resourceAuth } : {},
+    resourceAuth ? { allowOpenAccess: true, resourceAuth } : { allowOpenAccess: true },
   );
 }
 
@@ -103,14 +103,14 @@ describe('@gnldev/server resourceAuth opt-in hook (D4-FGA)', () => {
 
   it('run-cancel: resourceAuth denies → 403 resource_denied (runs AFTER the existing 404 existence check)', async () => {
     const journal = new InMemoryJournal();
-    const openApi = createRestApi({ journal, agents: { a: { model: mkModel() } } });
+    const openApi = createRestApi({ journal, agents: { a: { model: mkModel() } } }, { allowOpenAccess: true });
     // create a real run first so the cancel endpoint's existence check passes
     await call(openApi, '/agents/a/run', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ runId: 'ra-cancel-1', prompt: 'hi' }),
     });
-    const gatedApi = createRestApi({ journal, agents: { a: { model: mkModel() } } }, { resourceAuth: () => false });
+    const gatedApi = createRestApi({ journal, agents: { a: { model: mkModel() } } }, { allowOpenAccess: true, resourceAuth: () => false });
     const res = await call(gatedApi, '/runs/ra-cancel-1/cancel', { method: 'POST' });
     expect(res.status).toBe(403);
     expect((await res.json()).code).toBe('resource_denied');

@@ -6,6 +6,7 @@ import { stepCountIs } from 'ai';
 import { InMemoryJournal, runKeys } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { mintCallId } from '../src/call-identity.js';
+import { readToolEntry } from './store-seed.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 const model = () => createMockModel(async ({ prompt }: any) => countToolResults(prompt) === 0 ? toolCallResult('payFee', 'c1', { shipment: 's-not-mine' }) : finalTextResult('done'));
@@ -17,7 +18,7 @@ describe('U8 confirm vs guard vs body ordering', () => {
     const j = new InMemoryJournal(); let bodyRuns = 0;
     const tools = { payFee: { sideEffect: true, confirm: { reason: (a: any) => `29.90 TL will be charged for ${a.shipment}` }, execute: async () => { bodyRuns++; return { ok: 1 }; } } };
     await runDurable({ runId: 'u8a', journal: j, model: model(), tools, guard: denyAll, prompt: 'x', stopWhen: stepCountIs(4) } as any);
-    const rec = await j.get<any>(runKeys.tool('u8a', c1('u8a')));
+    const rec = await readToolEntry(j, 'u8a', runKeys.tool('u8a', c1('u8a')));
     console.log('confirm + deny-guard: first status =', rec?.status, '| body ran =', bodyRuns);
     expect(rec?.status).toBe('denied');     // red => the question came first
   });
@@ -25,7 +26,7 @@ describe('U8 confirm vs guard vs body ordering', () => {
     const j = new InMemoryJournal();
     const tools = { payFee: { sideEffect: true, execute: async () => ({ ok: 1 }) } };
     await runDurable({ runId: 'u8b', journal: j, model: model(), tools, guard: denyAll, prompt: 'x', stopWhen: stepCountIs(4) } as any);
-    expect((await j.get<any>(runKeys.tool('u8b', c1('u8b'))))?.status).toBe('denied');
+    expect((await readToolEntry(j, 'u8b', runKeys.tool('u8b', c1('u8b'))))?.status).toBe('denied');
   });
   it('and the guard is consulted only AFTER the human approved', async () => {
     const j = new InMemoryJournal(); let guardCalls = 0; let bodyRuns = 0;
@@ -34,7 +35,7 @@ describe('U8 confirm vs guard vs body ordering', () => {
     await runDurable({ runId: 'u8c', journal: j, model: model(), tools, guard, prompt: 'x', stopWhen: stepCountIs(4) } as any);
     const callsBeforeApproval = guardCalls;
     await runDurable({ runId: 'u8c', journal: j, model: model(), tools, guard, prompt: 'x', stopWhen: stepCountIs(4), approvals: { c1: true } } as any);
-    const rec = await j.get<any>(runKeys.tool('u8c', c1('u8c')));
+    const rec = await readToolEntry(j, 'u8c', runKeys.tool('u8c', c1('u8c')));
     console.log('guard calls before approval =', callsBeforeApproval, ', after approval =', guardCalls, '| record after approval =', rec?.status, '| body ran =', bodyRuns);
     expect(callsBeforeApproval).toBeGreaterThan(0); // red => guard not consulted until a human said yes
   });
@@ -43,7 +44,7 @@ describe('U8 confirm vs guard vs body ordering', () => {
     const tools = { payFee: { sideEffect: true, confirm: true, execute: async () => ({ ok: 1 }) } };
     const guard = async () => { guardCalls++; return { action: 'deny' as const, reason: 'no' }; };
     await runDurable({ runId: 'u8d', journal: j, model: model(), tools, guard, prompt: 'x', stopWhen: stepCountIs(4), approvals: { c1: true } } as any);
-    console.log('pre-supplied approval: guard calls =', guardCalls, '| record =', (await j.get<any>(runKeys.tool('u8d', c1('u8d'))))?.status);
+    console.log('pre-supplied approval: guard calls =', guardCalls, '| record =', (await readToolEntry(j, 'u8d', runKeys.tool('u8d', c1('u8d'))))?.status);
     expect(guardCalls).toBeGreaterThan(0);
   });
 });

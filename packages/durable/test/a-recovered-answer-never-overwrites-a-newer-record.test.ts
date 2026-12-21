@@ -14,10 +14,11 @@
 // GNL_PG_URL is set.
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { durableTool } from '../src/durable-tool.js';
-import { InMemoryStorage, RunBusyError, stampFormat, type Storage } from '../src/index.js';
+import { InMemoryStorage, RunBusyError, toJournal, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import type { DurableCtx, Journal } from '../src/journal.js';
+import { seedModelStep, seedRunningCall, readToolEntry } from './store-seed.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 const ends: Array<() => Promise<unknown>> = [];
@@ -62,14 +63,21 @@ function provider() {
   return { make, executions: () => executions, inBody: inBody.p, holdBody: (p: Promise<void>) => { hold = p; } };
 }
 
-const recordOf = async (journal: Journal, key: string) => (await journal.get(key)) as { status?: string; output?: unknown } | undefined;
+// A call's record is the store's (`tool_calls`): the run's entry of the call, read as the engine reads it.
+const recordOf = async (journal: Journal, key: string) => (await readToolEntry(toJournal(journal) as never, key.split(':tool:')[0]!, key)) as { status?: string; output?: unknown } | undefined;
+/** A crashed attempt: the run has its step 0, and the call's claim was taken through the store and never renewed since. */
+const crashedAttempt = async (storage: Storage, runId: string) => {
+  const j = toJournal(storage.runs);
+  const epoch = await seedModelStep(j, runId, { content: [], finishReason: 'tool-calls' }, { end: 'open' });
+  await seedRunningCall(j, runId, epoch, 'c1', { toolName: 'charge', claimTtlMs: 30_000, ageMs: 60_000 });
+};
 
 describe.each(STORES)('a recovered answer and a newer record — %s', (_name, make) => {
   it('a slow "done" does not replace the record of the worker that ran the call', async () => {
     const storage = await make();
     const runId = `r-recover-${unique()}`;
     const key = `${runId}:tool:c1`;
-    await storage.runs.put(key, stampFormat({ status: 'running', startedAt: 1, attempts: 1 })); // a crashed attempt
+    await crashedAttempt(storage, runId);
     const p = provider();
     const call = (tool: object) =>
       durableTool(tool as any, { journal: storage.runs, runId } as unknown as DurableCtx, 'charge').execute!({ amount: 8 }, { toolCallId: 'c1' } as any);
@@ -95,7 +103,7 @@ describe.each(STORES)('a recovered answer and a newer record — %s', (_name, ma
     const storage = await make();
     const runId = `r-recover-live-${unique()}`;
     const key = `${runId}:tool:c1`;
-    await storage.runs.put(key, stampFormat({ status: 'running', startedAt: 1, attempts: 1 }));
+    await crashedAttempt(storage, runId);
     const p = provider();
     const finish = gate();
     p.holdBody(finish.p);

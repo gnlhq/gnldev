@@ -19,7 +19,8 @@
 // The partial checkpoint written every 10 chunks does not help: nothing reads it. It is written,
 // overwritten, and never consulted by any code path.
 import { describe, it, expect } from 'vitest';
-import { streamDurable, InMemoryStorage, runKeys } from '../src/index.js';
+import { streamDurable, InMemoryStorage } from '../src/index.js';
+import { readStepRecord } from './store-seed.js';
 import { tool } from 'ai';
 import { z } from 'zod';
 
@@ -103,10 +104,10 @@ describe('a crash after the tool ran but before the stream ended', () => {
     // journal entry to appear, not for a span of time. (Not a reproduced flake — see the measurement
     // note in running-status.test.ts; this removes the assumption, it does not close a known failure.)
     const settleBy = Date.now() + 5_000;
-    let step0 = await journal.get(runKeys.model(runId, 0));
+    let step0 = await readStepRecord(journal, runId, 0);
     while (step0 === undefined && Date.now() < settleBy) {
       await new Promise((r) => setTimeout(r, 10));
-      step0 = await journal.get(runKeys.model(runId, 0));
+      step0 = await readStepRecord(journal, runId, 0);
     }
     expect(step0, 'model:0 must be journaled once its tool calls have executed').toBeDefined();
 

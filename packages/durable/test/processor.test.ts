@@ -7,7 +7,7 @@ import { InMemoryJournal } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { createProcessorCtx, recordProcessorReport, readProcessorReports } from '../src/processor.js';
 import type { Processor } from '../src/processor.js';
-import { claimRunOwner, STAFF } from '../src/run-identity.js';
+import { claimRunOwner, frozenRequestOf, STAFF } from '../src/run-identity.js';
 import { countToolResults, toolCallResult, finalTextResult, createMockModel } from './mock.js';
 
 describe('8.7 processor pipeline', () => {
@@ -36,14 +36,14 @@ describe('8.7 processor pipeline', () => {
     await runDurable({ runId: 'r', journal, model: model(), processors: [upper], tools, stopWhen: stepCountIs(4), prompt: 'hello' } as never);
     expect(inputCalls).toBe(1);
     expect(gatePasses).toBe(0);
-    expect((await journal.get<any>('r:input')).prompt).toBe('HELLO'); // transformed input was journaled
+    expect((await frozenRequestOf(journal, 'r'))?.input?.prompt).toBe('HELLO'); // transformed input was frozen (the store's run_details; 0.18: `r:input`)
 
     // Approval resume: the frozen input is adopted, and the chain is re-entered as a GATE.
     await runDurable({ runId: 'r', journal, model: model(), processors: [upper], tools, stopWhen: stepCountIs(4), prompt: 'hello', approvals: { 'tc-1': true } } as never);
     expect(inputCalls).toBe(2);
     expect(gatePasses).toBe(1);
     // What the gate returned went nowhere: the journal still holds attempt 1's transform.
-    expect((await journal.get<any>('r:input')).prompt).toBe('HELLO');
+    expect((await frozenRequestOf(journal, 'r'))?.input?.prompt).toBe('HELLO');
   });
 
   it('non-det output processor: journaled via ctx.step; same on resume; invisible to the :proc: reader', async () => {

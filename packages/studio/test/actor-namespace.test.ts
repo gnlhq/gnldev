@@ -1,15 +1,18 @@
 // Staff and end users share one id string space (a basic-auth login, a token's `sub`). The engine's
 // actor lock compares names, so Studio hands it a kind-qualified one: staff `ayse` is `operator:ayse`,
 // and cannot answer a refusal meant for the end user `ayse`. Measured before: actor=ayse, 200.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, stampFormat, RunActorMismatchError } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, RunActorMismatchError, user } from '@gnldev/durable';
 import { roleAuth } from '@gnldev/auth';
+import { seedModelStep } from '../../durable/test/store-seed.js';
 import { createStudioApi } from '../src/server.js';
 
+// ONE copy of durable: the journal made here (and the helper that seeds it) and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
+/** A run the end user `actor` owns, suspended on a person's answer (its tool call `c1`), written through the store. */
 async function seed(journal: InMemoryJournal, runId: string, actor: string) {
-  const sentinel = { __gnl_suspend: { toolCallId: 'call-1', toolName: 't', args: {}, reason: 'r', kind: 'confirm' } };
-  await journal.put(`${runId}:tool:call-1`, stampFormat({ status: 'suspended', output: sentinel, toolName: 't' }));
-  await journal.put(`${runId}:input`, stampFormat({ at: Date.now(), prompt: 'x', actor }));
+  await seedModelStep(journal, runId, { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' }, { end: 'suspended', caller: user(actor) });
 }
 
 describe('actor lock: staff login vs end-user id', () => {
@@ -31,7 +34,7 @@ describe('actor lock: staff login vs end-user id', () => {
     const res = await api(new Request('http://s/runs/r-user/resume', {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: 'Basic ' + Buffer.from('ayse:pw').toString('base64') },
-      body: JSON.stringify({ approvals: { 'call-1': true } }),
+      body: JSON.stringify({ approvals: { 'c1': true } }),
     }));
     expect(seen).toBe('operator:ayse');
     expect(res.status).toBe(409);

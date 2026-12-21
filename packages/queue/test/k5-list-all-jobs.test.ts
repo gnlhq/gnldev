@@ -5,8 +5,8 @@
 // for it. `listAllJobs` pages through every lane — the jobs with no organization first, then each
 // organization's lane in name order, each in enqueue order — with a cursor that is a position (a lane, a
 // place in it, and the moment the listing started), so a job enqueued while it pages is never listed twice
-// and never makes it skip one that was there; one enqueued after the start is the next listing's (5h-1). Its cost: a page reads its lanes' records and the jobs' markers in one read (`getMany`),
-// never a query per job.
+// and never makes it skip one that was there; one enqueued after the start is the next listing's (5h-1). Its cost: one
+// store read (`reads.listAllJobs`) per page, never a read per job.
 //
 //   GNL_PG_URL=… GNL_MYSQL_URL=… GNL_MONGO_URL=… npx vitest run packages/queue/test/k5-list-all-jobs.test.ts
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -16,8 +16,9 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { InMemoryStorage, withOrgStorage, type Storage, type WorkStore } from '@gnldev/durable';
+import { InMemoryStorage, withOrgStorage, toJournal, type Storage, type WorkStore } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
+import { scopeOf } from '../../durable/dist/store-scope.js'; // the built package: the one module instance the queue's `@gnldev/durable` imports share
 import * as Q from '../src/index.js';
 
 const q = Q as any;
@@ -93,39 +94,46 @@ async function allPages(work: WorkStore, limit: number, during?: (i: number) => 
   }
 }
 
-/** Counts every work-store port call made while `fn` runs. */
 /** Marks the calls `fn` makes: a timer armed before it (enqueue's no-worker notice) reads the same store, and is not its cost. */
 const measured = new AsyncLocalStorage<true>();
-async function portCalls<T>(work: WorkStore, fn: () => Promise<T>): Promise<{ calls: Record<string, number>; total: number; result: T }> {
-  const saved = new Map<string, unknown>();
+/** Counts every call of the store's job reads (`reads.<name>`) and its queue domain (`queue.<name>`) made while `fn` runs. */
+async function storeCalls<T>(storage: Storage, fn: () => Promise<T>): Promise<{ calls: Record<string, number>; total: number; result: T }> {
+  const store: any = (await scopeOf(toJournal(storage.runs), 'storeCalls')).store;
   const calls: Record<string, number> = {};
-  for (const m of ['list', 'listNamespaces', 'get', 'getMany', 'put', 'append', 'ackOnce', 'putIfMatch', 'read', 'deletePrefix', 'deleteIdPrefix']) {
-    const f = (work as any)[m];
-    if (typeof f !== 'function') continue;
-    saved.set(m, f);
-    (work as any)[m] = (...a: unknown[]) => { if (measured.getStore()) calls[m] = (calls[m] ?? 0) + 1; return f.apply(work, a); };
+  const restore: Array<() => void> = [];
+  for (const [domain, names] of [['reads', ['getJob', 'listJobs', 'listAllJobs']], ['queue', ['enqueueJob', 'enqueueJobs', 'takeJob', 'anyWorkerLive']]] as const) {
+    for (const name of names) {
+      const orig = store[domain][name];
+      store[domain][name] = (...a: unknown[]) => { if (measured.getStore()) calls[`${domain}.${name}`] = (calls[`${domain}.${name}`] ?? 0) + 1; return orig.apply(store[domain], a); };
+      restore.push(() => { store[domain][name] = orig; });
+    }
   }
   try {
     const result = await measured.run(true, fn);
     return { calls, total: Object.values(calls).reduce((a, b) => a + b, 0), result };
-  } finally {
-    for (const [m, f] of saved) (work as any)[m] = f;
-  }
+  } finally { for (const r of restore) r(); }
 }
 
 const ORGS = ['acme', 'globex', 'initech', 'umbrella', 'zeta'];
-/** Jobs with no organization and of five organizations, of different sizes (a lane ending at a page edge included); some finished. */
-async function fill(work: WorkStore): Promise<Map<string, { orgId?: string; status: string }>> {
+/**
+ * Jobs with no organization and of five organizations, of different sizes (a lane ending at a page edge included); some finished.
+ * The system lane is alone on the store while a worker finishes its first two jobs (one done, one failed), so which job it takes
+ * is not a draw between lanes; the other lanes are filled after.
+ */
+async function fill(storage: Storage): Promise<Map<string, { orgId?: string; status: string }>> {
+  const work = storage.work!;
   const want = new Map<string, { orgId?: string; status: string }>();
-  for (let i = 0; i < 7; i++) want.set(await q.enqueue(work, 't', { i }), { status: 'pending' });
+  for (let i = 0; i < 7; i++) want.set(await q.enqueue(work, 't', { i, ...(i === 1 ? { fail: true } : {}) }), { status: 'pending' });
+  const ids = [...want.keys()];
+  const worker = q.createWorker(storage, { t: async (p: { fail?: boolean }) => { if (p.fail) throw new Error('boom'); } }, { maxAttempts: 1, heartbeat: false, backoff: false, ttlMs: 10_000 });
+  try { expect(await worker.runOnce()).toBe(true); expect(await worker.runOnce()).toBe(true); } finally { await worker.close(); }
+  expect((await q.getJob(work, ids[0]))?.status, 'the first job finished').toBe('done'); want.get(ids[0]!)!.status = 'done';
+  expect((await q.getJob(work, ids[1]))?.status, 'the second job dead-lettered').toBe('failed'); want.get(ids[1]!)!.status = 'failed';
   for (const [k, orgId] of ORGS.entries()) {
     for (let i = 0; i < 3 + k * 4; i++) want.set(await q.enqueue(work, 't', { i }, { orgId }), { orgId, status: 'pending' });
   }
-  const ids = [...want.keys()];
-  // Finished in each way the markers say it.
-  await work.put(`qdone:${ids[1]}`, { at: 1, ok: true }); want.get(ids[1]!)!.status = 'done';
-  await work.put(`qfail:${ids[9]}`, { error: 'boom', attempts: 1 }); want.get(ids[9]!)!.status = 'failed';
-  expect(await q.cancelJob(work, ids[20])).toBe(true); want.get(ids[20]!)!.status = 'cancelled';
+  const all = [...want.keys()];
+  expect(await q.cancelJob(work, all[20])).toBe(true); want.get(all[20]!)!.status = 'cancelled';
   return want;
 }
 
@@ -133,7 +141,7 @@ for (const [name, mk] of BACKENDS) {
   describe(`listAllJobs — every organization's jobs (${name})`, () => {
     it('listJobs with no orgId stays the jobs with no organization; listAllJobs is every job, each once, with its organization and status', async () => {
       const s = await mk();
-      const want = await fill(s.work!);
+      const want = await fill(s);
       const none = await q.listJobs(s.work!, { limit: 1000 });
       expect(none.items.map((j: any) => j.id).sort()).toEqual([...want].filter(([, v]) => v.orgId === undefined).map(([id]) => id).sort());
       const { items } = await allPages(s.work!, 1000);
@@ -151,7 +159,7 @@ for (const [name, mk] of BACKENDS) {
 
     it('the same list at every page size: page edges inside a lane, at its end and across empty ends', async () => {
       const s = await mk();
-      const want = await fill(s.work!);
+      const want = await fill(s);
       const whole = (await allPages(s.work!, 1000)).items.map((j: any) => j.id);
       for (const limit of [1, 3, 7, 10, 50]) {
         const { items, pages } = await allPages(s.work!, limit);
@@ -164,7 +172,7 @@ for (const [name, mk] of BACKENDS) {
 
     it('jobs enqueued while it pages: every job that was there is listed once, nothing twice', async () => {
       const s = await mk();
-      const before = [...(await fill(s.work!)).keys()];
+      const before = [...(await fill(s)).keys()];
       let added = 0;
       const { items } = await allPages(s.work!, 4, async () => {
         // Into a lane already passed, the one being read, one ahead, a new organization's, and none.
@@ -181,7 +189,7 @@ for (const [name, mk] of BACKENDS) {
 
     it('producers enqueue at the same time as it pages (several at once, into every lane): every job that was there is listed once, nothing twice', async () => {
       const s = await mk();
-      const before = [...(await fill(s.work!)).keys()];
+      const before = [...(await fill(s)).keys()];
       let stop = false;
       let added = 0;
       const lanes = [undefined, ...ORGS, 'aaa', 'zzz'];
@@ -204,7 +212,7 @@ for (const [name, mk] of BACKENDS) {
 
     it('5h-1: fixed at its start — under a producer that never stops (every lane, the one being read, new organizations) the list ends, with every job that was there exactly once and none added after; the next list has them', async () => {
       const s = await mk();
-      const before = [...(await fill(s.work!)).keys()];
+      const before = [...(await fill(s)).keys()];
       const lanes = [undefined, ...ORGS, 'aaa', 'zzz'];
       let stop = false;
       let added = 0;
@@ -259,18 +267,17 @@ for (const [name, mk] of BACKENDS) {
       await expect(q.listAllJobs(s.work!, { cursor: 'not-a-cursor' })).rejects.toThrow(/cursor/);
     });
 
-    it('cost: 100 organizations, 10 000 jobs — port calls per page do not grow with the jobs on it (no read per job)', async () => {
+    it('cost: 100 organizations, 10 000 jobs — store reads per page do not grow with the jobs on it (no read per job)', async () => {
       const s = await mk();
       for (let o = 0; o < 100; o++) await q.enqueueMany(s.work!, Array.from({ length: 100 }, (_, i) => ({ type: 't', payload: { i }, options: { orgId: `org${String(o).padStart(3, '0')}` } })));
       for (const limit of [100, 1000]) {
-        const r = await portCalls(s.work!, () => allPages(s.work!, limit));
+        const r = await storeCalls(s, () => allPages(s.work!, limit));
         expect(r.result.items).toHaveLength(10_000);
         expect(new Set(r.result.items.map((j: any) => j.id)).size).toBe(10_000);
-        console.log(`[k5 listAllJobs ${name}] 100 orgs × 100 jobs, limit ${limit}: ${r.result.pages} pages, ${r.total} port calls ${JSON.stringify(r.calls)}`);
-        // Per page: its lanes' list calls, a lane probe per lane it ends, and the markers in one getMany (500 keys a statement).
-        expect(r.calls.get ?? 0).toBe(0);
-        expect(r.calls.read ?? 0).toBe(0);
-        expect(r.total).toBeLessThan(10_000 / 20);
+        console.log(`[k5 listAllJobs ${name}] 100 orgs × 100 jobs, limit ${limit}: ${r.result.pages} pages, ${r.total} store calls ${JSON.stringify(r.calls)}`);
+        // One read per page, nothing else: no `getJob` per job.
+        expect(r.calls).toEqual({ 'reads.listAllJobs': r.result.pages });
+        expect(r.result.pages).toBe(10_000 / limit);
       }
     }, 300_000);
   });

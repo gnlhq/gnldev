@@ -4,6 +4,7 @@
 // distinguishing arguments. Only an IDENTICAL repeat AFTER the nudge falls back to the existing hard
 // block (warn once → then stop; insistence is never auto-trusted for a side-effecting repeat).
 // Default (`onRepeat` unset) stays byte-for-byte the old behavior — covered by run-limits.test.ts.
+import { readToolEntry } from './store-seed.js';
 import { describe, it, expect } from 'vitest';
 import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
@@ -51,7 +52,7 @@ describe('loop reflection (onRepeat: "reflect")', () => {
 
     expect(res.text).toBe('Recovered.'); // the run did NOT stop — the nudge steered the model out
     expect(counter.runs).toBe(2); // the 3rd call was never executed
-    const rec = await journal.get<any>(keyOf('refl-1', 3));
+    const rec = await readToolEntry(journal, 'refl-1', keyOf('refl-1', 3));
     expect(rec).toMatchObject({ status: 'reflected' });
     expect(rec.output.__gnl_reflected).toBe(true);
     // Security-sensitive wording (see durable-tool.ts): the nudge must NOT teach argument fabrication.
@@ -81,8 +82,8 @@ describe('loop reflection (onRepeat: "reflect")', () => {
       expect((e as ToolLoopDetectedError).detail).toMatchObject({ toolName: 'stuck', repeats: 2, maxRepeats: 2, reflected: true });
     }
     expect(counter.runs).toBe(2); // 2 real executions; nudge (3rd) and block (4th) never executed
-    expect(await journal.get(keyOf('refl-2', 3))).toMatchObject({ status: 'reflected' });
-    expect(await journal.get(keyOf('refl-2', 4))).toBeUndefined(); // the block sentinel writes NOTHING
+    expect(await readToolEntry(journal, 'refl-2', keyOf('refl-2', 3))).toMatchObject({ status: 'reflected' });
+    expect(await readToolEntry(journal, 'refl-2', keyOf('refl-2', 4))).toBeUndefined(); // the block sentinel writes NOTHING
   });
 
   it('nudge respected via DIFFERENT arguments (a genuinely new action) → executes normally, chain resets', async () => {
@@ -106,7 +107,7 @@ describe('loop reflection (onRepeat: "reflect")', () => {
 
     expect(res.text).toBe('Done.');
     expect(counter.runs).toBe(3); // A×2 executed, A's 3rd reflected, B executed
-    expect(await journal.get(keyOf('refl-3', 4))).toMatchObject({ status: 'succeeded' });
+    expect(await readToolEntry(journal, 'refl-3', keyOf('refl-3', 4))).toMatchObject({ status: 'succeeded' });
   });
 
   it('replay determinism: re-running the SAME runId replays the nudge from the journal — nothing re-executes', async () => {
@@ -134,6 +135,6 @@ describe('loop reflection (onRepeat: "reflect")', () => {
     });
     expect(again.text).toBe('Recovered.');
     expect(counter.runs).toBe(2); // exactly-once held across the replay
-    expect(await journal.get(keyOf('refl-4', 3))).toMatchObject({ status: 'reflected' });
+    expect(await readToolEntry(journal, 'refl-4', keyOf('refl-4', 3))).toMatchObject({ status: 'reflected' });
   });
 });

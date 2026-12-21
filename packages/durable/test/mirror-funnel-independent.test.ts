@@ -21,29 +21,40 @@ import { runDurable } from '../src/run.js';
 import { withIdempotency } from '../src/idempotent-tools.js';
 import { mintCallId } from '../src/call-identity.js';
 import { gnlTool } from '../src/types.js';
+import { argsHash } from '../src/hash.js';
+import { scopeOf } from '../src/store-scope.js';
+import { hookCalls } from './fixtures/hook-writes.js';
+import { crossRunWindow, windowOnStore, windowScopesOnStore } from './store-window-rows.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
-/** A mirror write is a put to `${runId}:tool:…`; the authoritative cross-run key starts `xrun:`. */
-const isMirrorKey = (key: string): boolean => key.includes(':tool:') && !key.startsWith('xrun:');
-
-/** Fails the FIRST N mirror writes, then behaves normally. Counts every attempt. */
-class FlakyMirrorJournal extends InMemoryJournal {
-  attempts = 0;
-  constructor(private failFirst = 1) { super(); }
-  override async put(key: string, value: unknown): Promise<void> {
-    if (isMirrorKey(key)) {
-      this.attempts++;
-      if (this.failFirst > 0) { this.failFirst--; throw new Error('ECONNRESET: journal write failed'); }
+/**
+ * Fails the FIRST N writes of the store operation `op` (by default the window call's pointer, `pointWindow`; the
+ * run's copy of a window record is written in the same transaction as the window row, so there is no separate mirror
+ * write to lose), then behaves normally. `skip` lets that many attempts through first. Counts every attempt.
+ */
+async function flakyMirror(failFirst = 1, op = 'toolCalls.pointWindow', skip = 0) {
+  const journal = new InMemoryJournal();
+  const seen = { attempts: 0 };
+  let left = failFirst;
+  await hookCalls(journal, (call, next) => {
+    if (call.name === op) {
+      seen.attempts++;
+      if (seen.attempts > skip && left > 0) { left--; throw new Error('ECONNRESET: journal write failed'); }
     }
-    return super.put(key, value);
-  }
+    return next();
+  }, { scopeOf });
+  return Object.defineProperty(journal, 'attempts', { get: () => seen.attempts }) as InMemoryJournal & { attempts: number };
 }
+/** What the model was handed as the tool's result, per model step that followed a call. */
+const told: string[] = [];
+type Flaky = InMemoryJournal & { attempts: number };
 
 const model = (toolCallId: string) =>
-  createMockModel(async ({ prompt }: never) =>
-    countToolResults(prompt as never) === 0
-      ? toolCallResult('charge', toolCallId, { orderId: 'o-1' })
-      : finalTextResult('done'));
+  createMockModel(async ({ prompt }: never) => {
+    if (countToolResults(prompt as never) === 0) return toolCallResult('charge', toolCallId, { orderId: 'o-1' });
+    told.push(JSON.stringify((prompt as unknown as Array<{ role: string; content: unknown }>).filter((m) => m.role === 'tool')));
+    return finalTextResult('done');
+  });
 
 const chargeTool = (onExec: () => void) => gnlTool({
   description: 'charge',
@@ -55,20 +66,36 @@ const chargeTool = (onExec: () => void) => gnlTool({
 
 const needsApproval = async () => ({ action: 'require-approval' as const, reason: 'big amount' });
 
-/** The one authoritative record for this corpus. */
-async function authoritative(journal: InMemoryJournal): Promise<{ key: string; value: any }> {
-  const key = (await journal.listKeys('')).find((k) => k.startsWith('xrun:'))!;
-  expect(key, 'no cross-run record was written — the fixture is wrong').toBeTruthy();
-  return { key, value: await journal.get(key) };
+const WINDOW = crossRunWindow('charge', argsHash({ orderId: 'o-1' }));
+
+/** The run's calls on the store, by their provider id (`call.toolCallId`) as the engine minted it. */
+const callsOf = async (journal: InMemoryJournal, runId: string) => {
+  const sc = await scopeOf(journal, 'test');
+  return (await sc.store.toolCalls.listRunCalls({ ...sc.at, runId } as never)) as any[];
+};
+
+/** The one authoritative record for this corpus: the cross-run window's row, in the shape the journal key held. */
+async function authoritative(journal: InMemoryJournal): Promise<{ key: typeof WINDOW; value: any }> {
+  const row = await windowOnStore(journal, WINDOW);
+  expect(row, 'no cross-run record was written — the fixture is wrong').toBeTruthy();
+  const ids = new Map<string, string>();
+  for (const runId of ['runA', 'runB']) for (const c of await callsOf(journal, runId)) ids.set(c.callId, c.toolCallId);
+  return { key: WINDOW, value: { status: row!.state, output: row!.result, suspendToolCallId: row!.suspendCallId === null ? undefined : (ids.get(row!.suspendCallId) ?? row!.suspendCallId), resolvedToolCallIds: (row!.resolvedCallIds ?? []).map((i) => ids.get(i) ?? i) } };
 }
 
-/** The GNL id of a run's single tool call (model step 0, first provider id) — what the journal and the resolved list carry. */
+/** The GNL id of a run's single tool call (model step 0, first provider id) — what the store row and the resolved list carry. */
 const gid = (providerId: string, runId: string): string => mintCallId(providerId, runId, 0, 0);
 
-const mirror = (journal: InMemoryJournal, runId: string, toolCallId: string): Promise<any> =>
-  journal.get(`${runId}:tool:${toolCallId}`);
+/** The run's own copy (its pointer row) of the window call: its state, its resolved list, and the window it points at. */
+const mirror = async (journal: InMemoryJournal, runId: string, toolCallId: string): Promise<any> => {
+  const rows = await callsOf(journal, runId);
+  const row = rows.find((c) => c.toolCallId === toolCallId);
+  if (!row) return undefined;
+  const ids = new Map<string, string>(rows.map((c) => [c.callId, c.toolCallId]));
+  return { status: row.state, mirrorOf: row.source, resolvedToolCallIds: (row.resolvedCallIds ?? []).map((i: string) => ids.get(i) ?? i) };
+};
 
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(() => { vi.restoreAllMocks(); told.length = 0; });
 
 describe('the mirror and the authoritative record', () => {
   // The measured failure: the updated resolvedToolCallIds went to the authoritative key while the
@@ -98,54 +125,61 @@ describe('the mirror and the authoritative record', () => {
 
     const auth = await authoritative(journal);
     const shadow = await mirror(journal, 'runA', gid('call-A', 'runA'));
-    expect(shadow?.mirrorOf, 'an unmarked shadow is indistinguishable from a real tool record').toBe(auth.key);
+    expect(shadow?.mirrorOf, 'an unmarked shadow is indistinguishable from a real tool record').toEqual(auth.key);
   });
 });
 
-describe('a mirror lost to a transient failure', () => {
-  // The write used to be effectively write-once: the second consume hit `ids.includes(toolCallId)`
-  // and returned before reaching the mirror, so one ECONNRESET was permanent. Measured then: the run
-  // had NO tool record, listRuns reported it `running` with 0 tool calls, and a later replay did not
-  // retry — attempts stayed at 1.
-  it('is written by the NEXT consume of the same record, in the same run', async () => {
+describe('a window write lost to a transient failure', () => {
+  // The run's copy of a window record is written in the SAME transaction as the window row (the pointer guards erasure,
+  // so a failing pointer throws), so "the record is there, its copy is lost" cannot occur. What a transient failure
+  // leaves is nothing: the failure surfaces, and the next attempt of the run writes the record and its copy whole.
+  it('surfaces, leaves nothing, and is written whole by the NEXT attempt of the same run', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const journal = new FlakyMirrorJournal(1);
+    const journal: Flaky = await flakyMirror(1);
     let executed = 0;
     const charge = chargeTool(() => { executed++; });
 
     await runDurable({ runId: 'runA', journal, model: model('call-A'), tools: { charge }, prompt: 'go' } as never);
-    expect(journal.attempts, 'the mirror was never attempted — this test proves nothing').toBe(1);
+    expect(journal.attempts, 'the write was never attempted — this test proves nothing').toBe(1);
+    expect(told.join(' '), 'the failure did not surface').toMatch(/ECONNRESET/);
+    expect(executed, 'the effect ran although its record could not be written').toBe(0);
     expect(await mirror(journal, 'runA', gid('call-A', 'runA')), 'the injected failure did not take effect').toBeUndefined();
+    expect(await windowScopesOnStore(journal), 'a window row was left without its call').toEqual([]);
 
-    // The same run, replayed. Nothing new to execute; the record is consumed again.
+    // The same run, replayed.
     await runDurable({ runId: 'runA', journal, model: model('call-A'), tools: { charge }, prompt: 'go' } as never);
 
-    expect(executed, 'the replay re-executed the side effect').toBe(1);
-    expect(journal.attempts, 'the mirror write was not retried on the next consume').toBeGreaterThan(1);
-    expect(await mirror(journal, 'runA', gid('call-A', 'runA')), 'the run has no timeline entry and the operator has nothing to click, permanently')
-      .toBeTruthy();
+    expect(executed, 'the replay did not run the effect once').toBe(1);
+    expect((await mirror(journal, 'runA', gid('call-A', 'runA')))?.status, 'the run has no timeline entry and the operator has nothing to click')
+      .toBe('succeeded');
+    expect((await authoritative(journal)).value.status).toBe('succeeded');
+    await runDurable({ runId: 'runA', journal, model: model('call-A'), tools: { charge }, prompt: 'go' } as never);
+    expect(executed, 'a further replay re-executed the side effect').toBe(1);
   });
 
-  // The suspend branch had its own early return ("only when the id differs"), so a run whose stored
-  // sentinel already carries ITS OWN id never re-mirrored.
-  it('is written by a later consume even when the stored sentinel already carries THIS run\'s id', async () => {
+  // A suspended record whose stored sentinel already carries THIS run's id: the question's write is the window row's own
+  // (`decideWindow`), its copy in the same transaction.
+  it('is written whole by a later attempt even when the question\'s first write failed', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const journal = new FlakyMirrorJournal(1);
+    const journal: Flaky = await flakyMirror(1, 'toolCalls.decideWindow');
     const charge = chargeTool(() => {});
 
-    // Suspends. The mirror write is the one that fails.
+    // Suspends. The write of the question is the one that fails.
     await runDurable({ runId: 'runA', journal, model: model('call-A'), tools: { charge }, guard: needsApproval, prompt: 'go' } as never);
+    expect(journal.attempts, 'the write was never attempted — this test proves nothing').toBe(1);
+    expect(told.join(' '), 'the failure did not surface').toMatch(/ECONNRESET/);
     expect(await mirror(journal, 'runA', gid('call-A', 'runA')), 'the injected failure did not take effect').toBeUndefined();
-    const auth = await authoritative(journal);
-    expect(auth.value.status, 'the fixture did not suspend').toBe('suspended');
-    expect(auth.value.output?.__gnl_suspend?.toolCallId, 'the sentinel does not carry runA\'s own id — the branch under test is not the one being taken')
-      .toBe(gid('call-A', 'runA'));
+    expect(await windowScopesOnStore(journal), 'a window row was left without its call').toEqual([]);
 
-    // Replay, still unapproved: the suspended record is consumed with sus.toolCallId === toolCallId.
+    // Replay, still unapproved.
     await runDurable({ runId: 'runA', journal, model: model('call-A'), tools: { charge }, guard: needsApproval, prompt: 'go' } as never);
 
+    const auth = await authoritative(journal);
+    expect(auth.value.status, 'the replay did not suspend').toBe('suspended');
+    expect(auth.value.suspendToolCallId, 'the sentinel does not carry runA\'s own id')
+      .toBe(gid('call-A', 'runA'));
     const shadow = await mirror(journal, 'runA', gid('call-A', 'runA'));
-    expect(shadow, 'the suspend branch returned without mirroring, so this run stays invisible to the approvals inbox').toBeTruthy();
+    expect(shadow, 'this run stays invisible to the approvals inbox').toBeTruthy();
     expect(shadow.status).toBe('suspended');
   });
 });
@@ -182,24 +216,27 @@ describe('a run that consumed a record which has since moved on', () => {
   });
 });
 
-describe('a failing mirror on the DEDUPING run', () => {
-  // The best-effort guard has to hold on the consume path too, not only on the path that writes the
-  // terminal. If it does not, a convenience write turns the deduping run into a failure.
-  it('does not stop the run, re-execute the side effect, or damage the authoritative record', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const journal = new FlakyMirrorJournal(Number.MAX_SAFE_INTEGER); // every mirror write fails
+describe('a failing write on the DEDUPING run', () => {
+  // The consume of a record is written in one transaction with the run's copy of it. A failing consume surfaces to the
+  // caller, and nothing of it is left: the deduping run is NOT recorded as having consumed it, the side effect does not
+  // run again, and the authoritative record is not damaged.
+  it('surfaces, does not re-execute the side effect, and does not damage the authoritative record', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const journal: Flaky = await flakyMirror(Number.MAX_SAFE_INTEGER, 'toolCalls.consumeWindow'); // every consume write fails
     let executed = 0;
     const charge = chargeTool(() => { executed++; });
 
     await runDurable({ runId: 'runA', journal, model: model('call-A'), tools: { charge }, prompt: 'go' } as never);
-    const b = await runDurable({ runId: 'runB', journal, model: model('call-B'), tools: { charge }, prompt: 'go' } as never);
+    expect(executed, 'the first run did not charge').toBe(1);
+    await runDurable({ runId: 'runB', journal, model: model('call-B'), tools: { charge }, prompt: 'go' } as never);
 
+    expect(journal.attempts, 'the consume was never attempted — this test proves nothing').toBeGreaterThan(0);
+    expect(told.join(' '), 'the failure did not surface to the deduping run').toMatch(/ECONNRESET/);
     expect(executed, 'the deduping run re-charged').toBe(1);
-    expect(b.text, 'the run did not finish').toBe('done');
     const auth = await authoritative(journal);
-    expect(auth.value.status, 'a failed CONVENIENCE write damaged the record that decides whether the side effect happened').toBe('succeeded');
-    expect(auth.value.resolvedToolCallIds, 'the authoritative write was lost along with the mirror').toEqual([gid('call-A', 'runA'), gid('call-B', 'runB')]);
-    expect(warn.mock.calls.flat().join(' '), 'the loss was swallowed silently').toContain('could not mirror');
+    expect(auth.value.status, 'a failed write damaged the record that decides whether the side effect happened').toBe('succeeded');
+    expect(auth.value.resolvedToolCallIds, 'a consume that failed was recorded as done').toEqual([gid('call-A', 'runA')]);
+    expect(await mirror(journal, 'runB', gid('call-B', 'runB')), 'a copy was left for a consume that never landed').toBeUndefined();
   });
 });
 
@@ -219,13 +256,13 @@ describe('withIdempotency', () => {
     const tools = withIdempotency({ charge: idemTool(() => { executed++; }) } as never, { journal } as never) as any;
 
     await tools.charge.execute({ orderId: 'o-1' }, { toolCallId: 'c-1' });
-    const afterFirst = (await journal.listKeys('')).length;
+    const afterFirst = (await windowScopesOnStore(journal)).length;
     for (let i = 2; i <= 25; i++) await tools.charge.execute({ orderId: 'o-1' }, { toolCallId: `c-${i}` });
 
     expect(executed, 'the dedup itself is broken — this test would prove nothing').toBe(1);
-    expect((await journal.listKeys('')).length, 'the hot path of this API writes a row per call, and nothing ever sweeps them')
+    expect((await windowScopesOnStore(journal)).length, 'the hot path of this API writes a row per call, and nothing ever sweeps them')
       .toBe(afterFirst);
-    expect((await journal.listKeys('')).filter((k) => isMirrorKey(k)), 'a shadow was written for a caller that has no run')
+    expect(await callsOf(journal, 'ambient'), 'a shadow was written for a caller that has no run')
       .toEqual([]);
   });
 
@@ -244,6 +281,6 @@ describe('withIdempotency', () => {
     await tools.charge.execute({ orderId: 'o-1' }, { toolCallId: 'c-1' });
     await tools.charge.execute({ orderId: 'o-1' }, { toolCallId: 'c-2' });
 
-    expect((await journal.listKeys('')).filter((k) => k.startsWith('r9:tool:'))).toEqual([]);
+    expect(await callsOf(journal, 'r9')).toEqual([]);
   });
 });

@@ -19,7 +19,12 @@ import {
   createGnl, sealRequestContext, serverIdentityOf,
   GNL_ORG_ID_KEY, GNL_RESOURCE_ID_KEY, GNL_THREAD_ID_KEY, GNL_DOOR_KEY,
 } from '../src/registry.js';
+import { frozenRequestOf } from '../src/run-identity.js';
 import { createMockModel, finalTextResult } from './mock.js';
+import { scopeOf } from '../src/store-scope.js';
+import { everyRowAsText } from './every-row.js';
+import { engineOf } from '../src/store/port.js';
+import { tablesOf } from '../src/store/scheduler/installed.js';
 
 const RESERVED = ['org', GNL_ORG_ID_KEY, GNL_RESOURCE_ID_KEY, GNL_THREAD_ID_KEY] as const;
 const SERVER: Record<string, { server: { orgId?: string; resourceId?: string; threadId?: string }; want: string }> = {
@@ -273,8 +278,11 @@ describe('the run that receives a sealed context', () => {
     expect((Object.assign({}, seen!) as Record<string, unknown>).isAdmin).toBeUndefined();
     expect(seen!.org).toBe('acme');
 
-    const dump = (await Promise.all((await journal.listKeys('')).map((k) => journal.get(k))))
-      .map((v) => JSON.stringify(v ?? null)).join('|');
+    // Every table of the store (the journal has no keys to list), and the run's frozen input.
+    const rows = await everyRowAsText(journal);
+    expect(rows.some((r) => r.includes('r1')), 'setup: the run is on the store').toBe(true);
+    const frozen = JSON.stringify((await frozenRequestOf(journal, 'r1'))?.input ?? null);
+    const dump = rows.join('|') + '|' + frozen;
     expect(dump, 'the payload reached the journal').not.toContain('isAdmin');
     expect(dump, 'the request context is journaled verbatim, so the strip changes replay bytes').not.toContain('__proto__');
     expect(dump, 'the resolved system did not freeze into the input').toContain('sys for acme');

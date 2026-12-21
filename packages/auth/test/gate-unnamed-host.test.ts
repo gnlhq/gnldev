@@ -30,7 +30,7 @@ afterEach(() => { delete process.env.GNL_ALLOWED_HOSTS; vi.restoreAllMocks(); })
 
 describe('K1: a provider that names identities and serves anonymous reads', () => {
   it('an anonymous read addressed to a foreign name is refused host_not_allowed (it was served)', async () => {
-    const gate = makeGate(anonymousReads());
+    const gate = makeGate(anonymousReads(), { allowOpenAccess: true });
     const r = at('evil.example:4747');
     expect(await gate.allow(r, 'read')).toBe(false);
     const res = gate.deny(r, 'read');
@@ -46,23 +46,23 @@ describe('K1: a provider that names identities and serves anonymous reads', () =
   });
 
   it('way through 1: the name listed in allowedHosts is answered', async () => {
-    const gate = makeGate(anonymousReads(), { allowedHosts: ['api.example.com'] });
+    const gate = makeGate(anonymousReads(), { allowOpenAccess: true, allowedHosts: ['api.example.com'] });
     expect(await gate.allow(at('api.example.com'), 'read')).toBe(true);
   });
 
   it('way through 2: GNL_ALLOWED_HOSTS, read per request', async () => {
-    const gate = makeGate(anonymousReads());
+    const gate = makeGate(anonymousReads(), { allowOpenAccess: true });
     process.env.GNL_ALLOWED_HOSTS = '.example.com';
     expect(await gate.allow(at('api.example.com'), 'read')).toBe(true);
   });
 
   it('way through 3: a request that resolves to a caller is answered under any name', async () => {
-    const gate = makeGate(anonymousReads());
+    const gate = makeGate(anonymousReads(), { allowOpenAccess: true });
     expect(await gate.allow(at('evil.example', 'GET', { authorization: 'Bearer U1' }), 'read')).toBe(true);
   });
 
   it('localhost and an IP address are answered anonymous, as before', async () => {
-    const gate = makeGate(anonymousReads());
+    const gate = makeGate(anonymousReads(), { allowOpenAccess: true });
     expect(await gate.allow(at('localhost:4747'), 'read')).toBe(true);
     expect(await gate.allow(at('192.168.1.20:4747'), 'read')).toBe(true);
   });
@@ -70,22 +70,22 @@ describe('K1: a provider that names identities and serves anonymous reads', () =
 
 describe('K2: siblings of the same question', () => {
   it('allowP asks it too (the entry point 23 routes use)', async () => {
-    const gate = makeGate(anonymousReads());
+    const gate = makeGate(anonymousReads(), { allowOpenAccess: true });
     expect(await gate.allowP(at('evil.example'), 'runs:read')).toBe(false);
     expect(await gate.allowP(at('localhost'), 'runs:read')).toBe(true);
   });
 
   it('a principal OBJECT the engine names nobody with is no identity ({ kind: subject, id: "" })', async () => {
-    const gate = makeGate(anonymousReads(() => ({ kind: 'subject', id: '', roles: [] })));
+    const gate = makeGate(anonymousReads(() => ({ kind: 'subject', id: '', roles: [] })), { allowOpenAccess: true });
     expect(await gate.allow(at('evil.example'), 'read')).toBe(false);
     // …while a named one is.
-    const named = makeGate(anonymousReads(() => ({ kind: 'operator', roles: ['viewer'] })));
+    const named = makeGate(anonymousReads(() => ({ kind: 'operator', roles: ['viewer'] })), { allowOpenAccess: true });
     expect(await named.allow(at('evil.example'), 'read')).toBe(true);
   });
 
   it('the decision record says refused, not the allowed verdict that came before the host rule', async () => {
     const seen: AccessDecision[] = [];
-    const gate = makeGate({ ...anonymousReads(), onDecision: (d) => { seen.push(d); } });
+    const gate = makeGate({ ...anonymousReads(), onDecision: (d) => { seen.push(d); } }, { allowOpenAccess: true });
     const r = at('evil.example');
     expect(await gate.allow(r, 'read')).toBe(false);
     await gate.settle(r, gate.deny(r, 'read').status);
@@ -117,7 +117,7 @@ describe('K3: what does not change', () => {
     const r = at('evil.example');
     expect(await pair.allow(r, 'read')).toBe(false);
     expect((await bodyOf(pair.deny(r, 'read'))).error).toMatch(/\{ read, write \} pair/);
-    const none = makeGate(undefined);
+    const none = makeGate(undefined, { allowOpenAccess: true });
     const r2 = at('evil.example');
     expect(await none.allow(r2, 'read')).toBe(false);
     expect((await bodyOf(none.deny(r2, 'read'))).error).toMatch(/has no auth provider/);
@@ -128,7 +128,12 @@ describe('K3: what does not change', () => {
     // option, same meaning), so the check is asked per request, as on a door.
     const provider: AuthProvider = { authenticate: () => null, authorize: () => ({ allow: true }) };
     const mk = () => new Request('http://localhost:4111/api/agents/a/run', { method: 'POST', headers: { host: 'localhost:4111', 'sec-fetch-site': 'cross-site', origin: 'https://widget.example' }, body: '{}' });
-    const gate = makeGate(provider);
+    // Serving a request with no identity at all is the named choice `allowOpenAccess: true`; without it the gate answers 401.
+    const unnamed = makeGate(provider);
+    const u = mk();
+    expect(await unnamed.allowP(u, 'agents:run')).toBe(false);
+    expect(unnamed.deny(u, 'write').status).toBe(401);
+    const gate = makeGate(provider, { allowOpenAccess: true });
     const r = mk();
     expect(await gate.allowP(r, 'agents:run')).toBe(false);
     const res = gate.deny(r, 'write');
@@ -136,6 +141,6 @@ describe('K3: what does not change', () => {
     const body = await bodyOf(res);
     expect(body.code).toBe('cross_site_refused');
     expect(body.error).toContain('allowCrossSite: true in the createRestApi / createStudioApp options');
-    expect(await makeGate(provider, { allowCrossSite: true }).allowP(mk(), 'agents:run')).toBe(true);
+    expect(await makeGate(provider, { allowOpenAccess: true, allowCrossSite: true }).allowP(mk(), 'agents:run')).toBe(true);
   });
 });

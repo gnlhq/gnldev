@@ -120,14 +120,14 @@ async function readSSE(res: Response): Promise<{ event: string; data: any }[]> {
 
 describe('@gnldev/server SSE', () => {
   it('GET /agents → lists registered agent metadata', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } });
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } }, { allowOpenAccess: true });
     const agents = (await (await call(api, '/agents')).json()) as any[];
     expect(agents).toHaveLength(1);
     expect(agents[0]).toMatchObject({ name: 'chat', model: 'custom', hasTools: false, maxSteps: 4 });
   });
 
   it('POST /agents/:name/stream → text-delta events + done', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } });
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } }, { allowOpenAccess: true });
     const res = await call(api, '/agents/chat/stream', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -143,7 +143,7 @@ describe('@gnldev/server SSE', () => {
   // P0.1 (AUDIT-R2): reasoning/source/file used to be SILENTLY DROPPED (a switch with only
   // 4 cases and no default) — a reasoning model's whole thinking trace vanished with no error.
   it('P0.1: reasoning-delta + source + file events are emitted (no silent drop; reasoning with stream.reasoning on, d25 P5/15)', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), stream: { reasoning: true }, agents: { think: { model: reasoningMock(), maxSteps: 4 } } });
+    const api = createRestApi({ journal: new InMemoryJournal(), stream: { reasoning: true }, agents: { think: { model: reasoningMock(), maxSteps: 4 } } }, { allowOpenAccess: true });
     const res = await call(api, '/agents/think/stream', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -177,7 +177,7 @@ describe('@gnldev/server SSE', () => {
     };
     const guard = ({ toolName, args }: any) =>
       toolName === 'chargeCard' && args.amount > 1000 ? { action: 'require-approval' as const } : { action: 'allow' as const };
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { pay: { model: agentMock(), tools, guard, maxSteps: 6 } } });
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { pay: { model: agentMock(), tools, guard, maxSteps: 6 } } }, { allowOpenAccess: true });
 
     const res = await call(api, '/agents/pay/stream', {
       method: 'POST',
@@ -226,7 +226,7 @@ describe('@gnldev/server SSE', () => {
     };
     // The default duplicate ladder is now 'suspend' and would ask before the loop forms; this test is
     // about the loop limit's stream contract, so the server keeps the ladder at 'warn' (a server limit).
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { loop: { model: loopMock, tools, maxSteps: 10 } } }, { limits: { sideEffectDuplicates: 'warn' } });
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { loop: { model: loopMock, tools, maxSteps: 10 } } }, { allowOpenAccess: true, limits: { sideEffectDuplicates: 'warn' } });
 
     const res = await call(api, '/agents/loop/stream', {
       method: 'POST',
@@ -250,7 +250,7 @@ describe('@gnldev/server SSE', () => {
   });
 
   it('missing runId → 400', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { chat: { model: textMock() } } });
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { chat: { model: textMock() } } }, { allowOpenAccess: true });
     const bad = await call(api, '/agents/chat/stream', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

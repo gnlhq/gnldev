@@ -1,11 +1,15 @@
 // POST /runs/:id/compensate — the operator's saga-unwind action. Host-wired (the compensate hooks
 // live in code, like resume); without the option → 501. Write-gated; audited with the report summary;
 // dryRun is NOT audited (nothing happened).
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { InMemoryJournal } from '@gnldev/durable';
+import { seedRun } from '../../durable/test/store-seed.js';
 import { roleAuth } from '@gnldev/auth';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the journal, the seed helper and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const report = { runId: 'r1', dryRun: false, condemned: true, entries: [
   { suffix: 'call-2', toolName: 'reserve', status: 'compensated' },
@@ -13,12 +17,12 @@ const report = { runId: 'r1', dryRun: false, condemned: true, entries: [
 ] };
 
 // A run these endpoints can SEE. They now refuse an id that is not present in Studio's reader
-// (the `${id}:input` marker every run()/stream() writes) — the same check cancel and fork already
+// (the run's admission row on the store) — the same check cancel and fork already
 // had. Seeding it keeps these fixtures testing what they mean to test (forwarding + audit) with a
 // run that could actually exist; the previous empty journal described a call on a run nobody made.
 async function seeded(): Promise<InMemoryJournal> {
   const j = new InMemoryJournal();
-  for (const id of ['r1', 'run-1', 'r', 'abc', 'x']) await j.put(`${id}:input`, { prompt: 'seed' });
+  for (const id of ['r1', 'run-1', 'r', 'abc', 'x']) await seedRun(j, id);
   return j;
 }
 
@@ -26,6 +30,7 @@ describe('POST /runs/:id/compensate', () => {
   it('forwards to the host compensate, audits the summary counts, reports capability', async () => {
     const calls: [string, unknown][] = [];
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: await seeded(),
       compensate: async (runId, opts) => { calls.push([runId, opts]); return report; },
     });
@@ -48,6 +53,7 @@ describe('POST /runs/:id/compensate', () => {
 
   it('dryRun forwards but does NOT audit (nothing happened)', async () => {
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: await seeded(),
       compensate: async () => ({ ...report, dryRun: true, condemned: false }),
     });
@@ -59,7 +65,7 @@ describe('POST /runs/:id/compensate', () => {
   });
 
   it('without the host option → 501 (and the capability is off); a viewer → 403', async () => {
-    const bare = createStudioApi({ reader: await seeded() });
+    const bare = createStudioApi({ allowOpenAccess: true, reader: await seeded() });
     expect((await (await call(bare, '/capabilities')).json()).compensate).toBe(false);
     expect((await call(bare, '/runs/r1/compensate', { method: 'POST', body: '{}' })).status).toBe(501);
 

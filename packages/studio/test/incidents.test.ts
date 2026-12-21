@@ -23,7 +23,7 @@ describe('GET /runs/:id/incidents', () => {
       message: 'other run — must NOT leak',
     });
 
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await call(app, '/runs/r1/incidents');
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -33,7 +33,7 @@ describe('GET /runs/:id/incidents', () => {
   });
 
   it('a run with no incidents → empty list (not an error)', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const body = await (await call(app, '/runs/nope/incidents')).json();
     expect(body.incidents).toEqual([]);
   });

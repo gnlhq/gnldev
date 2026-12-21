@@ -15,7 +15,7 @@ describe('DELETE /threads/:id', () => {
       listThreads: () => [], getMessages: () => [],
       deleteThread: async (id: string) => { calls.push(id); throw new ThreadRunsInFlightError(id, ['r-busy']); },
     };
-    const app = createStudioApi({ reader: new InMemoryJournal(), memory });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory });
     const res = await call(app, '/threads/t-1', { method: 'DELETE' });
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ code: 'thread_runs_in_flight', runs: ['r-busy'] });
@@ -27,7 +27,7 @@ describe('DELETE /threads/:id', () => {
   it('otherwise the memory deletes it and the delete is audited', async () => {
     const calls: string[] = [];
     const memory = { listThreads: () => [], getMessages: () => [], deleteThread: async (id: string) => { calls.push(id); } };
-    const app = createStudioApi({ reader: new InMemoryJournal(), memory });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory });
     const res = await call(app, '/threads/t-1', { method: 'DELETE' });
     expect(res.status).toBe(200);
     expect(calls).toEqual(['t-1']);

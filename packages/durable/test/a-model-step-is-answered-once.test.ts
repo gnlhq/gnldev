@@ -15,8 +15,10 @@ import { InMemoryStorage, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { runKeys } from '../src/journal.js';
+import { birthOnWriteView } from '../src/store/views.js';
 import { withDurableModel } from '../src/durable-model.js';
 import { durableTool } from '../src/durable-tool.js';
+import { readStepClaim, readStepRecord } from './store-seed.js';
 import { createMockModel, finalTextResult, toolCallResult } from './mock.js';
 import type { DurableCtx, Journal } from '../src/journal.js';
 
@@ -42,16 +44,17 @@ const gate = () => { let open!: () => void; const p = new Promise<void>((r) => {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const settled = <T>(p: Promise<T>) => p.then((v) => v, (e) => e);
 
-/** One worker's view of the store: no process liveness, and a link that can be cut and healed. */
+/**
+ * One worker's view of the store: no process liveness, and a link that can be cut and healed. A view the store
+ * makes (its port is the store's), so what the worker writes through the store's own operations reaches it.
+ */
 function worker(journal: Journal) {
   let down: ReturnType<typeof gate> | undefined;
-  const j = new Proxy(journal as any, {
-    get(t, p) {
-      if (p === 'processLiveness') return undefined;
-      const v = t[p];
-      if (typeof v !== 'function') return v;
-      return async (...a: unknown[]) => { while (down) await down.p; return v.apply(t, a); };
-    },
+  const j = birthOnWriteView(journal as object, (p) => {
+    if (p === 'processLiveness') return { value: undefined };
+    const v = (journal as any)[p];
+    if (typeof v !== 'function') return undefined;
+    return { value: async (...a: unknown[]) => { while (down) await down.p; return v.apply(journal, a); } };
   }) as Journal;
   return { journal: j, cut() { down = gate(); }, heal() { const d = down; down = undefined; d?.open(); } };
 }
@@ -71,7 +74,7 @@ const stream = async (model: any, journal: Journal, runId: string) => {
 const textOf = (r: any) => (r instanceof Error ? `Error:${r.name}` : (r?.content ?? []).map((c: any) => c.text ?? c.toolCallId).join(''));
 const streamedText = (parts: any) => (parts instanceof Error ? `Error:${parts.name}` : parts.filter((p: any) => p.type === 'text-delta').map((p: any) => p.delta).join(''));
 const recordedText = async (journal: Journal, runId: string) => {
-  const r: any = await journal.get(runKeys.model(runId, 0));
+  const r: any = await readStepRecord(journal as any, runId, 0);
   return r?.content ? r.content.map((c: any) => c.text ?? c.toolCallId).join('') : (r?.parts ?? []).filter((p: any) => p.type === 'text-delta').map((p: any) => p.delta).join('');
 };
 
@@ -140,7 +143,7 @@ describe.each(STORES)('a model step is answered once — %s', (_name, make) => {
     await generate(m.model, storage.runs, runId);
     A.heal(); m.resume.open();
     await a;
-    const claim: any = await storage.runs.get(runKeys.proc(runId, '__gnl_model_claim:0'));
+    const claim: any = await readStepClaim(storage.runs, runId, 0);
     expect(claim?.status).toBe('succeeded');
     expect(textOf(await settled(generate(m.model, storage.runs, runId)))).toBe('from-B');
     expect(m.counter.calls).toBe(2);

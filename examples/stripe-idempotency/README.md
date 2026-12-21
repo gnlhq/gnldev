@@ -18,9 +18,12 @@ pnpm demo
 ## Scenarios
 - **A — unprotected**: no `@gnldev/durable`, the naive retry generates a DIFFERENT idempotency key on every
   attempt → Stripe CANNOT tell it's a retry → **2 charges**.
-- **B — with GNL (approved retry, no `recover()`)**: after crash+resume, GNL allows the retry
-  (`approvals`), `execute` REALLY does run a second time — but because the injected `idempotencyKey` is
-  the SAME on both attempts, Stripe maps the second request to the same charge → **1 charge**.
+- **B — with GNL (tool declared `idempotent: true`, no `recover()`, no approval)**: the charge commits, then
+  the call throws. A side-effecting tool that throws is not run again by gnl on its own — its outcome is
+  unknown — unless it says a repeat is harmless. This one does (`idempotent: true`: it hands gnl's key to a
+  provider that dedups by it), so the engine attempts it again inside the same call, at once, within
+  `maxRetries`, with the SAME `idempotencyKey`, and nobody is asked. The example calls `execute` once; the
+  body REALLY does run a second time — and Stripe maps the second request to the same charge → **1 charge**.
 - **C — with GNL + `recover()`**: the `tool.recover()` hook asks Stripe "was there already a charge
   with this idempotencyKey?" — `execute` **never runs a second time**, not even approval is needed →
   **1 charge**.

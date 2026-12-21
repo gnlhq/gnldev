@@ -51,8 +51,14 @@ export async function startNode(store: Store, envExtra: Record<string, string> =
   let err = '';
   child.stderr!.on('data', (d) => { err += String(d); });
   const exited = new Promise<number | null>((r) => child.once('exit', (code) => r(code)));
-  for (let i = 0; i < 300 && !existsSync(ready); i++) await sleep(50);
-  if (!existsSync(ready)) throw new Error(`node did not start: ${err}`);
+  // The node opens its store (schema made or checked) before it says ready: on a loaded server that is more than a few
+  // seconds, so the wait is long; a node that exited fails at once, and its exit and stderr are in the message.
+  const began = Date.now();
+  for (let i = 0; i < 1200 && !existsSync(ready) && child.exitCode === null && child.signalCode === null; i++) await sleep(50);
+  if (!existsSync(ready)) {
+    try { child.kill('SIGKILL'); } catch { /* gone */ }
+    throw new Error(`node did not start (${child.exitCode === null && child.signalCode === null ? 'no ready after' : `exited ${child.exitCode ?? child.signalCode} after`} ${Date.now() - began} ms): ${err.slice(-800)}`);
+  }
   // The app process itself — tsx runs it as a CHILD of the spawned wrapper, so signals go to this pid.
   const [port, pid] = readFileSync(ready, 'utf8').split(' ').map(Number) as [number, number];
   const kill = (sig: NodeJS.Signals) => { try { process.kill(pid, sig); } catch { /* gone */ } };

@@ -16,7 +16,7 @@ import { z } from 'zod';
 import { DetachedRuns, streamDurable } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { bindLiveness, unbindLiveness, sessionSignals } from '../src/process-liveness.js';
-import { execKey } from '../src/exec-record.js';
+import { execRowOf } from './fixtures/exec-store.js';
 import { streamingModel } from './detached/models.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -34,11 +34,17 @@ describe('a body stopped by its lost session', () => {
   for (const [how, wait] of Object.entries(stops)) {
     it(`${how}: the run is released, never completed without its call`, async () => {
       const GRACE = 600;
-      const signals = sessionSignals(GRACE);
-      let healthy = true;
-      const l: any = { id: 'p-gone', reconnectGraceMs: GRACE, sessionSignal: signals.signal, confirm: async () => healthy, isAlive: async () => true, close: async () => undefined };
+      // The store is opened and used once before the session's clock starts: the first store use of a process is slow, and the grace is measured from the session.
       const storage = new SqliteStorage(':memory:');
       const journal = storage.runs as any;
+      await execRowOf(journal, 'warm-up');
+      const signals = sessionSignals(GRACE);
+      let healthy = true;
+      // The session is healthy until the body starts: it is proven every 50 ms until then (a cold first run takes
+      // seconds to reach its body, longer than half the grace, and the session would be lost before the body began).
+      const proving = setInterval(() => signals.proven(), 50);
+      cleanup.push(() => clearInterval(proving));
+      const l: any = { id: 'p-gone', reconnectGraceMs: GRACE, sessionSignal: signals.signal, confirm: async () => healthy, isAlive: async () => true, close: async () => undefined };
       bindLiveness(journal, l);
       cleanup.push(() => { signals.close(); unbindLiveness(journal); return storage.close(); });
       let started = 0;
@@ -46,6 +52,7 @@ describe('a body stopped by its lost session', () => {
         description: 'x', inputSchema: z.object({ order: z.string() }),
         execute: async (_: unknown, o: any) => {
           started++;
+          clearInterval(proving); signals.proven(); // the last proof: half a grace from now the session is lost
           healthy = false; // the session goes under the body and stays gone past half its grace
           await wait(o);
           return 'done';
@@ -58,7 +65,7 @@ describe('a body stopped by its lost session', () => {
       cleanup.push(() => runs.close?.());
       await runs.start({ runId: 'r1', launch: (s: AbortSignal) => streamDurable({ ...args('r1'), abortSignal: s }) } as any);
 
-      const rec = async () => (await journal.get(execKey(undefined, 'r1'))) as { status?: string } | undefined;
+      const rec = async () => { const r = await execRowOf(journal, 'r1'); return r === undefined ? undefined : { status: r.execStatus as string }; };
       for (let i = 0; i < 200 && (await rec())?.status === 'running'; i++) await sleep(25);
       const evs: any[] = [];
       const ac = new AbortController(); setTimeout(() => ac.abort(), 300);

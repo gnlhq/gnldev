@@ -2,17 +2,18 @@
 // detection, maxToolCalls) used to be visible ONLY as a console line, a nudge in the conversation, or
 // a thrown error — nothing an operator can query after the fact ("the runtime must at minimum SAY so"
 // is weak if the saying evaporates). Every such decision now ALSO lands as a small, queryable
-// incident record in the journal.
+// incident record in the store.
 //
-// DESIGN (mirrors processor.ts's procreport pattern — per-key records + listKeys read):
-// Key = IDENTITY: `${runId}:incident:${toolCallId}:${source}:${action}` — a replay/resume that
-//    re-takes the SAME decision (e.g. a still-blocked call re-evaluated on every resume attempt)
-//    overwrites the SAME key idempotently → no duplicate spam, no CAS machinery needed.
-// INVISIBLE to reader/time-travel/reconstructState (parseJournalKey only exposes
-//    model/tool/input) and purged with the run (`${runId}:` prefix delete) — same as procreport.
+// DESIGN (design §8 "record an incident"; 0.18 kept it as the journal record `<runId>:incident:<call>:<source>:<action>`):
+// One `steps` row of kind `incident` per call, source and action, its step key `incident:<toolCallId>:<source>:<action>`
+//    = IDENTITY: a replay/resume that re-takes the SAME decision (e.g. a still-blocked call re-evaluated on every
+//    resume attempt) overwrites the SAME row idempotently → no duplicate spam, no CAS machinery needed.
+// INVISIBLE to reader/time-travel/reconstructState (not returned by `readRun`) and deleted with the run — same as
+//    the processor report.
 // ADVISORY telemetry, never load-bearing: a failed incident write must NEVER break the run
-//    (recordIncident swallows errors); exactly-once semantics live in the tool records, not here.
-import { runRecordKey, runRecordPrefix } from './run-id-grammar.js';
+//    (the store's `recordIncident` swallows errors); exactly-once semantics live in the call's own rows, not here.
+import { scopeOf } from './store-scope.js';
+import { birthBeforeStoreWrite } from './run-identity.js';
 import type { Journal } from './journal.js';
 
 /** A guard decision worth an operator's attention — what fired, on which call, and why (verbatim). */
@@ -34,35 +35,32 @@ export interface RunIncident {
   detail?: Record<string, unknown>;
 }
 
-const incidentKey = (runId: string, i: Pick<RunIncident, 'toolCallId' | 'source' | 'action'>): string =>
-  runRecordKey(runId, 'incident', `${i.toolCallId}:${i.source}:${i.action}`);
-
-/** Journals one incident (idempotent by key — see the design note). Never throws. */
+/**
+ * Records one incident (idempotent by its call, source and action — see the design note). Never throws.
+ * ACCEPTED BOUND (audit E5): a lost write (the store failed, or the run has no row) makes the incident
+ * UNQUERYABLE (readIncidents won't list it), yet the ENFORCEMENT already happened — a 'warn' still executed its
+ * effect, a 'reflect'/'block'/'suspend' still took its decision. This is a telemetry gap, NOT a safety gap: the
+ * decision itself is durable elsewhere (the call's own row — the 'reflected'/'suspended' state, or, for a block,
+ * the absence of any succeeded call), so exactly-once and the audit trail of what the tool DID are intact; only
+ * the operator-facing incident annotation is lost. Kept best-effort deliberately (a full CAS/retry here would be
+ * load-bearing telemetry — the opposite of the design intent). A host that needs guaranteed incident capture
+ * should tee these to its own sink, not rely on the write succeeding.
+ */
 export async function recordIncident(journal: Journal, runId: string, incident: RunIncident): Promise<void> {
   try {
-    await journal.put(incidentKey(runId, incident), { v: incident });
+    const s = await scopeOf(journal, 'recordIncident');
+    // A primitive's run not yet born is born by its incident, as 0.18's journal write of it did.
+    await birthBeforeStoreWrite(journal, runId);
+    await s.store.records.recordIncident({ ...s.at, runId, toolCallId: incident.toolCallId, source: incident.source, action: incident.action, incident });
   } catch {
-    // advisory only — a telemetry write must never take the run down with it.
-    // ACCEPTED BOUND (audit E5): on this swallow the incident becomes UNQUERYABLE (readIncidents won't
-    // list it), yet the ENFORCEMENT already happened — a 'warn' still executed its effect, a
-    // 'reflect'/'block'/'suspend' still took its decision. This is a telemetry gap, NOT a safety gap:
-    // the decision itself is durable elsewhere (the tool's own journal record — the 'reflected'/
-    // 'suspended' terminal status, or, for a block, the absence of any succeeded record), so exactly-once
-    // and the audit trail of what the tool DID are intact; only the operator-facing incident annotation
-    // is lost. Kept best-effort deliberately (a full CAS/retry here would be load-bearing telemetry —
-    // the opposite of the design intent). A host that needs guaranteed incident capture should tee these
-    // to its own sink, not rely on the journal write succeeding.
+    // advisory only — a telemetry write must never take the run down with it (the bound above).
   }
 }
 
 /** All incidents of a run, oldest first. */
 export async function readIncidents(journal: Journal, runId: string): Promise<RunIncident[]> {
-  const keys = await journal.listKeys(runRecordPrefix(runId, 'incident'));
-  const out: RunIncident[] = [];
-  for (const key of keys) {
-    const hit = await journal.get<{ v: RunIncident }>(key);
-    if (hit && typeof hit === 'object' && 'v' in hit) out.push(hit.v);
-  }
+  const s = await scopeOf(journal, 'readIncidents');
+  const out = (await s.store.records.readIncidents({ ...s.at, runId })) as RunIncident[];
   out.sort((a, b) => (a.at ?? 0) - (b.at ?? 0) || a.toolCallId.localeCompare(b.toolCallId));
   return out;
 }

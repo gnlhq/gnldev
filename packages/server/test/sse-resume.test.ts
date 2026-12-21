@@ -86,7 +86,7 @@ function makeApi(execs: { n: number }) {
       },
     }),
   };
-  return createRestApi({ journal: new InMemoryJournal(), agents: { echoAgent: { model: agentMock(), tools, maxSteps: 6 } } });
+  return createRestApi({ journal: new InMemoryJournal(), agents: { echoAgent: { model: agentMock(), tools, maxSteps: 6 } } }, { allowOpenAccess: true });
 }
 
 describe('@gnldev/server SSE — resumable (W3)', () => {

@@ -9,7 +9,7 @@ import type { Context } from 'hono';
 import { Hono } from 'hono';
 import { convertToModelMessages } from 'ai';
 import type { UIMessage } from 'ai';
-import { createGnl, scopeConfigToOrg, endAnswerOf, requestRefusal, sealRequestContext, sealFieldsOf, resolveWorkIdentity, readJsonObject } from '@gnldev/durable';
+import { createGnl, scopeConfigToOrg, endAnswerOf, requestRefusal, sealRequestContext, sealFieldsOf, resolveWorkIdentity, readJsonObject, RUN_ID_NAMED_BY } from '@gnldev/durable';
 import type { CreateGnlConfig } from '@gnldev/durable';
 import { doorGate, AGENTS_RUN, markRefusal, settleDecision, decisionNotRecorded, type AccessDecision, type Authorize, type Identify, refuseMisplacedOptions, doorOptionKeys, REMOVED_IDENTITY_OPTIONS } from '@gnldev/auth';
 import { refuseUnknownNames } from '@gnldev/options';
@@ -77,8 +77,10 @@ export interface CreateChatRouteOptions {
    * name); `GNL_ALLOWED_HOSTS` adds to it.
    *
    * A request carries an identity when `identify` resolved a principal for it. One that did not — no
-   * `identify`, or an `identify` that answered nothing (an anonymous visitor, `() => undefined`) — gets
-   * what a providerless REST API gets: a request addressed by any other name is refused (403
+   * `identify`, or an `identify` that answered nothing (an anonymous visitor, `() => undefined`) — is
+   * served only by a route built with `allowOpenAccess: true` (without it: no `identify` refuses to start, and
+   * a request `identify` names nobody for is answered 401). Such a visitor then gets what a providerless
+   * REST API with open access gets: a request addressed by any other name is refused (403
    * `host_not_allowed` — the DNS-rebinding shape, where the rebound page could read a thread back), and
    * so is a state-changing request a page on another site sent (403 `cross_site_refused`; see
    * `allowCrossSite`). Having `identify` does not switch either check off; resolving a caller does.
@@ -91,6 +93,15 @@ export interface CreateChatRouteOptions {
    * needs a request that carries an identity (`identify` resolving a verified token).
    */
   allowCrossSite?: boolean;
+  /**
+   * `true` is the ONE named choice to serve a request that carries no identity (a public chat widget). Without a provider —
+   * no `identify` — this door refuses to be built (`OpenAccessNotChosenError` from @gnldev/auth), in every
+   * environment; `NODE_ENV` plays no part. With `identify` and without this option, a request `identify`
+   * names nobody for is answered 401. With it the door is built, warns once through `console.warn`, and
+   * serves such a request under the host rule and the cross-site check (`allowedHosts`, `allowCrossSite`).
+   * Only the literal `true` counts.
+   */
+  allowOpenAccess?: boolean;
   /** Print this door's protections when it is built (default `true`); `false` when something else already prints them. */
   protectionsBanner?: boolean;
 }
@@ -114,7 +125,7 @@ function typedErrorResponse(c: Context, e: unknown, workKey?: string): Response 
 }
 
 /** Every option createChatRoute takes in its SECOND argument, held to `CreateChatRouteOptions` by `pnpm typecheck` below. */
-const CHAT_ROUTE_OPTION_KEYS = doorOptionKeys<CreateChatRouteOptions>()(['resolveRunId', 'resolveThreadId', 'identify', 'authorize', 'onDecision', 'allowedHosts', 'allowCrossSite', 'protectionsBanner']);
+const CHAT_ROUTE_OPTION_KEYS = doorOptionKeys<CreateChatRouteOptions>()(['resolveRunId', 'resolveThreadId', 'identify', 'authorize', 'onDecision', 'allowedHosts', 'allowCrossSite', 'allowOpenAccess', 'protectionsBanner']);
 
 /**
  * Produces a single-endpoint Hono router from a createGnl config (or an already-built `gnl` instance)
@@ -170,14 +181,16 @@ export function createChatRoute(
     return g;
   };
   // Who is calling, the open-surface checks for a request with no identity, the role: @gnldev/auth's
-  // `doorGate`, the one preamble every door runs. In production a route with no `identify` refuses to
-  // start (it used to warn and serve: every caller ran the model and left an ownerless run, measured).
+  // `doorGate`, the one preamble every door runs. A route with no `identify` and no `allowOpenAccess: true`
+  // refuses to start in every environment (it used to warn and serve outside production: every caller ran the
+  // model and left an ownerless run, measured).
   const admit = doorGate({
     door: 'createChatRoute',
     identify: opts.identify,
     authorize: opts.authorize,
     allowedHosts: opts.allowedHosts,
     allowCrossSite: opts.allowCrossSite,
+    allowOpenAccess: opts.allowOpenAccess,
     protectionsBanner: opts.protectionsBanner,
     restMount: 'createRestApi(config, { auth, surfaces: [chatSurface()] })',
   });
@@ -247,6 +260,7 @@ export function createChatRoute(
     const workName = c.req.header('Idempotency-Key') ?? (body.id && lastMsg?.id ? `${body.id}:${lastMsg.id}` : undefined);
     let runId: string | undefined = rawId;
     let workKey: string | undefined;
+    let namedBy: { idName: string } | undefined;
     if (!runId && workName) {
       // THE PROMOTION, and the concession that comes with it (package #5, §7).
       //
@@ -285,6 +299,9 @@ export function createChatRoute(
         }
       } else {
         runId = workName;
+        // The id is this route's (`<conversation>:<message id>`, or the gateway's Idempotency-Key): a "same id,
+        // different input" warning names what the client changes — never the conversation (that starts a new one).
+        namedBy = c.req.header('Idempotency-Key') !== undefined ? { idName: 'Idempotency-Key header' } : { idName: 'message id' };
       }
     }
     if (!runId) {
@@ -337,6 +354,7 @@ export function createChatRoute(
         // same tuple and lands on the same id — passing the id instead would drop the declaration,
         // and the declaration is what makes "which run was this turn?" answerable in Studio.
         ...(workKey !== undefined ? { workKey } : { runId }),
+        ...(namedBy ? { [RUN_ID_NAMED_BY]: namedBy } : {}),
         messages,
         threadId,
         approvals: body.approvals,
