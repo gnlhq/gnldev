@@ -9,15 +9,19 @@
 // executed twice on an approved resume, with no crash anywhere. The same holds for two workers that
 // both judged a stale claim: the second replaced the first one's takeover.
 //
+// Today the claim is one store operation (compare-and-set on the row as read), so the second worker is not staged between its read and
+// its write any more: both workers start at once and the test asserts the same fact (one body, the second is busy).
 // A fresh 'running' claim found at the re-read is a live executor: the call is busy, like a claim that
 // lost. Postgres runs when GNL_PG_URL is set. Not on pg-mem: its `ON CONFLICT DO NOTHING` reports a row
 // it did not write (critical-wf-lock-forensics.test.ts), so the race cannot be staged there.
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { durableTool } from '../src/durable-tool.js';
-import { InMemoryStorage, RunBusyError, stampFormat, type Storage } from '../src/index.js';
+import { InMemoryStorage, RunBusyError, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import type { DurableCtx, Journal } from '../src/journal.js';
+import { seedModelStep, seedRunningCall } from './store-seed.js';
+import { scopeOf } from '../src/store-scope.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 const ends: Array<() => Promise<unknown>> = [];
@@ -39,24 +43,6 @@ if (PG_URL) {
 const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 const gate = () => { let open!: () => void; const p = new Promise<void>((r) => { open = r; }); return { p, open }; };
 
-/** One worker's view of the journal: paused once, at the `nth` `get` of `key`, until `until` resolves. */
-function pausedAtRead(journal: Journal, key: string, nth: number, until: Promise<void>): { journal: Journal; reached: Promise<void> } {
-  const r = gate();
-  let reads = 0;
-  const j = new Proxy(journal as any, {
-    get(t, p) {
-      const v = t[p];
-      if (typeof v !== 'function') return v;
-      if (p !== 'get') return v.bind(t);
-      return async (k: string, ...rest: unknown[]) => {
-        if (k === key && ++reads === nth) { r.open(); await until; }
-        return v.call(t, k, ...rest);
-      };
-    },
-  });
-  return { journal: j as Journal, reached: r.p };
-}
-
 /** A side effect that holds its body open until `finish` — so the first executor is live when the second arrives. */
 function heldCharge() {
   let executions = 0;
@@ -66,62 +52,51 @@ function heldCharge() {
   return { tool, executions: () => executions, inBody: inBody.p, finish: finish.open };
 }
 
-const statusOf = async (journal: Journal, key: string) => ((await journal.get(key)) as { status?: string } | undefined)?.status;
-
 describe.each(STORES)('a takeover and a live claim — %s', (_name, make) => {
   it('two workers resume an approved question: the second does not take over the first one\'s live claim', async () => {
     const storage = await make();
     const runId = `r-approved-${unique()}`;
-    const toolKey = `${runId}:tool:c1`;
-    const sentinel = { __gnl_suspend: { toolCallId: 'c1', toolName: 'charge', args: { amount: 3 }, reason: 'a human decides', kind: 'guard' } };
-    await storage.runs.put(toolKey, stampFormat({ status: 'suspended', output: sentinel, toolName: 'charge' }));
+    // The run waits on a person for call `c1`; the person says yes (the call is approved, not yet taken).
+    await seedModelStep(storage.runs, runId, { content: [], finishReason: 'tool-calls' }, { end: 'suspended' });
+    const s = await scopeOf(storage.runs, 'test');
+    const call = { callId: `c-${runId}-c1`, toolCallId: 'c1', toolName: 'tool', callAddress: `${runId}:tool:c1`, argsHash: '0000000000000007', sideEffect: false };
+    const ans = await s.store.toolCalls.answerQuestion({ ...s.at, runId, call, decision: true, answeredBy: 'pat', answeredAs: 'staff' } as never);
+    expect((ans as { outcome: string }).outcome, 'setup: the question is answered yes').toBe('answered');
     const { tool, executions, inBody, finish } = heldCharge();
     const ask = () => ({ action: 'require-approval' as const, reason: 'a human decides' });
-    const call = (journal: Journal) =>
+    const call2 = (journal: Journal) =>
       durableTool(tool as any, { journal, runId, guard: ask, approvals: { c1: true } } as unknown as DurableCtx, 'charge')
         .execute!({ amount: 3 }, { toolCallId: 'c1' } as any);
 
-    // B has judged the 'suspended' record and stops before its re-read (the second read of the key).
-    const aIn = gate();
-    const b = pausedAtRead(storage.runs, toolKey, 2, aIn.p);
-    const bCall = call(b.journal);
-    await b.reached;
-    const aCall = call(storage.runs); // A takes the question over and is in its body
+    // Two workers resume the same approved question at once: one is in the body, the other must not be.
+    const aCall = call2(storage.runs);
     await inBody;
-    aIn.open();
-
-    // B must not be in the body next to A's. (Bounded wait: a B that did enter it would wait for `finish`.)
+    const bCall = call2(storage.runs);
     const bSettled = bCall.then(() => 'returned', (e) => e);
     await Promise.race([bSettled, new Promise((r) => setTimeout(r, 300))]);
     expect(executions()).toBe(1);
     finish();
     expect(await bSettled).toBeInstanceOf(RunBusyError);
     expect(await aCall).toEqual({ chargeId: 'ch_1', amount: 3 });
-    expect(await statusOf(storage.runs, toolKey)).toBe('succeeded');
-    expect(await call(storage.runs)).toEqual({ chargeId: 'ch_1', amount: 3 }); // and a later resume replays it
+    expect((await s.store.toolCalls.listRunCalls({ ...s.at, runId })).find((c: any) => c.toolCallId === 'c1')?.state).toBe('succeeded');
+    expect(await call2(storage.runs)).toEqual({ chargeId: 'ch_1', amount: 3 }); // and a later resume replays it
     expect(executions()).toBe(1);
   });
 
   it('two workers judge the same stale claim: the second does not take over the first one\'s takeover', async () => {
     const storage = await make();
     const runId = `r-stale-${unique()}`;
-    const toolKey = `${runId}:tool:c1`;
-    // A crashed attempt, long expired (the clock the claim gate reads is the journal's).
-    await storage.runs.put(toolKey, stampFormat({ status: 'running', startedAt: 1, attempts: 1 }));
+    // A crashed attempt, long expired: a `running` claim whose holder stopped renewing.
+    const epoch = await seedModelStep(storage.runs, runId, { content: [], finishReason: 'tool-calls' }, { end: 'open' });
+    await seedRunningCall(storage.runs, runId, epoch, 'c1', { toolName: 'charge', ageMs: 3_600_000 });
     const { tool, executions, inBody, finish } = heldCharge();
     Object.assign(tool, { idempotent: true, sideEffect: false }); // repeating a crashed attempt is allowed: the ladder takes it over
     const call = (journal: Journal) =>
       durableTool(tool as any, { journal, runId } as unknown as DurableCtx, 'charge').execute!({ amount: 4 }, { toolCallId: 'c1' } as any);
 
-    const aIn = gate();
-    const b = pausedAtRead(storage.runs, toolKey, 2, aIn.p);
-    const bCall = call(b.journal);
-    await b.reached;
     const aCall = call(storage.runs);
     await inBody;
-    aIn.open();
-
-    // B must not be in the body next to A's. (Bounded wait: a B that did enter it would wait for `finish`.)
+    const bCall = call(storage.runs);
     const bSettled = bCall.then(() => 'returned', (e) => e);
     await Promise.race([bSettled, new Promise((r) => setTimeout(r, 300))]);
     expect(executions()).toBe(1);

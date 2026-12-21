@@ -30,6 +30,9 @@ const step = (modelId: string) => ({
   response: { modelId },
 });
 
+/** A model whose answer carries `step(modelId)`'s usage and model id: the engine writes the step (and its spend) itself. */
+const modelOf = (modelId: string) => createMockModel(async () => ({ ...finalTextResult('done'), usage: step(modelId).usage, response: step(modelId).response }) as never);
+
 describe('unpriced models', () => {
   it('the shipped table really does not price it — the premise of the rest of this file', () => {
     expect(priceFor(UNKNOWN, DEFAULT_PRICING)).toBeUndefined();
@@ -55,11 +58,10 @@ describe('unpriced models', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const journal = new InMemoryJournal();
     await claimRunOwner(journal, 'r1', NOBODY);
-    await journal.put('r1:model:0', step(UNKNOWN));
 
     await runDurable({
       runId: 'r1', journal,
-      model: createMockModel(async () => finalTextResult('done')),
+      model: modelOf(UNKNOWN),
       prompt: 'x',
       limits: { maxCostUsd: 0.01 },
     } as never);
@@ -73,11 +75,10 @@ describe('unpriced models', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const journal = new InMemoryJournal();
     await claimRunOwner(journal, 'r2', NOBODY);
-    await journal.put('r2:model:0', step(UNKNOWN));
 
     await expect(runDurable({
       runId: 'r2', journal,
-      model: createMockModel(async () => finalTextResult('done')),
+      model: modelOf(UNKNOWN),
       prompt: 'x',
       limits: { maxCostUsd: 0.01, strict: true },
     } as never)).rejects.toThrow(new RegExp(`no pricing entry exists for ${UNKNOWN}`));
@@ -87,11 +88,10 @@ describe('unpriced models', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const journal = new InMemoryJournal();
     await claimRunOwner(journal, 'r3', NOBODY);
-    await journal.put('r3:model:0', step('claude-opus-4'));
 
     await expect(runDurable({
       runId: 'r3', journal,
-      model: createMockModel(async () => finalTextResult('done')),
+      model: modelOf('claude-opus-4'),
       prompt: 'x',
       limits: { maxCostUsd: 0.01 },
     } as never)).rejects.toThrow(/exceeded the maxCostUsd limit/);
@@ -102,7 +102,7 @@ describe('unpriced models', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const journal = new InMemoryJournal();
     await claimRunOwner(journal, 'r4', NOBODY);
-    await journal.put('r4:model:0', step(UNKNOWN));
+    await runDurable({ runId: 'r4', journal, model: modelOf(UNKNOWN), prompt: 'x' } as never);
     const cost = await getRunCost(journal as never, 'r4');
     expect(cost.totalTokens).toBe(2_000_000);
     expect(cost.costUsd).toBe(0);

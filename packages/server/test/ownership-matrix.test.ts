@@ -53,18 +53,22 @@ function sources(): Array<{ rel: string; src: string }> {
 }
 
 describe('the registry is complete', () => {
-  it('every call of the ONE start point (claimRunOwner / inheritRunOwner / admitRun) is a listed birth site', () => {
-    const START = /\b(claimRunOwner|inheritRunOwner|admitRun)\(/;
+  it('every call of the ONE start point (claimRunOwner / inheritRunOwner / admitRun, and on the store admitIn / lineage.forkRun / lineage.rolloverRun) is a listed birth site', () => {
+    // A run's admission is the store's (`admitIn`, run-identity.ts, over `store.admission.admit`) and a fork's or a next
+    // period's birth is the store's lineage operation (`store.lineage.forkRun` / `rolloverRun`): their call sites are
+    // start points as the journal-era calls were.
+    const START = /\b(claimRunOwner|inheritRunOwner|admitRun|admitIn)\(|\blineage\.(forkRun|rolloverRun)\(/;
     const found = new Map<string, number>();
     for (const { rel, src } of sources()) {
       if (rel === 'durable/src/run-identity.ts') continue; // where they are defined (and call each other)
-      const n = codeLines(src).filter((l) => START.test(l) && !/function\s+(claimRunOwner|inheritRunOwner|admitRun)\b/.test(l)).length;
+      const n = codeLines(src).filter((l) => START.test(l) && !/function\s+(claimRunOwner|inheritRunOwner|admitRun|admitIn)\b/.test(l)).length;
       if (n) found.set(rel, n);
     }
     // How many calls each file holds today. A NEW call site changes a count: add the birth it makes.
+    // (mcp: the identified path and the plain-mode path, admitRun with a birth — one door, one birth.)
     const EXPECTED: Record<string, number> = {
       'durable/src/run.ts': 1, 'durable/src/registry.ts': 2, 'durable/src/batch.ts': 1, 'durable/src/rollover.ts': 1,
-      'durable/src/time-travel.ts': 1, 'mcp/src/server.ts': 1, 'queue/src/index.ts': 1, 'durable/src/network.ts': 1,
+      'durable/src/time-travel.ts': 2, 'mcp/src/server.ts': 2, 'queue/src/index.ts': 1, 'durable/src/network.ts': 1,
       'scheduler/src/index.ts': 1,
     };
     expect(Object.fromEntries(found), 'a start-point call site appeared, moved or went away — list its birth in BIRTHS').toEqual(EXPECTED);

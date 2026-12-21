@@ -2,6 +2,7 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage } from '@gnldev/durable';
 import { AgentMemory, ModelByTokens, approxTokens, MessageList } from '../src/index.js';
+import { obsOnStore } from './store-rows.js';
 
 function observerModel(tag: string, counter: { calls: number }): any {
   return {
@@ -20,7 +21,7 @@ describe('OM token threshold + token-tier', () => {
     for (let i = 0; i < 8; i++) await mem.append('th', [u('a'.repeat(20))]); // each message ~5 tokens → 8×5=40 > 20
     await mem.loadContext('th', {});
     expect(counter.calls).toBeGreaterThanOrEqual(1);
-    expect((await storage.memory.getObservations('th')).length).toBeGreaterThanOrEqual(1);
+    expect((await obsOnStore(storage, 'th')).length).toBeGreaterThanOrEqual(1);
   });
 
   it('ModelByTokens: selects a model based on block size (token-tier)', () => {

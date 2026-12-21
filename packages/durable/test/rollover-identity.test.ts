@@ -8,13 +8,19 @@
 // ateşlemez, `purgeResource` o koşumu hiç bulamaz. Devir bir kimlik DEĞİŞİMİ değil, aynı işin
 // devamıdır — kimliğin düşmesi için bir sebep yok, düşmesinin bedeli ise üç ayrı yüzeyde ödeniyor.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
 import { rolloverRun } from '../src/rollover.js';
 import { runDurable, resumeRun } from '../src/run.js';
 import { derivedRunId } from '../src/hash.js';
 import { RunInputMismatchError } from '../src/errors.js';
 import { createMockModel, finalTextResult } from './mock.js';
-import { STAFF } from '../src/run-identity.js';
+import { STAFF, runOwnerOf } from '../src/run-identity.js';
+
+/** The run's input record as the store holds it (the run's row, rebuilt: `runOwnerOf(...).record`), or undefined. */
+async function seedOf<T = Record<string, unknown>>(journal: InMemoryJournal, runId: string): Promise<T | undefined> {
+  const o = await runOwnerOf(journal as never, runId);
+  return o.state === 'owned' ? (o.record as T) : undefined;
+}
 
 describe('rollover kimliği devreder', () => {
   it('threadId, resourceId, actor ve agent yeni koşuma taşınır', async () => {
@@ -29,7 +35,7 @@ describe('rollover kimliği devreder', () => {
     } as any);
 
     const { newRunId } = await rolloverRun(journal, 'ro-1');
-    const seed = await journal.get<{ resourceId?: string; threadId?: string; actor?: string; agent?: string }>(runKeys.input(newRunId));
+    const seed = await seedOf<{ resourceId?: string; threadId?: string; actor?: string; agent?: string }>(journal, newRunId);
     expect(seed?.resourceId).toBe('u-ayse');
     expect(seed?.threadId).toBe('t-1');
     expect(seed?.actor).toBe('u-ayse');
@@ -40,7 +46,8 @@ describe('rollover kimliği devreder', () => {
     const journal = new InMemoryJournal();
     await runDurable({ runId: 'ro-2', journal, model: createMockModel(async () => finalTextResult('ok')), prompt: 'x' } as any);
     const { newRunId } = await rolloverRun(journal, 'ro-2');
-    const seed = await journal.get<Record<string, unknown>>(runKeys.input(newRunId));
+    const seed = await seedOf(journal, newRunId);
+    expect(seed?.messages).toBeDefined(); // the seed exists: the absences below are not an empty read
     expect('resourceId' in (seed ?? {})).toBe(false);
     expect('actor' in (seed ?? {})).toBe(false);
   });
@@ -56,7 +63,7 @@ describe('rollover kimliği devreder', () => {
     const { newRunId } = await rolloverRun(journal, 'ro-3');
     // Continued by staff (a caller that names nobody is refused on a user's run): it runs as the SEED's owner.
     await runDurable({ runId: newRunId, journal, model: createMockModel(async () => finalTextResult('devam')), caller: STAFF } as any);
-    expect((await journal.get<{ resourceId?: string }>(runKeys.input(newRunId)))?.resourceId).toBe('u-mehmet');
+    expect((await seedOf<{ resourceId?: string }>(journal, newRunId))?.resourceId).toBe('u-mehmet');
   });
 });
 
@@ -82,7 +89,7 @@ describe('devir tohumu girdi parmak izini taşır', () => {
   it('tohum `hash` alanıyla yazılır', async () => {
     const journal = new InMemoryJournal();
     const newRunId = await devret(journal, derivedRunId('ana', 'resource', 'u-1', 'mutabakat'));
-    const seed = await journal.get<{ hash?: string; messages?: unknown[] }>(runKeys.input(newRunId));
+    const seed = await seedOf<{ hash?: string; messages?: unknown[] }>(journal, newRunId);
     expect(seed?.hash, 'devir tohumunda parmak izi yok — türetilmiş eksen vakumda').toBeDefined();
   });
 

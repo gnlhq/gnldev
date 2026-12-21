@@ -1,6 +1,6 @@
 // Policy CRUD: rules are versioned, the full rule set lands in audit, validation is strict.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, POLICY_KEY } from '@gnldev/durable';
+import { InMemoryJournal, readPolicy } from '@gnldev/durable';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
 
@@ -10,7 +10,7 @@ const put = (app: any, body: unknown, actor = 'sec@acme.co') =>
 describe('policy editor API', () => {
   it('save → version increments + written to the journal + the FULL rule set is in audit; GET reads it back', async () => {
     const journal = new InMemoryJournal();
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     expect((await (await call(app, '/policy')).json()).policy).toBeNull();
 
@@ -22,7 +22,7 @@ describe('policy editor API', () => {
     expect(got.policy.version).toBe(2);
     expect(got.policy.rules).toHaveLength(1);
     // the key policyGuard will read is genuinely populated
-    expect(await journal.get(POLICY_KEY)).toMatchObject({ version: 2 });
+    expect(await readPolicy(journal)).toMatchObject({ version: 2 });
 
     const audit = await (await call(app, '/audit?action=policy.update')).json();
     expect(audit.items).toHaveLength(2);
@@ -31,7 +31,7 @@ describe('policy editor API', () => {
   });
 
   it('validation: a rules array is required, an invalid action → 400; capabilities.policy', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     expect((await put(app, {})).status).toBe(400);
     expect((await put(app, { rules: [{ tool: 'x', action: 'boom' }] })).status).toBe(400);
     expect((await put(app, { rules: [{ tool: '', action: 'allow' }] })).status).toBe(400);
@@ -43,7 +43,7 @@ describe('policy editor API', () => {
   // turns a stale write into a 409 instead of a lost update.
   it('optimistic lock: ifVersion matching → saves; stale ifVersion → 409 + rules untouched; omitted → old last-write-wins behavior', async () => {
     const journal = new InMemoryJournal();
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     // First save with the correct ifVersion (0, since there's no doc yet) → succeeds.
     const rulesA = [{ tool: 'chargeCard', action: 'deny', reason: 'guard' }];

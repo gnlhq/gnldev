@@ -96,12 +96,11 @@ describe.skipIf(!PG_URL)('audit NQ1 (Postgres, separate processes)', () => {
     px.server.close();
     const s2 = await open(st.db);
     const status = (await listJobs(s2.work!)).items.map((j) => j.status);
-    const lateA = await s2.work!.get(`qlate:${(await listJobs(s2.work!)).items[0]!.id}`);
     await s2.close?.();
     const all = lines(st.effects);
     const errA = existsSync(join(st.dir, 'stderr-A.txt')) ? readFileSync(join(st.dir, 'stderr-A.txt'), 'utf8') : '';
     const report = {
-      takeoverMs, tookOver, lines: all, status, qlateWrittenByA: lateA !== undefined,
+      takeoverMs, tookOver, lines: all, status,
       aUnheededWarnings: (errA.match(/its lease was lost and the work moved to another holder, but the handler is still running/g) ?? []).length,
       aRenewTransientWarnings: (errA.match(/renew transient error/g) ?? []).length,
     };
@@ -141,7 +140,9 @@ describe.skipIf(!PG_URL)('audit NQ1 (Postgres, separate processes)', () => {
     await s.close?.();
     // Evidence assertions (green = the claim holds).
     expect(report.lines.filter((l) => l.startsWith('enter B'))).toEqual([]);
-    expect(report.job?.status).toBe('pending');
+    // CHANGELOG: "`JobStatus.status` also reads `running` (a worker holds the job)": the held job reads running, and no other
+    // worker took it (no `enter B` above).
+    expect(report.job?.status).toBe('running');
     expect(report.lines.filter((l) => l.startsWith('abort A'))).toEqual([]);
     expect(refused).not.toBe('');
     expect(refused2).toBe('');

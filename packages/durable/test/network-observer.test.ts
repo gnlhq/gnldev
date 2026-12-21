@@ -5,7 +5,8 @@
 // (skip + replaceResult) both live and replayed deterministically on resume.
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
-import { runNetwork, netKeys, type NetworkTarget, type NetworkObserver } from '../src/network.js';
+import { readNetworkRecord, seedNetworkRecord, seedNetworkVeto } from './fixtures/network-records.js';
+import { runNetwork, type NetworkTarget, type NetworkObserver } from '../src/network.js';
 import { createMockModel, finalTextResult } from './mock.js';
 import { claimRunOwner, UNKNOWN } from '../src/run-identity.js';
 
@@ -188,7 +189,7 @@ describe('runNetwork observer — delegation veto', () => {
     expect(agentRuns.runs).toBe(0); // sub-agent NEVER ran
     expect(res.steps).toEqual([{ i: 0, agent: 'a', task: 'do the risky thing', text: 'vetoed instead of running' }]);
     expect(res.text).toBe('used veto result');
-    expect(await journal.get(netKeys.veto('v1', 0))).toEqual({ v: { replaceResult: 'vetoed instead of running' } });
+    expect(await readNetworkRecord(journal, 'v1', { kind: 'veto', iteration: 0 })).toEqual({ replaceResult: 'vetoed instead of running' });
   });
 
   it('veto with no replaceResult defaults to empty string', async () => {
@@ -250,8 +251,8 @@ describe('runNetwork observer — delegation veto', () => {
     // exactly as runNetwork would leave it if the process died between claim(vetoKey) and claim(stepKey).
     // The owner record is written first, as runNetwork admits the run before its first row.
     await claimRunOwner(journal, 'v4', UNKNOWN, { network: '' });
-    await journal.put(netKeys.route('v4', 0), { v: { action: 'route', agent: 'a', task: 't1' } });
-    await journal.put(netKeys.veto('v4', 0), { v: { replaceResult: 'crash-window veto' } });
+    await seedNetworkRecord(journal, 'v4', { kind: 'route', iteration: 0 }, { action: 'route', agent: 'a', task: 't1' }, { born: false });
+    await seedNetworkVeto(journal, 'v4', 0, 'crash-window veto');
 
     let decisionCalls = 0;
     const observer: NetworkObserver = {

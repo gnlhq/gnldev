@@ -9,6 +9,8 @@ import { tmpdir } from 'node:os';
 import { createGnl, purgeThread, InMemoryJournal } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { createMockStreamAgent } from './mock.js';
+import { memoryScopeOf } from '../src/store-scope.js';
+import { readRunInput } from '../src/store-run-view.js';
 import { forwardGuarantees } from './store-guarantees.js';
 
 describe('purgeThread over a raw run journal', () => {
@@ -17,21 +19,21 @@ describe('purgeThread over a raw run journal', () => {
     try {
       const gnl = createGnl({ storage, agents: { a: { model: createMockStreamAgent() } } } as any);
       await gnl.run('a', { runId: 'raw-r1', threadId: 'raw-t', prompt: 'hi', resourceId: 'alice' } as any);
-      const before = (await (storage.runs as any).listKeys('raw-r1')).length;
-      expect(before, 'the run wrote records').toBeGreaterThan(0);
+      expect(await readRunInput(storage.runs, 'raw-r1'), 'the run is a row of the store').toBeDefined();
       await purgeThread(storage.runs as any, 'raw-t', { memory: storage.memory as any });
-      expect(await (storage.runs as any).listKeys('raw-r1'), 'records of a run on the deleted thread').toEqual([]);
+      expect(await readRunInput(storage.runs, 'raw-r1'), 'the run of the deleted thread').toBeUndefined();
     } finally {
       await storage.close();
     }
   });
 
-  it('refuses a journal that cannot list runs at all, deleting nothing', async () => {
+  it('refuses a journal the store did not make (one with no way to list runs), deleting nothing', async () => {
     const j = new InMemoryJournal();
-    await j.put('mem:raw-t:messages', [{ role: 'user', content: 'x' }]);
-    // Every guarantee of a store, and no way to list runs (`listRuns` is a reader's, not a guarantee).
-    const bare: any = { ...forwardGuarantees(j), get: j.get.bind(j), put: j.put.bind(j) };
-    await expect(purgeThread(bare, 'raw-t')).rejects.toThrow(/list/i);
-    expect(await j.get('mem:raw-t:messages'), 'a refused delete deleted the messages').toBeDefined();
+    const st = await memoryScopeOf(j, 'test');
+    await st.store.messages.append({ ...st.at, threadId: 'raw-t', messages: [{ role: 'user', content: 'x' }] });
+    // Every guarantee of a store forwarded by hand: no port, so no way to list runs. CHANGELOG: 'a hand-made journal ... is refused'.
+    const bare: any = { ...forwardGuarantees(j) };
+    await expect(purgeThread(bare, 'raw-t')).rejects.toThrow(/the store did not make/i);
+    expect(await st.store.messages.readMessages({ ...st.at, threadId: 'raw-t' }), 'a refused delete deleted the messages').toHaveLength(1);
   });
 });

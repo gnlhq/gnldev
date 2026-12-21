@@ -7,7 +7,7 @@
 //
 // Use it before an agent has traffic of its own, or as the check a change must pass besides replay.
 import { generateText, jsonSchema, stepCountIs, tool, wrapLanguageModel, type LanguageModel, type ToolSet } from 'ai';
-import { effectivePricingTable, usageAndCostFromModelValue, type ModelPricing } from '@gnldev/durable';
+import { DEFAULT_PRICING, usageAndCostFromModelValue, type ModelPricing } from '@gnldev/durable';
 import { refuseUnknownNames } from '@gnldev/options';
 import { SUITE_NAMES } from './option-names.js';
 
@@ -250,7 +250,9 @@ async function runOne(s: Scenario, model: LanguageModel, pricing: Record<string,
 export async function runSuite(opts: RunSuiteOptions): Promise<SuiteResult> {
   refuseUnknownNames('runSuite', opts, SUITE_NAMES);
   const scenarios = opts.scenarios ?? DEFAULT_SUITE;
-  const pricing = opts.pricing ?? (await effectivePricingTable({} as never));
+  // No journal here (the suite runs a model against fake tools), so there is no stored pricing document to read:
+  // the shipped table, which is what the empty journal this read used to be handed always answered.
+  const pricing = opts.pricing ?? DEFAULT_PRICING;
   const results: ScenarioResult[] = new Array(scenarios.length);
   let next = 0;
   const worker = async () => {

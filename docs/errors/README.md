@@ -57,6 +57,7 @@ them.
 | [`run_actor_mismatch`](./run_actor_mismatch.md) | Same runId, different actor (`critical` profile). A door answers it as `run_not_found`. |
 | [`run_owner_mismatch`](./run_owner_mismatch.md) | A run addressed by a different subject. A door answers it as `run_not_found`. |
 | [`run_swept`](./run_swept.md) | Retention deleted this run; a late retry would repeat its effects. |
+| [`upgrade_required`](./upgrade_required.md) | This store was created by an earlier release and its `run-tombstones` step has not run; no run is born on it. |
 | [`run_target_mismatch`](./run_target_mismatch.md) | This runId was started for another agent, workflow, network or batch. |
 | [`batch_plan_mismatch`](./batch_plan_mismatch.md) | The items do not match the plan that was approved. |
 | [`approval_key_ambiguous`](./approval_key_ambiguous.md) | An approval named a provider's tool-call id that more than one open question carries. |
@@ -68,10 +69,10 @@ The same runId succeeds once the block clears.
 | Code | Status | In one line |
 | --- | --- | --- |
 | [`run_busy`](./run_busy.md) | 409 | Already running under this id — the duplicate was declined. |
-| [`side_effect_retry_blocked`](./side_effect_retry_blocked.md) | 409 | A side-effecting tool cannot be retried without a decision. |
+| [`side_effect_retry_blocked`](./side_effect_retry_blocked.md) | 409 | No longer raised for a tool call: a crashed or throwing side-effecting call is `outcome_unknown` now. The code is kept so older records still read. |
 | [`step_retry_blocked`](./step_retry_blocked.md) | 409 | The workflow form of the above. |
 | [`retry_limit_exceeded`](./retry_limit_exceeded.md) | 422 | A tool hit `maxRetries` and is permanently failed. |
-| [`outcome_unknown`](./outcome_unknown.md) | 409 | A tool hit `maxRetries` without ever reporting; the run waits for what happened. |
+| [`outcome_unknown`](./outcome_unknown.md) | 409 | A side-effecting call's process died mid-body, its body threw, or it hit `maxRetries` without reporting; the run waits for what happened. |
 | [`run_not_continued`](./run_not_continued.md) | 409 | Its process died and the one that took it over could not continue it; it waits for an operator. |
 
 ## Finished — the run is over
@@ -119,6 +120,11 @@ the error is thrown. Every door (REST, Studio, chat, AG-UI) answers it through `
 | [`caller_system_message`](./caller_system_message.md) | 400 | A request's `messages` included a `system` one. |
 | [`invalid_cursor`](./invalid_cursor.md) | 400 | A reader's cursor (`Last-Event-ID`, `after`) is not one a run's stream gave. |
 | [`memory_not_splittable`](./memory_not_splittable.md) | 500 | The deployment serves organizations, and its `memory` object cannot be split per organization. |
+| [`run_limits_unreadable`](./run_limits_unreadable.md) | 500 | The limits recorded with the run cannot be read; the run is not continued without them. |
+| [`run_ending_not_recorded`](./run_ending_not_recorded.md) | 500 | The store refused to record the run's ending; the run ends failed instead of publishing an ending the store does not hold. |
+| [`invalid_limits`](./invalid_limits.md) | 400 | A limit was given a value that is not a limit (a string, NaN, zero, a negative number, a fraction of a count); refused before anything was written. |
+| [`duplicate_marker_contended`](./duplicate_marker_contended.md) | 503 | An approved call's duplicate marker kept moving under it while it took the twin's marker over; it stopped before its body, nothing ran, ask again. |
+| [`limits_record_contended`](./limits_record_contended.md) | 503 | A network run's record kept changing while a call's tighter limits were being recorded; nothing ran, ask again. |
 
 ## Who may answer a question
 
@@ -174,4 +180,6 @@ counted four codes, and five were on the wire.
 | [`dead_scan_busy`](./dead_scan_busy.md) | 429 | Scan quota or queue saturated; honour `Retry-After`. An identical request joins the running scan instead. |
 | [`dead_scan_store_wedged`](./dead_scan_store_wedged.md) | 503 | Repeated scans found the store not answering. |
 | [`dead_scan_timeout`](./dead_scan_timeout.md) | 504 | One scan ran past its time budget. |
+| [`organization_not_found`](./organization_not_found.md) | 404 | The organization to delete has no record in the store; nothing was deleted. |
+| [`store_port_missing`](./store_port_missing.md) | 500 | The reader the host gave Studio has no store behind it; a read only the store answers is refused. |
 | [`user_runs_in_flight`](./user_runs_in_flight.md) | 409 | A deleted user's runs were still writing; they were cancelled, nothing was erased yet. |

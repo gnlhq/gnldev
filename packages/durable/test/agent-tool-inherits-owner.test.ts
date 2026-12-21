@@ -8,6 +8,7 @@ import { InMemoryVectorStore, indexDocuments, createRagTool } from '../../rag/sr
 import { InMemoryJournal } from '../src/journal.js';
 import { mintCallId } from '../src/call-identity.js';
 import { runDurable } from '../src/run.js';
+import { runOwnerOf } from '../src/run-identity.js';
 import { createAgentTool } from '../src/agent-tool.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
@@ -33,8 +34,10 @@ async function delegate(parentResourceId: string | undefined, configResourceId?:
     return finalTextResult('parent done');
   });
   await runDurable({ runId: 'rp', journal, model: parentModel, tools: { expert }, prompt: 'x', stopWhen: stepCountIs(4), ...(parentResourceId ? { resourceId: parentResourceId } : {}) } as never);
-  const childInput = await journal.get<{ resourceId?: string }>(`agent:rp:${mintCallId('p1', 'rp', 0, 0)}:input`);
-  return { childSaw, childOwner: childInput?.resourceId };
+  // PL135: the child's owner record (`<childId>:input`.resourceId) is its run row now; `runOwnerOf` rebuilds it.
+  const child = await runOwnerOf(journal as never, `agent:rp:${mintCallId('p1', 'rp', 0, 0)}`);
+  expect(child.state, 'the child run has a row').toBe('owned');
+  return { childSaw, childOwner: child.state === 'owned' ? (child.record as { resourceId?: string }).resourceId : undefined };
 }
 
 describe('createAgentTool: the child runs as the parent\'s user', () => {

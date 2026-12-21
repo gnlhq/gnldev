@@ -12,36 +12,35 @@
 //     writing to the SAME runId with Promise.all, TRULY concurrently.
 //
 // HONESTY NOTES (evidentiary strength):
-//   - InMemory: the "backend" IS the Map itself; there's no separate "connection" concept → j1===j2 (same object).
-//     In single-threaded JS, putIfAbsent (Map.has→set, no await in between) is structurally atomic.
+//   - InMemory: the "backend" IS the store object itself; there's no separate "connection" concept → j1===j2 (same object).
+//     In single-threaded JS the store's first-wins write is structurally atomic.
 //   - Sqlite (shared file): TWO REAL node:sqlite connections to the same file. node:sqlite is SYNCHRONOUS →
 //     calls SERIALIZE within a single process; so this test PROVES SQL-level CAS atomicity (ON CONFLICT DO
 //     NOTHING → changes), but NOT OS-level parallelism (a synchronous API cannot produce that within a
-//     single process). Multi-process proof is in process-kill.test.ts + exactly-once-intersection.
-//   - Postgres (pg-mem): TWO Pools against the same in-memory db. pg-mem's `ON CONFLICT DO NOTHING RETURNING`
-//     also returns a row on conflict (known fidelity limitation — same note as in storage-backend.test.ts) →
-//     the putIfAbsent boolean is NOT RELIABLE. So for pg-mem we verify the DATA invariant (value preserved /
-//     single row) rather than the boolean; against real PG the boolean is correct (proven with SQL Sqlite above).
-import { describe, it, expect, vi } from 'vitest';
+//     single process). Multi-process proof is in multi-process-race.test.ts + exactly-once-intersection.
+//   - Postgres (real server, GNL_PG_URL): TWO storages (two pools) on one fresh database, truly concurrent. pg-mem is refused by
+//     the store (it has no generated column, no advisory lock): its cells are this real-Postgres cell.
+import { describe, it, expect } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stepCountIs } from 'ai';
 import { InMemoryJournal } from '../src/journal.js';
+import { seedModelStep, seedApprove, modelRecord } from './store-seed.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
+import { freshPostgresDatabase } from './real-backends.js';
+import { engineOf } from '../src/store/port.js';
+import type { SqlEngine } from '../src/store/sql-dialect/dialect.js';
+import { claimRunOwner, runOwnerOf, user } from '../src/run-identity.js';
 import { runDurable } from '../src/run.js';
 import { acquireRunLock } from '../src/run-lock.js';
+import { scopeOf } from '../src/store-scope.js';
 import { RunBusyError } from '../src/errors.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
-import { newDb } from 'pg-mem';
 
-// k3: acquireRunLock dates and judges a lock on the store's clock only; a test moves that clock.
-async function atClock<T>(t: number, f: () => Promise<T>): Promise<T> {
-  vi.useFakeTimers({ toFake: ['Date'] });
-  vi.setSystemTime(t);
-  try { return await f(); } finally { vi.useRealTimers(); }
-}
+// acquireRunLock dates and judges a lock on the store's clock only (the run's `run_holds` row): real time passes.
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -56,8 +55,9 @@ describe('SQLite busy_timeout (audit fix)', () => {
     const p = join(dir, 'bt.db');
     const st = new SqliteStorage(p);
     try {
-      const row = (st as any).db.prepare('PRAGMA busy_timeout').get() as { timeout: number };
-      expect(row.timeout).toBe(5000);
+      const e = engineOf((await scopeOf(st.runs, 'busy-timeout')).store) as SqlEngine;
+      const rows = (await e.query('PRAGMA busy_timeout')) as unknown as Array<{ timeout: number }> | { rows: Array<{ timeout: number }> };
+      expect(Number((Array.isArray(rows) ? rows : rows.rows)[0]!.timeout)).toBe(5000);
     } finally {
       await st.close();
       rmSync(dir, { recursive: true, force: true });
@@ -68,14 +68,12 @@ describe('SQLite busy_timeout (audit fix)', () => {
 // ── Shared-backend factories: two SEPARATE RunJournals, one physical backend ────────────────────
 type SharedBackend = {
   name: string;
-  exactCas: boolean; // false → pg-mem RETURNING limitation: verify the data invariant, not the boolean
   make: () => Promise<{ j1: any; j2: any; close: () => Promise<void> }>;
 };
 
 const backends: SharedBackend[] = [
   {
     name: 'InMemory (single Map = backend)',
-    exactCas: true,
     make: async () => {
       const shared = new InMemoryJournal(); // no "two connections" concept → same object
       return { j1: shared, j2: shared, close: async () => {} };
@@ -83,7 +81,6 @@ const backends: SharedBackend[] = [
   },
   {
     name: 'Sqlite (shared file, 2 connections)',
-    exactCas: true,
     make: async () => {
       const dir = mkdtempSync(join(tmpdir(), 'gnl-mw-sqlite-'));
       const p = join(dir, 'mw.db');
@@ -96,48 +93,35 @@ const backends: SharedBackend[] = [
       };
     },
   },
-  {
-    // pg-mem NOTE: creating TWO Pools from the same `createPg()` and running DDL corrupts pg-mem's
-    // global AST-coverage parser state (a pg-mem quirk, not GNL — it blows up on CREATE TABLE). So we
-    // model pg-mem with a SINGLE PostgresStorage + one shared pool: "two workers, one shared connection
-    // pool" (a realistic multi-worker pattern). Just like InMemory, j1===j2. Also, since pg-mem's
-    // RETURNING also returns a row on conflict (known limitation, noted in storage-backend.test.ts),
-    // exactCas=false → we verify the DATA invariant rather than the boolean; against real PG the
-    // boolean is proven via Sqlite's ON CONFLICT.
-    name: 'Postgres (pg-mem, single shared pool)',
-    exactCas: false,
+  ...(process.env.GNL_PG_URL ? [{
+    name: 'Postgres (real, 2 storages on one database)',
     make: async () => {
-      const { Pool } = newDb().adapters.createPg();
-      const s = new PostgresStorage({ pool: new Pool() });
-      await s.init();
-      return { j1: s.runs, j2: s.runs, close: async () => { await s.close(); } };
+      const url = await freshPostgresDatabase(process.env.GNL_PG_URL!);
+      const a = new PostgresStorage({ connectionString: url });
+      await a.init();
+      const b = new PostgresStorage({ connectionString: url });
+      await b.init();
+      return { j1: a.runs, j2: b.runs, close: async () => { await a.close(); await b.close(); } };
     },
-  },
+  } as SharedBackend] : []),
 ];
 
-// ── (a) Two instances putIfAbsent(same key) concurrently → EXACTLY one true ──────────────────
-describe.each(backends)('§3.1(a) multi-worker CAS — $name', ({ exactCas, make }) => {
-  it('concurrent putIfAbsent(same key): exactly one winner; value preserved; both instances consistent', async () => {
+// ── (a) Two instances birth the same run concurrently → EXACTLY one winner ──────────────────
+// (The store's first-wins write, which the key-value `putIfAbsent` was: CHANGELOG lists `putIfAbsent` among the removed journal members.)
+describe.each(backends)('§3.1(a) multi-worker CAS — $name', ({ make }) => {
+  it('concurrent birth of the same run under two owners: exactly one winner; owner preserved; both instances consistent', async () => {
     const { j1, j2, close } = await make();
     try {
-      const key = 'race:tool:k'; // tool key → also exercises the touchRun/real write path
-      // REAL concurrency: not sequential, Promise.all.
-      const results = await Promise.all([j1.putIfAbsent(key, { w: 1 }), j2.putIfAbsent(key, { w: 2 })]);
-      const trues = results.filter(Boolean).length;
-
-      if (exactCas) {
-        // The CRITICAL race assertion: if there were two trues (double-insert), this line must FAIL.
-        expect(trues).toBe(1);
-      } else {
-        // pg-mem: the boolean is unreliable (RETURNING also returns on conflict) → at least one true; the data invariant is checked below.
-        expect(trues).toBeGreaterThanOrEqual(1);
-      }
-
-      // On every backend: DO NOTHING → the first-written value is preserved; both instances see the SAME value (a single row).
-      const v1 = await j1.get(key);
-      const v2 = await j2.get(key);
-      expect(v1).toEqual(v2); // consistency: both connections read the same single record
-      expect([{ w: 1 }, { w: 2 }]).toContainEqual(v1); // one of the two candidates; never mixed/duplicated
+      const runId = 'race-birth';
+      // REAL concurrency: not sequential, Promise.allSettled.
+      const results = await Promise.allSettled([claimRunOwner(j1, runId, user('A')), claimRunOwner(j2, runId, user('B'))]);
+      // The CRITICAL race assertion: if there were two winners (double-insert), this line must FAIL.
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      expect((results.find((r) => r.status === 'rejected') as PromiseRejectedResult).reason.name).toBe('RunOwnerMismatchError');
+      const o1 = (await runOwnerOf(j1, runId)).owner;
+      const o2 = (await runOwnerOf(j2, runId)).owner;
+      expect(o1).toEqual(o2); // consistency: both connections read the same single record
+      expect([user('A'), user('B')]).toContainEqual(o1); // one of the two candidates; never mixed
     } finally {
       await close();
     }
@@ -145,24 +129,19 @@ describe.each(backends)('§3.1(a) multi-worker CAS — $name', ({ exactCas, make
 });
 
 // ── (b) Two instances acquireRunLock(same run) → one wins, the other null ─────────────────────
-describe.each(backends)('§3.1(b) multi-worker fresh run-lock — $name', ({ exactCas, make }) => {
+describe.each(backends)('§3.1(b) multi-worker fresh run-lock — $name', ({ make }) => {
   it('concurrent acquireRunLock(empty key): atomic claim → exactly one winner', async () => {
     const { j1, j2, close } = await make();
     try {
       const runId = 'lockrace';
-      // Acquisition on a fresh (empty) key: acquireRunLock FIRST tries an atomic claim (putIfAbsent).
+      // Acquisition on a fresh (empty) lock: acquireRunLock FIRST tries an atomic take.
       const [lA, lB] = await Promise.all([
         acquireRunLock(j1, runId, 'A', 5000),
         acquireRunLock(j2, runId, 'B', 5000),
       ]);
       const held = [lA, lB].filter((x) => x !== null).length;
-      if (exactCas) {
-        // A fresh acquire goes through the atomic CAS path → EXACTLY one winner. Two locks would FAIL.
-        expect(held).toBe(1);
-      } else {
-        // pg-mem: the claim boolean can return two trues (the RETURNING limitation) → held===1 on real PG.
-        expect(held).toBeGreaterThanOrEqual(1);
-      }
+      // A fresh acquire goes through the atomic CAS path → EXACTLY one winner. Two locks would FAIL.
+      expect(held).toBe(1);
     } finally {
       await close();
     }
@@ -259,14 +238,14 @@ describe('§3.1(c) NO lock, concurrent runDurable — does exactly-once (atomic 
 describe('§3.1(d) lock expiry / stale takeover', () => {
   it('if the owner dies (no release), the second instance takes over after TTL', async () => {
     const j = new InMemoryJournal();
-    const t0 = 1000;
-    const lA = await atClock(t0, () => acquireRunLock(j, 'r', 'A', 100)); // short TTL
+    const lA = await acquireRunLock(j, 'r', 'A', 150); // short TTL (judged on the store's clock: real time passes)
     expect(lA).not.toBeNull();
-    // A "dies": release() is NEVER called. The lock record in the journal stays 'alive' (owner=A).
+    // A "dies": release() is NEVER called. The lock's row stays 'alive' (owner=A).
     // Before the TTL elapses, the second acquisition is rejected:
-    expect(await atClock(t0 + 50, () => acquireRunLock(j, 'r', 'B', 5000))).toBeNull(); // still alive
-    // Once the TTL passes, it can be taken over (current mechanism: expires<now → best-effort takeover):
-    const lB = await atClock(t0 + 200, () => acquireRunLock(j, 'r', 'B', 5000));
+    expect(await acquireRunLock(j, 'r', 'B', 5000)).toBeNull(); // still alive
+    // Once the TTL passes, it can be taken over (expires_at < the store's now → a conditional takeover):
+    await pause(250);
+    const lB = await acquireRunLock(j, 'r', 'B', 5000);
     expect(lB).not.toBeNull();
     expect(lB!.owner).toBe('B');
   });
@@ -276,14 +255,13 @@ describe('§3.1(d) lock expiry / stale takeover', () => {
     // with a handle (held===2 was the characterized behavior). With H1, on adapters supporting
     // journal.putIfMatch, takeover was moved onto CAS: if the expired record you read is still in place
     // you overwrite it — exactly ONE winner.
-    const j = new InMemoryJournal(); // supports putIfMatch
-    const t0 = 1000;
-    await atClock(t0, () => acquireRunLock(j, 'r', 'A', 100)); // A gets a short TTL, no release (death)
-    const past = t0 + 200; // A's TTL has passed
-    const [lB, lC] = await atClock(past, () => Promise.all([
+    const j = new InMemoryJournal();
+    await acquireRunLock(j, 'r', 'A', 100); // A gets a short TTL, no release (death)
+    await pause(200); // A's TTL has passed
+    const [lB, lC] = await Promise.all([
       acquireRunLock(j, 'r', 'B', 5000),
       acquireRunLock(j, 'r', 'C', 5000),
-    ]));
+    ]);
     const held = [lB, lC].filter((x) => x !== null).length;
     expect(held).toBe(1); // split-brain closed; the loser gets null and DOES NOT RUN
     // The winner's handle is valid: the token in the record belongs to the winner (fencing integrity).
@@ -301,15 +279,15 @@ describe('§3.1(d) lock expiry / stale takeover', () => {
     const a = new SqliteStorage(p);
     const b = new SqliteStorage(p); // SAME file, SEPARATE connection
     try {
-      const t0 = 1000;
-      // A died holding a short-TTL lock: its record, written by a process that is gone (k3: a handle never
-      // released in THIS process is an acquisition still held here, not a death — liveness is bound now).
-      await a.runs.put('to-run:lock', { owner: 'A', expires: t0 + 100, token: 'dead-A' });
-      const past = t0 + 200; // A's TTL passed → two workers attempt a concurrent takeover
-      const [lB, lC] = await atClock(past, () => Promise.all([
+      // A died holding a short-TTL lock: its row, written as a holder that named no process (k3: a handle never
+      // released in THIS process is an acquisition still held here, not a death — so the row is written, not acquired).
+      const s = await scopeOf(a.runs, 'test');
+      expect(await s.store.admission.takeHold({ ...s.at, runId: 'to-run', kind: 'lock', owner: 'A', token: 'dead-A', ttlMs: 100 })).toBe('taken');
+      await pause(200); // A's TTL passed → two workers attempt a concurrent takeover
+      const [lB, lC] = await Promise.all([
         acquireRunLock(a.runs, 'to-run', 'B', 5000),
         acquireRunLock(b.runs, 'to-run', 'C', 5000),
-      ]));
+      ]);
       const held = [lB, lC].filter((x) => x !== null).length;
       expect(held).toBe(1); // now with putIfMatch: NO split-brain (used to be able to be 2)
       const winner = [lB, lC].find((x) => x !== null)!;
@@ -332,127 +310,58 @@ describe('§3.1(d) lock expiry / stale takeover', () => {
   });
 });
 
-// ── (e) T1 audit fix — put() derived-index race: shared-backend proof ────────────────────
-// journal.put()'s triple of SELECT prev → UPSERT → run-row delta could, under autocommit, let TWO
-// SEPARATE workers concurrently put() the SAME NEW key both see prev=none and DOUBLE-increment the
-// gnl_runs counter (even though the actual journal row stays SINGLE). BEGIN IMMEDIATE (SQLite) / row
-// locking + a single transaction (Postgres) close this window: the second worker's SELECT sees the
-// FIRST worker's commit → the delta is correct. Only SQLite (real file, 2 connections) + Postgres
-// (pg-mem) — these two are this task's scope.
-describe('§T1(e) double-put on the same NEW key — gnl_runs counter DOES NOT DOUBLE-INCREMENT', () => {
-  it('Sqlite two connections: concurrent put(same new tool key) → toolCalls exactly 1, entry exactly 1', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gnl-mw-t1put-sqlite-'));
-    const p = join(dir, 'mw.db');
-    const a = new SqliteStorage(p);
-    const b = new SqliteStorage(p); // SEPARATE node:sqlite connection, SAME file
+// ── (e) T1 audit fix — the call's first write: derived-index race, shared-backend proof ────────────────
+// Two SEPARATE workers taking the SAME NEW call at once could both see "no row" and DOUBLE-increment the run's
+// tool-call counter (even though the call's row stays SINGLE). The take is one transaction: the second worker's take
+// sees the FIRST worker's commit → the count is correct. Only the backends with two real connections (SQLite file,
+// real Postgres): InMemory's single object cannot hold two writers apart.
+const twoConnections = backends.filter((b) => !b.name.startsWith('InMemory'));
+describe.each(twoConnections)('§T1(e) the same NEW call taken twice at once — the run\'s call counter DOES NOT DOUBLE-INCREMENT — $name', ({ make }) => {
+  it('concurrent take of one new call: exactly one taker, toolCalls exactly 1, entry exactly 1', async () => {
+    const { j1, j2, close } = await make();
     try {
       const runId = 't1race';
-      const key = `${runId}:tool:call-x`;
-      // TWO workers put concurrently to the same key — the last one wins (UPSERT), but the gnl_runs.toolCalls
-      // counter could have been 2 BEFORE THE FIX (if both saw prev=none). It must now be exactly 1.
-      await Promise.all([
-        a.runs.put(key, { status: 'succeeded', output: 'from-a' }),
-        b.runs.put(key, { status: 'succeeded', output: 'from-b' }),
-      ]);
-      const entries = await a.runs.readRun(runId);
-      expect(entries.length).toBe(1); // same key → a single journal row
-      const page = await a.runs.listRuns();
-      const run = page.items.find((r) => r.runId === runId)!;
+      const epoch = await seedModelStep(j1, runId, modelRecord(2), { end: 'open' });
+      const call = { callId: `c-${runId}-call-x`, toolCallId: 'call-x', toolName: 'tool', callAddress: `${runId}:tool:call-x`, argsHash: '0000000000000007', sideEffect: false };
+      const [s1, s2] = [await scopeOf(j1, 'e'), await scopeOf(j2, 'e')];
+      const taken = await Promise.all([s1, s2].map((s, i) =>
+        s.store.toolCalls.takeClaim({ ...s.at, runId, attemptEpoch: epoch, call, claimTtlMs: 60_000, holdId: `h-${i}` } as never)));
+      expect(taken.filter((t: any) => t.outcome === 'taken'), 'exactly one taker (a double take would double-count)').toHaveLength(1);
+      const entries = (await j1.readRun(runId)).filter((e: { key: string }) => e.key.includes(':tool:'));
+      expect(entries.length).toBe(1); // same call → a single row
+      const run = (await j1.listRuns()).items.find((r: { runId: string }) => r.runId === runId)!;
       expect(run.toolCalls).toBe(1); // NO DOUBLE-COUNTING (pre-fix risk: 2)
-      expect(run.modelSteps).toBe(0);
+      expect(run.modelSteps).toBe(1);
     } finally {
-      await a.close();
-      await b.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('Postgres (pg-mem) shared pool: concurrent put(same new model key) — HONESTY NOTE: pg-mem CANNOT PROVE THIS', async () => {
-    // pg-mem NOTE (experimentally verified — see the tx() JSDoc in postgres-storage.ts): if two clients
-    // BEGIN and write INSERT...ON CONFLICT DO UPDATE to the same row, pg-mem executes one IMMEDIATELY
-    // WITHOUT WAITING for the other's commit (no real row-level lock/blocking) → the journal-row lock's
-    // serializing effect (`writeRecord`) CANNOT BE OBSERVED in pg-mem; the counter here CAN GO UP TO 2 (not a code bug, a test-environment
-    // fidelity limit). Proof of serialization on a real engine: the 'T1' test in integration-real.test.ts
-    // (GNL_INTEGRATION=1, real PG). Here we only verify the invariant pg-mem CAN also provide: same key → a
-    // single journal row.
-    const { Pool } = newDb().adapters.createPg();
-    const s = new PostgresStorage({ pool: new Pool() });
-    await s.init();
-    try {
-      const runId = 't1race-pg';
-      const key = `${runId}:model:0`;
-      await Promise.all([
-        s.runs.put(key, { text: 'from-a' }),
-        s.runs.put(key, { text: 'from-b' }),
-      ]);
-      const entries = await s.runs.readRun(runId);
-      expect(entries.length).toBe(1); // same key → a single journal row (true in pg-mem too)
-      const page = await s.runs.listRuns();
-      const run = page.items.find((r) => r.runId === runId)!;
-      expect(run.modelSteps).toBeGreaterThanOrEqual(1); // can be 2 in pg-mem (see note above) — exactly 1 on real PG
-      expect(run.toolCalls).toBe(0);
-    } finally {
-      await s.close();
+      await close();
     }
   });
 });
 
 // ── (f) T1 — suspended entry write + derived-index consistency ──────────────────────────────────────
-// H7/retention risk: if the gnl_runs.suspended field isn't updated at the same moment a suspended tool
-// record is written (a crash or an autocommit intermediate window), retention (sweepRuns → listStaleRuns,
-// includeSuspended=false) could WRONGLY delete a suspended run. Here, IMMEDIATELY after put() returns —
-// even from a SECOND connection/pool — we verify the derived index is ALREADY correct (suspended=true);
-// i.e. there is no observable intermediate state between the journal row and gnl_runs (both are COMMITted
-// in a single transaction).
-describe('§T1(f) suspended entry write — derived index (gnl_runs.suspended) consistency', () => {
-  it('Sqlite: a suspended tool record → a DIFFERENT connection immediately sees listRuns status=suspended; drops on transition to succeeded', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gnl-mw-t1susp-sqlite-'));
-    const p = join(dir, 'mw.db');
-    const a = new SqliteStorage(p);
-    const b = new SqliteStorage(p); // observer: different connection, same file
+// H7/retention risk: if the run's suspended state isn't updated at the same moment the question is written (a crash or an
+// autocommit intermediate window), retention (sweepRuns → listStaleRuns, includeSuspended=false) could WRONGLY delete a suspended
+// run. Here, IMMEDIATELY after the write returns — even from a SECOND connection — we verify the derived state is ALREADY
+// correct (suspended); i.e. there is no observable intermediate state (both are COMMITted in a single transaction).
+describe.each(twoConnections)('§T1(f) suspended entry write — derived index consistency — $name', ({ make }) => {
+  it('a suspended run → a DIFFERENT connection immediately sees listRuns status=suspended; drops on transition to succeeded', async () => {
+    const { j1, j2, close } = await make();
     try {
       const runId = 't1susp';
-      const key = `${runId}:tool:call-x`;
-      await a.runs.put(key, { status: 'suspended', reason: 'awaiting-approval' });
+      await seedModelStep(j1, runId, modelRecord(2), { end: 'suspended' });
       // NOT the writing connection but the SECOND connection reads — it must see the committed CONSISTENT state.
-      const page1 = await b.runs.listRuns();
-      const run1 = page1.items.find((r) => r.runId === runId)!;
+      const run1 = (await j2.listRuns()).items.find((r: { runId: string }) => r.runId === runId)!;
+      expect(run1, 'the run is listed').toBeDefined();
       expect(run1.status).toBe('suspended');
       expect(run1.toolCalls).toBe(1);
 
-      // Transition from suspended to approved: overwriting the same key with 'succeeded' should drop suspended.
-      await a.runs.put(key, { status: 'succeeded', output: 'ok' });
-      const page2 = await b.runs.listRuns();
-      const run2 = page2.items.find((r) => r.runId === runId)!;
+      // Transition from suspended to approved: the call's answer ends the question and drops the suspension.
+      await seedApprove(j1, runId);
+      const run2 = (await j2.listRuns()).items.find((r: { runId: string }) => r.runId === runId)!;
       expect(run2.status).toBe('completed');
-      expect(run2.toolCalls).toBe(1); // still a single entry — overwriting does NOT open a new row
+      expect(run2.toolCalls).toBe(1); // still a single call — the answer does NOT open a new row
     } finally {
-      await a.close();
-      await b.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it('Postgres (pg-mem): a suspended tool record → listRuns status=suspended is instantly consistent; drops on transition to succeeded', async () => {
-    const { Pool } = newDb().adapters.createPg();
-    const s = new PostgresStorage({ pool: new Pool() });
-    await s.init();
-    try {
-      const runId = 't1susp-pg';
-      const key = `${runId}:tool:call-x`;
-      await s.runs.put(key, { status: 'suspended', reason: 'awaiting-approval' });
-      const page1 = await s.runs.listRuns();
-      const run1 = page1.items.find((r) => r.runId === runId)!;
-      expect(run1.status).toBe('suspended');
-      expect(run1.toolCalls).toBe(1);
-
-      await s.runs.put(key, { status: 'succeeded', output: 'ok' });
-      const page2 = await s.runs.listRuns();
-      const run2 = page2.items.find((r) => r.runId === runId)!;
-      expect(run2.status).toBe('completed');
-      expect(run2.toolCalls).toBe(1);
-    } finally {
-      await s.close();
+      await close();
     }
   });
 });

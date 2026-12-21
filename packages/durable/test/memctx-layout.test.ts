@@ -2,7 +2,11 @@
 // computed after the input chain ran — so a reader slicing `:input` by these spans gets what memory
 // actually put there, or is told the run cannot say.
 import { describe, it, expect, vi, beforeAll } from 'vitest';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
+import { frozenRequestOf, runOwnerOf } from '../src/run-identity.js';
+import { scopeOf } from '../src/store-scope.js';
+import { engineOf } from '../src/store/port.js';
+import type { MongoEngine } from '../src/store/mongo-engine.js';
 import { BasicMemory } from '../src/memory.js';
 import type { Memory } from '../src/memory.js';
 import type { MemoryContextRecord } from '../src/run.js';
@@ -12,13 +16,30 @@ import { readMemoryLayout, readRunMemoryLayout } from '../src/memory-layout.js';
 import { InMemoryStorage, eraseSubject, purgeRun, withOrg, toJournal } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { readRunOutcome } from '../src/outcome.js';
+import { layoutOf } from '../src/store/upgrade/runs.js';
+import { upgraded018 } from './store-seed.js';
 import { createMockModel, createMockStreamModel, finalTextResult } from './mock.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 
 const reply = () => createMockModel(async () => finalTextResult('reply'));
-const memctx = (j: any, id: string) => j.get(runKeys.memoryContext(id)) as Promise<MemoryContextRecord>;
-const input = (j: any, id: string) => j.get(runKeys.input(id)) as Promise<{ messages: any[]; system?: string }>;
+// The `:memctx` provenance is the run's `run_details.memory_layout`, frozen with its input: read through the store.
+const memctx = async (j: any, id: string) => (await frozenRequestOf(j, id))?.memoryLayout as MemoryContextRecord;
+// The `:input` record is the run's frozen input and owner on the store, rebuilt as the record the engine reads (`runOwnerOf(...).record`).
+const input = async (j: any, id: string) => ((await runOwnerOf(j, id)) as any).record as { messages: any[]; system?: string };
+/** Sets the run's `run_details.memory_layout` as it is stored (a value, or null for none), the same way on every store: a run frozen before the layout, or one whose layout was lost. */
+async function setMemoryLayout(j: any, id: string, value: unknown): Promise<void> {
+  const s = await scopeOf(j, 't');
+  const e = engineOf(s.store);
+  const orgId = s.at.orgId ?? '';
+  // The column's own form, as the freeze and the upgrade write it: JSON text on SQL, the JSON value on MongoDB.
+  if (e.family === 'sql') {
+    const d = e.dialect;
+    await e.query(`UPDATE ${d.table('run_details')} SET ${d.id('memory_layout')} = $1 WHERE org_id = $2 AND run_id = $3`, [value === null ? null : JSON.stringify(value), orgId, id]);
+  } else {
+    await (e as MongoEngine).coll('run_details').updateOne({ org_id: orgId, run_id: id }, { $set: { memory_layout: value === null ? null : JSON.parse(JSON.stringify(value)) } });
+  }
+}
 const text = (m: any) => (typeof m?.content === 'string' ? m.content : (m?.content ?? []).map((p: any) => p.text ?? '').join(''));
 
 /**
@@ -272,7 +293,7 @@ describe(':memctx.layout — the run records where each part of its frozen input
     await runDurable({ runId: 'o1', journal: org, memory: richMemory({ recalled: ['old'], recent: ['r1'] }), threadId: 'to', model: reply(), prompt: 'q' } as any);
     const { L } = await assertLayoutFrozen(org, 'o1');
     expect(L.status).toBe('exact');
-    expect(await root.get(runKeys.memoryContext('o1'))).toBeUndefined(); // not readable outside the org
+    expect(await frozenRequestOf(root, 'o1')).toBeUndefined(); // not readable outside the org
   });
 
   it('Sqlite round-trip: the stored :input still matches the recorded layout', async () => {
@@ -294,9 +315,9 @@ describe(':memctx.layout — the run records where each part of its frozen input
       await runDurable({ runId: 'g2', journal: j, memory, threadId: 'tg2', model: reply(), prompt: 'c', resourceId: 'bob' } as any);
       expect((await memctx(j, 'g1')).layout).toBeDefined();
       await purgeRun(j as any, 'g0');
-      expect(await j.get(runKeys.memoryContext('g0'))).toBeUndefined();
+      expect(await memctx(j, 'g0')).toBeUndefined();
       await eraseSubject(storage as any, 'ayse');
-      expect(await j.get(runKeys.memoryContext('g1'))).toBeUndefined();
+      expect(await memctx(j, 'g1')).toBeUndefined();
       expect((await memctx(j, 'g2')).layout).toBeDefined(); // another person's run is untouched
     }
   });
@@ -382,13 +403,19 @@ describe('weak point 1 — a processor that removes a row and puts another of th
 });
 
 describe('readMemoryLayout — a record without a layout is ABSENT, never derived', () => {
+  // A run written before the layout carries a `:memctx` with no layout: a 0.18 file's record, moved by the store's upgrade.
   it('a record in the old shape (no layout) does not throw and reads absent', async () => {
     const j = new InMemoryJournal();
     await runDurable({ runId: 'o1', journal: j, memory: richMemory({ recalled: ['old A'], recent: ['r1', 'r2'] }), threadId: 'to1', model: reply(), prompt: 'q' } as any);
     const { layout, systemSpans, ...old } = await memctx(j, 'o1');
-    await j.put(runKeys.memoryContext('o1'), old); // what every run written before the layout carries
+    const frozen = await input(j, 'o1');
+    const { journal } = await upgraded018(async (o) => {
+      await o.put('o1:input', frozen);
+      await o.put('o1:memctx', old); // what every run written before the layout carries
+      await o.put('o1:model:0', { content: [{ type: 'text', text: 'reply' }], finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } });
+    });
     expect(readMemoryLayout(old)).toEqual({ status: 'absent', reason: 'no-layout' });
-    expect(await readRunMemoryLayout(j, 'o1')).toEqual({ status: 'absent', reason: 'no-layout' });
+    expect(await readRunMemoryLayout(journal, 'o1')).toEqual({ status: 'absent', reason: 'no-layout' });
   });
   it('no record, a non-object, an unknown version, a broken span, another input: all absent with a reason', async () => {
     const j = new InMemoryJournal();
@@ -411,12 +438,24 @@ describe('the crash window between :input and :memctx', () => {
     await runDurable({ runId: 'c0', journal: j, memory, threadId: 'tc', model: reply(), prompt: 'a' } as any);
     const boom = createMockModel(async () => { throw new Error('5xx'); });
     await expect(runDurable({ runId: 'c1', journal: j, memory, threadId: 'tc', model: boom, prompt: 'b' } as any)).rejects.toThrow();
-    (j as any).store.delete(runKeys.memoryContext('c1')); // the crash: `:input` landed, `:memctx` did not
+    // PL135: the store freezes `:input` and `:memctx` in ONE write (`freezeInput`, kararlar-ek B3), so the crash between
+    // them cannot happen on this version. The state 0.18's window left (`:input` with its `turn`, no `:memctx`) reaches
+    // the store only through the 0.18 upgrade, which carries the turn alone (store/upgrade/runs.ts `layoutOf`: a
+    // `memory_layout` with the turn's numbers and the thread, no layout). That record is set here as the upgrade writes it.
+    const turnBefore = (await runOwnerOf(j as never, 'c1') as any).record?.turn;
+    expect(turnBefore, 'the run carried its turn before the layout was lost').toMatchObject({ count: 1 });
+    await setMemoryLayout(j, 'c1', layoutOf('c1', { threadId: 'tc', turn: { count: turnBefore.count } }, undefined, { turnOnly: [], turnUnreadable: [] }));
     await runDurable({ runId: 'cX', journal: j, memory, threadId: 'tc', model: reply(), prompt: 'c' } as any);
     await resumeRun('c1', { journal: j, memory, model: reply() } as any);
-    // Before: a fresh record from TODAY's thread — recentCount 5 against a 3-row frozen input.
-    expect(await j.get(runKeys.memoryContext('c1'))).toBeUndefined();
-    expect(await readRunMemoryLayout(j, 'c1')).toEqual({ status: 'absent', reason: 'no-record' });
-    expect((await input(j, 'c1') as any).turn).toMatchObject({ count: 1 });
+    // Before: a fresh record from TODAY's thread — recentCount 5 against a 3-row frozen input. Now (as 0.18, where no
+    // `:memctx` was written): the resume writes none; the carried turn has no layout, so the run reads absent.
+    expect((await memctx(j, 'c1') as any)?.recentCount).toBeUndefined();
+    expect((await memctx(j, 'c1') as any)?.layout).toBeUndefined();
+    expect(await readRunMemoryLayout(j, 'c1')).toEqual({ status: 'absent', reason: 'no-layout' });
+    // PL135 review finding 7: the old fact is kept — the run keeps its turn count (the upgrade carries `:input.turn`
+    // into `memory_layout`, whose expression `turn` is: store/admission/rules.ts `turnOfLayout`).
+    expect((await runOwnerOf(j as never, 'c1') as any).record?.turn).toMatchObject({ count: 1 });
+    // The question is in the thread once, the resumed answer after the later turn's.
+    expect((await memory.getMessages('tc')).map(text)).toEqual(['a', 'reply', 'b', 'c', 'reply', 'reply']);
   });
 });

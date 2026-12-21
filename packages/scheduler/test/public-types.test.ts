@@ -157,7 +157,7 @@ export { eraser, report };
 // Nothing a user touches is `any`. A spec's `input` and a fire's output are `unknown` by design.
 const NOTHING_IS_ANY = `
 import type {
-  scheduleWorkflow, pollScheduler, listTriggers, createScheduler, moveTrigger, triggerEraser, createWorkflowWaker,
+  scheduleWorkflow, pollScheduler, listTriggers, createScheduler, triggerEraser, createWorkflowWaker,
   ScheduleSpec, WorkflowRunner, BudgetGuard, PollResult, TriggerInfo, Scheduler, WorkflowWakerOptions,
 } from '@gnldev/scheduler';
 ${HELPERS}
@@ -177,12 +177,11 @@ const trigger: IsAny<Awaited<ReturnType<typeof listTriggers>>[number]> = false;
 const triggerStatus: IsAny<TriggerInfo['status']> = false;
 const scheduler: IsAny<ReturnType<typeof createScheduler>> = false;
 const schedulerPoll: IsAny<Awaited<ReturnType<Scheduler['poll']>>> = false;
-const move: IsAny<Parameters<typeof moveTrigger>[2]> = false;
 const eraser: IsAny<ReturnType<typeof triggerEraser>> = false;
 const eraserArg: IsAny<Parameters<typeof triggerEraser>[0]> = false;
 const wakerResume: IsAny<Parameters<WorkflowWakerOptions['resume']>[1]> = false;
 const waker: IsAny<ReturnType<typeof createWorkflowWaker>> = false;
-export { spec, specCaller, specJournal, scheduled, runnerOpts, runnerCaller, runnerResult, guardCtx, poll, pollRunner, pollResult, trigger, triggerStatus, scheduler, schedulerPoll, move, eraser, eraserArg, wakerResume, waker };
+export { spec, specCaller, specJournal, scheduled, runnerOpts, runnerCaller, runnerResult, guardCtx, poll, pollRunner, pollResult, trigger, triggerStatus, scheduler, schedulerPoll, eraser, eraserArg, wakerResume, waker };
 `;
 
 describe('@gnldev/scheduler triggerEraser, and nothing public is any', () => {

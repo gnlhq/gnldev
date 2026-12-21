@@ -1,8 +1,14 @@
 // The server maps a request to the engine's caller ONE way: @gnldev/auth `engineCallerOf(principal,
 // named)` (ADR-0002). These cases are where a hand-built mapping and the one mapping disagreed.
-import { describe, it, expect } from 'vitest';
-import { InMemoryStorage } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryStorage, isRunRecorded, runOwnerOf } from '@gnldev/durable';
 import { createRestApi } from '../src/index.js';
+import { served018 } from '../../durable/test/store/upgrade/fixture.js';
+import { legacy018 } from '../../durable/test/legacy-018.js';
+
+// ONE copy of durable: the 0.18 world this file upgrades and serves is the source copy's, so `@gnldev/durable` is the source
+// copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const model = {
   specificationVersion: 'v4' as const, provider: 'm', modelId: 'm', supportedUrls: {},
@@ -23,8 +29,14 @@ const auth = {
   authorize: () => ({ allow: true }),
 };
 
-function setup() {
-  const storage = new InMemoryStorage();
+/** The owner fields of a run, read from the store's run row (`runOwnerOf`), not from journal keys. */
+async function ownerRecordOf(journal: any, runId: string): Promise<Record<string, any> | undefined> {
+  const o = await runOwnerOf(journal, runId);
+  return o.state === 'owned' ? ((o.record ?? {}) as Record<string, any>) : undefined;
+}
+
+function setup(existing?: InMemoryStorage) {
+  const storage = existing ?? new InMemoryStorage();
   const api = createRestApi({ storage, agents: { a: { model } } } as never, { auth: auth as never, protectionsBanner: false });
   const call = async (who: string, path: string, body?: unknown) => {
     const r = await api(new Request(`http://x${path}`, {
@@ -49,7 +61,7 @@ describe('a name no user can have is refused, not filed under nobody', () => {
         expect(run.status).toBe(400);
         expect(run.body).toContain('control characters');
         expect((await call(who, '/agents/a/stream', { runId: 'r2', prompt: 'hi', resourceId: bad })).status).toBe(400);
-        expect(await journal.get('r1:input')).toBeUndefined();
+        expect(await isRunRecorded(journal, 'r1'), 'the run was never recorded').toBe(false);
       });
     }
   }
@@ -57,7 +69,7 @@ describe('a name no user can have is refused, not filed under nobody', () => {
   it('a printable id is still the user it names (sibling)', async () => {
     const { call, journal } = setup();
     expect((await call('app', '/agents/a/run', { runId: 'r1', prompt: 'hi', resourceId: 'Ayşe Öztürk #7' })).status).toBe(200);
-    expect((await journal.get('r1:input'))?.resourceId).toBe('Ayşe Öztürk #7');
+    expect((await ownerRecordOf(journal, 'r1'))?.resourceId).toBe('Ayşe Öztürk #7');
   });
 });
 
@@ -65,25 +77,25 @@ describe('who a run is filed under, per kind', () => {
   it('subject: itself, whatever the body names', async () => {
     const { call, journal } = setup();
     expect((await call('ayse', '/agents/a/run', { runId: 'r1', prompt: 'hi', resourceId: 'u-mallory' })).status).toBe(200);
-    expect((await journal.get('r1:input'))?.resourceId).toBe('u-ayse');
+    expect((await ownerRecordOf(journal, 'r1'))?.resourceId).toBe('u-ayse');
   });
 
   it('application: the user it names', async () => {
     const { call, journal } = setup();
     expect((await call('app', '/agents/a/run', { runId: 'r1', prompt: 'hi', resourceId: 'u-ayse' })).status).toBe(200);
-    expect((await journal.get('r1:input'))?.resourceId).toBe('u-ayse');
+    expect((await ownerRecordOf(journal, 'r1'))?.resourceId).toBe('u-ayse');
   });
 
   it('operator naming a user: that user (it speaks for her on this request)', async () => {
     const { call, journal } = setup();
     expect((await call('ops', '/agents/a/run', { runId: 'r1', prompt: 'hi', resourceId: 'u-ayse' })).status).toBe(200);
-    expect((await journal.get('r1:input'))?.resourceId).toBe('u-ayse');
+    expect((await ownerRecordOf(journal, 'r1'))?.resourceId).toBe('u-ayse');
   });
 
   it('operator naming nobody: staff', async () => {
     const { call, journal } = setup();
     expect((await call('ops', '/agents/a/run', { runId: 'r1', prompt: 'hi' })).status).toBe(200);
-    const rec = await journal.get('r1:input');
+    const rec = await ownerRecordOf(journal, 'r1');
     expect(rec?.resourceId).toBeUndefined();
     expect(rec?.ownerKind).toBe('staff');
   });
@@ -108,21 +120,32 @@ describe('staff naming a user is held to that user, and keeps its own work', () 
 
 describe('resume acts for the recorded owner, read the one way', () => {
   it('an unstamped record naming a user is staff\'s: staff resumes it as staff, and it does not become hers', async () => {
-    const { call, journal } = setup();
-    expect((await call('ops', '/agents/a/run', { runId: 'r-x', prompt: 'hi' })).status).toBe(200);
-    // Rewritten without the journal's stamp: a caller's bytes, which `runOwnerOf` reads as staff's.
-    const { _v: _drop, ownerKind: _k, ...rest } = (await journal.get('r-x:input')) as Record<string, unknown>;
-    await journal.put('r-x:input', { ...rest, resourceId: 'u-ayse' });
-    const res = await call('ops', '/agents/a/resume', { runId: 'r-x' });
-    expect(res.status, res.body).toBe(200);
-    // and Ayşe, whom the bytes name, cannot reach it
-    expect((await call('ayse', '/agents/a/resume', { runId: 'r-x' })).status).toBe(404);
+    // A 0.18 record a caller's bytes made: the published 0.18.0 writes the run, then its `:input` is rewritten without the
+    // journal's stamp. Today's store cannot write such a record, so the 0.18 world is upgraded and served.
+    const old = await legacy018();
+    const w = await served018(async (j) => {
+      await old.durable.runDurable({ runId: 'r-x', journal: j, model: model as never, prompt: 'hi', caller: old.durable.staff() });
+      const { _v: _drop, ownerKind: _k, ...rest } = (await j.get('r-x:input')) as Record<string, unknown>;
+      await j.put('r-x:input', { ...rest, resourceId: 'u-ayse' });
+    });
+    try {
+      const { call, journal } = setup(w.storage as never);
+      const before = await runOwnerOf(journal, 'r-x');
+      expect(before.state, 'the upgraded run exists').toBe('owned');
+      const res = await call('ops', '/agents/a/resume', { runId: 'r-x' });
+      expect(res.status, res.body).toBe(200);
+      // and Ayşe, whom the bytes name, cannot reach it
+      expect((await call('ayse', '/agents/a/resume', { runId: 'r-x' })).status).toBe(404);
+      expect((await ownerRecordOf(journal, 'r-x'))?.resourceId, 'the run did not become hers').not.toBe('u-ayse');
+    } finally {
+      await w.close();
+    }
   });
 
   it('staff resuming Ayşe\'s run runs it as Ayşe (sibling)', async () => {
     const { call, journal } = setup();
     expect((await call('ayse', '/agents/a/run', { runId: 'r-ayse', prompt: 'hi' })).status).toBe(200);
     expect((await call('ops', '/agents/a/resume', { runId: 'r-ayse' })).status).toBe(200);
-    expect((await journal.get('r-ayse:input'))?.resourceId).toBe('u-ayse');
+    expect((await ownerRecordOf(journal, 'r-ayse'))?.resourceId).toBe('u-ayse');
   });
 });

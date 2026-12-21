@@ -3,7 +3,8 @@
 // give the model my feedback and try the WHOLE turn again" (runGenerateWithRetryLadder in run.ts).
 // Honestly scoped: this is NOT step-level retry inside the AI SDK's own tool loop — see the doc there.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
+import { readProcessorStep } from './fixtures/read-processor-step.js';
 import { runDurable } from '../src/run.js';
 import { ProcessorRetry, RetryExhaustedByProcessorError } from '../src/processor.js';
 import type { Processor } from '../src/processor.js';
@@ -50,9 +51,10 @@ describe('retry-with-feedback ladder (D4-retry)', () => {
     });
     expect(feedbackVisible).toBe(true);
     // The journal keeps a record of the retry decision (exactly-once, replay-deterministic).
-    const decision = await journal.get<any>(runKeys.proc('r-retry1', 'retry:0'));
-    expect(decision?.v?.feedback).toBe('answer with exactly "good"');
-    expect(decision?.v?.processor).toBe('strictness');
+    const decision = await readProcessorStep<any>(journal, 'r-retry1', 'retry:0');
+    expect(decision.recorded).toBe(true);
+    expect((decision as any).v?.feedback).toBe('answer with exactly "good"');
+    expect((decision as any).v?.processor).toBe('strictness');
   });
 
   it('maxRetries exhaustion -> typed RetryExhaustedByProcessorError; memory keeps the QUESTION, never the rejected answer', async () => {
@@ -106,10 +108,13 @@ describe('retry-with-feedback ladder (D4-retry)', () => {
       processors: [legacy],
     });
 
-    const baseKeys = (await journal.listKeys!(`${baselineId}:`)).map((k) => k.slice(baselineId.length)).sort();
-    const procKeys = (await journal.listKeys!(`${withProcId}:`)).map((k) => k.slice(withProcId.length)).sort();
+    // A run's rows are read through the store (`readRun`): the key set, runId removed.
+    const keysOf = async (id: string) => (await journal.readRun(id)).map((r) => r.key.replace(id, '<run>')).sort();
+    const baseKeys = await keysOf(baselineId);
+    const procKeys = await keysOf(withProcId);
+    expect(baseKeys.length, 'the baseline run wrote rows').toBeGreaterThan(0);
     expect(procKeys).toEqual(baseKeys);
-    expect(procKeys.some((k) => k.includes(':proc:retry:'))).toBe(false);
+    expect((await readProcessorStep(journal, withProcId, 'retry:0')).recorded, 'no retry decision recorded').toBe(false);
   });
 
   it('the hard global cap (3 retries/run) is enforced even when a processor declares a higher maxRetries', async () => {
@@ -124,13 +129,13 @@ describe('retry-with-feedback ladder (D4-retry)', () => {
     expect(calls).toBe(4);
     // Exactly 3 retry decisions were journaled (retry:0, retry:1, retry:2) — the 4th attempt never
     // gets a journaled decision because the global cap throws before durableProcessorStep is called.
-    const r0 = await journal.get(runKeys.proc('r-retry5', 'retry:0'));
-    const r1 = await journal.get(runKeys.proc('r-retry5', 'retry:1'));
-    const r2 = await journal.get(runKeys.proc('r-retry5', 'retry:2'));
-    const r3 = await journal.get(runKeys.proc('r-retry5', 'retry:3'));
-    expect(r0).toBeDefined();
-    expect(r1).toBeDefined();
-    expect(r2).toBeDefined();
-    expect(r3).toBeUndefined();
+    const r0 = await readProcessorStep(journal, 'r-retry5', 'retry:0');
+    const r1 = await readProcessorStep(journal, 'r-retry5', 'retry:1');
+    const r2 = await readProcessorStep(journal, 'r-retry5', 'retry:2');
+    const r3 = await readProcessorStep(journal, 'r-retry5', 'retry:3');
+    expect(r0.recorded).toBe(true);
+    expect(r1.recorded).toBe(true);
+    expect(r2.recorded).toBe(true);
+    expect(r3.recorded).toBe(false);
   });
 });

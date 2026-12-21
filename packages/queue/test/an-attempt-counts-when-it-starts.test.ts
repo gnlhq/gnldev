@@ -5,7 +5,12 @@
 // and it would have gone on forever. Graphile Worker, SQS (receive count) and Temporal count an attempt
 // when it starts as well.
 import { describe, it, expect } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { InMemoryStorage } from '@gnldev/durable';
+import { SqliteStorage } from '@gnldev/durable/sqlite';
+import { legacy018 } from '../../durable/test/legacy-018.js';
 import { enqueue, createWorker } from '../src/index.js';
 import { listAllJobs as listJobs } from './fixtures/k5-list-all.js';
 
@@ -30,31 +35,37 @@ describe('an attempt counts when it starts', () => {
     expect(job).toMatchObject({ status: 'in-doubt', attempts: 3 });
   });
 
-  it('a crash while a failure is being recorded still leaves the attempt counted', async () => {
+  it('an attempt is counted before the handler runs, so a process that stops with nothing yet written about its ending still has it counted', async () => {
     const storage = new InMemoryStorage();
     await enqueue(storage.work!, 't', {}, { id: 'j' });
-    // The process stops at the failure's write (a put that never returns), after the start was counted.
-    let seen = 0;
-    const work = storage.work!;
-    const view = Object.create(storage);
-    Object.defineProperty(view, 'work', { value: new Proxy(work, { get(t: any, p) {
-      const v = t[p];
-      if (p === 'put') return (k: string, ...a: unknown[]) => (k.startsWith('qtry:') && ++seen === 2) ? new Promise(() => {}) : v.call(t, k, ...a);
-      return typeof v === 'function' ? v.bind(t) : v;
-    } }) });
-    const failing = { t: async () => { throw new Error('boom'); } };
-    void createWorker(view, failing, { ttlMs: 60, heartbeat: false, maxAttempts: 3, retryDelayMs: 60_000 }).runOnce();
+    // The attempt is one write with the job's claim (the store's `takeJob`); there is no later write for a crash to fall
+    // between. The handler never returns: nothing about the attempt's ending is ever written, and its count is read.
+    let started = 0;
+    void createWorker(storage, { t: () => { started++; return new Promise<void>(() => {}); } }, { ttlMs: 60_000, heartbeat: false, maxAttempts: 3, retryDelayMs: 60_000 }).runOnce();
     await sleep(150);
-    expect((await listJobs(work)).find((j) => j.id === 'j')?.attempts).toBe(1);
+    expect(started).toBe(1);
+    expect((await listJobs(storage.work!)).find((j) => j.id === 'j'), 'the job is running and the attempt is counted').toMatchObject({ status: 'running', attempts: 1 });
   });
 
   it('attempts a worker before 0.10 recorded (a bare qatt count) still count', async () => {
-    const storage = new InMemoryStorage();
-    await enqueue(storage.work!, 't', {}, { id: 'old' });
-    await storage.work!.put('qatt:old', 2); // written by a 0.9 worker during a rolling deploy
-    let calls = 0;
-    await quiet(() => createWorker(storage, { t: async () => { calls++; throw new Error('boom'); } }, { heartbeat: false, maxAttempts: 3 }).runOnce());
-    expect(calls).toBe(1);
-    expect((await listJobs(storage.work!)).find((j) => j.id === 'old')).toMatchObject({ status: 'failed', attempts: 3 });
+    // A 0.18 database as the 0.18 packages wrote it: a job, and the bare `qatt` count a 0.9 worker left behind it during a
+    // rolling deploy. Today's `upgrade()` carries the count into the job's attempts.
+    const dir = mkdtempSync(join(tmpdir(), 'gnl-qatt-'));
+    const path = join(dir, 'q.db');
+    const old = await legacy018();
+    const oldStorage = new old.SqliteStorage(path);
+    const oldQueue = await old.load('queue');
+    await oldQueue.enqueue(oldStorage.work, 't', {}, { id: 'old' });
+    await oldStorage.work.put('qatt:old', 2);
+    await oldStorage.close();
+    const storage = new SqliteStorage(path);
+    try {
+      await storage.upgrade();
+      expect((await listJobs(storage.work!)).find((j) => j.id === 'old'), 'the carried job has its two counted attempts').toMatchObject({ attempts: 2 });
+      let calls = 0;
+      await quiet(() => createWorker(storage as any, { t: async () => { calls++; throw new Error('boom'); } }, { heartbeat: false, maxAttempts: 3 }).runOnce());
+      expect(calls).toBe(1);
+      expect((await listJobs(storage.work!)).find((j) => j.id === 'old')).toMatchObject({ status: 'failed', attempts: 3 });
+    } finally { await storage.close(); rmSync(dir, { recursive: true, force: true }); }
   });
 });

@@ -5,6 +5,7 @@ import { stepCountIs } from 'ai';
 import { InMemoryJournal, runKeys } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { diffRuns, replayRun, regressionReport } from '../src/regression.js';
+import { seedModelStep, seedToolCall, readStepRecord } from './store-seed.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 function makeModel(amount: number, finalText: string) {
@@ -33,7 +34,7 @@ describe('W2 regression — replayRun', () => {
       stopWhen: stepCountIs(6), prompt: 'x',
     });
     expect(counter.n).toBe(1);
-    const baseModel0Before = await journal.get(runKeys.model('base', 0));
+    const baseModel0Before = await readStepRecord(journal, 'base', 0);
 
     const { newRunId, result } = await replayRun({
       journal, runId: 'base', model: makeModel(20, 'Done A'), tools: makeTools(counter), stopWhen: stepCountIs(6),
@@ -42,8 +43,8 @@ describe('W2 regression — replayRun', () => {
     expect(newRunId).not.toBe('base');
     expect(result.text).toBe('Done A');
     expect(counter.n).toBe(2); // independent run → tool ACTUALLY ran again (not replay/skip)
-    expect(await journal.get(runKeys.model('base', 0))).toEqual(baseModel0Before); // original untouched
-    expect(await journal.get(runKeys.model(newRunId, 0))).toBeDefined(); // written under the new runId
+    expect(await readStepRecord(journal, 'base', 0)).toEqual(baseModel0Before); // original untouched
+    expect(await readStepRecord(journal, newRunId, 0)).toBeDefined(); // written under the new runId
   });
 });
 
@@ -99,12 +100,10 @@ describe('W2 regression — diffRuns', () => {
   it('missing scenario: A is longer -> extra steps are missing', async () => {
     const journal = new InMemoryJournal();
     // Common prefix is IDENTICAL: model:0 (tool-call) + tool:0 (succeeded). 'long' has one extra step.
-    await journal.put(runKeys.model('long', 0), toolCallResult('charge', 'call-c', { amount: 20 }));
-    await journal.put(runKeys.tool('long', 'call-c'), { status: 'succeeded', output: { charged: 20 }, argsHash: 'h1' });
-    await journal.put(runKeys.model('long', 1), finalTextResult('Done'));
+    await seedToolCall(journal, 'long', await seedModelStep(journal, 'long', toolCallResult('charge', 'call-c', { amount: 20 }), { end: 'none' }), 'call-c', { charged: 20 });
+    await seedModelStep(journal, 'long', finalTextResult('Done'), { step: 1, end: 'none' });
 
-    await journal.put(runKeys.model('short', 0), toolCallResult('charge', 'call-c', { amount: 20 }));
-    await journal.put(runKeys.tool('short', 'call-c'), { status: 'succeeded', output: { charged: 20 }, argsHash: 'h1' });
+    await seedToolCall(journal, 'short', await seedModelStep(journal, 'short', toolCallResult('charge', 'call-c', { amount: 20 }), { end: 'none' }), 'call-c', { charged: 20 });
 
     const diff = await diffRuns(journal, 'long', 'short');
     expect(diff.summary).toEqual({ same: 2, changed: 0, missing: 1, added: 0 });
@@ -114,12 +113,10 @@ describe('W2 regression — diffRuns', () => {
 
   it('added scenario: diff in the reverse direction with the same data -> extra step is added', async () => {
     const journal = new InMemoryJournal();
-    await journal.put(runKeys.model('long2', 0), toolCallResult('charge', 'call-c', { amount: 20 }));
-    await journal.put(runKeys.tool('long2', 'call-c'), { status: 'succeeded', output: { charged: 20 }, argsHash: 'h1' });
-    await journal.put(runKeys.model('long2', 1), finalTextResult('Done'));
+    await seedToolCall(journal, 'long2', await seedModelStep(journal, 'long2', toolCallResult('charge', 'call-c', { amount: 20 }), { end: 'none' }), 'call-c', { charged: 20 });
+    await seedModelStep(journal, 'long2', finalTextResult('Done'), { step: 1, end: 'none' });
 
-    await journal.put(runKeys.model('short2', 0), toolCallResult('charge', 'call-c', { amount: 20 }));
-    await journal.put(runKeys.tool('short2', 'call-c'), { status: 'succeeded', output: { charged: 20 }, argsHash: 'h1' });
+    await seedToolCall(journal, 'short2', await seedModelStep(journal, 'short2', toolCallResult('charge', 'call-c', { amount: 20 }), { end: 'none' }), 'call-c', { charged: 20 });
 
     const diff = await diffRuns(journal, 'short2', 'long2'); // base short, new long → extra step is 'added'
     expect(diff.summary).toEqual({ same: 2, changed: 0, missing: 0, added: 1 });

@@ -13,10 +13,15 @@
 // Postgres runs when GNL_PG_URL is set.
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { durableTool } from '../src/durable-tool.js';
-import { InMemoryStorage, RunBusyError, type Storage } from '../src/index.js';
+import { InMemoryStorage, RunBusyError, declareInDoubtNotDone, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import type { DurableCtx, Journal } from '../src/journal.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { anotherProcess } from './own-journal.js';
+import { hookCalls } from './fixtures/hook-writes.js';
+import { scopeOf } from '../src/store-scope.js';
+import { callRecordOnStore } from './store-side-rows.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 const ends: Array<() => Promise<unknown>> = [];
@@ -39,19 +44,19 @@ const gate = () => { let open!: () => void; const p = new Promise<void>((r) => {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const settled = <T>(p: Promise<T>) => p.then((v) => v, (e) => e);
 
-/** The same journal, whose compare-and-set writes fail while `stalled()` — a process cut off from storage. */
-function stalling(journal: Journal, stalled: () => boolean): Journal {
-  return new Proxy(journal as any, {
-    get(t, p) {
-      // Another process, with no liveness on the store (as one cut off from it is judged, its session gone):
-      // its claims are judged by their age (process-liveness.ts bindOwnLiveness, liveness.ts stampIsLive).
-      if (p === 'processLiveness') return undefined;
-      const v = t[p];
-      if (typeof v !== 'function') return v;
-      if (p === 'putIfMatch') return async (...args: unknown[]) => { if (stalled()) throw new Error('ECONNRESET'); return v.apply(t, args); };
-      return v.bind(t);
-    },
-  }) as Journal;
+/**
+ * A process cut off from storage: every WRITE its calls make (a journal method or a store operation) fails while
+ * `stalled()`. The process is the async context `cutProcess` runs its calls in (the hooks sit on the shared store in place:
+ * a store operation is the store's, not a journal member, so a journal wrapper cannot cut it).
+ */
+const cutProcess = new AsyncLocalStorage<boolean>();
+async function stalling(storage: Storage, stalled: () => boolean): Promise<Journal> {
+  const around = (call: { write: boolean }, next: () => unknown) => (cutProcess.getStore() && stalled() && call.write ? Promise.reject(new Error('ECONNRESET')) : next());
+  // A store-made journal of its own over the same store (a hand-made Proxy has no port, PL75d).
+  const a = anotherProcess(storage.runs) as unknown as Journal;
+  await hookCalls(storage.runs, around as never, { scopeOf });
+  await hookCalls(a, around as never);
+  return a;
 }
 
 const TTL = 150;
@@ -59,11 +64,12 @@ const TTL = 150;
 describe.each(STORES)('a failure and the claim it no longer holds — %s', (_name, make) => {
   /**
    * A takes c1 and stalls past its claim TTL; B, a resume of c1, judges the claim stale and takes the
-   * call over — recover() said "not done" (B takes over A's stale duplicate marker too), or a human
-   * approved the retry (B claims no marker: A's in-flight one still stands for it). Then A's storage
+   * call over — recover() said "not done" (B takes over A's stale duplicate marker too), or a person
+   * answered the outcome question "it did not run" (declareInDoubtNotDone; an approval is not that answer).
+   * Then A's storage
    * comes back and its body fails. Returns with B still in its body.
    */
-  async function lostThenFailed(by: 'recover' | 'approval') {
+  async function lostThenFailed(by: 'recover' | 'answer') {
     const storage = await make();
     const runId = `r-k3-lost-${unique()}`;
     let executions = 0;
@@ -86,11 +92,17 @@ describe.each(STORES)('a failure and the claim it no longer holds — %s', (_nam
       settled(durableTool(tool as any, ctx(journal, approvals), 'charge').execute!({ amount: 5 }, { toolCallId } as any));
 
     let stalled = false;
-    const a = call(stalling(storage.runs, () => stalled), 'c1');
+    const aJournal = await stalling(storage, () => stalled);
+    const a = cutProcess.run(true, () => call(aJournal, 'c1'));
     await inA.p;
     stalled = true;
     await sleep(TTL * 3);
-    const b = call(storage.runs, 'c1', by === 'approval' ? { c1: true } : undefined);
+    if (by === 'answer') {
+      const key = `${runId}:tool:c1`;
+      const found = await callRecordOnStore(storage.runs, runId, 'c1');
+      expect(await declareInDoubtNotDone(storage.runs, { runId, key, toolCallId: 'c1', status: 'running', attempts: found?.attempts ?? 1, record: found?.record }, { by: 'operator' })).toBe(true);
+    }
+    const b = call(storage.runs, 'c1');
     await inB.p;
     expect(executions).toBe(2);
     stalled = false;
@@ -100,12 +112,12 @@ describe.each(STORES)('a failure and the claim it no longer holds — %s', (_nam
     const finish = async () => {
       finishB.open();
       expect(await b).toEqual({ chargeId: 'ch_b' });
-      expect(((await storage.runs.get(`${runId}:tool:c1`)) as { status?: string }).status).toBe('succeeded');
+      expect((await callRecordOnStore(storage.runs, runId, 'c1'))?.record?.status).toBe('succeeded');
     };
     return { call: (id: string) => call(storage.runs, id), executions: () => executions, finish };
   }
 
-  for (const by of ['recover', 'approval'] as const) {
+  for (const by of ['recover', 'answer'] as const) {
     it(`the call's record: a resume of the call is still busy while the attempt that took it over runs (taken over by ${by})`, async () => {
       const t = await lostThenFailed(by);
       const d = await t.call('c1');

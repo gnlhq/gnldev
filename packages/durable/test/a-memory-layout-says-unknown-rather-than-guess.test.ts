@@ -3,22 +3,27 @@
 // alignment cap, a copy that exists in two parts, working memory with nothing before it, two attempts
 // racing on one run id); each asserts the honest answer.
 import { describe, it, expect, vi, beforeAll } from 'vitest';
-import { newDb } from 'pg-mem';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
+import { frozenRequestOf } from '../src/run-identity.js';
 import type { Memory } from '../src/memory.js';
 import type { MemoryContextRecord } from '../src/run.js';
 import { runDurable, streamDurable, resumeRun } from '../src/run.js';
 import { buildMemoryLayout, rowKey } from '../src/memory-layout.js';
 import { readRunMemoryLayout } from '../src/memory-layout.js';
-import { InMemoryStorage, eraseSubject, purgeRun, sweepRuns, toJournal, runRecordKey, runRecordPrefix, assertRunIdSafe } from '../src/index.js';
+import { InMemoryStorage, eraseSubject, purgeRun, sweepRuns, toJournal, assertRunIdSafe } from '../src/index.js';
+import { recordsOf } from '../src/records-store.js';
+import { SqliteStorage } from '../src/sqlite-storage.js';
+import { freshPostgresDatabase } from './real-backends.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { createMockModel, finalTextResult, toolCallResult } from './mock.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 
 const reply = () => createMockModel(async () => finalTextResult('reply'));
-const memctx = (j: any, id: string) => j.get(runKeys.memoryContext(id)) as Promise<MemoryContextRecord>;
-const input = (j: any, id: string) => j.get(runKeys.input(id)) as Promise<{ messages: any[]; system?: string }>;
+// A run's frozen request is the store's (B3): `run_details.memory_layout` is what `:memctx` was and `run_details.input`
+// what `:input` was.
+const memctx = async (j: any, id: string) => (await frozenRequestOf(j, id))?.memoryLayout as MemoryContextRecord;
+const input = async (j: any, id: string) => (await frozenRequestOf(j, id))?.input as { messages: any[]; system?: string };
 const text = (m: any) => (typeof m?.content === 'string' ? m.content : (m?.content ?? []).map((p: any) => p.text ?? '').join(''));
 // Diagnostics, printed with GNL_TEST_VERBOSE=1.
 const log = (...a: unknown[]) => void (process.env.GNL_TEST_VERBOSE && process.stdout.write(`AUDIT ${a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ')}\n`));
@@ -204,23 +209,33 @@ describe('3. runId grammar — legitimate ids', () => {
   });
 });
 
-describe('4. GDPR on pg-mem', () => {
-  it('purgeRun / eraseSubject / sweepRuns take <runId>:derived: on Postgres (pg-mem)', async () => {
-    const { Pool } = newDb().adapters.createPg();
-    const storage = new PostgresStorage({ pool: new Pool() });
-    await storage.init();
+// A run's experiment records (what the journal's `<runId>:derived:lab:exp:…` keys were) are the store's `lab:exp` records, labelled
+// with the run so its purge and its person's erasure reach them. pg-mem cannot hold the store (it is refused with a named error), so this
+// runs on SQLite, and on a real Postgres when GNL_PG_URL is set.
+const PG_URL = process.env.GNL_PG_URL;
+const GDPR_STORES: Array<[string, boolean, () => Promise<any>]> = [
+  ['sqlite', true, async () => new SqliteStorage(':memory:')],
+  ['postgres (real)', !!PG_URL, async () => new PostgresStorage({ connectionString: await freshPostgresDatabase(PG_URL!) })],
+];
+describe.each(GDPR_STORES)('4. GDPR on %s', (_name, on, makeStorage) => {
+  it.skipIf(!on)('purgeRun / eraseSubject / sweepRuns take a run\'s experiment records', async () => {
+    const storage = await makeStorage();
     const j = toJournal(storage);
+    const rec = recordsOf(j, 'a-memory-layout');
+    const derivedOf = async (id: string) => (await rec.listRecords('lab:exp')).filter((r) => r.key.includes(id));
     for (const [id, who] of [['p1', 'ayse'], ['p2', 'ayse'], ['p3', 'bob']] as const) {
       await runDurable({ runId: id, journal: j, model: reply(), prompt: 'hi', resourceId: who } as any);
-      await j.put(runRecordKey(id, 'derived', 'lab:exp:explain:1'), { v: 1, request: { system: 'Ayse prompt' } });
+      await rec.putRecord('lab:exp', `explain:${id}:1`, { v: 1, request: { system: 'Ayse prompt' } }, await rec.labelsOfRun(id));
     }
+    expect(await derivedOf('p1')).toHaveLength(1);
     await purgeRun(j as any, 'p1');
-    expect(await j.listKeys(runRecordPrefix('p1', 'derived'))).toEqual([]);
+    expect(await derivedOf('p1')).toEqual([]);
     await eraseSubject(storage as any, 'ayse');
-    expect(await j.listKeys(runRecordPrefix('p2', 'derived'))).toEqual([]);
-    expect(await j.listKeys(runRecordPrefix('p3', 'derived'))).toHaveLength(1);
+    expect(await derivedOf('p2')).toEqual([]);
+    expect(await derivedOf('p3')).toHaveLength(1);
     await sweepRuns(j as any, { olderThanMs: 1, now: Date.now() + 60_000 });
-    expect(await j.listKeys(runRecordPrefix('p3', 'derived'))).toEqual([]);
+    expect(await derivedOf('p3')).toEqual([]);
+    await storage.close?.();
   }, 60_000);
 });
 

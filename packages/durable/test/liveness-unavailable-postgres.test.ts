@@ -12,7 +12,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import { newStore, startNode, post, sleep, linesOf, stopNode, PG_BASE, type Node, type Store } from './detached/harness.js';
 import { FreezeProxy } from './detached/freeze-proxy.js';
-import { helperPool } from '../../../test/support/pg-admin.js';
+import { storeRowsOf } from './fixtures/store-rows.js';
 import { derivedRunId } from '../src/index.js';
 
 const cleanups: Array<() => Promise<unknown> | unknown> = [];
@@ -36,12 +36,19 @@ interface Trial {
 }
 
 async function trial(t: Trial) {
+  // Diagnostics only: each phase is printed as it is reached (with the time since the trial began), so a run that times out
+  // without a summary line shows where it stopped.
+  const t0 = Date.now();
+  const tag = `${t.moment}${t.dropLivenessMs !== undefined ? ' drop' : ''}${t.everyoneDropMs !== undefined ? ' everyone-drop' : ''}${t.retryOn !== undefined ? ` retry-on-${t.retryOn}` : ''}${t.workKey ? ' workKey' : ''}`;
+  const phase = (m: string) => console.log(`[liveness-unavailable ${tag} +${Date.now() - t0}ms] ${m}`);
+  phase('trial begins');
   const s: Store = newStore('postgres', 'luperm');
   const up = new URL(PG_BASE!);
   const proxies = ['A', 'B', 'C'].map((n) => new FreezeProxy({ host: up.hostname, port: Number(up.port || 5432) }, n));
   const nodes: Node[] = [];
   cleanups.push(async () => { await Promise.all(nodes.map(stopNode)); await Promise.all(proxies.map((p) => p.close().catch(() => undefined))); s.drop(); });
   await Promise.all(proxies.map((p) => p.start()));
+  phase('proxies started');
   // What the request names, and the run's id (the same string unless it names work).
   const named = `lup-${Date.now().toString(36)}`;
   const idOf = (n: string) => (t.workKey ? derivedRunId('agent:fixture', 'resource', 'alice', n) : n);
@@ -49,17 +56,25 @@ async function trial(t: Trial) {
   const againId = idOf(`${named}-again`); // the retry's run (retryOn); a derived id does not contain the first one's
   const env = { DN_TOOL_MS: t.moment === 'body' ? '3000' : '200', DN_WORDS: 'done', DN_SWEEP_MS: '300', DN_DEADLINE_MS: '90000', ...(t.workKey ? { DN_WORKKEY: '1' } : {}), ...(t.env ?? {}) };
   for (const p of proxies) nodes.push(await startNode({ ...s, where: p.urlFor(s.where) }, env));
-  // Every process warm (its store booted) before the run: a boot during the freeze would queue DDL behind A's open transaction.
-  for (const n of nodes) { const end = Date.now() + 15_000; while (Date.now() < end && !((await (await fetch(n.url('/stats'))).json()).store > 0)) await sleep(50); }
+  // Every process is warm once startNode returns: the node opens its store (init) before it says ready, so a boot cannot land in the freeze.
+  phase('three processes started and warm');
   const pa = proxies[0]!;
   const who = (pid: number) => ['A', 'B', 'C'][nodes.findIndex((n) => n.pid === pid)] ?? String(pid);
   let once = false;
-  if (t.moment === 'pre-body') pa.onClientData((c) => (!once && c.includes(`${runId}:tool:`) && c.includes('"status":"running"') ? ((once = true), 'freeze-after') : undefined));
+  // The moment A's call takes its claim: the store's INSERT of the call's row (its address `<run>:tool:<id>` and its state `running` are bound values of that statement).
+  if (t.moment === 'pre-body') pa.onClientData((c) => (!once && /INSERT INTO\s+"?\w*tool_calls"?/i.test(c.toString('latin1')) && c.includes(`${runId}:tool:`) && c.includes('running') ? ((once = true), 'freeze-after') : undefined));
   if (t.moment === 'ending') pa.onClientData((c) => (!once && !c.includes(':tool:') && (c.includes('"state":"completed"') || (c.includes(`${runId}:outcome`) && c.includes('"status":"completed"'))) ? ((once = true), 'freeze-before') : undefined));
   const res = await post(nodes[0]!, '/start', { runId: named });
   expect(res.status).toBe(202);
-  if (t.moment === 'body') { while (!linesOf(`${s.effects}.started`).length) await sleep(2); pa.freeze('all', 'inside body'); }
+  phase('run started (202)');
+  if (t.moment === 'body') {
+    let lastTick = Date.now();
+    while (!linesOf(`${s.effects}.started`).length) { await sleep(2); if (Date.now() - lastTick > 5000) { lastTick = Date.now(); phase('still waiting for the body to start'); } }
+    phase(`body started (${linesOf(`${s.effects}.started`).map((l) => who(Number(l.split(' ')[0]))).join(',')})`);
+    pa.freeze('all', 'inside body');
+  }
   for (let i = 0; i < 2000 && !pa.frozen; i++) await sleep(5);
+  phase(`A frozen: ${String(pa.frozen)}`);
   expect(pa.frozen, 'the moment came: A was frozen').toBe('all');
   if (t.everyoneDropMs !== undefined) {
     for (const p of proxies.slice(1)) p.freeze('all', 'with A');
@@ -67,23 +82,25 @@ async function trial(t: Trial) {
   } else if (t.dropLivenessMs !== undefined) { await sleep(t.dropLivenessMs); pa.dropServer('liveness'); await sleep(t.freezeMs - t.dropLivenessMs); }
   else await sleep(t.freezeMs);
   const held = pa.heldBytes;
+  phase(`freeze over, A's proxy held ${held} bytes; every proxy drops/thaws now`);
   if (t.livenessLagMs) { pa.thawAllButLiveness(); await sleep(t.livenessLagMs); }
   for (const p of proxies) p.thaw();
+  phase('proxies thawed; waiting for the run to end or park');
   // Until the run ends (its completion hook) or parks; then long enough for a late duplicate to show.
-  const rows = async () => {
-    const pool = helperPool(s.where);
-    try { return (await pool.query(`SELECT key, value FROM gnl_run_journal WHERE position($1 in key) > 0 OR position($2 in key) > 0`, [runId, againId])).rows.map((r: any) => [r.key, JSON.parse(r.value).json]) as Array<[string, any]>; }
-    finally { await pool.end(); }
-  };
+  const rows = () => storeRowsOf(s.where, [runId, againId]);
   const end = Date.now() + 30_000;
   let r: Array<[string, any]> = [];
+  let seenState = '';
   while (Date.now() < end) {
     r = await rows();
     const exec = r.find(([k]) => k.startsWith('__exec__'))?.[1];
+    const seen = `exec=${exec?.status} awaits=${String(exec?.awaits)} hooks=${linesOf(`${s.effects}.hooks`).length} bodies=${linesOf(`${s.effects}.started`).length} effects=${linesOf(s.effects).length} events=${r.filter(([k]) => k.includes(`${runId}:ev:`)).length} toolErrors=${r.filter(([k, v]) => k.includes(`${runId}:ev:`) && v?.kind === 'tool-error').length} tool=${r.find(([k]) => k.includes(`${runId}:tool:`))?.[1]?.status}`;
+    if (seen !== seenState) { seenState = seen; phase(`state changed: ${seen}`); }
     // Parked for a person ends the wait; parked on a call another attempt holds (`awaits`) is continued by a sweep.
-    if (linesOf(`${s.effects}.hooks`).length || (exec?.status === 'parked' && !exec.awaits)) break;
+    if (linesOf(`${s.effects}.hooks`).length || (exec?.status === 'parked' && !exec.awaits)) { phase(exec?.status === 'parked' && !exec.awaits ? 'parked for a person' : 'the completion hook ran'); break; }
     await sleep(200);
   }
+  if (Date.now() >= end) phase('the wait for the run to end or park ran out (30 s)');
   await sleep(2500);
   r = await rows();
   const events = r.filter(([k]) => k.includes(`${runId}:ev:`)).map(([, v]) => v).sort((a, b) => a.seq - b.seq);
@@ -112,6 +129,7 @@ async function trial(t: Trial) {
     let ev2: any[] = [];
     let exec2: any;
     const until = Date.now() + 30_000;
+    phase('the same request is sent again as a new run');
     while (Date.now() < until) {
       const r2 = await rows();
       ev2 = r2.filter(([k]) => k.includes(`${run2}:ev:`)).map(([, v]) => v).sort((a, b) => a.seq - b.seq);
@@ -119,6 +137,7 @@ async function trial(t: Trial) {
       if (linesOf(`${s.effects}.hooks`).some((l) => l.includes(run2)) || (exec2?.status === 'parked' && !exec2.awaits)) { ended = true; break; }
       await sleep(250);
     }
+    phase(`the second run ${ended ? 'ended' : 'did not end within 30 s'}`);
     await sleep(1500);
     const st2 = ev2.filter((e) => e.kind === 'status').map((e) => e.data.state);
     second = { ended, statuses: st2, last: st2.at(-1), exec: exec2?.status, toolErrors: ev2.filter((e) => e.kind === 'tool-error').map((e) => String(e.data?.error?.message ?? '').slice(0, 80)), effects: linesOf(s.effects).length, bodies: linesOf(`${s.effects}.started`).length };
@@ -143,7 +162,7 @@ describe.skipIf(!PG_BASE)('the database stops answering a healthy process (Postg
     expect(o.held).toBeGreaterThan(0);
     expect(o.statuses).not.toContain('completed');
     expect(o.exec).toBe('parked');
-    expect(o.last).toBe('waiting-approval');
+    expect(o.last, 'K-1/R12: a body that may have reached its effect waits on the outcome question, not an approval').toBe('waiting-outcome');
     expect(o.bodies.length).toBe(1);
     expect(o.effects.length, 'stopped before its effect').toBe(0);
   });

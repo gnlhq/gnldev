@@ -13,10 +13,11 @@
 // duplicates are impossible; a guard that silently does not hold is worse than one that was never
 // offered.
 import { describe, it, expect, vi } from 'vitest';
-import { runDurable, InMemoryStorage } from '../src/index.js';
+import { runDurable, readIncidents, InMemoryStorage } from '../src/index.js';
 import { tool } from 'ai';
 import { z } from 'zod';
 import { streamFromGenerate } from './mock.js';
+import { callRecordsOnStore } from './store-side-rows.js';
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 
@@ -128,9 +129,11 @@ describe('two identical side-effect calls in the same model step', () => {
       prompt: 'charge it',
     }).catch((e) => e);
     expect(charges()).toBe(1);
-    const texts: string[] = [];
-    for (const k of await journal.listKeys('')) texts.push(JSON.stringify(await journal.get(k)));
-    expect(texts.join(' ')).toContain('NOT EXECUTED');
+    // The run's records on the store (no key-value reads): one call has its record (it ran), the refused one is on the run's incident record.
+    expect((await callRecordsOnStore(journal, 'same-block-msg')).length, 'setup: the call that ran has its record, the refused one has none').toBe(1);
+    const incidents = await readIncidents(journal, 'same-block-msg');
+    expect(incidents.length, 'setup: the refusal is recorded').toBeGreaterThan(0);
+    expect(incidents.map((i) => i.message).join(' ')).toContain('NOT EXECUTED');
   });
 
   it("idempotency: 'args' collapses them onto one journal record", async () => {

@@ -23,21 +23,26 @@
  * erased from, or the erasure refuses. What lives OUTSIDE the storage — another package's records in
  * its own format, or a memory kept in some other database — comes in as an eraser.
  */
-import { purgeResource, purgeThread } from './retention.js';
+import { StoreMemoryHandle, StoreWorkHandle } from './store-handles.js';
+import { ownedPrefix } from './owned-name.js';
+import { eraseThread, purgeResource } from './retention.js';
 import { runsInFlight } from './model.js';
 import { threadRecordOwner, assertRootOutsideOrganizations } from './storage.js';
-import { ownedPrefix } from './owned-name.js';
-import { threadOwnerOf, threadOwnerKey } from './thread-owner.js';
-import { withOrg, isOrganizationKey, parseOrganizationKey, orgPrefix, ORG_KEY_PREFIX, ORG_RECORD_PRE } from './organization.js';
+import { threadOwnerOf } from './thread-owner.js';
+import { withOrg, isOrganizationKey, parseOrganizationKey, ORG_KEY_PREFIX } from './organization.js';
 import { orgVectorDelete, orgStorageScopeOf, withOrgStorage } from './org-storage.js';
 import { toJournal, isStorage, workingMemoryScope, legacyWorkingMemoryScope, MEMORY_PARTITION } from './storage.js';
-import { memKey, MEM_LEAVES, semanticLogKey } from './memory.js';
 import type { Memory } from './memory.js';
-import { runKeys, listRunsWhere } from './journal.js';
+import { listRunsWhere } from './journal.js';
 import type { Journal } from './journal.js';
-import type { MemoryStore, Storage, WorkStore } from './storage.js';
+import type { MemoryStore, Storage } from './storage.js';
+import { assertRecordedAttached, attachedEraser, attachedVectorStores, onAttached } from './attached-vectors.js';
 import { refuseUnknownNames } from '@gnldev/options';
-import { ERASE_SUBJECT_NAMES, RESERVED_ROOT_THREADS_NAMES, SUBJECT_RUNS_NAMES } from './option-names.js';
+import { memoryScopeOf, scopeOf } from './store-scope.js';
+import { ERASE_SUBJECT_NAMES, FIND_ERASURES_NAMES, SUBJECT_RUNS_NAMES } from './option-names.js';
+import type { ErasureReceipt } from './store/erasure/types.js';
+export { assertRootWorkForErasure } from './contract/erase.js';
+
 
 /**
  * One package's share of an erasure (`jobEraser`, `triggerEraser`, `eventEraser`), or a store outside the
@@ -70,13 +75,21 @@ export interface EraseOptions {
    * messages it found nowhere, and it lists those in `unreachedThreads`.
    */
   memory?: Storage;
+  /**
+   * Also delete the cross-run (args-mode, `idempotencyWindow: 'cross-run'`) tool-call records this person owns, with
+   * their late reports, and blank their copies in other runs. Default `false`: such a record belongs to the window, not
+   * to a run or a thread, so the erasure leaves it (as 0.18 did). A record still running or in doubt is kept either way
+   * and counted in `keptCrossRunCalls`.
+   */
+  deleteCrossRunCalls?: boolean;
 }
 
 export interface EraseReport {
+  /** Rows deleted from the tables that hold what the run journal held (one record of 0.18 may be several rows: a run's row and its details, a step and its late report). */
   journalRows: number;
-  /** Owned log records (jobs, events, their depth-index records) found by id prefix. */
+  /** The person's jobs and events deleted. */
   workRecords: number;
-  /** Threads removed from a memory store, with their messages, observations and working memory. Only threads a store actually held. */
+  /** Threads purged whole, with their messages, observations and working memory (a store-kept memory's, the built-in basic memory's among them). Only threads a store actually held. */
   memoryThreads: number;
   /** Working-memory records removed: the person's own (`workingMemoryScope.resource`, and the 0.6 key `res:<id>`). */
   workingMemory: number;
@@ -85,32 +98,19 @@ export interface EraseReport {
    * reached. Most often a memory kept in another storage: pass it as `memory`. Not empty means the
    * erasure did NOT reach everything, whatever the other counts say.
    *
-   * Also lists, for an erasure outside organizations, this person's threads that 0.9 let the root
-   * create under an `org:` id and that are not certainly the root's (`findReservedRootThreads`,
-   * `rootOnly: false`): they may be an organization's, so they are not deleted here. The certain ones
-   * are erased like any other thread. Decide each one, move it with `migrateReservedRootThreads`
-   * (@gnldev/memory, naming it in `threadIds`), and erase again.
+   * Also lists, for an erasure outside organizations, this person's threads under an `org:` id in a
+   * memory store kept outside the store (a `MemoryStore` port) that are not certainly the root's
+   * (`rootOnly: false`): they may be an organization's, so they are not deleted here. The certain ones
+   * are erased like any other thread. A root row of the store's own under such an id is the root's (the store keeps
+   * organizations apart by `org_id`) and is erased with her other threads, never listed here.
    */
   unreachedThreads: string[];
   /** What each eraser removed, by its name. */
   byEraser: Record<string, number>;
-}
-
-/**
- * Refuses an organization's view of the work store in an erasure. Owned jobs and events live in the
- * ROOT work log — their owner, organization included, is in their id — so the organization's view holds
- * none of them, and its `deleteIdPrefix` cannot be confined: the port deletes by id prefix in every
- * namespace. `eraseSubject`, `jobEraser` and `eventEraser` all ask this, so the three say one thing.
- */
-export function assertRootWorkForErasure(work: WorkStore | undefined, who: string): void {
-  const org = work ? orgStorageScopeOf(work) : undefined;
-  if (org !== undefined) {
-    throw new Error(
-      `${who} was handed organization '${org}''s work store. A person's jobs and events live in the root work log, ` +
-        "with their organization in their id, so this view holds none of them. Pass the root storage (its `work`), " +
-        'and name the organization with `{ orgId }`.',
-    );
-  }
+  /** Set only with `deleteCrossRunCalls`: her cross-run tool-call records kept because still running or in doubt. */
+  keptCrossRunCalls?: number;
+  /** The id of the erasure's receipt (`gnl erasures find <id>` prints it); a line written about the erasure names this, never the person. */
+  erasureId?: string;
 }
 
 /** The memory store answering "whose thread", the one question `threadOwnerOf` asks a memory. */
@@ -119,6 +119,10 @@ const ownerAsker = (store: MemoryStore): Memory =>
 
 /** Does this store hold anything of the thread — its record, a message, or its working memory? */
 async function holdsThread(store: MemoryStore, threadId: string): Promise<boolean> {
+  // A bundled store's memory handle is the store's rows, where the run's admission writes the thread's owner row
+  // whatever memory keeps its messages: the store-kept rule (journalHoldsThread) decides, so a thread whose messages
+  // live in another storage is reported unreached, not counted as erased here.
+  if (store instanceof StoreMemoryHandle) return journalHoldsThread(store as unknown as Journal, threadId);
   if ((await store.getThread(threadId)) !== undefined) return true;
   if ((await store.getMessages(threadId, { limit: 1 })).items.length > 0) return true;
   const legacy = legacyWorkingMemoryScope.thread(threadId);
@@ -126,15 +130,21 @@ async function holdsThread(store: MemoryStore, threadId: string): Promise<boolea
     || (legacy !== undefined && (await store.getWorkingMemory(legacy)) !== undefined);
 }
 
-/** Does the journal hold the thread's messages (a journal-kept memory, `BasicMemory`)? */
+/** Is the thread a store-kept memory's (`AgentMemory`, `BasicMemory`, `SemanticMemory`): its record, messages or working memory in the store? */
 async function journalHoldsThread(runs: Journal, threadId: string): Promise<boolean> {
-  for (const leaf of MEM_LEAVES) {
-    let key: string;
-    try { key = memKey(threadId, leaf); } catch { return false; }
-    if ((await runs.get(key)) !== undefined) return true;
-  }
-  // SemanticMemory (@gnldev/rag) keeps the thread's messages in its own log; purgeThread erases it.
-  return (await runs.get(semanticLogKey(threadId))) !== undefined;
+  // Their record, messages and working memory are the store's `threads`, `messages` and `working_memory` (B5-S3, B12);
+  // purgeThread erases them with the thread. No journal record of the thread is read (0.18's `mem:<thread>:working` is
+  // carried by `gnl upgrade`).
+  const s = await memoryScopeOf(runs, 'eraseSubject');
+  if ((await s.store.memory.getWorkingMemory({ ...s.at, key: workingMemoryScope.thread(threadId) })) !== undefined) return true;
+  if ((await s.store.memory.getMessagesPage({ ...s.at, threadId, limit: 1 })).items.length > 0) return true;
+  if ((await s.store.memory.getThread({ ...s.at, threadId })) === undefined) return false;
+  // A `threads` row alone is not the thread's memory: the run's admission writes it (the thread's owner record) whatever
+  // memory the agent keeps its messages in. A row with no messages is a store-kept memory's thread only when no run was
+  // run on it (created by the memory itself, still empty); a thread runs were run on whose messages are not here kept
+  // them in another storage (`createGnl({ storage, memory: memoryPreset(other) })`) — or nowhere — and is not this
+  // store's to count as erased.
+  return (await s.store.reads.listAllRuns({ ...s.at, threadId })).length === 0;
 }
 
 /** Every thread the store lists for this person. Outside organizations, an organization's thread (`org:<id>:…`) is a namesake's. */
@@ -149,7 +159,7 @@ async function listedThreads(store: MemoryStore, resourceId: string, outsideOrga
   return out;
 }
 
-/** A thread in the ROOT store whose id is in the organizations' reserved space — see `findReservedRootThreads`. */
+/** A thread in a ROOT memory store whose id is in the organizations' reserved space (see `reservedThreadVerdict`). */
 export interface ReservedRootThread {
   id: string;
   resourceId: string;
@@ -159,7 +169,7 @@ export interface ReservedRootThread {
    * shaped like an organization's thread (`org:acme:support`) and nothing says whose it is — it may be
    * that organization's own (0.9 registered no organization, a memory-only thread leaves no record, and
    * 0.9's gate BACKFILLED a root record from the store's resourceId even for a refused root request),
-   * so it is not guessed; decide by hand and name it in `migrateReservedRootThreads`'s `threadIds`.
+   * so it is not guessed; it is decided by hand.
    */
   rootOnly: boolean;
 }
@@ -168,31 +178,31 @@ export interface ReservedRootThread {
 type ReservedVerdict = 'organization' | 'root' | 'undecided';
 
 /**
- * THE question for a thread in the root store under an `org:` id: is it certainly the ROOT's? Asked by
- * `findReservedRootThreads` (so `migrateReservedRootThreads`) and by the root `eraseSubject` — one
- * answer, so the finder cannot list as the root's what the erasure would then delete, or the reverse.
+ * THE question for a thread in a root memory store under an `org:` id: is it certainly the ROOT's? Asked
+ * by the root `eraseSubject` (the upgrade from 0.18 asks the same question, `placeOfThread`).
  *
- *  1. An owner record the ORGANIZATION wrote (`org:<id>:thread:<t>:owner`) decides first: its own.
- *  2. A root record with `backfilled: true` is NOT evidence. The gate wrote it by copying the store's
- *     `resourceId` — the organization's own user, for an organization's thread — and 0.9 wrote it even
- *     for a root request it then refused (measured on the 0.9.0 fixture: the default migration moved
- *     acme's `t-run` to `legacy-org:acme:t-run`, acme read nothing, and the root user read its secret).
- *  3. Certainly the root's: an id no organization's view can produce (`org:123`, `org::x`), or a root
- *     owner record the root wrote itself (its first run on a thread that did not exist yet).
- *  4. Anything else: undecided. Never guessed in either direction.
+ *  1. The ORGANIZATION's own `threads` row under the id decides first: its own.
+ *  2. Certainly the root's: an id no organization's view can produce (`org:123`, `org::x`).
+ *  3. Anything else: undecided. Never guessed in either direction. The journal's owner records (0.18's
+ *     `thread:<t>:owner`, a root one written by the root itself or backfilled by 0.9's gate) are no longer read:
+ *     `gnl upgrade` carried them into the store's `threads` rows, and the root scope cannot name an `org:` id there.
  */
 async function reservedThreadVerdict(runs: Journal, threadId: string): Promise<ReservedVerdict> {
   const shaped = parseOrganizationKey(threadId);
   if (shaped === undefined) return 'root';
-  if ((await runs.get(orgPrefix(shaped.orgId) + threadOwnerKey(shaped.rest))) !== undefined) return 'organization';
-  const rec = await runs.get<{ backfilled?: unknown } | null>(threadOwnerKey(threadId));
-  if (rec !== undefined && rec !== null && rec.backfilled !== true) return 'root';
+  // The organization's own `threads` row (the store keeps organizations apart by `org_id`): a thread written through
+  // its view — by its runs, its memory or its port — is its own, and a root erasure never names it.
+  {
+    const s = await memoryScopeOf(withOrg(runs, shaped.orgId), 'eraseSubject');
+    if ((await s.store.memory.threadOwnership({ ...s.at, threadId: shaped.rest })).exists) return 'organization';
+  }
   return 'undecided';
 }
 
 /** The reserved-space threads one memory store holds that are not an organization's, by `reservedThreadVerdict` over `runs`. */
 async function reservedThreadsIn(store: MemoryStore, runs: Journal, resourceId?: string): Promise<ReservedRootThread[]> {
   const out: ReservedRootThread[] = [];
+  const bundled = store instanceof StoreMemoryHandle;
   let cursor: string | undefined;
   do {
     // The whole reserved space: a code-only partition no organization's view uses.
@@ -204,33 +214,13 @@ async function reservedThreadsIn(store: MemoryStore, runs: Journal, resourceId?:
       if (!isOrganizationKey(t.id)) continue; // a store that ignores the partition lists the root's too
       if (resourceId !== undefined && t.resourceId !== resourceId) continue; // …or ignores the filter
       const verdict = await reservedThreadVerdict(runs, t.id);
-      if (verdict !== 'organization') out.push({ id: t.id, resourceId: t.resourceId, rootOnly: verdict === 'root' });
+      // A bundled store's own row is the root's whatever its id looks like: the store keeps organizations apart by
+      // `org_id`, so no organization reads or owns it (U2: it is deleted, so it is never reported unreached).
+      if (verdict !== 'organization') out.push({ id: t.id, resourceId: t.resourceId, rootOnly: verdict === 'root' || bundled });
     }
     cursor = page.nextCursor;
   } while (cursor !== undefined);
   return out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-}
-
-/**
- * Threads 0.9 let the ROOT scope create under an id in the organizations' reserved space (`org:…`).
- *
- * 0.9's root `AgentMemory` accepted any thread id. Now the root scope cannot name an `org:` id
- * (`ReservedThreadIdError`) and its scans skip them, so such a thread is unreachable from the root —
- * and one shaped like an organization's (`org:acme:support`) is READ by that organization, whose view
- * resolves `support` to the same physical id. `migrateReservedRootThreads` (@gnldev/memory) moves them
- * to a free id; the root `eraseSubject` erases the person's certain ones and lists the undecided ones.
- *
- * Whose each one is: `reservedThreadVerdict` — an organization's owner record excludes it; only an id no
- * organization can produce, or a root owner record the root wrote itself (not a backfilled one), makes
- * it `rootOnly`; anything else is listed as undecided, never guessed.
- */
-export async function findReservedRootThreads(storage: Storage, opts: { resourceId?: string } = {}): Promise<ReservedRootThread[]> {
-  refuseUnknownNames('findReservedRootThreads', opts, RESERVED_ROOT_THREADS_NAMES);
-  if (orgStorageScopeOf(storage) !== undefined) {
-    throw new Error('@gnldev/durable: findReservedRootThreads takes the root storage — an organization\'s view has no root threads');
-  }
-  if (!storage.memory) return [];
-  return reservedThreadsIn(storage.memory, toJournal(storage.runs), opts.resourceId);
 }
 
 /** A storage handed in as `memory`: the root one, with a memory store; `storage` itself counts once. */
@@ -247,6 +237,22 @@ function memoryHome(storage: Storage, memory: Storage | undefined): Storage | un
     );
   }
   return memory;
+}
+
+/**
+ * "erase a person" on the journal's store, whole (plan A13): her triggers, jobs, batches, runs, person-keyed rows, side
+ * rows, answers, suggestions, threads and events, the erasers outside the store, her audit lines anonymised, and the
+ * receipt last. The package erasers handed in (`jobEraser`, `triggerEraser`, `eventEraser`, a developer's) run inside
+ * it, after the store's own steps and before the receipt.
+ */
+async function eraseOnStore(runs: Journal, subjectId: string, orgId: string | undefined, erasers: readonly SubjectEraser[], deleteCrossRunCalls: boolean | undefined) {
+  const s = await scopeOf(runs, 'eraseSubject');
+  const owner = { resourceId: subjectId, ...(orgId !== undefined ? { orgId } : {}) };
+  return s.store.erasure.eraseSubject({
+    ...s.at, subjectId,
+    ...(deleteCrossRunCalls !== undefined ? { deleteCrossRunCalls } : {}),
+    erasers: erasers.map((e) => ({ name: e.name, erase: () => e.erase(owner) })),
+  });
 }
 
 /** One of a person's runs, as `subjectRuns` sees it. */
@@ -300,14 +306,15 @@ export async function subjectRuns(storage: Storage, resourceId: string, opts: { 
 /**
  * Erase one person from a storage: runs, threads (journal- and memory-store-kept, with their
  * observational-memory records and vectors), working memory (0.7 and 0.6 keys), documents, and owned
- * jobs and events; plus what the erasers hand in, and a memory kept in another storage (`memory`).
- * `storage` is the ROOT storage; `orgId` names the person's organization.
+ * jobs and events; plus what the erasers hand in, and a memory kept in another storage (`memory`). Ends with the
+ * store's erasure of the person (her audit lines anonymised, a receipt of the erasure written; `gnl erasures find`).
+ * `storage` is the ROOT storage; `orgId` names the person's organization; `deleteCrossRunCalls` also takes her
+ * cross-run tool-call records.
  *
  * The report counts what was deleted, never what was looked for: a thread whose owner record names
  * this person but that no store held is not counted — it is listed in `unreachedThreads`.
  *
- * Refuses, before deleting anything, a storage whose journal cannot `deletePrefix`, whose work store
- * cannot `deleteIdPrefix`, or whose vector store cannot delete (or, without an organization, cannot
+ * Refuses, before deleting anything, a storage whose journal cannot `deletePrefix`, or whose vector store cannot delete (or, without an organization, cannot
  * confine the delete to documents outside organizations) — and the same of the `memory` storage.
  */
 export async function eraseSubject(storage: Storage, resourceId: string, opts: EraseOptions = {}): Promise<EraseReport> {
@@ -330,11 +337,17 @@ export async function eraseSubject(storage: Storage, resourceId: string, opts: E
   const home = memoryHome(storage, opts.memory);
   const journal = toJournal(storage.runs);
   const homeJournal = home ? toJournal(home.runs) : undefined;
-  const work = storage.work;
-  if (work && typeof work.deleteIdPrefix !== 'function') {
-    throw new Error('@gnldev/durable: eraseSubject was given a work store that cannot delete by id prefix, so this person\'s jobs and events cannot be erased');
+  // Her jobs and events are the store's rows, erased by the store's erasure below (the work handle's own deletes are
+  // not called: the store's `jobs` and `events` rows are where they are kept).
+  const erasers = opts.erasers ?? [];
+  for (const [n, e] of erasers.entries()) {
+    if (!e || typeof e.name !== 'string' || typeof e.erase !== 'function') throw new TypeError(`@gnldev/durable: eraseSubject's erasers[${n}] must be { name, erase(owner) }`);
   }
   const outside = opts.orgId === undefined;
+  // The external vector stores attached to the storage, or to the `memory` storage (attachVectorStore).
+  const attached = attachedVectorStores(storage, home);
+  // A store recorded as attached but not attached in this process: refused here, before anything goes.
+  await assertRecordedAttached({ subjectId: resourceId, ...(outside ? {} : { orgId: opts.orgId! }) }, storage, home);
   // The memory storage's documents are erased too (observational-memory vectors live there when
   // `omVectors.store` is its vector store) — unless they are the same store.
   const homeVectors = home?.vectors && home.vectors !== storage.vectors ? home.vectors : undefined;
@@ -361,16 +374,20 @@ export async function eraseSubject(storage: Storage, resourceId: string, opts: E
   if (home) stores.push({ store: view(home).memory!, runs: outside ? homeJournal! : withOrg(homeJournal!, opts.orgId!) });
   const asker = stores[0] ? ownerAsker(stores[0].store) : undefined;
 
-  // Threads first, while the owner records still exist: the ones this person owns, by the ONE question.
-  // A store that keeps the owner in a column lists this person's records (the placed ones and every one
-  // not placed yet, decided from the record — `listOwnerRecords`); any other is asked for every thread's
-  // record. Each is checked below with threadOwnerOf either way: the listing names candidates, the
-  // record decides.
+  // Threads first, while their owner rows still exist: the ones this person owns, by the ONE question. The store's
+  // `threads` rows name them (the "my threads" index); each is checked below with threadOwnerOf either way: the listing
+  // names candidates, the row decides. The journal's owner records (0.18's `thread:<t>:owner`) are not listed: `gnl
+  // upgrade` carried them into the store.
   const ownedByRecord = new Set<string>();
-  const ownerKeys = runs.listOwnerRecords
-    ? await runs.listOwnerRecords(resourceId, { prefix: 'thread:' })
-    : await runs.listKeys('thread:');
-  for (const k of ownerKeys) if (k.startsWith('thread:') && k.endsWith(':owner')) ownedByRecord.add(k.slice('thread:'.length, -':owner'.length));
+  // The person's threads whose record is the store's `threads` row (a store-kept memory: `AgentMemory`, `BasicMemory`):
+  // each is erased below as a thread is — its runs, its state and its observation vectors, an anonymous-era one included
+  // — not only by the store's own erasure of her rows, which cannot reach a developer's vector store.
+  // Counted as a memory store's threads (`memoryThreads`), as 0.18 counted them in its memory store; her own working
+  // memory there too (`workingMemory`).
+  {
+    const s = await memoryScopeOf(runs, 'eraseSubject');
+    for (const t of await s.store.memory.listThreads({ ...s.at, resourceId })) ownedByRecord.add(t.id);
+  }
   // Outside organizations, a thread under an `org:` id is the root's to erase only when it is CERTAINLY
   // the root's (`reservedThreadVerdict`); an organization's goes with that organization's erasure, and
   // an undecided one is reported, not deleted. Asked before `threadOwnerOf`, which would backfill.
@@ -381,45 +398,77 @@ export async function eraseSubject(storage: Storage, resourceId: string, opts: E
     return v;
   };
   const reserved: ReservedRootThread[] = [];
-  const deleted: Array<{ thread: string; store: MemoryStore; runs: Journal }> = [];
+  const deleted: Array<{ thread: string; store: MemoryStore; runs: Journal; counted: boolean }> = [];
   const reached = new Set<string>();
   let workingMemory = 0;
   for (const { store, runs: memRuns } of stores) {
     // This person's threads in the reserved space of this store; the certain ones are erased here.
     const mine = outside ? await reservedThreadsIn(store, runs, resourceId) : [];
     reserved.push(...mine);
+    const rootHere = new Set(mine.filter((t) => t.rootOnly).map((t) => t.id));
     const candidates = new Set<string>([
-      ...(await listedThreads(store, resourceId, outside)), ...ownedByRecord, ...mine.filter((t) => t.rootOnly).map((t) => t.id),
+      ...(await listedThreads(store, resourceId, outside)), ...ownedByRecord, ...rootHere,
     ]);
     for (const t of candidates) {
-      if (outside && isOrganizationKey(t) && (await verdictOf(t)) !== 'root') continue;
+      if (outside && isOrganizationKey(t) && !rootHere.has(t) && (await verdictOf(t)) !== 'root') continue;
       if ((await threadOwnerOf(runs, ownerAsker(store), t)).owner !== resourceId) continue;
-      // Counted only when the store held it: a thread found by its owner record may live elsewhere.
-      if (!(await holdsThread(store, t))) continue;
-      deleted.push({ thread: t, store, runs: memRuns });
+      // Counted only when the store held it: a thread found by its owner record may live elsewhere. A bundled store's
+      // handle whose `threads` row is all it holds of the thread (the owner row a run's admission writes) is still
+      // deleted here, so it is reached (not in `unreachedThreads`), only not counted as a memory thread.
+      const held = await holdsThread(store, t);
+      if (!held && !(store instanceof StoreMemoryHandle && (await store.getThread(t)) !== undefined)) continue;
+      deleted.push({ thread: t, store, runs: memRuns, counted: held });
       reached.add(t);
     }
-    for (const key of [workingMemoryScope.resource(resourceId), legacyWorkingMemoryScope.resource(resourceId)]) {
-      if (await store.deleteWorkingMemory(key)) workingMemory++;
+    // A bundled store's memory handle is the store's rows (store-handles.ts): the store's own delete below reaches them, once.
+    if (!(store instanceof StoreMemoryHandle)) {
+      for (const key of [workingMemoryScope.resource(resourceId), legacyWorkingMemoryScope.resource(resourceId)]) {
+        if (await store.deleteWorkingMemory(key)) workingMemory++;
+      }
     }
+  }
+  // Her own working memory in the store's `working_memory` — this store's, and the `memory` storage's store's.
+  for (const j of new Set(stores.map((x) => x.runs).concat(runs))) {
+    const s = await memoryScopeOf(j, 'eraseSubject');
+    if (await s.store.memory.deleteWorkingMemory({ ...s.at, key: workingMemoryScope.resource(resourceId) })) workingMemory++;
   }
   // Threads the record gives this person and no memory store held: kept in the journal (BasicMemory),
   // or somewhere this erasure was not shown. Asked before `purgeResource` removes the owner records.
   const unreachedThreads: string[] = [];
   const journalKept: string[] = [];
   const journalSide: string[] = [];
+  // Threads whose memory the `memory` storage's store keeps (its `threads` and `messages`): erased there and here.
+  const homeRuns = home ? stores[stores.length - 1]!.runs : undefined;
+  const homeKept: string[] = [];
+  if (homeRuns) {
+    // The `memory` storage's own owner rows name her threads too: a thread this store holds no record of is found there.
+    const s = await memoryScopeOf(homeRuns, 'eraseSubject');
+    for (const t of await s.store.memory.listThreads({ ...s.at, resourceId })) {
+      if (!(outside && isOrganizationKey(t.id))) ownedByRecord.add(t.id);
+    }
+  }
   for (const t of ownedByRecord) {
     if (reached.has(t)) continue;
     if (outside && isOrganizationKey(t)) {
       const v = await verdictOf(t);
       if (v === 'organization') continue; // the organization's: its own erasure (`{ orgId }`) reaches it
       if (v === 'undecided') {
-        // The record does not say whose it is; it is neither deleted nor guessed — named, when it names this person.
-        if ((await runs.get<{ resourceId?: string }>(threadOwnerKey(t)))?.resourceId === resourceId) unreachedThreads.push(t);
+        // Nothing says whose it is; it is neither deleted nor guessed — named (a listing named this person).
+        unreachedThreads.push(t);
         continue;
       }
     }
-    if ((await threadOwnerOf(runs, asker, t)).owner !== resourceId) continue;
+    const ownerHere = (await threadOwnerOf(runs, asker, t)).owner;
+    // Kept by the `memory` storage's store: erased there, with what this store keeps of it. Hers when that store's row
+    // names her, or names nobody (a memory's own append opens its row unowned) and this store's record names her.
+    if (homeRuns && (await journalHoldsThread(homeRuns, t))) {
+      const there = (await threadOwnerOf(homeRuns, undefined, t)).owner;
+      if (there === resourceId || (there === undefined && ownerHere === resourceId)) {
+        homeKept.push(t);
+        continue;
+      }
+    }
+    if (ownerHere !== resourceId) continue;
     // A journal-kept thread (BasicMemory, SemanticMemory) is erased here, by its owner record: it used
     // to be reached only through a run of this person, so a thread with none kept every message and
     // the report named nothing.
@@ -435,33 +484,43 @@ export async function eraseSubject(storage: Storage, resourceId: string, opts: E
   }
   // Threads 0.9 let the root create under an `org:` id: the certain ones were erased above; every other
   // one of the person's in that space is reported — undecided, so this erasure did not take it (if it is
-  // an organization's, that organization's erasure, `{ orgId }`, does) — with the way through
-  // (`findReservedRootThreads` / `migrateReservedRootThreads` with `threadIds`, then erase again).
+  // an organization's, that organization's erasure, `{ orgId }`, does).
   for (const t of reserved) if (!reached.has(t.id)) unreachedThreads.push(t.id);
   let journalRows = 0;
   // Her threads, each deleted as a thread is (model.ts, `purgeThread`): its runs, its journal state, its
   // observation vectors, the memory store's half, and its owner record LAST — so an erasure killed
   // half-way leaves each thread still hers, found again by its record when the request is retried. In
   // the `memory` storage's journal too, where that memory kept its observation records. Not refused for
-  // a run in flight: an erasure takes what is there (`subjectRuns` is the order that stops a turn first).
+  // a run in flight, nor by a run a job, a fire or a batch item holds (`eraseThread`: the thread's runs go as an
+  // erasure's, ending their owners): an erasure takes what is there (`subjectRuns` is the order that stops a turn first).
   // Observation vectors go by thread: one indexed while the thread was anonymous has no owner label,
   // and the owner delete below does not see it.
-  const threadVectors = vectors || homeVectors
+  // A vector store attached to the storage (attachVectorStore) is one of them too: 0.18 erased it as the storage's
+  // `vectors`, observation vectors by thread included.
+  const threadVectors = vectors || homeVectors || attached.length
     ? {
       delete: async (where: Parameters<NonNullable<NonNullable<Storage['vectors']>['delete']>>[0]) => {
         let n = 0;
-        for (const v of [vectors, homeVectors && docs(homeVectors)]) if (v) n += await v.delete!({ ...where, ...(outside ? { outsideOrganizations: true } : {}) });
+        const at = { ...where, ...(outside ? { outsideOrganizations: true } : {}) };
+        for (const v of [vectors, homeVectors && docs(homeVectors)]) if (v) n += await v.delete!(at);
+        for (const a of attached) n += await onAttached(a, { subjectId: resourceId, ...(outside ? {} : { orgId: opts.orgId! }) }, () => (outside ? a.store : orgVectorDelete(a.store, opts.orgId!)).delete!(at));
         return n;
       },
     }
     : undefined;
-  const inThread = { allowInFlight: true, ...(threadVectors ? { vectors: threadVectors } : {}) } as const;
+  const inThread = { ...(threadVectors ? { vectors: threadVectors } : {}) } as const;
   for (const { thread, store, runs: memRuns } of deleted) {
-    if (memRuns !== runs) journalRows += await purgeThread(memRuns, thread, { allowInFlight: true });
-    journalRows += await purgeThread(runs, thread, { ...inThread, memory: store });
+    if (memRuns !== runs) journalRows += await eraseThread(memRuns, thread);
+    journalRows += await eraseThread(runs, thread, { ...inThread, memory: store });
   }
   // A journal-kept thread (BasicMemory, SemanticMemory) is the journal alone.
-  for (const t of [...journalKept, ...journalSide]) journalRows += await purgeThread(runs, t, inThread);
+  for (const t of [...journalKept, ...journalSide]) journalRows += await eraseThread(runs, t, inThread);
+  // A thread the `memory` storage's store keeps: its half there (messages, observations, working memory, its row), then
+  // this store's (her runs on it, its owner row).
+  for (const t of homeKept) {
+    journalRows += await eraseThread(homeRuns!, t);
+    journalRows += await eraseThread(runs, t, inThread);
+  }
   // Then what is hers beside her threads: the families her id names, her documents, her runs on no
   // thread of hers, the threads only a retention trace still names.
   journalRows += await purgeResource(runs, resourceId, {
@@ -470,9 +529,46 @@ export async function eraseSubject(storage: Storage, resourceId: string, opts: E
     ...(outside ? { outsideOrganizations: true } : {}),
   });
   if (homeVectors) journalRows += await docs(homeVectors)!.delete!({ owner: resourceId, ...(outside ? { outsideOrganizations: true } : {}) });
-  const owner = { resourceId, ...(opts.orgId !== undefined ? { orgId: opts.orgId } : {}) };
-  const workRecords = work ? await work.deleteIdPrefix!(ownedPrefix(owner)) : 0;
-  const byEraser: Record<string, number> = {};
-  for (const e of opts.erasers ?? []) byEraser[e.name] = (byEraser[e.name] ?? 0) + (await e.erase(owner));
-  return { journalRows, workRecords, memoryThreads: deleted.length, workingMemory, unreachedThreads: [...new Set(unreachedThreads)].sort(), byEraser };
+  // THE STORE'S ERASURE of the person LAST ("erase a person", plan A13): `purgeResource` above took what the store finds
+  // of hers that the journal also keeps records of (her threads, her runs, her own-scope side rows); this takes the rest
+  // of her rows by the store's own relations (her triggers, jobs and events, her rows in shared scopes blanked, her
+  // person records, her answers' personal columns, her suggestions), runs the erasers handed in, anonymises her audit
+  // lines and leaves the receipt. Killed half-way, the next call finds her `erasing` and finishes.
+  // The attached vector stores' erasers run there too, after the handed-in ones: a store that fails stops the erasure,
+  // named (`VectorStoreErasureError`), before the receipt, and a second call finishes it.
+  const onStore = await eraseOnStore(runs, resourceId, opts.orgId, [...erasers, ...attached.map(attachedEraser)], opts.deleteCrossRunCalls);
+  journalRows += onStore.journalRows;
+  // Her owned records in the root work log (`ownedPrefix`: the ids a background package writes under her name), on a
+  // bundled store's work handle (the store's `work_log` rows); `storage.work` of each storage this erasure reaches.
+  let ownedWork = 0;
+  for (const w of new Set([storage.work, home?.work])) {
+    if (w instanceof StoreWorkHandle) ownedWork += await w.deleteIdPrefix(ownedPrefix({ ...(opts.orgId !== undefined ? { orgId: opts.orgId } : {}), resourceId }));
+  }
+  workingMemory += onStore.workingMemory;
+  // A thread kept by the store's memory (the built-in basic memory's among them) counts as a memory thread (CHANGELOG I15).
+  const memoryThreads = deleted.filter((x) => x.counted).length + journalKept.length + homeKept.length + onStore.memoryThreads;
+  return {
+    journalRows, workRecords: onStore.workRecords + ownedWork, memoryThreads, workingMemory,
+    unreachedThreads: [...new Set([...unreachedThreads, ...onStore.unreachedThreads])].sort(), byEraser: onStore.byEraser,
+    ...(onStore.keptCrossRunCalls !== undefined ? { keptCrossRunCalls: onStore.keptCrossRunCalls } : {}),
+    erasureId: onStore.erasureId,
+  };
+}
+
+export type { ErasureReceipt };
+
+/**
+ * "Was this person erased?" (`gnl erasures find <id> [--org <org>]`): the receipts of the erasures of `subjectId` in the
+ * organization (`orgId`; absent or `''`: the root, a person with no organization), found by the keyed digest of the id
+ * under every key this process knows. A receipt holds who asked, when, and the counts, never the person's id. In an
+ * organization that adopted the root's rows, the root's receipts of the id too. `journal`: the ROOT journal of a store
+ * (`toJournal(storage)`), or the storage itself.
+ */
+export async function findErasures(journal: unknown, subjectId: string, opts: { orgId?: string } = {}): Promise<ErasureReceipt[]> {
+  refuseUnknownNames('findErasures', opts, FIND_ERASURES_NAMES);
+  if (typeof subjectId !== 'string' || subjectId === '') throw new TypeError('@gnldev/durable: findErasures needs the id of the person');
+  const s = await scopeOf(isStorage(journal) ? toJournal(journal.runs) : journal, 'findErasures');
+  // Through the root's port the organization is named (the root `''` when none); an organization's view is its own.
+  const orgId = opts.orgId ?? s.at.orgId;
+  return s.store.erasure.findErasures({ via: s.at.via, ...(orgId !== undefined ? { orgId } : {}), subjectId });
 }

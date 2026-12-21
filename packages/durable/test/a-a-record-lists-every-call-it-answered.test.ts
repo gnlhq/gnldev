@@ -9,6 +9,9 @@
 // an earlier request. The id is now added by compare-and-set over the record as read.
 //
 // Postgres runs when GNL_PG_URL is set.
+import { scopeOf } from '../src/store-scope.js';
+import { hookCalls } from './fixtures/hook-writes.js';
+import { windowOnStore, windowScopesOnStore } from './store-window-rows.js';
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { stepCountIs } from 'ai';
 import { z } from 'zod';
@@ -38,26 +41,23 @@ if (PG_URL) {
 }
 const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
-/** The journal, with the first `n` reads of a key held until all `n` have read — answered at the same moment. */
-function together(inner: Journal, match: (k: string) => boolean, n: number): Journal {
+/**
+ * The first `n` reads of the thread window's record of `pay` (the store's `readWindow`) held until all `n` have read —
+ * answered at the same moment. Hooked in place on the journal's store; returns the journal.
+ */
+async function together(inner: Journal, thread: string, n: number): Promise<Journal> {
   const waiting: Array<() => void> = [];
-  return new Proxy(inner, {
-    get(t, p) {
-      const v = (t as any)[p];
-      if (p === 'get') {
-        return async (k: string) => {
-          const out = await (t as any).get(k);
-          if (match(k) && n > 0) {
-            n--;
-            if (n === 0) for (const w of waiting.splice(0)) w();
-            else await new Promise<void>((r) => waiting.push(r));
-          }
-          return out;
-        };
-      }
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  });
+  await hookCalls(inner, async (c, next) => {
+    const key = (c.input as { key?: { scopeKind?: string; scopeId?: string; toolName?: string } } | undefined)?.key;
+    const out = await next();
+    if (c.name === 'toolCalls.readWindow' && key?.scopeKind === 'thread' && key.scopeId === thread && key.toolName === 'pay' && n > 0) {
+      n--;
+      if (n === 0) for (const w of waiting.splice(0)) w();
+      else await new Promise<void>((r) => waiting.push(r));
+    }
+    return out;
+  }, { scopeOf });
+  return inner;
 }
 
 const call = (toolName: string, toolCallId: string, input: object) => ({ type: 'tool-call', toolCallId, toolName, input: JSON.stringify(input) });
@@ -88,18 +88,21 @@ describe.each(STORES)('a record lists every call it answered — %s', (_name, ma
     expect(paid).toBe(1);
 
     const r2Model = model('b', [[call('pay', 'b-0', { order: 'O-1' }), call('pay', 'b-1', { order: 'O-1' })], [call('ship', 'b-2', {})]]);
-    const recordKey = (k: string) => k.startsWith(`xthr:${thread}:args-pay-`);
-    const first: any = await runDurable({ runId: `r2-${id}`, journal: together(root, recordKey, 2), model: r2Model, tools, ...opts } as any);
+    const first: any = await runDurable({ runId: `r2-${id}`, journal: await together(root, thread, 2), model: r2Model, tools, ...opts } as any);
     // The ids the record and the interrupt carry are GNL's: r1 asked `a-0` in step 0; r2 asked `b-0`,`b-1` in step 0, `b-2` in step 1.
     const r1c = (p: string) => mintCallId(p, `r1-${id}`, 0, 0);
     const r2c = (p: string, st: number, ix: number) => mintCallId(p, `r2-${id}`, st, ix);
     expect(first.interrupts?.[0]?.toolCallId).toBe(r2c('b-2', 1, 0));
     expect(paid).toBe(1);
 
-    const recordKeys = (await root.listKeys!(`xthr:${thread}:args-pay-`)).filter(recordKey);
-    expect(recordKeys).toHaveLength(1);
-    const record = await root.get<{ resolvedToolCallIds?: string[] }>(recordKeys[0]!);
-    expect.soft([...(record?.resolvedToolCallIds ?? [])].sort()).toEqual([r1c('a-0'), r2c('b-0', 0, 0), r2c('b-1', 0, 1)].sort());
+    const records = await windowScopesOnStore(root, { scopeKind: 'thread', scopeId: thread, toolName: 'pay' });
+    expect(records).toHaveLength(1);
+    const sc = await scopeOf(root, 'test');
+    const ids = new Map<string, string>();
+    for (const runId of [`r1-${id}`, `r2-${id}`]) for (const c of (await sc.store.toolCalls.listRunCalls({ ...sc.at, runId } as never)) as any[]) ids.set(c.callId, c.toolCallId);
+    const listed = (await sc.store.toolCalls.listRunCalls({ ...sc.at, runId: `r2-${id}` } as never) as any[]).find((c) => c.source)?.source;
+    const record = await windowOnStore(root, listed);
+    expect.soft([...(record?.resolvedCallIds ?? []).map((i) => ids.get(i) ?? i)].sort()).toEqual([r1c('a-0'), r2c('b-0', 0, 0), r2c('b-1', 0, 1)].sort());
 
     // The approval resumes r2: step 0 replays, and both of its calls are r2's own past.
     const resumed: any = await runDurable({ runId: `r2-${id}`, journal: root, model: r2Model, tools, approvals: { 'b-2': true }, ...opts } as any);

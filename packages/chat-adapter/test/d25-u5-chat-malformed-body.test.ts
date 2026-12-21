@@ -10,7 +10,7 @@ const model: any = {
   doGenerate: async () => { throw new Error('no gen'); },
   doStream: async () => ({ stream: new ReadableStream({ start(c) { for (const p of [{ type: 'stream-start', warnings: [] }, { type: 'text-start', id: '1' }, { type: 'text-delta', id: '1', delta: 'hi' }, { type: 'text-end', id: '1' }, { type: 'finish', finishReason: 'stop', usage }]) c.enqueue(p); c.close(); } }) }),
 };
-const app = () => createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model, maxSteps: 2 } } });
+const app = () => createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model, maxSteps: 2 } } }, { allowOpenAccess: true });
 const post = (body: unknown) => app().request('/agents/chat/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
 
 const bodies: Record<string, unknown> = {
@@ -46,7 +46,7 @@ describe('U5 chat surface malformed bodies', () => {
   });
   it('the REST door, through the chat surface, answers the same 400', async () => {
     const { createRestApi } = await import('../../server/src/index.js');
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { chat: { model, maxSteps: 2 } } } as any, { surfaces: [chatSurface()], protectionsBanner: false } as any) as (r: Request) => Promise<Response>;
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { chat: { model, maxSteps: 2 } } } as any, { allowOpenAccess: true, surfaces: [chatSurface()], protectionsBanner: false } as any) as (r: Request) => Promise<Response>;
     const r = await api(new Request('http://localhost/agents/chat/chat', { method: 'POST', headers: { 'content-type': 'application/json', host: 'localhost' }, body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }) }));
     expect(r.status).toBe(400);
     expect(((await r.json()) as any).error).toContain('no `parts` array');

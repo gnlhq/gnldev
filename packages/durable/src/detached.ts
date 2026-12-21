@@ -7,8 +7,8 @@
 //
 // Here the request starts the run and follows it:
 //
-//   · ONE EXECUTION PER RUN. An execution record (`__exec__:<scope>/<runId>#`, in the platform journal)
-//     names the process executing the run. A retry of the same run — in this process or another —
+//   · ONE EXECUTION PER RUN. The run's executor record (its `runs` row on the store: `exec_status`, the
+//     holder's process and hold) names the process executing the run. A retry of the same run — in this process or another —
 //     finds it and FOLLOWS the run instead of starting a second execution. The record is taken over only
 //     when its process is dead by the operating system or the database session (process-liveness.ts),
 //     never by its age: a frozen process keeps its runs.
@@ -24,31 +24,40 @@
 //     the runs are released and another process continues them at once.
 //
 // This module owns no HTTP: a door (REST, chat, AG-UI, MCP) or a plain script hands it a `launch`.
+import { readRunInput, withStoreEntries } from './store-run-view.js';
+import { ThreadNotLiveError, unlessPortMissing } from './store/errors.js';
+import { decodeStepRecord } from './step-record.js';
+import { declaredForHeldAttempt } from './store/steps/rules.js';
+import { asGenerateRecord } from './durable-model.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { DETACHED_RUNS_NAMES, FOLLOW_NAMES, EXEC_CANCEL_NAMES } from './option-names.js';
 import { randomUUID } from 'node:crypto';
-import { claim, runKeys, type Journal } from './journal.js';
-import { compareAndSet } from './attempt.js';
+import { type Journal, type ToolAttempt } from './journal.js';
 import { interruptsFromSteps } from './agent-stream.js';
 import { LIMIT_ERROR_CODES, BLOCKED_ERROR_CODES, RunBusyError } from './errors.js';
-import { limitBreachFromSteps, blockedFromSteps } from './run.js';
+import { limitBreachFromSteps, blockedFromSteps, isEndingRefusal } from './run.js';
 import { RUN_EVENT_VERSION, DELTA_KINDS, encodePart, errorData } from './event-codec.js';
-import { readRunOutcome, attemptEndOf } from './outcome.js';
+import { readRunOutcome, attemptEndOf, failRunOnStore } from './outcome.js';
 import { agentRunCanceled, cancelAgentRun } from './cancel.js';
 import {
   beginDrain, bindLiveness, giveBack, isDraining, isProcessLocal, livenessFor, inMemoryLiveness, LivenessUnavailableError,
   within, settledExceptOwn, outsideHeld, type ProcessLiveness,
 } from './process-liveness.js';
-import { appendRunEvent, endsFollow, lastRunEvent, readRunEvents, runEventPrefix, type RunEvent, type RunState } from './run-events.js';
+import { appendRunEvent, endsFollow, lastRunEvent, readRunEvents, readRunEventsBack, type RunEvent, type RunState } from './run-events.js';
 import { EXEC_PREFIX, execKey } from './exec-record.js';
-import { runRecordKey, runRecordPrefix, REPLAYED_RUN_RECORD_FAMILIES } from './run-id-grammar.js';
-import { settleErasedRun, deleteExactKey } from './model.js';
+import { settleErasedRun } from './model.js';
+import { scopeOf } from './store-scope.js';
+import type { CompletionRow } from './store/endings/types.js';
+import type { ExecutionRow } from './store/reads/types.js';
 import { runOwnerOf, type RawJournal } from './run-identity.js';
 import { erasureBaseline, runErasedSince, assertNotErased, type ErasureBaseline } from './erasure-fence.js';
 import { createHash } from 'node:crypto';
 import { holderIsLive, newHoldId, holdHere, releaseHold } from './liveness.js';
 import { executionGrant, continuesElsewhere, type ExecutionGrant } from './execution-grant.js';
-import { upgradeFormat } from './format.js';
+import { LivenessRequiredError } from './contract/errors.js';
+import { formatAnswerOf, isStoreUpgradeRefusal } from './own-store-format.js';
+export { LivenessRequiredError } from './contract/errors.js';
+
 
 /** The execution record: which process executes a run, and what another process needs to continue it. */
 export interface ExecRecord {
@@ -64,8 +73,11 @@ export interface ExecRecord {
    * here as given up — not as live because the process is.
    */
   hold?: string;
-  status: 'running' | 'parked' | 'released';
+  /** `ending`: the run has ended and its holder still owes the end hook and the notice (read as `running` by `pending()`). */
+  status: 'running' | 'parked' | 'released' | 'ending';
   at: number;
+  /** The run's attempt epoch as the record was read (what a take is conditioned on). */
+  epoch?: number;
   /**
    * What `resume` needs to find how to continue the run elsewhere (an agent's name) — never content and
    * never a person: this record lives in the platform journal, outside every organization's partition.
@@ -81,15 +93,19 @@ export interface ExecRecord {
    * run's journal) is what continues it. Any process's sweep continues the run as soon as that record holds
    * a result (a late attempt's, an operator's), and at `nextAt` to ask the tool again (`asks` so far,
    * backing off, at most OUTCOME_ASKS times — then only a result moves it, and `pending` says a person is needed).
+   * `person`: the outcome question of a call whose process died mid-body — a person's to answer
+   * (`declareInDoubtDone` / `declareInDoubtNotDone`): a caller's repeat re-asks it like any question.
    */
-  awaits?: { key: string; toolCallId?: string; asks: number; nextAt: number };
+  awaits?: { key: string; toolCallId?: string; asks: number; nextAt: number; person?: true; woken?: true };
 }
 
 /**
- * What starts or continues a run: an agent stream (a `streamDurable` / registry `stream` result). It may
- * carry `end` (`LaunchEnd`): work that belongs to the run's ENDING, done by whichever execution ends it.
+ * What starts or continues a run: an agent stream (a `streamDurable` / registry `stream` result). The
+ * function itself may carry `end` (`LaunchEnd`): work that belongs to the run's ENDING, done by whichever
+ * execution ends it — read off the launch, never off what it returns, so an execution that only closes a
+ * run (it launches nothing) finds it as the one that ran it does.
  */
-export type Launch = (signal: AbortSignal) => Promise<unknown>;
+export type Launch = ((signal: AbortSignal) => Promise<unknown>) & { end?: LaunchEnd };
 
 /**
  * A run's ending work (a background task's wake, deferred.ts): called when an execution ends the run
@@ -150,6 +166,9 @@ export interface DetachedRunsOptions {
  */
 export interface StartRequest { runId: string; scope?: string; launch: Launch; admit?: () => Promise<void>; meta?: Record<string, unknown>; resumeIntent?: boolean; onWaiting?: () => void }
 
+/** A canceled run's launch when it is taken over to write its ending: it runs nothing (executeBody ends it from its outcome first). */
+const closesCanceled: Launch = async () => ({ fullStream: (async function* () { /* nothing: the run is canceled */ })() });
+
 /** Whether the run's last event is its `canceled` ending (`executeBody` writes it, then the record goes). */
 async function endedCanceled(journal: Journal, runId: string): Promise<boolean> {
   const last = await lastRunEvent(journal, runId);
@@ -165,14 +184,50 @@ async function endedCanceled(journal: Journal, runId: string): Promise<boolean> 
  */
 async function runHasPast(journal: Journal, runId: string): Promise<boolean> {
   if (await lastRunEvent(journal, runId)) return true;
-  for (const family of REPLAYED_RUN_RECORD_FAMILIES) {
-    if ((await journal.listKeys(runRecordPrefix(runId, family as 'model' | 'tool'), { limit: 1 })).length > 0) return true;
-  }
-  return (await readRunOutcome(journal, runId)) !== undefined && (await journal.get(runKeys.input(runId))) === undefined;
+  const s = await scopeOf(journal, 'runHasPast');
+  return (await s.store.steps.readRun({ ...s.at, runId })).length > 0;
+}
+
+/** The run's executor record on the store (its `runs` row's executor columns), `undefined` when the run has no row. */
+async function readExec(journal: Journal, runId: string): Promise<CompletionRow | undefined> {
+  const s = await scopeOf(journal, 'DetachedRuns');
+  return s.store.endings.readCompletion({ ...s.at, runId });
+}
+
+/** What continues a run elsewhere (`resume`), from its row: the agent's name and, for a background call's run, which kind. */
+function metaOf(row: { entityName: string | null; startedBy: string | null }): Record<string, unknown> | undefined {
+  if (row.entityName === null) return undefined;
+  const deferred = row.startedBy === 'task' ? 'task' : row.startedBy === 'continuation' ? 'continuation' : undefined;
+  return { agent: row.entityName, ...(deferred ? { deferred } : {}) };
+}
+
+/** The executor record as `ExecRecord` (what `resume` and `pending()` read); `undefined` for a row with no record. */
+function recordOf(runId: string, scope: string | undefined, row: CompletionRow | ExecutionRow): ExecRecord | undefined {
+  const status = 'execStatus' in row ? row.execStatus : null;
+  if (status === null) return undefined;
+  const meta = metaOf(row);
+  const key = 'awaitsKey' in row && row.awaitsKey !== null ? row.awaitsKey : row.awaitsCallId;
+  return {
+    v: 1, runId, ...(scope !== undefined ? { scope } : {}), owner: row.holderProcessId ?? row.lastHolder ?? '', ...(row.holderHoldId !== null ? { hold: row.holderHoldId } : {}),
+    status, at: 0, epoch: row.attemptEpoch, from: 'eventsFromSeq' in row ? row.eventsFromSeq ?? 0 : 0, ...(meta ? { meta } : {}), ...(row.parkedReason !== null ? { reason: row.parkedReason } : {}),
+    ...(key !== null && row.awaitsCallId !== null ? { awaits: { key, toolCallId: row.awaitsCallId, asks: row.awaitsAsks ?? 0, nextAt: row.awaitsNextAtMs ?? 0, ...(row.awaitsPerson ? { person: true as const } : {}), ...(row.awaitsWoken ? { woken: true as const } : {}) } } : {}),
+  };
 }
 
 /** The reason a failed launch parks a run with (`execute`); a run parked on a call's outcome keeps `awaits` and is retried. */
 const NOT_CONTINUED = 'could not be continued: ';
+/** What became of a record through this process's writes in its last failed launch, kept per record key (`DetachedRuns.fates`) so the sweep's operator line says what happened without asking the store a second time. */
+type Fate = 'released-upgrade' | 'released' | 'removed' | 'parked';
+/**
+ * A FINAL refusal of a thread in an error or its causes: `ThreadNotLiveError` of a thread being deleted (`deleting`) or
+ * not there (`absent`) — neither comes back. A copy being built (`building`) becomes live: not final, tried again.
+ */
+function threadNeverLive(e: unknown): ThreadNotLiveError | undefined {
+  for (let x = e, n = 0; x !== null && x !== undefined && n < 8; x = (x as { cause?: unknown }).cause, n++) {
+    if (x instanceof ThreadNotLiveError) return x.state === 'deleting' || x.state === 'absent' ? x : undefined;
+  }
+  return undefined;
+}
 const notContinued = (rec: ExecRecord): boolean => rec.status === 'parked' && !rec.awaits && typeof rec.reason === 'string' && rec.reason.startsWith(NOT_CONTINUED);
 /** The ending a follower of such a run reads (not in the log): a failure that says the run waits for an operator. */
 function notContinuedEnding(runId: string, seq: number): RunEvent {
@@ -197,21 +252,6 @@ export type StartState = 'started' | 'attached' | 'took-over' | 'resumed' | 'fin
  * there sees this execution and its ending, never an earlier attempt's ending.
  */
 export interface Started { runId: string; state: StartState; from: number }
-
-/** A shared store and no process liveness: refused at construction (see the constructor). */
-export class LivenessRequiredError extends Error {
-  readonly code = 'liveness_required';
-  constructor() {
-    super(
-      '@gnldev/durable: this journal cannot say whether other processes reach it, and runs need to know whether ' +
-      'the process executing one is alive — guessed wrong, a live run is taken over and executed twice. Pass ' +
-      '`liveness` to createGnl (or DetachedRuns): `sqliteLiveness(dbPath)` or `await postgresLiveness({ connectionString })` ' +
-      'for a shared store, `inMemoryLiveness()` for a store only this process reaches. A SqliteStorage or ' +
-      'PostgresStorage passed as `storage` answers for itself.',
-    );
-    this.name = 'LivenessRequiredError';
-  }
-}
 
 /** Refused start: the process is draining (a door answers 503). */
 export class DrainingError extends Error {
@@ -242,9 +282,11 @@ interface Local {
   /** The launch's ending work (`LaunchEnd`). */
   end?: LaunchEnd;
   /** The call this execution stopped on with its outcome unknown (`waiting-outcome`). */
-  awaits?: { key: string; toolCallId?: string };
+  awaits?: { key: string; toolCallId?: string; person?: true };
   /** Its ending is decided (and about to be, or already, in the log): nothing more of it is to be followed. */
   ending?: boolean;
+  /** That ending ends the run (completed, failed, canceled): a start waits for it to settle and reads the settled run. */
+  final?: boolean;
 }
 
 /**
@@ -252,6 +294,13 @@ interface Local {
  * refused as busy. The park is one write after the ending; this bounds a process frozen between the two.
  */
 const ENDING_SETTLE_MS = 5_000;
+
+/** The clear of an ending's record, tried at once and again after these waits before the ending is given back (closeEnding). */
+const CLEAR_RETRY_MS = [0, 100, 1_000] as const;
+/** The `run_waits` key of the executor's park ("suspend a step (a wait)" with its park): one per run, rewritten by each park. */
+const EXEC_PARK_WAIT = 'exec-park';
+/** How long a start with no row yet holds its run id (a `lease` hold) while its launch's admission bears the row. */
+const START_GUARD_MS = 60_000;
 
 /** How often (at most) an executor reads its run's erasure fence before an append. */
 const FENCE_EVERY_MS = 250;
@@ -263,6 +312,12 @@ const ASKS_A_HUMAN = new Set(['side_effect_retry_blocked']);
 const WAITS_FOR_OUTCOME = 'outcome_unknown';
 /** How many times a run waiting on an outcome is continued to ask the tool again, and the longest gap between two. */
 const OUTCOME_ASKS = 12;
+/**
+ * How often a process looks at a call parked on a PERSON's answer by itself, in case its wake was lost (the
+ * answer wakes the run: pending-work marks the execution record). A run suspended on an approval is never
+ * looked at by the sweep; this is the slow net under the wake, not a poll.
+ */
+const PERSON_SAFETY_MS = 300_000;
 const OUTCOME_ASK_MAX_MS = 300_000;
 /** A call's record that answers it (durable-tool.ts `isDone`, or a question asked since). */
 const ANSWERED = new Set(['succeeded', 'denied', 'reflected', 'refused', 'suspended']);
@@ -275,11 +330,22 @@ const STOP_NUDGE = 'stop:';
 export class DetachedRuns {
   readonly liveness: ProcessLiveness;
   private readonly local = new Map<string, Local>();
+  /** When this process last looked at a person-parked call itself (the safety net under its wake). */
+  private readonly personChecked = new Map<string, number>();
   private readonly starting = new Map<string, Promise<Started>>();
+  /** Starts of each run in their admission (before `starting` holds them): the sweep takes none of these runs meanwhile. */
+  private readonly admitting = new Map<string, number>();
+  /**
+   * ANSWERS QUEUED BEHIND AN EXECUTION HERE (`start`): a request carrying an answer that met an execution of its run in
+   * this process, which was not started with it. Each is started, in arrival order, once the execution before it is done.
+   */
+  private readonly answersAfter = new Map<string, StartRequest[]>();
   private readonly remoteWake = new Map<string, Set<() => void>>();
   private draining = false;
   private sweeper: ReturnType<typeof setInterval> | undefined;
   private sweeping = false;
+  /** The sweep interval: the first gap of a refused launch's backoff (`refused`). */
+  private readonly sweepEvery: number;
   private subscribed: Promise<void> | undefined;
   /** Store statements this object issued (measurement). */
   stats = { appends: 0, reads: 0, execWrites: 0, notifies: 0 };
@@ -295,6 +361,7 @@ export class DetachedRuns {
     // It answers for this store from here on: every stamp written into it carries its id (process-liveness.ts).
     bindLiveness(opts.journal, this.liveness);
     const every = opts.sweepMs ?? 1_000;
+    this.sweepEvery = every;
     if (every > 0) {
       // Outside any held unit: the sweeper outlives the call that built this executor, and what it starts is nobody's part.
       this.sweeper = outsideHeld(() => setInterval(() => { void this.sweep().catch((e) => console.warn('@gnldev/durable: sweep failed:', e)); }, every));
@@ -314,21 +381,39 @@ export class DetachedRuns {
   /**
    * Starts the run, or joins it: a run already executing (here or in a live process) is FOLLOWED, never
    * executed twice; a run whose process is gone is taken over; a run waiting on a human is continued
-   * only when `resumeIntent` (the request carries the answer). Never waits for the run.
+   * only when `resumeIntent` (the request carries the answer). Never waits for the run. A request carrying an answer
+   * that finds the run executing in THIS process is attached to that execution, and its answer is applied after it
+   * (the run is started again with it once that execution is done: `answerAfter`), never dropped.
    */
   async start(req: StartRequest): Promise<Started> {
     if (this.draining || isDraining()) throw new DrainingError();
+    const key = execKey(req.scope, req.runId);
     // WHOSE run: the engine's answer, before anything here is written or joined. For a new run it is
     // also its birth (the owner record, first writer wins), so a second caller racing the first for an
-    // unborn id loses there — before an execution record exists to be attached to.
-    await req.admit?.();
-    const key = execKey(req.scope, req.runId);
+    // unborn id loses there — before an execution record exists to be attached to. While it is asked, this
+    // process's sweep does not take the run over (`admitting`): a run parked on a question whose answer this
+    // start carries is continued by this start, not by a sweep that has no answer.
+    this.admitting.set(key, (this.admitting.get(key) ?? 0) + 1);
+    try { await req.admit?.(); } finally {
+      const n = (this.admitting.get(key) ?? 1) - 1;
+      if (n > 0) this.admitting.set(key, n); else this.admitting.delete(key);
+    }
     const loc = this.local.get(key);
     // AN ANSWER NEVER JOINS AN EXECUTION THAT HAS ENDED. The caller is told the question as soon as the
     // ending is in the log; the record is parked a moment later. An answer arriving in between, attached,
     // read that ending again — the question, asked again, and the answer dropped (seen in the upgrade test
     // U4; 5 of 1,000 rounds on Postgres under load). It waits for the execution to end, then continues it.
-    if (loc && !(req.resumeIntent && loc.ending)) return { runId: req.runId, state: 'attached', from: loc.firstSeq - 1 };
+    // A START NEVER JOINS AN EXECUTION THAT ENDED THE RUN either: it waits for that ending to settle (the hook, the
+    // notice, the clear) and answers from the settled run — `finished` for a run that is over, a new execution for the
+    // retry of a failed one — never the earlier execution's ending read again.
+    // AN ANSWER IS NEVER DROPPED: a request carrying one (`resumeIntent`) that meets an execution here which was not
+    // started with it is attached to that execution at once, as any start is, and its answer is QUEUED: once that
+    // execution is done, the run is started again with the answer, in this process, by the same start (`answerAfter`).
+    // Queuing writes nothing and spends no attempt; the run is still executed once at a time.
+    if (loc && !loc.final && !(req.resumeIntent && loc.ending)) {
+      if (req.resumeIntent) this.answerAfter(key, loc, req);
+      return { runId: req.runId, state: 'attached', from: loc.firstSeq - 1 };
+    }
     if (loc) await loc.done;
     const inFlight = this.starting.get(key);
     if (inFlight) return inFlight.then((r) => ({ ...r, state: 'attached' as StartState }));
@@ -337,85 +422,202 @@ export class DetachedRuns {
     return p;
   }
 
+  /**
+   * Queues `req`'s answer behind the execution `loc` of its run: when it is done, the run is started with the answer
+   * (`start`, its admission already asked), and so for each answer queued meanwhile, in arrival order — each after the
+   * execution before it, so no two run at once. An answer that finds the run over meets what a late answer meets
+   * (`startOnce`: `finished`). A follower of the run does not stop at a pause while an answer is queued (`follow`).
+   */
+  private answerAfter(key: string, loc: Local, req: StartRequest): void {
+    const queued = this.answersAfter.get(key);
+    if (queued) { queued.push(req); return; }
+    const list = [req];
+    this.answersAfter.set(key, list);
+    void (async () => {
+      let before: Local | undefined = loc;
+      while (list.length) {
+        if (before) await before.done.catch(() => undefined);
+        const next = list.shift()!;
+        try {
+          // `start` again: an execution that began here meanwhile queues it behind that one (pushed onto this list).
+          const { admit: _asked, ...again } = next;
+          await this.start(again);
+        } catch (e) {
+          console.warn(`@gnldev/durable: an answer to run '${next.runId}' queued behind its execution here could not be applied: ${String((e as Error)?.message ?? e).split('\n')[0]!.trim()} (send it again)`);
+        }
+        before = this.local.get(key);
+      }
+    })().finally(() => { if (this.answersAfter.get(key) === list) this.answersAfter.delete(key); });
+  }
+
   private async startOnce(key: string, req: StartRequest): Promise<Started> {
     // A process that cannot prove it holds its own lock is read as dead by the others: a run it started
     // now would be theirs to take over at once — executed twice. It starts and attaches nothing.
     if (!(await this.liveness.confirm())) throw new LivenessUnavailableError();
     const runJournal = this.journalOf(req.scope);
+    const s = await scopeOf(runJournal, 'DetachedRuns.start');
     // Held here before it is written (liveness.ts): a reader in this process never sees it written and not held.
-    const mine = (from: number): ExecRecord => { const hold = newHoldId(); holdHere(hold, this.opts.journal); return { v: 1, runId: req.runId, ...(req.scope !== undefined ? { scope: req.scope } : {}), owner: this.liveness.id, hold, status: 'running', at: Date.now(), from, ...(req.meta ? { meta: req.meta } : {}) }; };
-    const lastSeq = async () => (await lastRunEvent(runJournal, req.runId))?.seq ?? 0;
+    const hold = (): string => { const h = newHoldId(); holdHere(h, this.opts.journal); return h; };
+    const holder = (h: string) => ({ processId: this.liveness.id, holdId: h });
+    const mine = (h: string, from: number, epoch: number, row?: CompletionRow): ExecRecord => ({
+      ...(row ? recordOf(req.runId, req.scope, row) : undefined), v: 1, runId: req.runId, ...(req.scope !== undefined ? { scope: req.scope } : {}),
+      owner: this.liveness.id, hold: h, status: 'running', at: Date.now(), from, epoch, ...(req.meta ? { meta: req.meta } : row && metaOf(row) ? { meta: metaOf(row) } : {}),
+    });
     // A run that is over (or waits on a human): its reader reads its last execution, whole.
     const before = () => lastExecutionStart(runJournal, req.runId);
-    // Over: completed or canceled. An answer (resumeIntent) sent to an over run is an answer already used:
+    // Over: completed. An answer (resumeIntent) sent to an over run is an answer already used:
     // there is no question left to release, so it starts nothing and its reader reads the last execution,
     // whole (the final answer again). A FAILED run is not over — its retry does fresh work (the engine's rule,
-    // runResumeGates): a new call starts it again.
-    const isOver = async () => { const o = await readRunOutcome(runJournal, req.runId); return o?.status === 'completed' || o?.status === 'canceled'; };
+    // runResumeGates): a new call starts it again. A CANCELED run is over only once its log says so
+    // (`endedCanceled` below): one canceled while nothing executed it (parked on a question) has a log that
+    // still ends `waiting-approval`, and reading that execution back told an answer sent after the cancel
+    // that the run still waits. It is taken over instead, and its execution writes the `canceled` ending.
+    const isOver = async () => { const o = await readRunOutcome(runJournal, req.runId); return o?.status === 'completed'; };
+    // What a taken-over execution launches: nothing for a canceled run (executeBody closes it from its
+    // outcome before it reads any stream: the `canceled` ending, through this one writer), else the run.
+    const launchOf = async (): Promise<Launch> => (await readRunOutcome(runJournal, req.runId))?.status === 'canceled' ? closesCanceled : req.launch;
     for (let round = 0; round < 8; round++) {
-      const cur = await this.opts.journal.get<ExecRecord>(key);
-      if (cur === undefined) {
+      const row = await readExec(runJournal, req.runId);
+      if (row === undefined || row.execStatus === null) {
         // A deleted run is never started again, whoever names it (an `admit` says so too; without one
         // this is the only check).
         await assertNotErased(runJournal, req.runId, undefined);
-        if (await isOver()) {
-          return { runId: req.runId, state: 'finished', from: await before() };
-        }
+        if (await isOver()) return { runId: req.runId, state: 'finished', from: await before() };
         // A run that ENDED canceled is over, answered or not: its reader reads that ending (the same
         // `run_canceled` a follower of it was told), not a refusal thrown before there is a stream to put
         // it in. A canceled run never resumes, so an answer for it reads the same ending.
         if (await endedCanceled(runJournal, req.runId)) return { runId: req.runId, state: 'finished', from: await before() };
-        const rec = mine(await lastSeq());
+        const h = hold();
         this.stats.execWrites++;
-        if (await claim(this.opts.journal, key, rec)) { await this.execute(key, rec, runJournal, req.launch); return { runId: req.runId, state: 'started', from: rec.from! }; }
-        releaseHold(rec.hold, this.opts.journal);
+        if (row === undefined) {
+          // NO ROW YET (a start with no `admit`: the launch's admission is the run's birth). The start is guarded by a
+          // `lease` hold on the run id until the launch has born the row and the record is written on it: a second
+          // starter meets the hold and attaches, as it met today's record.
+          const token = h;
+          const got = await s.store.admission.takeHold({ ...s.at, runId: req.runId, kind: 'lease', owner: this.liveness.id, token, ttlMs: START_GUARD_MS, processId: this.liveness.id, holdId: h });
+          if (got === 'held') { releaseHold(h, this.opts.journal); return { runId: req.runId, state: 'attached', from: 0 }; }
+          const from = (await lastRunEvent(runJournal, req.runId))?.seq ?? 0;
+          const rec = mine(h, from, 0);
+          try { await this.execute(key, rec, runJournal, req.launch, { guard: token }); } finally { this.fates.delete(key); }
+          return { runId: req.runId, state: 'started', from };
+        }
+        const t = await s.store.steps.takeOver({ ...s.at, runId: req.runId, seenEpoch: row.attemptEpoch, from: { none: true }, holder: holder(h) });
+        if (t.outcome === 'taken') {
+          const rec = mine(h, t.eventsFromSeq, t.attemptEpoch, row);
+          try { await this.execute(key, rec, runJournal, await launchOf()); } finally { this.fates.delete(key); }
+          return { runId: req.runId, state: 'started', from: t.eventsFromSeq };
+        }
+        releaseHold(h, this.opts.journal);
         continue;
       }
-      if (cur.status === 'running') {
+      const cur = recordOf(req.runId, req.scope, row)!;
+      if (row.execStatus === 'running' || row.execStatus === 'ending') {
         // `onWaiting`: the holder's lock is gone and its grace runs — the caller can tell its reader it is waiting for a takeover.
-        if ((await this.alive(cur, req.onWaiting)) !== false) {
+        const live = row.holderProcessId === null ? false : await this.alive(cur, req.onWaiting);
+        if (live !== false) {
           // An answer and an execution (here or in another process) whose ending is already in the log:
           // the same moment as above, seen through the store. Wait for its record to move, then read again.
-          if (!req.resumeIntent || !(await endedSince(runJournal, req.runId, cur.from ?? 0))) return { runId: req.runId, state: 'attached', from: cur.from ?? 0 };
-          await this.recordMoves(key, cur, req.runId);
+          // A FAILED run whose ending is still owed (`ending`) is not resumed before it is delivered (RunBusyError).
+          // A FAILED RUN IN ITS ENDING (`ending`: the failure is recorded, its hook, notice and clear under way) is not
+          // attached to: a start of it is its retry, which waits for that ending to settle and starts afresh — it never
+          // reads the earlier attempt's failure again. A run that ended otherwise is attached to: its follower reads that
+          // ending, published once it has settled.
+          const settling = (row.execStatus === 'ending' && (await readRunOutcome(runJournal, req.runId))?.status === 'failed')
+            || (req.resumeIntent && (await endedSince(runJournal, req.runId, row.eventsFromSeq ?? 0)));
+          if (!settling) return { runId: req.runId, state: 'attached', from: row.eventsFromSeq ?? 0 };
+          await this.recordMoves(runJournal, row, req.runId);
           round--;
           continue;
         }
-      } else if (cur.status === 'parked' && !req.resumeIntent && (cur.awaits || notContinued(cur))) {
+        if (row.execStatus === 'ending') {
+          // Its holder is gone in its ending: the ending is taken over and closed here (the hook and the notice again).
+          if (await this.takeEnding(key, runJournal, row, req.scope, req.runId)) return { runId: req.runId, state: 'took-over', from: await before() };
+          continue;
+        }
+      } else if (row.execStatus === 'parked' && !req.resumeIntent && ((cur.awaits && !cur.awaits.person) || notContinued(cur))) {
         // Parked on a call's outcome (the sweep asks the tool again) or on a launch that failed: nothing a
-        // caller's repeat would change. A run parked on a QUESTION is different — see below.
+        // caller's repeat would change. A run parked on a QUESTION is different — see below; the outcome
+        // question a person answers (`awaits.person`) is one.
         return { runId: req.runId, state: 'parked', from: await before() };
       }
       // Its process is gone, it was released by a draining process, a human's answer arrived, or a question
       // is asked again: a run parked on a question answers a repeat by evaluating it NOW (the replay runs no
       // model and no tool; the question is built from today's journal, not read back from the day it was
       // first asked — it may have been settled by another run's work since, and the question must say so).
-      if (await runErasedSince(runJournal, req.runId, undefined)) { await this.opts.journal.deletePrefix(key); continue; }
-      const rec = mine(await lastSeq());
+      if (await runErasedSince(runJournal, req.runId, undefined)) continue;
+      const h = hold();
       this.stats.execWrites++;
-      if (await compareAndSet(this.opts.journal, key, cur, rec)) {
-        await this.execute(key, rec, runJournal, req.launch);
-        return { runId: req.runId, state: cur.status === 'parked' ? 'resumed' : 'took-over', from: rec.from! };
+      const from = row.execStatus === 'parked' ? { parked: true as const } : row.execStatus === 'released' ? { released: true as const } : { deadProcessId: row.holderProcessId! };
+      const t = await s.store.steps.takeOver({ ...s.at, runId: req.runId, seenEpoch: row.attemptEpoch, from, holder: holder(h) });
+      if (t.outcome === 'taken') {
+        const rec = mine(h, t.eventsFromSeq, t.attemptEpoch, row);
+        // The fate is for the sweep's operator line only; a start has no reader for it.
+        try { await this.execute(key, rec, runJournal, await launchOf()); } finally { this.fates.delete(key); }
+        return { runId: req.runId, state: row.execStatus === 'parked' ? 'resumed' : 'took-over', from: t.eventsFromSeq };
       }
-      releaseHold(rec.hold, this.opts.journal);
+      releaseHold(h, this.opts.journal);
     }
     return { runId: req.runId, state: 'attached', from: 0 };
   }
 
   /**
-   * Waits until the execution record of `key` is no longer `cur` (an ended execution parks it, or its
-   * process is gone and it is taken over). Refused as busy past ENDING_SETTLE_MS: an answer is never
+   * Waits until the run's executor record is no longer `cur` (an ended execution delivers its ending and clears it,
+   * parks it, or its process is gone and it is taken over). Refused as busy past ENDING_SETTLE_MS: an answer is never
    * dropped silently — the caller retries it.
    */
-  private async recordMoves(key: string, cur: ExecRecord, runId: string): Promise<void> {
+  private async recordMoves(journal: Journal, cur: CompletionRow, runId: string): Promise<void> {
     const until = Date.now() + ENDING_SETTLE_MS;
     for (let wait = 5; Date.now() < until; wait = Math.min(wait * 2, 100)) {
       await new Promise((r) => setTimeout(r, wait));
-      const now = await this.opts.journal.get<ExecRecord>(key);
-      if (now?.status !== cur.status || now?.owner !== cur.owner || now?.at !== cur.at) return;
-      if ((await this.alive(now)) === false) return;
+      const now = await readExec(journal, runId);
+      if (now?.execStatus !== cur.execStatus || now?.holderHoldId !== cur.holderHoldId || now?.attemptEpoch !== cur.attemptEpoch) return;
+      if (now.holderProcessId === null || (await this.alive(recordOf(runId, undefined, now)!)) === false) return;
     }
     throw new RunBusyError(`@gnldev/durable: run '${runId}' ended its last execution and has not given the run back yet — retry the answer shortly`);
+  }
+
+  /**
+   * Takes over the ENDING of a run whose holder is gone (or gave it back) and closes it here: the run's last status
+   * event when the log lacks it, its end hook, its notice (at least once), then THE CLEAR. Nothing of the run is
+   * executed again. True when this process took it.
+   */
+  private async takeEnding(key: string, journal: Journal, row: CompletionRow | ExecutionRow, scope: string | undefined, runId: string): Promise<boolean> {
+    const s = await scopeOf(journal, 'DetachedRuns.takeEnding');
+    const h = newHoldId();
+    holdHere(h, this.opts.journal);
+    const from = row.holderProcessId === null ? { noHolder: true as const } : { deadProcessId: row.holderProcessId };
+    const t = await s.store.endings.takeOverEnding({ ...s.at, runId, seenEpoch: row.attemptEpoch, from, holder: { processId: this.liveness.id, holdId: h } });
+    if (t.outcome !== 'taken') { releaseHold(h, this.opts.journal); return false; }
+    try {
+      const o = await readRunOutcome(journal, runId);
+      const state: RunState = o?.status === 'failed' ? 'failed' : o?.status === 'canceled' ? 'canceled' : 'completed';
+      const rec: ExecRecord = { ...recordOf(runId, scope, row)!, owner: this.liveness.id, hold: h, status: 'ending', epoch: t.attemptEpoch, at: Date.now() };
+      // The end hook is the launch's own (`LaunchEnd`, given with the launch): asked of `resume`, never launched.
+      let end: LaunchEnd | undefined;
+      if (state !== 'canceled') {
+        try { end = (await this.opts.resume(rec, journal)).end; } catch { end = undefined; }
+      }
+      // The run's last `status`, unless the log already ends with it.
+      const statusEvent = async (): Promise<RunEvent | undefined> => {
+        const last = await lastRunEvent(journal, runId);
+        if (last?.kind === 'status' && (last.data as { state?: unknown }).state === state) return undefined;
+        return { v: RUN_EVENT_VERSION, seq: (last?.seq ?? 0) + 1, kind: 'status', data: { state, ...(state === 'failed' && o?.error !== undefined ? { error: { message: String(o.error) } } : {}) }, step: -1, at: Date.now() };
+      };
+      // As the holder's own ending (execute): a failed run is published before its ending settles, so a retry's first
+      // event never meets this status's number. A run that is over is published WITH the clear of its record (one
+      // transaction, closeEnding's `final`): a follower that reads the record gone finds the status in the log. A
+      // completed run's missing tail is written first, under this hold, so the status stays the log's last event.
+      if (state === 'failed') {
+        const ev = await statusEvent();
+        if (ev) await appendRunEvent(journal, runId, ev);
+      } else if (state === 'completed') await writeMissingTail(journal, runId);
+      const final = state === 'failed' ? undefined : await statusEvent();
+      await this.closeEnding({ journal, runId, scope, hold: h, end, signal: new AbortController().signal }, state, final);
+      return true;
+    } finally {
+      releaseHold(h, this.opts.journal);
+      void key;
+    }
   }
 
   /** Takes over every run whose executing process is gone (or that a draining process released). */
@@ -426,40 +628,76 @@ export class DetachedRuns {
     this.sweeping = true;
     try {
       const handles = this.opts.handles ?? (() => true);
-      const keys = (await this.opts.journal.listKeys(EXEC_PREFIX)).filter((k) => !this.local.has(k) && handles(scopeOfKey(k)));
-      const recs = this.opts.journal.getMany ? await this.opts.journal.getMany<ExecRecord>(keys) : await Promise.all(keys.map((k) => this.opts.journal.get<ExecRecord>(k)));
+      // Not a run executing here, nor one a start here is admitting or starting (that start continues it itself).
+      const rows = (await this.executionRows()).filter((r) => { const k = execKey(r.scope, r.runId); return !this.local.has(k) && !this.admitting.has(k) && !this.starting.has(k) && handles(r.scope); });
+      // A record that is gone, or executing here, has no refusal period left.
+      const listed = new Set(rows.map((r) => execKey(r.scope, r.runId)));
+      for (const k of this.refused.keys()) if (!listed.has(k)) this.refused.delete(k);
       // One liveness question per process, not per run: a few processes hold every run.
       const alive = new Map<string, Promise<boolean | undefined>>();
       // (This process's own records are answered by the execution holding each, not by the process.)
       const isAlive = (r: ExecRecord) => { if (r.owner === this.liveness.id) return this.alive(r); let p = alive.get(r.owner); if (!p) alive.set(r.owner, (p = this.alive(r))); return p; };
       let taken = 0;
-      for (const [i, key] of keys.entries()) {
-        const cur = recs[i];
-        if (!cur) continue;
-        if (cur.status === 'parked' && !(cur.awaits && (await this.outcomeMoves(cur)))) continue;
-        if (cur.status === 'running' && (await isAlive(cur)) !== false) continue;
-        // An erased run is not continued: its record goes (the erasure model deletes it too; this covers
-        // a record written back by an executor that died before it read the fence).
-        if (await runErasedSince(this.journalOf(cur.scope), cur.runId, undefined)) { await this.opts.journal.deletePrefix(key); continue; }
+      for (const row of rows) {
+        const key = execKey(row.scope, row.runId);
+        const cur = recordOf(row.runId, row.scope, row)!;
+        const runJournal = this.journalOf(row.scope);
+        if (row.execStatus === 'parked' && !(cur.awaits && (await this.outcomeMoves(cur)))) continue;
+        if ((row.execStatus === 'running' || row.execStatus === 'ending') && row.holderProcessId !== null && (await isAlive(cur)) !== false) continue;
+        if (row.execStatus === 'ending') {
+          try { if (await this.takeEnding(key, runJournal, row, row.scope, row.runId)) taken++; } catch (e) {
+            console.warn(`@gnldev/durable: the ending of run '${row.runId}' could not be closed here: ${String((e as Error)?.message ?? e).split('\n')[0]!.trim()} (a later sweep tries again)`);
+          }
+          continue;
+        }
+        // Its own store refused its launch a moment ago: not launched again before its backoff has passed (a clock set back ends the wait).
+        const refusal = this.refused.get(key);
+        if (refusal !== undefined && Date.now() < refusal.retryAt && Date.now() >= refusal.retryAt - refusal.gapMs) continue;
+        // The attempt starts HERE: its backoff is counted from this moment, so the gap from one launch to the next is the
+        // backoff itself — never the backoff plus this attempt's own reads, launch and failure path.
+        const attemptAt = Date.now();
+        // An erased run is not continued (the erasure deletes its row and its record with it).
+        if (await runErasedSince(runJournal, row.runId, undefined)) continue;
         const hold = newHoldId();
         holdHere(hold, this.opts.journal);
-        const rec: ExecRecord = { ...cur, owner: this.liveness.id, hold, status: 'running', at: Date.now(), from: (await lastRunEvent(this.journalOf(cur.scope), cur.runId))?.seq ?? 0 };
+        const s = await scopeOf(runJournal, 'DetachedRuns.sweep');
+        const from = row.execStatus === 'parked' ? { parked: true as const } : row.execStatus === 'released' ? { released: true as const } : { deadProcessId: row.holderProcessId! };
         this.stats.execWrites++;
-        if (!(await compareAndSet(this.opts.journal, key, cur, rec))) { releaseHold(hold, this.opts.journal); continue; }
-        const runJournal = this.journalOf(cur.scope);
+        const t = await s.store.steps.takeOver({ ...s.at, runId: row.runId, seenEpoch: row.attemptEpoch, from, holder: { processId: this.liveness.id, holdId: hold } });
+        if (t.outcome !== 'taken') { releaseHold(hold, this.opts.journal); continue; }
+        const rec: ExecRecord = { ...cur, owner: this.liveness.id, hold, status: 'running', at: Date.now(), from: t.eventsFromSeq, epoch: t.attemptEpoch };
         try {
           // Asking HOW to continue it is part of beginning the execution: a resume that throws (an agent this
           // deployment lacks, an unreadable owner) fails the launch, and a failed launch gives the record back
-          // through execute's one failure path — parked with its reason, or gone for a run with no past. It
+          // through execute's one failure path — parked with its reason, or cleared for a run with no past. It
           // used to throw here, after the record was taken: "running" under a live process that ran nothing,
           // which nobody else may take (release audit A6).
-          await this.execute(key, rec, runJournal, async (signal) => (await this.opts.resume(rec, runJournal))(signal));
+          const resumed: Launch = async (signal) => { const l = await this.opts.resume(rec, runJournal); resumed.end = l.end; return l(signal); };
+          await this.execute(key, rec, runJournal, resumed);
+          this.refused.delete(key);
           taken++;
         } catch (e) {
           // ONE line for the operator: which run, why (the error's own message, first line) and where to look. The Error
           // object printed here used to arrive as a multi-line stack trace, which says nothing an operator can act on.
           const why = String((e as Error)?.message ?? e).split('\n')[0]!.trim();
-          console.warn(`@gnldev/durable: run '${rec.runId}' could not be continued here: ${why} (parked; see \`gnl pending\`)`);
+          // The launch's failure path remembered what it changed (only after the write happened); with nothing remembered, nothing was changed here.
+          // A fate is read once: it is removed here, so a shared error object never carries it to a later run.
+          const fate = this.fates.get(key);
+          this.fates.delete(key);
+          if (fate === 'released-upgrade') {
+            // RELEASED BECAUSE ITS OWN STORE IS NOT UPGRADED: launched again after a doubling gap, from the sweep interval to
+            // 32 x it (the queue's empty-poll backoff), kept in this process's memory only. Said once per period (until a
+            // launch of it starts).
+            const before = this.refused.get(key);
+            const gapMs = before === undefined ? this.sweepEvery : Math.min(before.gapMs * 2, this.sweepEvery * 32);
+            const period = { gapMs, retryAt: attemptAt + gapMs, said: before?.said ?? false };
+            this.refused.set(key, period);
+            if (!period.said) { period.said = true; console.warn(`@gnldev/durable: run '${rec.runId}' could not be continued here: ${why} (it waits for \`gnl upgrade\`)`); }
+            continue;
+          }
+          this.refused.delete(key);
+          const where = fate === 'released' ? 'released; a later sweep continues it' : fate === 'removed' ? 'removed' : fate === 'parked' ? 'parked; see `gnl pending`' : 'its record was not changed here';
+          console.warn(`@gnldev/durable: run '${rec.runId}' could not be continued here: ${why} (${where})`);
         }
       }
       return taken;
@@ -468,20 +706,57 @@ export class DetachedRuns {
     }
   }
 
-  /**
-   * Whether a run parked on a call's unknown outcome is to be continued now: the call's record holds a
-   * result (whoever wrote it — the one path that settles the call), or it is time to ask the tool again.
-   */
+  /** Every executor record on the store (`reads.readExecutions`, every organization the platform port reads). */
+  private async executionRows(): Promise<ExecutionRow[]> {
+    const s = await scopeOf(this.opts.journal, 'DetachedRuns.sweep');
+    return s.store.reads.readExecutions({ via: s.at.via });
+  }
+
   /** The wait before asking a call's tool again, after `asks` asks: doubling from `outcomeAskMs`, capped. */
   private askDelay(asks: number): number {
     return Math.min((this.opts.outcomeAskMs ?? 2_000) * 2 ** asks, OUTCOME_ASK_MAX_MS);
   }
 
+  /** Whether the call's row holds a result, or a person's "it did not run" for its attempt (the store's call row). */
+  private async callSettled(scope: string | undefined, runId: string, toolCallId: string, person: boolean): Promise<boolean> {
+    try {
+      const s = await scopeOf(this.journalOf(scope), 'DetachedRuns.callSettled');
+      const call = await s.store.toolCalls.readCallOf({ ...s.at, runId, toolCallId });
+      if (!call) return false;
+      // `suspended` (a question asked since) moves a run parked on an unknown outcome; a person's own question is `suspended` itself.
+      // A person's "it did not run" counts for the attempt the row still holds only (store/steps/rules.ts `declaredForHeldAttempt`).
+      // (A call's row counts its attempt in `attempt`, a window row in `attempts`.)
+      const settled = (r: { state: string; declaredNotDone: unknown; declaredNotDoneAttempts?: number | null; attempt?: number | null; attempts?: number | null }) =>
+        ANSWERED.has(r.state) && !(person && r.state === 'suspended') || declaredForHeldAttempt(r.declaredNotDone, r.declaredNotDoneAttempts, r.attempt ?? r.attempts);
+      if (settled(call)) return true;
+      // A windowed call claims under THE ROW (its own row points at it, `window_pointed`): a person's answer is written
+      // there, not on the call's own row (`answerWindowPending`) — read it there, as `hasRunProbe` does.
+      const own = await s.store.toolCalls.readWindowCall({ ...s.at, callId: call.callId });
+      if (!own?.windowPointed || !own.source) return false;
+      const row = await s.store.toolCalls.readWindow({ ...s.at, key: own.source });
+      return row !== undefined && settled(row);
+    } catch { return false; }
+  }
+
+  /**
+   * Whether a run parked on a call's unknown outcome is to be continued now: the call's record holds a
+   * result (whoever wrote it — the one path that settles the call), or it is time to ask the tool again.
+   */
   private async outcomeMoves(rec: ExecRecord): Promise<boolean> {
     const awaits = rec.awaits!;
-    const raw = await this.journalOf(rec.scope).get(awaits.key).catch(() => undefined);
-    const call = upgradeFormat(raw as never, awaits.key) as { status?: string } | undefined;
-    if (call?.status !== undefined && ANSWERED.has(call.status)) return true;
+    // A PERSON'S QUESTION IS NOT POLLED. Asking again cannot answer it; the answer wakes the run (the store marks the
+    // record `awaits_woken` and its next look `now`, in the answer's own transaction) — and, should a wake be lost,
+    // this process looks at the call itself once every PERSON_SAFETY_MS (in memory: no write).
+    if (awaits.person) {
+      if (awaits.woken) return true;
+      if (Date.now() < awaits.nextAt) {
+        const last = this.personChecked.get(`${rec.scope ?? ''}/${rec.runId}`) ?? 0;
+        if (Date.now() - last < PERSON_SAFETY_MS) return false;
+      }
+      this.personChecked.set(`${rec.scope ?? ''}/${rec.runId}`, Date.now());
+      return this.callSettled(rec.scope, rec.runId, awaits.toolCallId ?? awaits.key, true);
+    }
+    if (await this.callSettled(rec.scope, rec.runId, awaits.toolCallId ?? awaits.key, false)) return true;
     return awaits.asks + 1 < OUTCOME_ASKS && Date.now() >= awaits.nextAt;
   }
 
@@ -510,9 +785,11 @@ export class DetachedRuns {
     await this.ensureSubscribed();
     let idleSince = Date.now();
     // The follow's last word is the LOG's: nobody executing the run (its record) is read after the events,
-    // so the ending a run writes before its record goes may be newer than the events read. Once the record
-    // says nobody executes it, the log is read again, and the follow ends on the first read that brings
-    // nothing (release audit A4: a follower a store round trip away ended without the run's last events).
+    // so events written before the record went may be newer than the events read. The run's last status is
+    // written in the SAME transaction as the clear of its record (a failed run's, before it): once the record
+    // says nobody executes it, every event of that execution is in the log. So the log is read again, and the
+    // follow ends on the first read that brings nothing (release audit A4: a follower a store round trip away
+    // ended without the run's last events).
     let settled = false;
     // A run parked because its takeover failed (`execute`'s failure path): nothing will move it on its own.
     let stalled = false;
@@ -526,7 +803,8 @@ export class DetachedRuns {
         const out = ev.seq === cursor + 1 ? rest(ev) : ev;
         cursor = ev.seq;
         if (out) yield out;
-        if (endsFollow(ev, req.untilPause)) return;
+        // A pause is not the end while an answer to the run is queued here (`answerAfter`): the run goes on with it.
+        if (endsFollow(ev, req.untilPause) && (endsFollow(ev) || !this.answersAfter.has(key))) return;
       }
       // The segment in progress, here: what this reader does not hold yet, as part of event `cursor + 1`.
       const live = loc?.live;
@@ -551,9 +829,10 @@ export class DetachedRuns {
       // (At once on the first empty read: a run nobody executes and nothing was written for is over.)
       if (!batch.length && !this.local.has(key) && (cursor === (req.after ?? 0) || Date.now() - idleSince > (req.idleCheckMs ?? 2_000))) {
         idleSince = Date.now();
-        const rec = await this.opts.journal.get<ExecRecord>(key);
+        const row = await readExec(journal, req.runId);
+        const rec = row ? recordOf(req.runId, req.scope, row) : undefined;
         if (await runErasedSince(journal, req.runId, undefined)) return;
-        if (!rec || (rec.status === 'parked' && req.untilPause)) { settled = true; stalled = !!rec && notContinued(rec); continue; }
+        if (!rec || (rec.status === 'parked' && req.untilPause && !this.answersAfter.has(key))) { settled = true; stalled = !!rec && notContinued(rec); continue; }
       }
       await this.waitForMore(key, req.scope, req.runId, req.signal);
     }
@@ -575,27 +854,29 @@ export class DetachedRuns {
    */
   async executing(scope: string | undefined, runIds: string[]): Promise<boolean> {
     if (!runIds.length) return false;
-    const keys = runIds.map((id) => execKey(scope, id));
-    const recs = this.opts.journal.getMany ? await this.opts.journal.getMany<ExecRecord>(keys) : await Promise.all(keys.map((k) => this.opts.journal.get<ExecRecord>(k)));
-    return recs.some((r) => r?.status === 'running');
+    // `ending` counts as executing (PL107e): the run's end hook and notice are still owed by its holder.
+    const s = await scopeOf(this.journalOf(scope), 'DetachedRuns.executing');
+    for (const runId of runIds) if (await s.store.reads.isExecuting({ ...s.at, runId })) return true;
+    return false;
   }
 
   /** Runs that cannot move on their own: waiting on a human, or held by a live process that has gone quiet. */
   async pending(quietMs = 60_000): Promise<Array<{ runId: string; scope?: string; status: ExecRecord['status']; owner: string; reason: string }>> {
     const out: Array<{ runId: string; scope?: string; status: ExecRecord['status']; owner: string; reason: string }> = [];
-    for (const key of await this.opts.journal.listKeys(EXEC_PREFIX)) {
-      const rec = await this.opts.journal.get<ExecRecord>(key);
-      if (!rec) continue;
+    for (const row of await this.executionRows()) {
+      const rec = recordOf(row.runId, row.scope, row)!;
       if (rec.status === 'parked' && rec.awaits) {
-        out.push({ ...pick(rec), reason: rec.awaits.asks + 1 >= OUTCOME_ASKS
+        out.push({ ...pick(rec), reason: rec.awaits.person
+          ? `a call's attempt ended without an outcome (${rec.awaits.key}: its claim was not renewed, or its body threw): whether its effect happened is a person's to answer — it happened / it did not (gnl pending)`
+          : rec.awaits.asks + 1 >= OUTCOME_ASKS
           ? `a call's outcome is unknown (${rec.awaits.key}) and the tool was asked ${rec.awaits.asks + 1} times — a late result still continues it; otherwise a person decides (gnl pending)`
           : `waiting for a call's outcome (${rec.awaits.key}): continued when it is recorded, the tool asked again ${new Date(rec.awaits.nextAt).toISOString()}` });
         continue;
       }
       if (rec.status === 'parked') { out.push({ ...pick(rec), reason: notContinued(rec) ? rec.reason! : 'waiting on a human (approval)' }); continue; }
-      const last = await lastRunEvent(this.journalOf(rec.scope), rec.runId);
-      if (rec.status === 'running' && (await this.alive(rec)) !== false && Date.now() - (last?.at ?? rec.at) > quietMs) {
-        out.push({ ...pick(rec), reason: `its process is alive and wrote nothing for ${Math.round((Date.now() - (last?.at ?? rec.at)) / 1000)} s — not taken over (it may be one instruction from its effect); kill it to hand the run over` });
+      // `ending` reads as `running` (PL107e): its holder still owes the run's end hook and notice.
+      if ((rec.status === 'running' || rec.status === 'ending') && row.holderProcessId !== null && (await this.alive(rec)) !== false && Date.now() - (row.quietFromMs ?? Date.now()) > quietMs) {
+        out.push({ ...pick(rec), status: 'running', reason: `its process is alive and wrote nothing for ${Math.round((Date.now() - (row.quietFromMs ?? Date.now())) / 1000)} s — not taken over (it may be one instruction from its effect); kill it to hand the run over` });
       }
     }
     return out;
@@ -648,21 +929,30 @@ export class DetachedRuns {
 
   // ── execution ───────────────────────────────────────────────────────────────────────────────────
 
+  /** The fate of each record key's last failed launch here: cleared when a launch of that key starts, written by its failure path (or its give-back), read once by the sweep's operator line. */
+  private readonly fates = new Map<string, Fate>();
+  /** The records whose launch their own store refused here, and their backoff and what was said (the sweep): this process's memory, never the record. */
+  private readonly refused = new Map<string, { gapMs: number; retryAt: number; said: boolean }>();
+
   /**
    * Launches the run (its admission — owner, thread, limits — happens in the launch, and a refusal is
    * thrown to the caller, nothing written under the run), then executes it apart from the caller.
    */
-  private async execute(key: string, rec: ExecRecord, journal: Journal, launch: Launch): Promise<void> {
+  private async execute(key: string, rec: ExecRecord, journal: Journal, launch: Launch, opts: { guard?: string } = {}): Promise<void> {
+    this.fates.delete(key);
     const grant = executionGrant(`run '${rec.runId}'`);
     // Where this execution starts in the log is what its record says (`from`, read before the record was
     // claimed): one place, so a caller attached before the execution reads anything is told the same
     // place as the caller that started it. It used to be read again later (executeBody), and a caller
     // attached in between was told 0 — and read an earlier execution's ending (release audit A5).
     const first = rec.from! + 1;
+    const s = await scopeOf(journal, 'DetachedRuns.execute');
+    // The start's guard (a run with no row yet): given back once the record is on the row, or the launch failed.
+    const unguard = async () => { if (opts.guard !== undefined) { const g = opts.guard; opts.guard = undefined; await s.store.admission.releaseHold({ ...s.at, runId: rec.runId, kind: 'lease', token: g, processId: this.liveness.id }).catch(() => undefined); } };
     // The execution holds its record (rec.hold) until it leaves this process's table, however it ends.
     const settled = () => { this.local.delete(key); releaseHold(rec.hold, this.opts.journal); };
     let baseline: ErasureBaseline;
-    try { baseline = await erasureBaseline(journal, await recordedParent(journal, rec.runId)); } catch (e) { releaseHold(rec.hold, this.opts.journal); throw e; }
+    try { baseline = await erasureBaseline(journal, await recordedParent(journal, rec.runId)); } catch (e) { releaseHold(rec.hold, this.opts.journal); await unguard(); throw e; }
     const loc: Local = {
       key, runId: rec.runId, journal, grant, next: first, log: [], firstSeq: first, wake: new Set(), done: Promise.resolve(),
       baseline, fenceAt: 0, erased: false, cancelAt: 0,
@@ -674,34 +964,64 @@ export class DetachedRuns {
     this.local.set(key, loc);
     // The holder of a run hears a cancel sent from another process (the signal's stop nudge).
     await this.ensureSubscribed().catch(() => undefined);
-    let result: { fullStream: AsyncIterable<any>; steps?: unknown; end?: LaunchEnd };
+    let result: { fullStream: AsyncIterable<any>; steps?: unknown };
     try {
       result = (await within(loc.done, () => launch(grant.signal))) as typeof result;
-      if (typeof result.end === 'function') loc.end = result.end;
+      // Read once it has launched: a sweep's launch learns its run's launch (and its end) from `resume` inside it.
+      if (typeof launch.end === 'function') loc.end = launch.end;
+      if (opts.guard !== undefined) {
+        // THE START'S RECORD, now that the launch's admission has born the row: written on it, or this execution
+        // stops (another start recorded itself first) before its stream is read.
+        const row = await readExec(journal, rec.runId);
+        const t = row && row.execStatus === null
+          ? await s.store.steps.takeOver({ ...s.at, runId: rec.runId, seenEpoch: row.attemptEpoch, from: { none: true }, holder: { processId: this.liveness.id, holdId: rec.hold! } })
+          : undefined;
+        await unguard();
+        if (t?.outcome !== 'taken') {
+          if (row !== undefined) { grant.revoke('lease-lost', `run '${rec.runId}' is executed by another process`); settled(); ended(Promise.resolve()); return; }
+          // No row: the launch began no run (executeBody says so and writes nothing).
+        } else rec.epoch = t.attemptEpoch;
+      }
     } catch (e) {
       settled();
       ended(Promise.resolve());
+      await unguard();
       // Refused or failed before it ran: nothing of this execution was written under the run. A run that
       // has a past (taken over, resumed) waits for a person (`pending` names it) instead of being retried
       // by every sweep; a run that never started leaves no record at all, and neither does one that is over
       // (deleted, canceled: the engine's refusal says so — nobody is to continue it).
       try {
-        const cur = await this.opts.journal.get<ExecRecord>(key);
-        if (cur && cur.owner === rec.owner && cur.at === rec.at) {
+        const cur = await readExec(journal, rec.runId);
+        if (cur && cur.execStatus === 'running' && cur.holderHoldId === rec.hold) {
           // THE ONE DECISION for a launch that did not run, by WHAT was refused: a run that is FINISHED (canceled,
           // erased) has nothing to wait for; a run that never ran a step has nothing to protect (the same request
           // starts it from the beginning); only a run with a past that this process cannot continue waits for a
           // person — its last step's effect is uncertain.
           const code = (e as { code?: unknown })?.code;
-          if (code === 'run_erased' || code === 'run_canceled' || !(await runHasPast(journal, rec.runId))) await this.opts.journal.deletePrefix(key);
-          else await compareAndSet(this.opts.journal, key, cur, {
-            ...cur, status: 'parked', reason: `${NOT_CONTINUED}${errorData(e).message}`, at: Date.now(),
-            // Waiting on a call's outcome: the next ask backs off like any other, not every sweep.
-            ...(cur.awaits ? { awaits: { ...cur.awaits, asks: cur.awaits.asks + 1, nextAt: Date.now() + this.askDelay(cur.awaits.asks + 1) } } : {}),
-          });
+          // The other rules first: a run that is over (`run_erased`, `run_canceled`) is cleared before the upgrade question is asked.
+          // Then a launch REFUSED BECAUSE A STORE IS NOT UPGRADED: only the launch's OWN store decides (ruling S2). Its format
+          // check is asked: when it refuses too, nothing ran and nothing is wrong with the run — the store waits for `gnl upgrade`.
+          // The record is RELEASED, as a draining process leaves it: neither cleared (a run with no event yet would be lost) nor
+          // parked for a person (no sweep would continue it). A sweep after the upgrade takes it over and continues it once; until
+          // then the sweep launches it again after a doubling gap, and says it once. When the own store cannot be asked, nothing
+          // is spent either: the record is released. When the own store SERVES, the refusal came from ANOTHER store the launch
+          // wrote to: it is decided by the branches below, like any other failure of a launch.
+          // A fate is remembered only AFTER the write happened (a lost conditional write or a throw changed nothing here).
+          const settle = (to: 'released' | 'cleared' | { parked: string; outcomeAskMs?: number }) =>
+            s.store.steps.settleExecution({ ...s.at, runId: rec.runId, holdId: rec.hold!, to });
+          const over = code === 'run_erased' || code === 'run_canceled';
+          const own = !over && isStoreUpgradeRefusal(e) ? (await formatAnswerOf(s.store)).answer : 'serves';
+          if (over) { if ((await settle('cleared')) === 'settled') this.fates.set(key, 'removed'); }
+          else if (own === 'refuses') { if ((await settle('released')) === 'settled') this.fates.set(key, 'released-upgrade'); }
+          else if (own === 'unknown') { if ((await settle('released')) === 'settled') this.fates.set(key, 'released'); }
+          else if (!(await runHasPast(journal, rec.runId))) { if ((await settle('cleared')) === 'settled') this.fates.set(key, 'removed'); }
+          // Waiting on a call's outcome: the next ask backs off like any other, not every sweep (the store counts it).
+          else if ((await settle({ parked: `${NOT_CONTINUED}${errorData(e).message}`, ...(this.opts.outcomeAskMs !== undefined ? { outcomeAskMs: this.opts.outcomeAskMs } : {}) })) === 'settled') this.fates.set(key, 'parked');
         }
+      } catch { /* an error of the failure path itself never replaces the launch's own error; the record is then given back below */
       } finally {
-        await this.giveBackRecord(key, rec);
+        // A give-back that rewrote the record while no fate was remembered (the failure path decided nothing or threw) released it.
+        if ((await this.giveBackRecord(key, rec)) && !this.fates.has(key)) this.fates.set(key, 'released');
       }
       throw e;
     }
@@ -721,17 +1041,19 @@ export class DetachedRuns {
 
   /**
    * An execution that has ended here leaves no record naming it as running: its ending moved the record
-   * (parked, released, deleted) — or that write failed, and while this process lives the others read the
+   * (parked, released, ending, cleared) — or that write failed, and while this process lives the others read the
    * record as held, so the run would wait for this process to die. It is released then (the next sweep,
    * here or elsewhere, continues the run as it does a run whose process is gone), and retried until it
    * lands (process-liveness.ts `giveBack`). Only THIS execution's record (its `hold`) is ever touched.
    */
-  private async giveBackRecord(key: string, rec: ExecRecord): Promise<void> {
+  private async giveBackRecord(key: string, rec: ExecRecord): Promise<boolean> {
+    let changed = false;
+    void key;
     await giveBack(rec.hold!, this.opts.journal, async () => {
-      const cur = await this.opts.journal.get<ExecRecord>(key);
-      if (cur?.status !== 'running' || cur.hold !== rec.hold) return;
-      await compareAndSet(this.opts.journal, key, cur, { ...cur, status: 'released', at: Date.now() });
+      const s = await scopeOf(this.journalOf(rec.scope), 'DetachedRuns.giveBack');
+      if ((await s.store.steps.settleExecution({ ...s.at, runId: rec.runId, holdId: rec.hold!, to: 'released' })) === 'settled') changed = true;
     });
+    return changed;
   }
 
   private async executeBody(loc: Local, rec: ExecRecord, result: { fullStream: AsyncIterable<any>; steps?: unknown }): Promise<void> {
@@ -739,7 +1061,7 @@ export class DetachedRuns {
     // A launch that began no run (no owner record, no rows) has nothing to log: its events would be the
     // first records of a run nobody began (run-identity.ts). Its execution record goes, as for a run
     // that never began.
-    if ((await runOwnerOf(journal as RawJournal, runId)).state === 'missing') { await this.opts.journal.deletePrefix(loc.key); return; }
+    if ((await runOwnerOf(journal as RawJournal, runId)).state === 'missing') return;
     // How the run stood: its last event — `rec.from`'s, unless another executor wrote since, and then this
     // execution's first append (`loc.next`) finds its number taken and stops (first writer wins).
     const prior = await lastRunEvent(journal, runId);
@@ -754,8 +1076,10 @@ export class DetachedRuns {
     // the log lacks replay from the journal (no model call, no tool call) through this one writer.
     // A canceled run has nothing more to produce.
     if (outcome?.status === 'canceled') {
-      if (!(await this.emit(loc, 'status', { state: outcome.status }, -1))) return;
-      await this.finish(loc, rec, outcome.status);
+      loc.ending = true;
+      loc.final = true;
+      // Published once its ending has settled, as every run that is over (see the end of this execution).
+      if (await this.finish(loc, rec, outcome.status)) await this.emit(loc, 'status', { state: outcome.status }, -1);
       return;
     }
     // Continuing a run that has events: the steps before the last one replay from the journal and are
@@ -790,6 +1114,10 @@ export class DetachedRuns {
         } catch (e) {
           writeFailed ??= { error: e };
           lost = true;
+          // The body is stopped HERE, before it reaches its ending: a run recorded completed on top of a gap in its
+          // log would be closed with a bare `completed` and its follower would never read what it produced. Given
+          // back (`released`), the next execution replays the steps from the journal and writes them again.
+          loc.grant.revoke('released', `run '${runId}': an event write failed (${e instanceof Error ? e.message : String(e)}) — given back`);
           return false;
         } finally { queued--; }
       });
@@ -811,6 +1139,20 @@ export class DetachedRuns {
       void written.then(() => { if (loc.live?.data === p.data) loc.live = undefined; });
       return written;
     };
+    // EVERY ATTEMPT OF A CALL, AS IT ENDS (Q6.2): a `tool-attempt` event — an `idempotent` tool is attempted again
+    // inside its step, and each attempt is visible. They come from the engine (run.ts `attemptFeed`), not the stream.
+    // ONE EVENT PER RECORDED ATTEMPT (X5, Y4): a process killed between an attempt's record and its event lost the
+    // event, and the stream read [2,3] for a call that made 3 attempts. A continuation names the attempt it found
+    // recorded (`reconcile`) before it makes the next one; it is written here only when this run's log does not hold
+    // that attempt already (read once, and only for a run that has events from an earlier execution).
+    const logged = prior ? await loggedAttempts(journal, runId) : new Set<string>();
+    (result as { __gnlToolAttempts?: (to: (a: ToolAttempt) => void) => void }).__gnlToolAttempts?.((a) => {
+      const id = `${a.toolCallId}\u0000${a.attempt}`;
+      if (a.reconcile && logged.has(id)) return;
+      logged.add(id);
+      const { reconcile: _r, ...event } = a;
+      void flush(); void write('tool-attempt', event, step);
+    });
     // HOW IT ENDED is read, never assumed: `completed` only when the stream said it finished (its `finish`
     // part) — a stream that stops because this execution was stopped (a close, a cancel: the AI SDK ends
     // it with an `abort` part and no error) ends as its revocation says (`endingOf`).
@@ -884,14 +1226,26 @@ export class DetachedRuns {
           const waitsOnCall = code === WAITS_FOR_OUTCOME || (blocked.code === 'RunBusyError' && typeof key === 'string');
           ended = ASKS_A_HUMAN.has(code) ? 'waiting-approval' : waitsOnCall ? 'waiting-outcome' : 'failed';
           end = { error: { message: blocked.message, name: blocked.code, code, detail: blocked.detail } };
-          if (ended === 'waiting-outcome' && typeof key === 'string') loc.awaits = { key, toolCallId: blocked.toolCallId };
+          if (ended === 'waiting-outcome' && typeof key === 'string') loc.awaits = { key, toolCallId: blocked.toolCallId, ...((blocked.detail as { person?: unknown } | undefined)?.person === true ? { person: true as const } : {}) };
         } else if (interrupts.length) { ended = 'waiting-approval'; end = { interrupts }; }
       }
     } catch (e) {
       await flush();
       const by = endingOf(loc.grant, false);
       ended = isDraining() || by === 'released' ? 'released' : by === 'canceled' || (await agentRunCanceled(journal, runId)) ? 'canceled' : 'failed';
-      end = ended === 'failed' ? { error: errorData(e) } : {};
+      // The stream ended with the store's refusal of the run's ending write (run.ts `endingGated`): as the gate below.
+      end = ended === 'failed' ? { error: isEndingRefusal(e) ? { ...errorData(e), code: 'run_ending_not_recorded' } : errorData(e) } : {};
+    }
+    // THE ENDING IS RECORDED BEFORE IT IS PUBLISHED: a stream that finished has its ending's write settled first
+    // (run.ts `__gnlEnding`); a write the store refused fails this run's callers, never a silent `completed`.
+    if (ended === 'completed') {
+      const written = (result as { __gnlEnding?: Promise<void> }).__gnlEnding;
+      if (written) {
+        try { await Promise.race([written, new Promise<void>((r) => setTimeout(r, 30_000).unref?.())]); } catch (e) {
+          ended = 'failed';
+          end = { error: { ...errorData(e), code: 'run_ending_not_recorded' } };
+        }
+      }
     }
     if (ended === 'completed' && (await agentRunCanceled(journal, runId))) ended = 'canceled';
     // A write the store failed: this execution ends here, through the executor's failure path (see `writeFailed`).
@@ -903,6 +1257,25 @@ export class DetachedRuns {
       if (o?.status === 'failed') ended = 'failed';
     }
     loc.ending = true;
+    // A terminal state the store has not recorded (the executor's own reading: a limit, a stream that stopped
+    // unfinished, an ending write the store refused) is recorded as the run's failure first, so the record turns
+    // `ending` and the hook and notice are owed like any ending's.
+    if (ended === 'completed' || ended === 'failed' || ended === 'canceled') {
+      loc.final = true;
+      if (!(await this.recordEnding(loc, rec, ended, end))) return;
+    }
+    // A RUN THAT IS OVER IS PUBLISHED ONLY ONCE ITS ENDING HAS SETTLED (its record cleared): a reader told `completed`
+    // or `canceled` who starts the run again is answered `finished`, never attached to an ending still under way.
+    // An ending given back (a hook or notice that failed) is published by the sweep that closes it (takeEnding).
+    // A failed run is published first, as before: its retry is a new execution, and once its record is cleared a
+    // retry's first event could take the number this status would be written under.
+    // Its status is written IN THE CLEAR'S TRANSACTION (`finish` with `final`): a follower that reads the record gone
+    // finds the status in the log, and an execution that dies between the two leaves neither half.
+    if (ended === 'completed' || ended === 'canceled') {
+      const final = this.eventOf(loc, 'status', { state: ended, ...end }, step);
+      if (await this.finish(loc, rec, ended, final)) this.appended(loc, final);
+      return;
+    }
     if (ended !== 'released') await this.emit(loc, 'status', { state: ended, ...end }, step);
     await this.finish(loc, rec, ended);
   }
@@ -912,72 +1285,167 @@ export class DetachedRuns {
     if (await this.erasedRun(loc)) return false;
     // A canceled run still writes its ending (`canceled`): the cancel aborts the execution, not its log.
     void this.obeyCancel(loc);
-    const ev: RunEvent = { v: RUN_EVENT_VERSION, seq: loc.next, kind, data, step, at: Date.now() };
-    this.stats.appends++;
+    const ev = this.eventOf(loc, kind, data, step);
     if (!(await appendRunEvent(loc.journal, loc.runId, ev))) { loc.grant.revoke('lease-lost'); return false; }
+    this.appended(loc, ev);
+    return true;
+  }
+
+  /** The run's next event (its number is the next one this execution writes). */
+  private eventOf(loc: Local, kind: string, data: unknown, step: number): RunEvent {
+    this.stats.appends++;
+    return { v: RUN_EVENT_VERSION, seq: loc.next, kind, data, step, at: Date.now() };
+  }
+
+  /** An event the store holds now (appended, or written with the clear): readers here and elsewhere are woken. */
+  private appended(loc: Local, ev: RunEvent): void {
     loc.next++;
     loc.log.push(ev);
     this.wakeAll(loc);
     if (this.opts.signal) { this.stats.notifies++; void this.opts.signal.notify(wakeKey(scopeOfKey(loc.key), loc.runId)).catch(() => undefined); }
+  }
+
+  /**
+   * Makes sure the run's ending is on the store before it is published: the record is `ending` under this execution's
+   * hold (the engine's complete / fail moved it), or, still `running` under it with no ending recorded, the run is
+   * recorded failed here (fenced by its attempt). False: this execution no longer holds the run.
+   */
+  private async recordEnding(loc: Local, rec: ExecRecord, state: RunState, end: Record<string, unknown>): Promise<boolean> {
+    if (await this.erasedRun(loc, true)) return false;
+    const row = await readExec(loc.journal, loc.runId);
+    if (!row || row.holderHoldId !== rec.hold) return false;
+    if (row.execStatus === 'ending' || row.execStatus !== 'running' || state === 'canceled') return true;
+    const err = (end.error as { message?: unknown } | undefined);
+    const why = new Error(typeof err?.message === 'string' ? err.message : `run ended ${state} without its ending recorded`);
+    Object.assign(why, end.error ?? {});
+    try { await failRunOnStore(loc.journal, loc.runId, row.attemptEpoch, why); } catch (e) {
+      console.warn(`@gnldev/durable: the ending of '${loc.runId}' could not be recorded (released; continued by the next sweep):`, e);
+      return false;
+    }
     return true;
   }
 
-  private async finish(loc: Local, rec: ExecRecord, state: RunState): Promise<void> {
-    if (await this.erasedRun(loc, true)) return;
-    const cur = await this.opts.journal.get<ExecRecord>(loc.key);
-    if (!cur || cur.owner !== this.liveness.id || cur.status !== 'running') return;
+  /** Settles this execution's record for `state`; true when an ending was closed and its record cleared here. */
+  /** `final`: the run's last event, written in the clear's transaction (only a clear writes it; false: not written). */
+  private async finish(loc: Local, rec: ExecRecord, state: RunState, final?: RunEvent): Promise<boolean> {
+    if (await this.erasedRun(loc, true)) return false;
+    const row = await readExec(loc.journal, loc.runId);
+    if (!row || row.holderHoldId !== rec.hold) return false;
+    const s = await scopeOf(loc.journal, 'DetachedRuns.finish');
     this.stats.execWrites++;
-    if (state === 'waiting-approval' || state === 'released') {
-      await compareAndSet(this.opts.journal, loc.key, cur, { ...cur, status: state === 'released' ? 'released' : 'parked', at: Date.now() });
-      return;
-    }
-    if (state === 'waiting-outcome') {
-      // Parked on the call: its recorded result continues the run (sweep), and the tool is asked again
-      // later. The asks carry over from the execution that was continued to ask (its record is `cur`).
-      const asks = cur.awaits && loc.awaits && cur.awaits.key === loc.awaits.key ? cur.awaits.asks + 1 : 0;
-      const nextAt = Date.now() + this.askDelay(asks);
-      const { awaits: _was, ...rest } = cur;
-      await compareAndSet(this.opts.journal, loc.key, cur, {
-        ...rest, status: 'parked', at: Date.now(),
-        ...(loc.awaits ? { awaits: { ...loc.awaits, asks, nextAt } } : {}),
-        reason: 'waiting for a call\'s outcome',
-      });
-      return;
-    }
-    // The run's ending work: not done (a store error, a drain) — the record is released and the next
-    // sweep ends the run again, as an undelivered completion notice is (below). A run erased meanwhile
-    // is not ended again: its record goes with it.
-    if (loc.end && (state === 'completed' || state === 'failed')) {
-      try {
-        await loc.end(state, loc.grant.signal);
-      } catch (e) {
-        if (await this.erasedRun(loc, true)) return;
-        console.warn(`@gnldev/durable: the ending of '${loc.runId}' was not done (ended again by the next sweep):`, e);
-        await compareAndSet(this.opts.journal, loc.key, cur, { ...cur, status: 'released', at: Date.now() });
-        return;
-      }
-    }
-    // Not delivered: the record is released, so the next sweep (here or elsewhere) closes the run again
-    // and delivers again — at least once, never dropped.
-    if (this.opts.onComplete && !(await this.deliverOnce(loc, rec, state))) {
-      await compareAndSet(this.opts.journal, loc.key, cur, { ...cur, status: 'released', at: Date.now() });
-      return;
-    }
-    await this.opts.journal.deletePrefix(loc.key);
-  }
-
-  /** At least once: delivered, then marked. A process that dies between the two delivers again (same id). */
-  private async deliverOnce(loc: Local, rec: ExecRecord, state: RunState): Promise<boolean> {
-    const mark = runRecordKey(loc.runId, 'ev-delivered');
-    if ((await loc.journal.get(mark)) !== undefined) return true;
-    try {
-      await this.opts.onComplete!({ id: `${rec.scope ?? ''}/${loc.runId}`, runId: loc.runId, ...(rec.scope !== undefined ? { scope: rec.scope } : {}), state });
-      await loc.journal.put(mark, { at: Date.now(), state });
-      return true;
-    } catch (e) {
-      console.warn(`@gnldev/durable: completion notice for '${loc.runId}' failed (delivered again by the next sweep):`, e);
+    if (state === 'released') {
+      await s.store.steps.settleExecution({ ...s.at, runId: loc.runId, holdId: rec.hold!, to: 'released' });
       return false;
     }
+    if (state === 'waiting-approval' || state === 'waiting-outcome') {
+      // THE PARK, in a wait's transaction ("suspend a step (a wait)", HOLDER STATE): on a person's approval, or on a
+      // call's outcome — its recorded result continues the run (sweep), and the tool is asked again later. A person's
+      // outcome question is re-read under the park's own row lock, so an answer that landed before the park wakes it.
+      const callId = loc.awaits ? loc.awaits.toolCallId ?? loc.awaits.key : undefined;
+      const park = state === 'waiting-outcome' && callId !== undefined
+        ? { kind: 'outcome' as const, processId: this.liveness.id, callId, person: loc.awaits?.person === true, ...(this.opts.outcomeAskMs !== undefined ? { outcomeAskMs: this.opts.outcomeAskMs } : {}) }
+        : { kind: 'approval' as const, processId: this.liveness.id };
+      for (let i = 0, cur = row; i < 3 && cur.execStatus === 'running' && cur.holderHoldId === rec.hold; i++) {
+        const got = await s.store.steps.suspendStep({ ...s.at, runId: loc.runId, attemptEpoch: cur.attemptEpoch, waitKey: EXEC_PARK_WAIT, park });
+        if (got.outcome !== 'stale') return false;
+        const again = await readExec(loc.journal, loc.runId);
+        if (!again) return false;
+        cur = again;
+      }
+      return false;
+    }
+    if (row.execStatus !== 'ending') {
+      if (row.execStatus !== 'running') return false;
+      // A record that outlived its run's ending still `running` (a 0.18 record the upgrade carried, of a run whose log
+      // already ends it): its hook and notice are owed all the same, then the record is cleared. A CANCELED ending is
+      // never moved to `ending` (recordEnding: the cancel record is its ending), so its record is still `running`
+      // here whatever outcome the store holds (a run whose last engine step completed before the cancel): its notice
+      // is owed through this same close. Any other: cleared.
+      if ((row.outcome === state && (state === 'completed' || state === 'failed')) || state === 'canceled') {
+        return this.closeEnding({ journal: loc.journal, runId: loc.runId, scope: rec.scope, hold: rec.hold!, end: loc.end, signal: loc.grant.signal, erased: () => this.erasedRun(loc, true), running: true }, state, final);
+      }
+      const cleared = await s.store.steps.settleExecution({ ...s.at, runId: loc.runId, holdId: rec.hold!, to: 'cleared', ...finalOf(final) });
+      return final === undefined || cleared === 'settled';
+    }
+    return this.closeEnding({ journal: loc.journal, runId: loc.runId, scope: rec.scope, hold: rec.hold!, end: loc.end, signal: loc.grant.signal, erased: () => this.erasedRun(loc, true) }, state, final);
+  }
+
+  /**
+   * THE ENDING'S DELIVERY ("deliver a run's completion notice"): the run's end hook (completed or failed), then its
+   * notice at least once (skipped when the store holds it delivered), then THE CLEAR by this execution's hold. A hook
+   * that throws, or a notice not delivered, GIVES THE ENDING BACK: the record stays `ending` with no holder and the next
+   * sweep (here or elsewhere) closes the run again — at least once, never dropped. A live holder's ending is never
+   * taken (the sweep takes only an ending whose holder is gone or gave it back). True when the record was cleared here.
+   */
+  private async closeEnding(c: { journal: Journal; runId: string; scope: string | undefined; hold: string; end?: LaunchEnd; signal: AbortSignal; erased?: () => Promise<boolean>; running?: boolean }, state: RunState, final?: RunEvent): Promise<boolean> {
+    const s = await scopeOf(c.journal, 'DetachedRuns.closeEnding');
+    // (A record still `running` is given back `released` and cleared by its own settle; an `ending` one by the ending's ops.)
+    const giveBackEnding = () => (c.running
+      ? s.store.steps.settleExecution({ ...s.at, runId: c.runId, holdId: c.hold, to: 'released' })
+      : s.store.endings.giveBackEnding({ ...s.at, runId: c.runId, holdId: c.hold }));
+    if (c.end && (state === 'completed' || state === 'failed')) {
+      try {
+        await c.end(state, c.signal);
+      } catch (e) {
+        if (c.erased && (await c.erased())) return false;
+        // A REFUSAL THAT IS FINAL (a background task's wake on a thread being deleted or gone, which never comes back): given
+        // back, the next sweep would take the ending and be refused again, for ever. The record is PARKED straight from
+        // its ending instead, by this execution's hold (a holder that lost the row changes nothing), and said once.
+        const gone = threadNeverLive(e);
+        if (gone) {
+          const why = String(gone.message).split('\n')[0]!.trim();
+          const reason = `${NOT_CONTINUED}${why}`;
+          const parked = c.running
+            ? (await s.store.steps.settleExecution({ ...s.at, runId: c.runId, holdId: c.hold, to: { parked: reason } })) === 'settled'
+            : (await s.store.endings.parkEnding({ ...s.at, runId: c.runId, holdId: c.hold, reason })) === 'parked';
+          if (parked) console.warn(`@gnldev/durable: the ending of '${c.runId}' was not done (${gone.name}): run '${c.runId}' could not be continued here: ${why} (parked; see \`gnl pending\`)`);
+          return false;
+        }
+        console.warn(`@gnldev/durable: the ending of '${c.runId}' was not done (ended again by the next sweep):`, e);
+        await giveBackEnding();
+        return false;
+      }
+    }
+    let delivered = false;
+    if (this.opts.onComplete) {
+      const row = await readExec(c.journal, c.runId);
+      if (row?.deliveredAtMs === null || row?.deliveredAtMs === undefined) {
+        try {
+          await this.opts.onComplete({ id: `${c.scope ?? ''}/${c.runId}`, runId: c.runId, ...(c.scope !== undefined ? { scope: c.scope } : {}), state });
+          delivered = true;
+        } catch (e) {
+          console.warn(`@gnldev/durable: completion notice for '${c.runId}' failed (delivered again by the next sweep):`, e);
+          await giveBackEnding();
+          return false;
+        }
+      }
+    }
+    // THE CLEAR (g), by this execution's hold, with the delivered mark when the notice went out here. A clear the store
+    // refuses (a dropped connection) is tried again; still refused, the ending is GIVEN BACK with the delivered mark, so
+    // another process's sweep closes it (this one, alive, would otherwise hold the record for as long as it lives) and
+    // the notice is not delivered twice. A give-back refused as well leaves the record to this process's next sweep.
+    // `final` (the run's last status) is written in the clear's own transaction, or not at all.
+    const clear = async () => (c.running
+      ? (await s.store.steps.settleExecution({ ...s.at, runId: c.runId, holdId: c.hold, to: 'cleared', ...finalOf(final) })) === 'settled'
+      : (await s.store.endings.finishEnding({ ...s.at, runId: c.runId, holdId: c.hold, delivered, ...finalOf(final) })) === 'cleared');
+    let last: unknown;
+    for (const waitMs of CLEAR_RETRY_MS) {
+      if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+      try {
+        const cleared = await clear();
+        return final === undefined || cleared;
+      } catch (e) {
+        last = e;
+      }
+    }
+    console.warn(`@gnldev/durable: the ending of '${c.runId}' was done but its record could not be cleared (given back; the next sweep closes it):`, last);
+    try {
+      if (c.running) await s.store.steps.settleExecution({ ...s.at, runId: c.runId, holdId: c.hold, to: 'released' });
+      else await s.store.endings.giveBackEnding({ ...s.at, runId: c.runId, holdId: c.hold, delivered });
+    } catch (e) {
+      console.warn(`@gnldev/durable: the ending of '${c.runId}' could not be given back either (closed by this process's next sweep):`, e);
+    }
+    return false;
   }
 
   /**
@@ -994,12 +1462,8 @@ export class DetachedRuns {
     loc.erased = true;
     loc.grant.revoke('lease-lost', `run '${loc.runId}' was erased`);
     loc.log.length = 0;
-    // The run's own event families, as run-id-grammar.ts spells them: the event log is a listed family
-    // (its prefix is the run's alone — the gate refuses `:ev` in a run id), the delivery mark is ONE key
-    // and goes by that key — as a prefix it took a run named `<runId>:ev-delivered…` with it (R2-1).
-    await loc.journal.deletePrefix(runRecordPrefix(loc.runId, 'ev'));
-    await deleteExactKey(loc.journal, runRecordKey(loc.runId, 'ev-delivered'));
-    await this.opts.journal.deletePrefix(loc.key);
+    // The run's events, its delivered mark and its executor record are its row's and its `run_events`', which the
+    // erasure deletes with the run; an event appended after it finds no row and is refused (`lost`).
     this.wakeAll(loc);
     return true;
   }
@@ -1086,25 +1550,22 @@ async function endedSince(journal: Journal, runId: string, from: number): Promis
 }
 
 async function lastExecutionStart(journal: Journal, runId: string): Promise<number> {
-  if (journal.readRange) {
-    // Backwards from the end, a page at a time (one index range each).
-    for (let after: string | undefined; ;) {
-      const page = await journal.readRange<RunEvent>(runEventPrefix(runId), { ...(after !== undefined ? { after } : {}), limit: 64, desc: true });
-      for (const [, ev] of page) if (ev?.kind === 'status' && (ev.data as { state?: string }).state === 'running') return ev.seq - 1;
-      if (page.length < 64) return 0;
-      after = page[page.length - 1]![0];
+  // Backwards from the end, a page at a time (one store read each). A pause (a question, a call's outcome) that
+  // is NOT the log's last event ends an execution too: what follows it without a `running` status is the ending
+  // an execution wrote with nothing to run (a run canceled while it waited, executeBody), and a reader that read
+  // from before the pause would stop at the question (`untilPause`) and never read that ending.
+  let lastSeq: number | undefined;
+  for (let before: number | undefined; ;) {
+    const page = await readRunEventsBack(journal, runId, before, 64);
+    for (const ev of page) {
+      const state = ev.kind === 'status' ? (ev.data as { state?: string }).state : undefined;
+      if (state === 'running') return ev.seq - 1;
+      if (lastSeq !== undefined && (state === 'waiting-approval' || state === 'waiting-outcome')) return ev.seq;
+      lastSeq ??= ev.seq;
     }
+    if (page.length < 64) return 0;
+    before = page[page.length - 1]!.seq;
   }
-  const keys = await journal.listKeys(runEventPrefix(runId));
-  for (let end = keys.length; end > 0; end -= 64) {
-    const chunk = keys.slice(Math.max(0, end - 64), end);
-    const evs = journal.getMany ? await journal.getMany<RunEvent>(chunk) : await Promise.all(chunk.map((k) => journal.get<RunEvent>(k)));
-    for (let i = evs.length - 1; i >= 0; i--) {
-      const ev = evs[i];
-      if (ev?.kind === 'status' && (ev.data as { state?: string }).state === 'running') return ev.seq - 1;
-    }
-  }
-  return 0;
 }
 
 /**
@@ -1113,9 +1574,90 @@ async function lastExecutionStart(journal: Journal, runId: string): Promise<numb
  * the parent with its arguments), and refuses the run when it is gone.
  */
 async function recordedParent(journal: Journal, runId: string): Promise<string | undefined> {
-  const input = await journal.get<{ parentRunId?: unknown }>(runKeys.input(runId)).catch(() => undefined);
+  const input = await readRunInput(journal, runId).catch(unlessPortMissing(undefined));
   return typeof input?.parentRunId === 'string' ? input.parentRunId : undefined;
 }
+
+/** A final event as the store's clear takes it (`finalEvent`), none when there is none. */
+function finalOf(ev: RunEvent | undefined): { finalEvent?: { seq: number; event: { kind: string; data?: unknown; step: number } } } {
+  return ev === undefined ? {} : { finalEvent: { seq: ev.seq, event: { kind: ev.kind, ...(ev.data !== undefined ? { data: ev.data } : {}), step: ev.step } } };
+}
+
+/**
+ * THE MISSING TAIL OF A COMPLETED RUN'S LOG, written from what the run recorded, before `completed` is published: a
+ * pending event write that failed after the engine recorded the ending leaves the log without the run's last events,
+ * and a follower told `completed` would never read what the run produced. A log that holds the stream's `finish`
+ * carries the whole run: nothing is written. Otherwise the first step whose `step-finish` the log lacks is produced
+ * again (`step-retry`: a reader discards what it holds of it and after it), then each recorded step from there — its
+ * text, its calls and their recorded results, its finish — and the run's `finish`. Read from the store's records only:
+ * nothing of the run is executed again (no model call, no tool call). A write that finds its number taken stops it
+ * (another writer owns the log now).
+ */
+async function writeMissingTail(journal: Journal, runId: string): Promise<void> {
+  const events: RunEvent[] = [];
+  for (let after = 0; ;) {
+    const page = await readRunEvents(journal, runId, after);
+    if (page.length === 0) break;
+    events.push(...page);
+    after = page[page.length - 1]!.seq;
+  }
+  if (events.some((e) => e.kind === 'finish')) return;
+  // The steps the log holds whole: a step-retry drops what it holds from its step on.
+  const finishedSteps = new Set<number>();
+  for (const e of events) {
+    if (e.kind === 'step-retry') { const from = (e.data as { step: number }).step; for (const k of [...finishedSteps]) if (k >= from) finishedSteps.delete(k); }
+    else if (e.kind === 'step-finish' && e.step >= 0) finishedSteps.add(e.step);
+  }
+  let from = 0;
+  while (finishedSteps.has(from)) from++;
+  const entries = await withStoreEntries(journal, runId, []);
+  // A step is recorded in the form of the path that ran it (durable-model `asGenerateRecord`): a streamed step's parts are
+  // read as the content it generated, so its text and tool calls are in the tail whichever path recorded them.
+  const models = entries.filter((e) => e.kind === 'model').map((e) => asGenerateRecord(decodeStepRecord(e.value)) as { content?: any[]; finishReason?: unknown; usage?: unknown } | undefined);
+  if (models.length <= from) return; // nothing recorded past what the log holds
+  const results = new Map<string, unknown>();
+  for (const e of entries) {
+    if (e.kind !== 'tool') continue;
+    const v = decodeStepRecord(e.value) as { status?: unknown; output?: unknown; resolvedToolCallIds?: string[] } | undefined;
+    if (v?.status !== 'succeeded') continue;
+    const id = e.key.slice(e.key.lastIndexOf(':') + 1);
+    for (const tc of v.resolvedToolCallIds ?? [id]) results.set(tc, v.output);
+  }
+  let seq = events.length ? events[events.length - 1]!.seq : 0;
+  const put = async (kind: string, data: unknown, step: number): Promise<boolean> =>
+    appendRunEvent(journal, runId, { v: RUN_EVENT_VERSION, seq: ++seq, kind, data, step, at: Date.now() });
+  if (!(await put('step-retry', { step: from }, from))) return;
+  let last: { finishReason?: unknown; usage?: unknown } | undefined;
+  for (let step = from; step < models.length; step++) {
+    const m = models[step] ?? {};
+    last = m;
+    if (!(await put('step-start', {}, step))) return;
+    for (const [i, c] of (Array.isArray(m.content) ? m.content : []).entries()) {
+      if (c?.type === 'text' && typeof c.text === 'string') {
+        const id = `tail-${step}-${i}`;
+        if (!(await put('text-start', { id }, step)) || !(await put('text', { id, text: c.text }, step)) || !(await put('text-end', { id }, step))) return;
+      } else if (c?.type === 'tool-call') {
+        let input: unknown = c.input;
+        if (typeof input === 'string') { try { input = JSON.parse(input); } catch { /* kept as recorded */ } }
+        if (!(await put('tool-call', { toolCallId: c.toolCallId, toolName: c.toolName, input }, step))) return;
+        if (results.has(c.toolCallId) && !(await put('tool-result', { toolCallId: c.toolCallId, toolName: c.toolName, input, output: results.get(c.toolCallId) }, step))) return;
+      }
+    }
+    if (!(await put('step-finish', { finishReason: reasonOf(m.finishReason), usage: usageOf(m.usage) }, step))) return;
+  }
+  await put('finish', { finishReason: reasonOf(last?.finishReason), totalUsage: usageOf(last?.usage) }, models.length - 1);
+}
+
+/** A recorded step's finish reason as the stream gives it (a provider's `{ unified, raw }` read as its unified name). */
+const reasonOf = (r: unknown): unknown => (r && typeof r === 'object' && 'unified' in r ? (r as { unified: unknown }).unified : r);
+/** A recorded step's usage as the stream gives it (a provider's `{ total }` counts read as their totals). */
+const usageOf = (u: unknown): unknown => {
+  if (!u || typeof u !== 'object') return u;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(u as Record<string, unknown>)) out[k] = v && typeof v === 'object' && 'total' in v ? (v as { total: unknown }).total : v;
+  if (typeof out.totalTokens !== 'number' && typeof out.inputTokens === 'number' && typeof out.outputTokens === 'number') out.totalTokens = out.inputTokens + out.outputTokens;
+  return out;
+};
 
 /** Resolves when a run's stream has ended (its steps settle then), bounded: a stuck stream is not waited for forever. */
 async function quiesced(result: { steps?: unknown }): Promise<void> {
@@ -1132,3 +1674,18 @@ export function pgRunSignal(session: { notify(channel: string, payload: string):
 
 /** A fresh run id for a caller that names none. */
 export const newRunId = (): string => randomUUID();
+
+/** The `tool-attempt` events a run's log holds, as `<toolCallId>\u0000<attempt>` (X5: a continuation writes a missing one). */
+async function loggedAttempts(journal: Journal, runId: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  for (let after = 0; ;) {
+    const page = await readRunEvents(journal, runId, after, 1_000);
+    for (const ev of page) {
+      const d = ev.data as { toolCallId?: unknown; attempt?: unknown } | undefined;
+      if (ev.kind === 'tool-attempt' && typeof d?.toolCallId === 'string') out.add(`${d.toolCallId}\u0000${String(d.attempt)}`);
+    }
+    if (page.length < 1_000) return out;
+    after = page[page.length - 1]!.seq;
+  }
+}
+

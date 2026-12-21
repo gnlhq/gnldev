@@ -2,9 +2,15 @@
 // belongs to, and hands both to the handler — so the run it starts lands in that organization, stamped
 // with that user, and the user can see and approve it. A job without them is the system's, as before.
 import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, withOrgStorage, withSubjectJournal, user, UNKNOWN } from '@gnldev/durable';
+import { InMemoryStorage, withOrgStorage, withSubjectJournal, user, runOwnerOf, listRunsArray, UNKNOWN } from '@gnldev/durable';
 import { enqueue, createWorker, retryJob, type JobCtx } from '../src/index.js';
 import { listAllJobs as listJobs } from './fixtures/k5-list-all.js';
+
+const model = (text: string) => ({
+  specificationVersion: 'v4' as const, provider: 'm', modelId: 'm', supportedUrls: {},
+  doGenerate: async () => ({ content: [{ type: 'text' as const, text }], finishReason: { unified: 'stop' as const, raw: 'stop' }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } }, warnings: [] }),
+}) as never;
+const runIds = async (runs: unknown) => (await listRunsArray(runs as never)).map((r) => r.runId);
 
 describe('a job enqueued on behalf of an end user', () => {
   it('reaches the handler with the user, the organization, and storage scoped to it', async () => {
@@ -15,18 +21,21 @@ describe('a job enqueued on behalf of an end user', () => {
     await createWorker(storage, {
       summary: async (_p, ctx) => {
         seen = ctx;
-        // The worker has already recorded the job's owner as the owner of ctx.runId.
-        await ctx.journal.put(`${ctx.runId}:model:0`, { text: 'WEEKLY' });
+        // The worker has already recorded the job's owner as the owner of ctx.runId; the run starts as that owner.
+        await ctx.run({ model: model('WEEKLY'), prompt: 'summarise the week' });
       },
     }).drain();
     expect(seen?.caller).toEqual(user('ayse', 'acme'));
     expect(seen?.orgId).toBe('acme');
 
     // The run is in acme's partition, and nowhere else.
-    expect(await storage.runs.get(`org:acme:job:${j1}:model:0`)).toEqual({ text: 'WEEKLY' });
-    expect(await storage.runs.get(`job:${j1}:model:0`)).toBeUndefined();
-    // Through acme's own view: Ayşe reads it, Mallory does not.
     const acme = withOrgStorage(storage, 'acme').runs as any;
+    expect(seen?.runId).toBe(`job:${j1}`);
+    expect(await runIds(acme), 'the run is in acme\'s partition').toEqual([`job:${j1}`]);
+    // The root's listing names it by its organization (`org:acme:…`), and holds no run under the bare, unscoped id.
+    expect(await runIds(storage.runs), 'and nowhere else').toEqual([`org:acme:job:${j1}`]);
+    expect(await runOwnerOf(acme, `job:${j1}`), 'stamped with the user').toMatchObject({ state: 'owned', owner: { kind: 'user', id: 'ayse' } });
+    // Through acme's own view: Ayşe reads it, Mallory does not.
     expect(JSON.stringify(await withSubjectJournal(acme, 'ayse').readRun!(`job:${j1}`))).toContain('WEEKLY');
     expect(JSON.stringify(await withSubjectJournal(acme, 'mallory').readRun!(`job:${j1}`) ?? null)).not.toContain('WEEKLY');
   });
@@ -60,10 +69,10 @@ describe('a job enqueued on behalf of an end user', () => {
     const storage = new InMemoryStorage();
     await enqueue(storage.work!, 't', {}, { id: 's1' });
     let seen: JobCtx | undefined;
-    await createWorker(storage, { t: async (_p, ctx) => { seen = ctx; await ctx.journal.put(`${ctx.runId}:x`, 1); } }).drain();
+    await createWorker(storage, { t: async (_p, ctx) => { seen = ctx; await ctx.run({ model: model('SYS'), prompt: 'go' }); } }).drain();
     expect(seen?.caller).toEqual(UNKNOWN);
     expect(seen?.orgId).toBeUndefined();
     expect(seen?.storage).toBe(storage);
-    expect(await storage.runs.get('job:s1:x')).toBe(1);
+    expect(await runIds(storage.runs), 'the run is in the root, with no organization').toEqual(['job:s1']);
   });
 });

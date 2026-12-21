@@ -15,7 +15,8 @@ import { InMemoryJournal, runKeys } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { RunBusyError } from '../src/errors.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
-import { claimRunOwner, UNKNOWN as NOBODY } from '../src/run-identity.js';
+import { seedModelClaim } from './store-seed.js';
+import { UNKNOWN as NOBODY } from '../src/run-identity.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -71,11 +72,7 @@ describe('§5.3(b) exclusiveModelStep ON — stale claim', () => {
     const journal = new InMemoryJournal();
     const runId = 'r-stale';
     // Crash simulation: step 0's claim stayed 'running' but startedAt is OLD (older than ttl=30s).
-    await claimRunOwner(journal, runId, NOBODY);
-    await journal.put(runKeys.proc(runId, '__gnl_model_claim:0'), {
-      status: 'running',
-      startedAt: Date.now() - 60_000,
-    });
+    await seedModelClaim(journal, runId, { ageMs: 60_000, caller: NOBODY });
     let modelCalls = 0;
     const model = createMockModel(async () => {
       modelCalls++;
@@ -98,11 +95,7 @@ describe('§5.3(b) exclusiveModelStep ON — stale claim', () => {
   it('BOUNDARY CONTRAST: FRESH running marker → RunBusyError (another worker is processing that step)', async () => {
     const journal = new InMemoryJournal();
     const runId = 'r-fresh';
-    await claimRunOwner(journal, runId, NOBODY);
-    await journal.put(runKeys.proc(runId, '__gnl_model_claim:0'), {
-      status: 'running',
-      startedAt: Date.now(), // FRESH — within the ttl window
-    });
+    await seedModelClaim(journal, runId, { caller: NOBODY }); // FRESH — within the ttl window
     let modelCalls = 0;
     const model = createMockModel(async () => {
       modelCalls++;
@@ -118,12 +111,8 @@ describe('§5.3(b) exclusiveModelStep ON — stale claim', () => {
   it('ttlMs is customizable: a marker older than the ttl counts as stale → continues', async () => {
     const journal = new InMemoryJournal();
     const runId = 'r-ttl';
-    // A 5s-old marker: would be FRESH with the default ttl (30s); with ttlMs=3000 it's STALE → should continue.
-    await claimRunOwner(journal, runId, NOBODY);
-    await journal.put(runKeys.proc(runId, '__gnl_model_claim:0'), {
-      status: 'running',
-      startedAt: Date.now() - 5_000,
-    });
+    // A 5s-old claim: would be FRESH with the default ttl (30s); a claim made with ttlMs=3000 is STALE → should continue.
+    await seedModelClaim(journal, runId, { ageMs: 5_000, ttlMs: 3_000, caller: NOBODY });
     const model = createMockModel(async () => finalTextResult('done'));
     const result = await runDurable({
       runId,

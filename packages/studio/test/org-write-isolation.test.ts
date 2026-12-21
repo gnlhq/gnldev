@@ -16,11 +16,27 @@
 // permission, which can never reach these endpoints. The persona that can is an org-bound ADMIN: a
 // tenant's own administrator in a multi-org deployment, which is exactly who the multi-org feature is
 // sold to. That combination (bound + run:write) had no test.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, withOrg, completeRunOnStore, runOwnerOf } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
+import { scopeOf } from '../../durable/src/store-scope.js';
 import { roleAuth } from '@gnldev/auth';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the journal this file makes, the helper that seeds it and the code under test that reads it
+// must share one store link (a second copy refuses the first copy's journal by design), so `@gnldev/durable` is the
+// source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
+/** A run of `org` on the store: admitted, its step answered (`text`), its input frozen as the engine freezes it, then ended. */
+async function seedRun(journal: InMemoryJournal, org: string | undefined, runId: string, prompt: string, text = 'ok'): Promise<void> {
+  const view = org ? withOrg(journal, org) : journal;
+  const epoch = await seedModelStep(view, runId, { content: [{ type: 'text', text }], finishReason: 'stop' }, { end: 'open' });
+  const s = await scopeOf(view, 'seedRun');
+  expect(await s.store.messages.freezeInput({ ...s.at, runId, attemptEpoch: epoch, freeze: { input: { prompt }, origin: 'host' } } as never)).toBe('frozen');
+  await completeRunOnStore(view as never, runId, epoch);
+}
 
 /** An administrator bound to 'acme'. Bound, and allowed to write — the combination that was untested. */
 const AUTH = () => roleAuth({ admin: { token: 'acme-adm', user: 'acme-ops', orgId: 'acme' } });
@@ -30,8 +46,7 @@ const VICTIM = 'org:globex:victim';
 const VICTIM_URL = encodeURIComponent(VICTIM);
 
 async function seedVictim(journal: InMemoryJournal) {
-  await journal.put(`${VICTIM}:input`, { prompt: 'globex confidential prompt' });
-  await journal.put(`${VICTIM}:model:0`, { content: [{ type: 'text', text: 'globex secret output' }], finishReason: 'stop' });
+  await seedRun(journal, 'globex', 'victim', 'globex confidential prompt', 'globex secret output');
 }
 
 const asAcme = { authorization: 'Bearer acme-adm', 'content-type': 'application/json' };
@@ -76,11 +91,11 @@ describe('@gnldev/studio — the org boundary on the write surface', () => {
     // And the decisive part: the victim must not carry a cancellation flag. A run cancelled this way is
     // TERMINAL — every future resume is refused — so this is destructive, not just a read.
     //
-    // The key is `runKeys.proc(runId, '__gnl_canceled')` → `<runId>:proc:__gnl_canceled`. The first
-    // version of this line omitted the `:proc:` segment, so it read a key that cannot exist and the
-    // assertion returned undefined whatever the server did — the part labelled "decisive" was the one
-    // part measuring nothing. Asserted through the real writer below rather than a hand-typed string.
-    const flag = await journal.get(`${VICTIM}:proc:__gnl_canceled`);
+    // Read on the store, in the victim's own organization: the run is there (a flag read on a run that does not
+    // exist would answer undefined whatever the server did) and carries no cancellation.
+    expect((await runOwnerOf(withOrg(journal, 'globex'), 'victim')).state, 'the victim run is on the store').toBe('owned');
+    const gs = await scopeOf(withOrg(journal, 'globex'), 'test');
+    const flag = await gs.store.cancel.readCancelFlag({ ...gs.at, runId: 'victim' } as never);
     expect(flag, 'globex\'s run was cancelled by an acme-bound identity').toBeUndefined();
   });
 
@@ -101,9 +116,9 @@ describe('@gnldev/studio — the org boundary on the write surface', () => {
 
     // The exfiltration this would achieve: globex's prompt and model output copied under a key acme can
     // then read back through the legitimate, org-scoped GET surface.
-    const stolenRoot = await journal.get('stolen:input');
-    const stolenAcme = await journal.get('org:acme:stolen:input');
-    expect(stolenRoot ?? stolenAcme, 'globex\'s prompt was copied to a key acme controls').toBeUndefined();
+    expect((await runOwnerOf(journal, 'stolen')).state, 'globex\'s run was copied to a run on the root').toBe('missing');
+    expect((await runOwnerOf(withOrg(journal, 'acme'), 'stolen')).state, 'globex\'s run was copied into acme\'s namespace').toBe('missing');
+    expect((await runOwnerOf(withOrg(journal, 'globex'), 'victim')).state, 'the victim run is on the store').toBe('owned');
   });
 
   // The three endpoints the first pass missed. cancel and fork got a visibility check written inline;
@@ -148,7 +163,7 @@ describe('@gnldev/studio — the org boundary on the write surface', () => {
     // The direction that would make the fix worse than the hole: refusing everything also "passes" the
     // tests above. Each endpoint must still reach the host for a run the caller can legitimately see.
     const journal = new InMemoryJournal();
-    await journal.put('org:acme:mine:input', { prompt: 'acme own run' });
+    await seedRun(journal, 'acme', 'mine', 'acme own run');
     const { app, saw } = spyApp(journal);
 
     for (const [, route, body, spy] of DELEGATING) {
@@ -167,7 +182,7 @@ describe('@gnldev/studio — the org boundary on the write surface', () => {
     // Passing the physical id would have leaked the prefix into single-org hosts and made the id depend
     // on who called. The org travels beside it instead, and a host that ignores it is unaffected.
     const journal = new InMemoryJournal();
-    await journal.put('org:acme:r1:input', { prompt: 'acme own work' });
+    await seedRun(journal, 'acme', 'r1', 'acme own work');
 
     const seen: Array<{ runId: string; orgId?: string }> = [];
     const app = createStudioApi({
@@ -187,7 +202,7 @@ describe('@gnldev/studio — the org boundary on the write surface', () => {
 
   it('an UNBOUND operator gets no orgId — the parameter does not invent a scope', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('r1:input', { prompt: 'root run' });
+    await seedRun(journal, undefined, 'r1', 'root run');
 
     const seen: Array<{ orgId?: string }> = [];
     const app = createStudioApi({

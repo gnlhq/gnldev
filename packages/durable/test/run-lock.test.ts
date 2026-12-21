@@ -1,19 +1,18 @@
 // M4 — Run-level lock end-to-end: same runId, two concurrent locked runDurable calls →
 // one gets RunBusyError, side-effect (charge) stays exactly-once.
-import { describe, it, expect, vi } from 'vitest';
+//
+// The lock is the store's `run_holds` row of kind `lock` (0.18: the journal record `<runId>:lock`), dated and judged
+// on the store's clock only: the tests below let real time pass instead of moving a process clock.
+import { describe, it, expect } from 'vitest';
 import { stepCountIs } from 'ai';
 import { InMemoryJournal } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { acquireRunLock } from '../src/run-lock.js';
 import { RunBusyError } from '../src/errors.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
+import { runLockRow } from './fixtures/run-lock-row.js';
 
-// k3: acquireRunLock dates and judges a lock on the store's clock only; a test moves that clock.
-async function atClock<T>(t: number, f: () => Promise<T>): Promise<T> {
-  vi.useFakeTimers({ toFake: ['Date'] });
-  vi.setSystemTime(t);
-  try { return await f(); } finally { vi.useRealTimers(); }
-}
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe('M4 run-lock', () => {
   it('2 concurrent locked runs → one gets RunBusyError, charge is exactly 1', async () => {
@@ -100,38 +99,35 @@ describe('M4.2 fencing token', () => {
   it('after takeover, the old owner\'s stale release call is a no-op — does not overwrite the new owner\'s record', async () => {
     const journal = new InMemoryJournal();
     const runId = 'r-fence';
-    const key = `${runId}:lock`;
 
     // A acquires the lock with a short TTL.
-    const now0 = 1_000;
-    const lockA = await atClock(now0, () => acquireRunLock(journal, runId, 'A', 100));
+    const lockA = await acquireRunLock(journal, runId, 'A', 100);
     expect(lockA).not.toBeNull();
 
     // TTL expired → B (new owner) takes over; a new fencing token is generated.
-    const now1 = now0 + 200;
-    const lockB = await atClock(now1, () => acquireRunLock(journal, runId, 'B', 5_000));
+    await pause(200);
+    const lockB = await acquireRunLock(journal, runId, 'B', 5_000);
     expect(lockB).not.toBeNull();
     expect(lockB!.owner).toBe('B');
 
-    const afterTakeover = await journal.get<{ owner: string; expires: number; token: string }>(key);
+    const afterTakeover = await runLockRow(journal, runId);
     expect(afterTakeover?.owner).toBe('B');
+    expect(afterTakeover?.token).toBe(lockB!.token);
 
-    // Old owner (A) is now stale — even if it calls release(), it must NOT OVERWRITE B's record (rejected/no-op).
+    // Old owner (A) is now stale — even if it calls release(), it must NOT free B's lock (rejected/no-op).
     await lockA!.release();
-    const afterStaleRelease = await journal.get<{ owner: string; expires: number; token: string }>(key);
-    expect(afterStaleRelease).toEqual(afterTakeover); // A's release changed nothing
+    expect(await runLockRow(journal, runId)).toEqual(afterTakeover); // A's release changed nothing
 
     // B (the new/real owner) can still work: someone else (C) cannot acquire the lock at the same time (B keeps it alive).
-    const lockC = await atClock(now1 + 1, () => acquireRunLock(journal, runId, 'C', 5_000));
+    const lockC = await acquireRunLock(journal, runId, 'C', 5_000);
     expect(lockC).toBeNull();
 
-    // When B releases its own lock it is genuinely freed (its own fencing token is valid → it writes).
+    // When B releases its own lock it is genuinely freed (its own fencing token is valid → its row is deleted).
     await lockB!.release();
-    const afterRealRelease = await journal.get<{ owner: string; expires: number; token: string }>(key);
-    expect(afterRealRelease?.expires).toBe(0);
+    expect(await runLockRow(journal, runId)).toBeUndefined();
 
     // The now-free lock can be acquired by someone else (D).
-    const lockD = await atClock(now1 + 2, () => acquireRunLock(journal, runId, 'D', 5_000));
+    const lockD = await acquireRunLock(journal, runId, 'D', 5_000);
     expect(lockD).not.toBeNull();
     expect(lockD!.owner).toBe('D');
   });
@@ -142,8 +138,7 @@ describe('M4.2 fencing token', () => {
     const lock = await acquireRunLock(journal, runId, 'solo', 5_000);
     expect(lock).not.toBeNull();
     await lock!.release();
-    const rec = await journal.get<{ expires: number }>(`${runId}:lock`);
-    expect(rec?.expires).toBe(0);
+    expect(await runLockRow(journal, runId)).toBeUndefined(); // released: no row is left
     // Once free, the same runId can be acquired again.
     const reacquired = await acquireRunLock(journal, runId, 'solo2', 5_000);
     expect(reacquired).not.toBeNull();
@@ -154,16 +149,16 @@ describe('Y2 renew (heartbeat)', () => {
   it('happy path: renew extends the duration, the fencing token DOES NOT CHANGE, the lock stays with the owner', async () => {
     const journal = new InMemoryJournal();
     const runId = 'r-renew';
-    const key = `${runId}:lock`;
     const lock = await acquireRunLock(journal, runId, 'A', 100); // 100ms TTL, real clock
     expect(lock).not.toBeNull();
-    const before = await journal.get<{ token: string; expires: number }>(key);
+    const before = await runLockRow(journal, runId);
 
     const ok = await lock!.renew(5_000); // extend the duration a lot
     expect(ok).toBe(true);
-    const after = await journal.get<{ token: string; expires: number }>(key);
+    const after = await runLockRow(journal, runId);
     expect(after?.token).toBe(before?.token); // same acquisition — token did NOT CHANGE
-    expect(after!.expires).toBeGreaterThan(before!.expires); // duration genuinely extended
+    expect(after!.expiresMs).toBeGreaterThan(before!.expiresMs); // duration genuinely extended
+    expect(after!.acquiredMs).toBe(before!.acquiredMs); // a renewal moves the expiry only
 
     // Even though the original 100ms TTL has long since passed (wait 150ms), renew(5000) still keeps it alive → B cannot acquire it.
     await new Promise((r) => setTimeout(r, 150));
@@ -173,97 +168,49 @@ describe('Y2 renew (heartbeat)', () => {
   it('on token mismatch (after takeover), renew returns false and does NOT CHANGE the record', async () => {
     const journal = new InMemoryJournal();
     const runId = 'r-renew-stale';
-    const key = `${runId}:lock`;
-    const t0 = 1_000;
-    const lockA = await atClock(t0, () => acquireRunLock(journal, runId, 'A', 100));
+    const lockA = await acquireRunLock(journal, runId, 'A', 100);
     expect(lockA).not.toBeNull();
 
     // TTL expired → B takes over (new fencing token) — A is now stale.
-    const lockB = await atClock(t0 + 200, () => acquireRunLock(journal, runId, 'B', 5_000));
+    await pause(200);
+    const lockB = await acquireRunLock(journal, runId, 'B', 5_000);
     expect(lockB).not.toBeNull();
-    const afterTakeover = await journal.get(key);
+    const afterTakeover = await runLockRow(journal, runId);
 
     const ok = await lockA!.renew(1_000);
     expect(ok).toBe(false); // a lost lock cannot be renewed
-    expect(await journal.get(key)).toEqual(afterTakeover); // B's record remained UNTOUCHED
+    expect(await runLockRow(journal, runId)).toEqual(afterTakeover); // B's row remained UNTOUCHED
   });
 });
 
-// Faz 0.1 (dedup-hardening) — release()'s token check (get) and its write used to be two separate
-// steps: a takeover landing IN BETWEEN was erased by the plain put (a half-release zeroing the NEW
-// owner's live lock). release() now writes via putIfMatch — same CAS discipline as renew().
-describe('release TOCTOU (CAS)', () => {
-  it('a takeover landing between the token check and the write is NOT overwritten', async () => {
+// The run's lock releases by ONE statement (delete the row WHERE token = mine): no token check apart from the write,
+// so no takeover can land between them. Raced for real: a stale owner's release beside a takeover never frees it.
+describe('release beside a takeover (the store\'s run lock)', () => {
+  it('a stale owner releasing while another takes over never frees the new owner\'s lock (20 rounds)', async () => {
     const journal = new InMemoryJournal();
-    const key = 'r:lock';
-
-    // A journal facade whose get() serves the PRE-takeover record once armed — reproducing the exact
-    // interleaving: release() token-checks BEFORE the takeover, its write lands AFTER it.
-    let staleRec: unknown;
-    const facade: any = {
-      get: async (k: string) => (k === key && staleRec !== undefined ? staleRec : journal.get(k)),
-      put: (k: string, v: unknown) => journal.put(k, v),
-      putIfAbsent: (k: string, v: unknown) => journal.putIfAbsent(k, v),
-      putIfMatch: (k: string, e: unknown, v: unknown) => journal.putIfMatch(k, e, v),
-      now: () => journal.now(),
-    };
-
-    const lockA = await acquireRunLock(facade, 'r', 'A', 50);
-    expect(lockA).not.toBeNull();
-    staleRec = await journal.get(key); // A's live record — the stale view release() will see
-
-    await new Promise((r) => setTimeout(r, 60)); // A's TTL passes
-    const lockB = await acquireRunLock(journal, 'r', 'B', 5000); // takeover, fresh fencing token
-    expect(lockB).not.toBeNull();
-    const recB = await journal.get<any>(key);
-    expect(recB.token).toBe(lockB!.token);
-
-    // A's stale release: the token check passes against the STALE record (the TOCTOU window), but
-    // the CAS write compares against the STORE and must refuse — B's live lock stays untouched.
-    await lockA!.release();
-    const after = await journal.get<any>(key);
-    expect(after).toEqual(recB); // the old plain put would have left {owner:'A', expires:0} here
-    expect(after.expires).toBeGreaterThan(Date.now());
-
-    // B's own release still works (happy path is not broken by the CAS).
-    await lockB!.release();
-    const released = await journal.get<any>(key);
-    expect(released.expires).toBe(0);
+    for (let round = 0; round < 20; round++) {
+      const runId = `r-race-${round}`;
+      const lockA = await acquireRunLock(journal, runId, 'A', 30);
+      expect(lockA).not.toBeNull();
+      await pause(40); // A's life passes
+      const [, lockB] = await Promise.all([lockA!.release(), acquireRunLock(journal, runId, 'B', 5_000)]);
+      const row = await runLockRow(journal, runId);
+      // Either B took over (and A's release, fenced by its token, left B's row) or A's release landed first and B took
+      // the free lock: in both orders B holds it now, with its own token.
+      expect(lockB).not.toBeNull();
+      expect(row?.token).toBe(lockB!.token);
+      await lockB!.release();
+    }
   });
-});
 
-// Faz 0 review findings (Deniz + Rüzgar) — the interleaving where release's CAS loses to its own
-// in-flight renew is pinned down.
-describe('release CAS retry', () => {
-  it('release retries when it loses the CAS to its OWN in-flight renew — the lock is freed, not left until TTL', async () => {
+  it('a release racing its own in-flight renew frees the lock (no row left)', async () => {
     const journal = new InMemoryJournal();
-    const key = 'r2:lock';
-    let staleOnce: unknown; // when armed, the next get(key) serves this pre-renew record ONCE
-    const facade: any = {
-      get: async (k: string) => {
-        if (k === key && staleOnce !== undefined) {
-          const s = staleOnce;
-          staleOnce = undefined;
-          return s;
-        }
-        return journal.get(k);
-      },
-      put: (k: string, v: unknown) => journal.put(k, v),
-      putIfAbsent: (k: string, v: unknown) => journal.putIfAbsent(k, v),
-      putIfMatch: (k: string, e: unknown, v: unknown) => journal.putIfMatch(k, e, v),
-      now: () => journal.now(),
-    };
-    const lock = await acquireRunLock(facade, 'r2', 'A', 5000);
+    const lock = await acquireRunLock(journal, 'r2', 'A', 5_000);
     expect(lock).not.toBeNull();
-    const preRenew = await journal.get(key);
-    await lock!.renew(10_000); // the heartbeat lands (fresh expires, SAME token)
-    // Release()'s FIRST token check sees the pre-renew record → its CAS loses exactly like a queue
-    // worker whose last heartbeat tick raced its own finally-release. The retry must re-read, see its
-    // OWN token, and free the lock — a single-attempt release left it live until TTL here.
-    staleOnce = preRenew;
+    const renewing = lock!.renew(10_000); // the heartbeat, not awaited
     await lock!.release();
-    const after = await journal.get<any>(key);
-    expect(after.expires).toBe(0);
+    await renewing; // landed before the delete (then deleted) or after it (matches nothing): never revives the lock
+    expect(await runLockRow(journal, 'r2')).toBeUndefined();
+    expect(await acquireRunLock(journal, 'r2', 'B', 5_000)).not.toBeNull();
   });
-
 });

@@ -41,7 +41,7 @@ function countingApi(opts: Record<string, unknown> = {}) {
     doGenerate: async (o: unknown) => { state.calls++; return inner.doGenerate!(o); },
     doStream: async (o: unknown) => { state.calls++; return inner.doStream!(o); },
   };
-  const api = createRestApi({ storage: new InMemoryStorage(), memory: false, agents: { a: { model } } } as never, { protectionsBanner: false, ...opts } as never);
+  const api = createRestApi({ storage: new InMemoryStorage(), memory: false, agents: { a: { model } } } as never, { allowOpenAccess: true, protectionsBanner: false, ...opts } as never);
   return { api, state };
 }
 

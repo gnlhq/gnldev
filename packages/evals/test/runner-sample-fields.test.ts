@@ -190,10 +190,14 @@ describe('two scorers with one name are refused, naming both and the fix', () =>
 // judges' 0 ("input required") under `eval:<name>`; keyed by name alone, scoreRun replayed that 0 after
 // the upgrade, for every run scored before it (measured by the review: judgeCalls=0, score 0).
 describe('memoized scores from before the sample was complete are not replayed', () => {
-  it('scoreRun: a 0.9.0 memo (no basis) is recomputed with the question, then replayed', async () => {
+  it('scoreRun: a memo of an incomplete sample (the old judge\'s 0) is recomputed with the question, then replayed', async () => {
     const journal = new InMemoryJournal();
     await runDurable({ runId: 'run-e', journal, model: echoModel(), prompt: 'What is the capital of France?' });
-    await journal.put('run-e:proc:eval:answer-relevancy', { v: { score: 0, reason: 'input required' } });
+    // The memo an incomplete sample left (the judge's 0, "input required"), kept under the same name on another basis.
+    let stale = 0;
+    const earlier = await scoreRun(journal, 'run-e', [{ name: 'answer-relevancy', score: () => { stale++; return { score: 0, reason: 'input required' }; } }], { input: '' });
+    expect(earlier.scores['answer-relevancy']).toEqual({ score: 0, reason: 'input required' });
+    expect(stale, 'precondition: the earlier memo was written').toBe(1);
     const j = judge();
     const first = await scoreRun(journal, 'run-e', [answerRelevancy({ model: j as any })]);
     expect(first.scores['answer-relevancy']!.score).toBe(0.9);

@@ -32,7 +32,7 @@ function remoteServer(a2aSecret?: string) {
       journal,
       agents: { billing: { model: chargeModel(remote), tools: { charge: { execute: async () => ({ charged: (remote.charges++, 20) }) } }, maxSteps: 6 } },
     },
-    a2aSecret ? { a2aSecret } : {},
+    a2aSecret ? { allowOpenAccess: true, a2aSecret } : { allowOpenAccess: true },
   );
   const fetchImpl = ((url: any, init: any) => call(app, String(url), init)) as unknown as typeof fetch;
   return { remote, fetchImpl };

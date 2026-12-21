@@ -68,7 +68,7 @@ describe('@gnldev/chat-adapter abort forwarding', () => {
 
   it('route: a client that disconnects does not stop the turn — the request signal never reaches the run', async () => {
     const captured: { signal?: AbortSignal } = {};
-    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: controllableMock(captured), maxSteps: 4 } } });
+    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: controllableMock(captured), maxSteps: 4 } } }, { allowOpenAccess: true });
     const controller = new AbortController();
 
     const res = await app.request('/agents/chat/chat', {

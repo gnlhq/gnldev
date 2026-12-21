@@ -2,11 +2,15 @@
 //   • EE ON  → org-bound is scoped; EXPLICIT platform-admin is the operator; org-less WITHOUT a grant is
 //              FAIL-CLOSED (403 — previously the all-seeing operator).
 //   • EE OFF → legacy operator behavior EXACTLY (proved by the existing auth-org suite).
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, withOrg } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
 import { type AuthProvider, type Principal } from '@gnldev/auth';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the journal seeded here (and the helper that seeds it) and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 function mkModel(text: string): any {
   return {
@@ -49,8 +53,8 @@ const H = (t: string) => ({ authorization: `Bearer ${t}` });
 describe('@gnldev/server strict multi-org (EE ON)', () => {
   it('(1) an org-bound identity is scoped to its own org; another org header → 403', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('org:acme:r-acme:model:0', { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
-    await journal.put('org:globex:r-globex:model:0', { content: [{ type: 'text', text: 'y' }], finishReason: 'stop' });
+    await seedModelStep(withOrg(journal, 'acme'), 'r-acme', { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
+    await seedModelStep(withOrg(journal, 'globex'), 'r-globex', { content: [{ type: 'text', text: 'y' }], finishReason: 'stop' });
     const api = mkApi(journal);
 
     const runs = await (await call(api, '/runs', { headers: H('a-adm') })).json();

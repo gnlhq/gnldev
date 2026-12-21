@@ -1,12 +1,12 @@
 // HERMES v1 — approval-gated suggestion/learning layer. Pinned invariants:
 // 1) config conflicts THROW (both switches required, generate→model, embed↔embedModelId, v1 only
-//    supports 'on-approval', threshold ranges, missing listKeys)
+//    supports 'on-approval', threshold ranges, a journal with no store port)
 // 2) learning transition: completed run → pending sugg (mechanism sentence REQUIRED, found:false → none);
 //    AT-MOST-ONCE per runId (memo); no resourceId → no learning
 // 3) merging: the same lesson on a second run does NOT open a new record, it adds evidence; a different user gets a separate record
 // 4) evidence diversity: a repeat from the same user+thread+day counts as 1 effective evidence + sameSourceWarning
 // 5) approval gate: approve → lesson is born; reject → it isn't; decision is FIRST-WINS
-// 6) injection: an approved lesson enters the next run's system prompt; provenance `<runId>:cfg:lessons`
+// 6) injection: an approved lesson enters the next run's system prompt; the frozen block (`run_details.lessons`)
 //    FREEZES (even when empty) — a retry of the same runId after approval still does NOT see the lesson; apply:false → never injected
 // 7) under-influence tainting: if a run that had a lesson injected writes evidence to THAT lesson's suggestion, it's tainted →
 //    does not count toward the effective tally
@@ -15,11 +15,11 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { createGnl } from '../src/registry.js';
-import {
-  validateSuggestionsConfig, evidenceQualityOf, suggKey, personalLessonKey, orgLessonKey,
-  lessonProvenanceKey,
-} from '../src/suggestions.js';
-import type { SuggestionsConfig, SuggestionRecord } from '../src/suggestions.js';
+import { validateSuggestionsConfig, evidenceQualityOf } from '../src/suggestions.js';
+import { personalLessonKey, orgLessonKey } from '../src/store/system/rules.js';
+import { scopeOf } from '../src/store-scope.js';
+import { StorePortMissingError } from '../src/store/errors.js';
+import type { SuggestionsConfig } from '../src/suggestions.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
 /** Agent model: plain final text; captures call options so we can inspect the system prompt. */
@@ -36,6 +36,17 @@ function learnModel(payload: { found: boolean; rule?: string; mechanism?: string
     if (counter) counter.n += 1;
     return finalTextResult(JSON.stringify({ rule: '', mechanism: '', ...payload }));
   });
+}
+
+/** The store a journal's suggestions and lessons live on (system ops, scoped as the engine's own calls are). */
+async function storeOf(j: InMemoryJournal) {
+  const s = await scopeOf(j, 'suggestions.test');
+  return { sys: s.store.system, at: s.at };
+}
+/** The lesson keys the store holds for a person (hers, then the organization's). */
+async function lessonKeysOf(j: InMemoryJournal, resourceId: string): Promise<string[]> {
+  const { sys, at } = await storeOf(j);
+  return (await sys.lessons({ ...at, subjectId: resourceId })).map((l) => l.key);
 }
 
 const LESSON = { found: true, rule: 'Always confirm the target environment before deploys.', mechanism: 'Deploy mistakes come from environment ambiguity.' };
@@ -62,9 +73,9 @@ describe('HERMES config gates', () => {
     expect(() => validateSuggestionsConfig({ generate: false, apply: true, promotion: { strategy: 'on-approval', threshold: { minUsers: 0 } } } as any, j)).toThrow(/minUsers/);
     expect(() => validateSuggestionsConfig({ generate: false, apply: true, promotion: { strategy: 'on-approval', threshold: { ratio: 1.5 } } } as any, j)).toThrow(/ratio/);
   });
-  it('journal without listKeys + generate → THROW', () => {
+  it('a journal with no store port + generate → THROW (the suggestions are the store\'s rows)', () => {
     const bare = { get: async () => undefined, put: async () => {} } as any;
-    expect(() => validateSuggestionsConfig({ generate: true, apply: false, model: 'x/y' } as any, bare)).toThrow(/listKeys/);
+    expect(() => validateSuggestionsConfig({ generate: true, apply: false, model: 'x/y' } as any, bare)).toThrow(StorePortMissingError);
   });
 });
 
@@ -142,7 +153,8 @@ describe('HERMES evidence discipline', () => {
     await gnl.suggestions!.decide(sugg!.id, { approve: true, by: 'op' });
     // r2: the lesson gets injected, and the learning transition proposes the SAME lesson again → merge + tainted
     await gnl.run('a', { runId: 'r2', prompt: 'x again', resourceId: 'u1', threadId: 't1' });
-    const rec = await journal.get<SuggestionRecord>(suggKey(sugg!.id));
+    const { sys, at } = await storeOf(journal);
+    const rec = await sys.getSuggestion({ ...at, suggId: sugg!.id });
     expect(rec!.evidence).toHaveLength(2);
     expect(rec!.evidence[1]!.tainted).toBe(true);
     const q = evidenceQualityOf(rec!.evidence);
@@ -160,19 +172,21 @@ describe('HERMES approval gate + injection', () => {
     const [sugg] = await gnl.suggestions!.list();
     const d = await gnl.suggestions!.decide(sugg!.id, { approve: true, by: 'op' });
     expect(d).toEqual({ status: 'approved', alreadyDecided: false });
-    expect(await journal.get(personalLessonKey('u1', sugg!.id))).toBeDefined();
+    expect(await lessonKeysOf(journal, 'u1')).toContain(personalLessonKey('u1', sugg!.id));
 
     captured.length = 0;
     await gnl.run('a', { runId: 'r2', prompt: 'y', resourceId: 'u1', threadId: 't1' });
     expect(JSON.stringify(captured)).toContain(LESSON.rule);
-    const prov = await journal.get<{ ids: string[] }>(lessonProvenanceKey('r2'));
+    const { sys, at } = await storeOf(journal);
+    const prov = await sys.readFrozenLessons({ ...at, runId: 'r2' });
     expect(prov!.ids).toEqual([personalLessonKey('u1', sugg!.id)]);
 
     // reject path: a second user's suggestion is rejected → no lesson
     await gnl.run('a', { runId: 'r3', prompt: 'z', resourceId: 'u2', threadId: 't2' });
     const [s2] = await gnl.suggestions!.list({ status: 'pending' });
     await gnl.suggestions!.decide(s2!.id, { approve: false });
-    expect(await journal.get(personalLessonKey('u2', s2!.id))).toBeUndefined();
+    expect(await lessonKeysOf(journal, 'u2')).not.toContain(personalLessonKey('u2', s2!.id));
+    expect(await lessonKeysOf(journal, 'u2')).toEqual([]);
   });
 
   it('decision is FIRST-WINS: a second decision reports alreadyDecided and returns the FIRST verdict', async () => {
@@ -183,7 +197,7 @@ describe('HERMES approval gate + injection', () => {
     await gnl.suggestions!.decide(sugg!.id, { approve: false });
     const second = await gnl.suggestions!.decide(sugg!.id, { approve: true });
     expect(second).toEqual({ status: 'rejected', alreadyDecided: true });
-    expect(await journal.get(personalLessonKey('u1', sugg!.id))).toBeUndefined();
+    expect(await lessonKeysOf(journal, 'u1')).not.toContain(personalLessonKey('u1', sugg!.id));
   });
 
   it('FROZEN injection: a retry of the same runId does NOT see a lesson approved in between (an empty set also freezes)', async () => {
@@ -208,7 +222,7 @@ describe('HERMES approval gate + injection', () => {
     captured.length = 0;
     await gnl.run('a', { runId: 'r2', prompt: 'y', resourceId: 'u1' });
     expect(JSON.stringify(captured)).not.toContain(LESSON.rule);
-    expect(await journal.get(personalLessonKey('u1', sugg!.id))).toBeDefined(); // the switch doesn't delete the lesson
+    expect(await lessonKeysOf(journal, 'u1')).toContain(personalLessonKey('u1', sugg!.id)); // the switch doesn't delete the lesson
   });
 });
 
@@ -243,7 +257,7 @@ describe('HERMES promotion', () => {
     expect(orgs[0]!.quality.distinctUsers).toBe(3);
 
     await gnl.suggestions!.decide(orgs[0]!.id, { approve: true, by: 'admin' });
-    expect(await journal.get(orgLessonKey(orgs[0]!.id))).toBeDefined();
+    expect(await lessonKeysOf(journal, 'u9')).toContain(orgLessonKey(orgs[0]!.id));
     captured.length = 0;
     await gnl.run('a', { runId: 'r-new', prompt: 'q', resourceId: 'u9', threadId: 't9' }); // a user who never approved the lesson
     expect(JSON.stringify(captured)).toContain(LESSON.rule); // org lesson goes to everyone
@@ -278,28 +292,20 @@ describe('HERMES promotion', () => {
 });
 
 describe('HERMES repair + concurrency (audit findings)', () => {
-  it('decide repair: if the lesson write transiently fails, a SUBSEQUENT decide idempotently completes the effects', async () => {
-    class FlakyJournal extends InMemoryJournal {
-      failPutOf: string | undefined;
-      override async put(key: string, value: unknown): Promise<void> {
-        if (this.failPutOf && key === this.failPutOf) {
-          this.failPutOf = undefined;
-          throw new Error('transient journal hiccup');
-        }
-        return super.put(key, value);
-      }
-    }
-    const journal = new FlakyJournal();
-    const gnl = gnlWith(journal as InMemoryJournal, { generate: true, apply: false, model: learnModel(LESSON) });
+  it('decide repair: if the lesson is missing after a decision, a SUBSEQUENT decide idempotently completes the effects', async () => {
+    const journal = new InMemoryJournal();
+    const gnl = gnlWith(journal, { generate: true, apply: false, model: learnModel(LESSON) });
     await gnl.run('a', { runId: 'r1', prompt: 'x', resourceId: 'u1' });
     const [sugg] = await gnl.suggestions!.list();
-    journal.failPutOf = personalLessonKey('u1', sugg!.id);
-    await expect(gnl.suggestions!.decide(sugg!.id, { approve: true })).rejects.toThrow(/transient/);
-    expect(await journal.get(personalLessonKey('u1', sugg!.id))).toBeUndefined(); // left half-done
+    await gnl.suggestions!.decide(sugg!.id, { approve: true });
+    // Left half-done as a lost lesson write would leave it: the decision stands, the lesson row is gone.
+    const { sys, at } = await storeOf(journal);
+    expect(await sys.deletePersonRecord({ ...at, subjectId: 'u1', namespace: 'lesson', key: sugg!.id })).toBe(true);
+    expect(await lessonKeysOf(journal, 'u1')).toEqual([]);
     const second = await gnl.suggestions!.decide(sugg!.id, { approve: true });
     expect(second.alreadyDecided).toBe(true);
     expect(second.status).toBe('approved');
-    expect(await journal.get(personalLessonKey('u1', sugg!.id))).toBeDefined(); // the repair gave birth to the lesson
+    expect(await lessonKeysOf(journal, 'u1')).toContain(personalLessonKey('u1', sugg!.id)); // the repair gave birth to the lesson
   });
 
   it('a REAL concurrent decision race: a single verdict, the lesson\'s existence consistent with it', async () => {
@@ -313,11 +319,11 @@ describe('HERMES repair + concurrency (audit findings)', () => {
     ]);
     expect(a.status).toBe(b.status); // both operators see the same verdict
     expect([a.alreadyDecided, b.alreadyDecided].filter((x) => !x)).toHaveLength(1); // a single winner
-    const rec = await journal.get<SuggestionRecord>(suggKey(sugg!.id));
+    const { sys, at } = await storeOf(journal);
+    const rec = await sys.getSuggestion({ ...at, suggId: sugg!.id });
     expect(rec!.status).toBe(a.status);
-    const lesson = await journal.get(personalLessonKey('u1', sugg!.id));
-    if (a.status === 'approved') expect(lesson).toBeDefined();
-    else expect(lesson).toBeUndefined();
+    const lesson = (await lessonKeysOf(journal, 'u1')).includes(personalLessonKey('u1', sugg!.id));
+    expect(lesson).toBe(a.status === 'approved');
   });
 
   it('embed similarity: DIFFERENTLY worded lessons with the same meaning MERGE via the vector path', async () => {
@@ -340,9 +346,9 @@ describe('HERMES repair + concurrency (audit findings)', () => {
     expect(mine[0]!.evidence).toHaveLength(2);
   });
 
-  it("apply:true on a journal without listKeys also THROWs (no silent-inert switches allowed)", () => {
-    const bare = { get: async () => undefined, put: async () => {} } as any;
+  it("apply:true on a journal with no store port also THROWs (no silent-inert switches allowed)", () => {
+    const bare = Object.create(new InMemoryJournal()) as InMemoryJournal; // every guarantee, no store port
     expect(() => createGnl({ journal: bare, agents: { a: { model: agentModel() } }, suggestions: { generate: false, apply: true } }))
-      .toThrow(/listKeys/);
+      .toThrow(StorePortMissingError);
   });
 });

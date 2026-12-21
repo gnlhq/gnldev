@@ -112,8 +112,9 @@ describe.skipIf(!PG_URL)('a process whose liveness session is cut', () => {
 
 describe('while a process cannot prove its own lock', () => {
   it('its executor starts and takes over nothing, and a door answers 503 with Retry-After', async () => {
-    const { InMemoryJournal, DetachedRuns, LivenessUnavailableError } = await import('../src/index.js');
-    const journal = new InMemoryJournal();
+    const { InMemoryStorage, DetachedRuns, LivenessUnavailableError } = await import('../src/index.js');
+    const { execRunIds } = await import('./fixtures/exec-store.js');
+    const journal = new InMemoryStorage().runs as never;
     let launched = 0;
     // A liveness whose session is gone: it cannot prove itself, nor tell about another process.
     const cut = { id: 'p-cut', confirm: async () => false, isAlive: async () => { throw new LivenessUnavailableError(); }, close: async () => undefined };
@@ -121,7 +122,7 @@ describe('while a process cannot prove its own lock', () => {
     const err = await runs.start({ runId: 'r', launch: () => { launched++; throw new Error('must not launch'); } } as any).then(() => undefined, (e) => e);
     expect(err).toBeInstanceOf(LivenessUnavailableError);
     expect(launched).toBe(0);
-    expect(await journal.listKeys('__exec__'), 'no execution record under an id the others read as dead').toEqual([]);
+    expect(await execRunIds(journal), 'no execution record under an id the others read as dead').toEqual([]);
     expect(await runs.sweep()).toBe(0);
     const refusal = requestRefusal(err);
     expect(refusal?.status).toBe(503);

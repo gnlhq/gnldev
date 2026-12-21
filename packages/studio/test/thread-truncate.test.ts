@@ -31,7 +31,7 @@ const del = (app: any, path: string, body: unknown, headers: Record<string, stri
 describe('DELETE /threads/:id/messages', () => {
   it('truncates via memory.truncateMessagesAfter, returns removed count, lands in audit', async () => {
     const memory = fakeMemory([6]);
-    const app = createStudioApi({ reader: new InMemoryJournal(), memory });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory });
 
     const res = await del(app, '/threads/t1/messages', { afterIndex: 3 }, { 'x-gnl-actor': 'ops@acme.co' });
     expect(res.status).toBe(200);
@@ -45,7 +45,7 @@ describe('DELETE /threads/:id/messages', () => {
 
   it('afterIndex === -1 truncates the whole thread (passed through as-is)', async () => {
     const memory = fakeMemory([4]);
-    const app = createStudioApi({ reader: new InMemoryJournal(), memory });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory });
 
     const res = await del(app, '/threads/t1/messages', { afterIndex: -1 });
     expect(res.status).toBe(200);
@@ -63,7 +63,7 @@ describe('DELETE /threads/:id/messages', () => {
   });
 
   it('501 if memory.truncateMessagesAfter is not implemented (listThreads/getMessages only)', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal(), memory: { listThreads: () => [], getMessages: () => [] } });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory: { listThreads: () => [], getMessages: () => [] } });
     const res = await del(app, '/threads/t1/messages', { afterIndex: 3 });
     expect(res.status).toBe(501);
     expect(await res.json()).toEqual({ error: 'truncateMessagesAfter is not supported' });
@@ -71,7 +71,7 @@ describe('DELETE /threads/:id/messages', () => {
 
   it('501 if the adapter returns null (underlying store does not support the capability)', async () => {
     const memory = fakeMemory([null]);
-    const app = createStudioApi({ reader: new InMemoryJournal(), memory });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory });
     const res = await del(app, '/threads/t1/messages', { afterIndex: 3 });
     expect(res.status).toBe(501);
     expect(await res.json()).toEqual({ error: 'truncateMessagesAfter is not supported' });
@@ -83,7 +83,7 @@ describe('DELETE /threads/:id/messages', () => {
 
   it('400 if afterIndex is missing or not a number', async () => {
     const memory = fakeMemory([6]);
-    const app = createStudioApi({ reader: new InMemoryJournal(), memory });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory });
 
     for (const body of [{}, { afterIndex: 'nope' }, { afterIndex: null }]) {
       const res = await del(app, '/threads/t1/messages', body);
@@ -93,7 +93,7 @@ describe('DELETE /threads/:id/messages', () => {
   });
 
   it('501 also if memory is not given at all (feature check comes AFTER the write permission check)', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const res = await del(app, '/threads/t1/messages', { afterIndex: 3 });
     expect(res.status).toBe(501);
   });

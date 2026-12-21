@@ -134,7 +134,8 @@ export interface AnyTool {
    * HONEST LIMITS (read before opting in):
    *     (a) the record is NOT tied to any runId, so run-retention/sweep (which deletes by runId prefix)
    *         does NOT clean it up — it is PERMANENT until explicitly purged via
-   *         `journal.deletePrefix('xrun:')` (see runKeys.toolCrossRun in journal.ts).
+   *         `purgeCrossRunClaims(storage, { orgId? })` (retention.ts). Since 0.19 the record is a row of the
+   *         store's window, which no journal key reaches: only `purgeCrossRunClaims` deletes it.
    *     (b) because the window is SHARED across runs, a 'failed' record left by ONE run puts a
    * DIFFERENT run's call to the SAME arguments onto the SAME retry/approval ladder (claim/
    *         poll/retry/recover) — this is INTENTIONAL (the natural consequence of sharing the window),
@@ -282,9 +283,27 @@ export function refuseKeyWithoutWindow(where: string, tool: { idempotencyKey?: u
   );
 }
 
+/**
+ * `maxRetries` is the number of attempts a call may make in total: a finite integer, at least 1. Anything else is
+ * refused where the tool is defined — `Infinity` made an idempotent tool's in-step retry loop without a bound, and
+ * `NaN`, a string or a fraction each meant a different, unstated count (measured: 1, 3 and 2 attempts).
+ * @internal — engine plumbing (gnlTool, durableTool, createGnl, the MCP server); the one rule, read wherever a tool is defined.
+ */
+export function refuseBadMaxRetries(where: string, tool: { maxRetries?: unknown } | undefined, toolName?: string, description?: unknown): void {
+  const v = tool?.maxRetries;
+  if (v === undefined || (typeof v === 'number' && Number.isInteger(v) && v >= 1)) return;
+  const name = toolName ? `'${toolName}' `
+    : typeof description === 'string' && description ? `the tool "${description.length > 60 ? `${description.slice(0, 57)}...` : description}" ` : '';
+  const shown = typeof v === 'string' ? `'${v}' (a string)` : typeof v === 'number' ? String(v) : `a ${v === null ? 'null' : typeof v}`;
+  throw new TypeError(
+    `@gnldev/durable: ${where}: ${name}has maxRetries ${shown} — it must be a finite integer >= 1 (the total number of attempts a call may make).`,
+  );
+}
+
 export function gnlTool<T>(t: T, durability: ToolDurability): T {
   refuseUnknownNames('gnlTool', durability, TOOL_DURABILITY_NAMES);
   refuseKeyWithoutWindow('gnlTool', durability, undefined, (t as { description?: unknown } | undefined)?.description);
+  refuseBadMaxRetries('gnlTool', durability, undefined, (t as { description?: unknown } | undefined)?.description);
   refuseUnknownNames('gnlTool: semanticIdentity', durability?.semanticIdentity, SEMANTIC_IDENTITY_NAMES);
   if (typeof durability?.confirm === 'object') refuseUnknownNames('gnlTool: confirm', durability.confirm, CONFIRM_NAMES);
   if (typeof durability?.approve === 'object') refuseUnknownNames('gnlTool: approve', durability.approve, CONFIRM_NAMES);

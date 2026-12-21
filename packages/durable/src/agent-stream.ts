@@ -107,7 +107,12 @@ export async function* agentStreamEvents(result: any, runId: string, codes: Agen
         case 'start-step': yield { event: 'step-start', data: {} }; break;
         case 'finish-step': yield { event: 'step-finish', data: { finishReason: part.finishReason, usage: part.usage } }; break;
         case 'tool-error': yield { event: 'tool-error', data: { toolCallId: part.toolCallId, toolName: part.toolName, error: errText(part.error) } }; break;
-        case 'error': yield await errorEvent(part.error, runId, result); break;
+        case 'error':
+          yield await errorEvent(part.error, runId, result);
+          // A canceled run's `error` is its ending (followed-run.ts): what its steps still ask is no question any
+          // more, and the run is not `done` — an answer sent after the cancel was told `interrupt` + `done` after it.
+          if (part.error?.code === 'run_canceled') return;
+          break;
         // The run's reader is told what it waits for (a takeover): the run's own `status` vocabulary, on the wire (followed-run.ts).
         case 'gnl-status': yield { event: 'status', data: { state: part.state } }; break;
         // Deliberately no event: covered by done / delta-only framing / transport-internal.

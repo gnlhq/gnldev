@@ -3,6 +3,9 @@
 // After it: nothing of the run is in the store, no completion notice, no execution record, and a
 // follower on A ended. Also T4 across processes: another caller naming the run gets 404, not its text.
 import { describe, it, expect, afterEach } from 'vitest';
+import { SqliteStorage } from '../src/sqlite-storage.js';
+import { PostgresStorage } from '../src/postgres-storage.js';
+import { callIdsOnStore } from './store-side-rows.js';
 import { newStore, startNode, post, readEvents, waitFor, stopNode, sleep, linesOf, PG_BASE, type Node, type Store } from './detached/harness.js';
 
 const kinds: Array<'sqlite' | 'postgres'> = PG_BASE ? ['sqlite', 'postgres'] : ['sqlite'];
@@ -13,7 +16,15 @@ afterEach(async () => {
   stores.splice(0).forEach((s) => s.drop());
 });
 const node = async (s: Store, env: Record<string, string>) => { const n = await startNode(s, env); live.push(n); return n; };
-const keys = async (n: Node, prefix: string): Promise<string[]> => (await fetch(n.url(`/keys?prefix=${encodeURIComponent(prefix)}`))).json();
+const execsOf = async (n: Node): Promise<string[]> => (await fetch(n.url('/execs'))).json();
+/** What the store still holds of `runId` (its run entries and its call rows), read by this process on the shared store. */
+async function leftOfRun(s: Store, runId: string): Promise<string[]> {
+  const storage = s.kind === 'postgres' ? new PostgresStorage({ connectionString: s.where }) : new SqliteStorage(s.where);
+  try {
+    const j: any = storage.runs;
+    return [...(await j.readRun(runId)).map((e: { key: string }) => e.key), ...(await callIdsOnStore(j, runId))];
+  } finally { await storage.close(); }
+}
 
 const moments = {
   'mid-answer': { env: { DN_NO_TOOL: '1', DN_WORDS: Array.from({ length: 150 }, (_, i) => `w${i}`).join(' '), DN_GAP_MS: '20' }, when: (evs: any[]) => evs.filter((e) => e.kind === 'text').length >= 3 },
@@ -29,11 +40,15 @@ describe.each(kinds)('T3/T5 on %s', (kind) => {
         const b = await node(s, { ...m.env, DN_SWEEP_MS: '300' });
         const res = await post(a, '/start?stream=1', { runId: 'r-x' });
         let erased = false;
+        let existed: string[] | undefined;
         const evs = await Promise.race([
           readEvents(res, (ev, all) => {
             if (!erased && m.when(all)) {
               erased = true;
-              void post(b, '/erase', what === 'subject' ? { kind: 'subject', subject: 'alice' } : { kind: 'run', runId: 'r-x' });
+              void (async () => {
+                existed = [...(await leftOfRun(s, 'r-x')), ...(await execsOf(a))]; // the run's records and its executor record: rows existed before the erasure, so an empty read after it proves deletion
+                await post(b, '/erase', what === 'subject' ? { kind: 'subject', subject: 'alice' } : { kind: 'run', runId: 'r-x' });
+              })();
             }
             return false;
           }),
@@ -41,8 +56,9 @@ describe.each(kinds)('T3/T5 on %s', (kind) => {
         ]);
         expect(evs, 'the follower of an erased run never ended').not.toBeNull();
         await sleep(3_000); // the executor's last writes, the sweeps
-        const left = (await keys(b, '')).filter((k) => k.startsWith('r-x:') || k.includes('r-x'));
-        expect(left, 'keys of the erased run in the store').toEqual([]);
+        expect(existed?.length ?? 0, 'setup: the run had records in the store when the erasure was asked for').toBeGreaterThan(0);
+        expect(await leftOfRun(s, 'r-x'), 'records of the erased run in the store').toEqual([]);
+        expect(await execsOf(b), 'the executor record of the erased run').not.toContain('r-x');
         expect(linesOf(`${s.effects}.hooks`), 'a completion notice for an erased run').toEqual([]);
       });
     }
@@ -57,6 +73,6 @@ describe.each(kinds)('T3/T5 on %s', (kind) => {
     const r = await post(b, '/start?stream=1', { runId: 'r-own', caller: 'mallory' });
     expect(r.status).toBe(404);
     expect(await r.text()).not.toContain('w1');
-    await waitFor(async () => (await keys(a, '__exec__:')).length === 0, 20_000, 'the run to end');
+    await waitFor(async () => (await execsOf(a)).length === 0, 20_000, 'the run to end');
   });
 });

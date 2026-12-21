@@ -22,7 +22,7 @@ const thrown = (f: () => unknown) => { try { f(); return undefined; } catch (e) 
 
 describe('A15 (Studio): toNodeHandler accepts a function', () => {
   it('a plain function wrapping the studio api answers exactly as the api itself', async () => {
-    const studio: any = createStudioApi({ reader: new InMemoryJournal() } as any);
+    const studio: any = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() } as any);
     const direct = await serve(studio, '/api/runs');
     expect(direct.status, 'control: the real handler is served').not.toBe(500);
     const wrapped = await serve((req: Request) => studio(req), '/api/runs');

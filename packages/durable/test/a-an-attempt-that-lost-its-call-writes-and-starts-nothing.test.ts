@@ -5,8 +5,8 @@
 // lost its call (release audit e-exactly-once, 11 Oct 2026):
 //
 //   E1  a worker paused between its claim and its body was taken over (the takeover ran the effect), then
-//       woke up and ran the body too â€” 2 executions with no human; under approvalScope 'attempt', one
-//       approval and two charges. The heartbeat noticed the loss and only printed a warning.
+//       woke up and ran the body too â€” 2 executions with no human, or one approval and two charges.
+//       The heartbeat noticed the loss and only printed a warning.
 //   E3  the same paused worker, losing its duplicate marker to the takeover's success, wrote 'suspended'
 //       over that success; the result was gone, and approving the question ran the effect again.
 //   E4  staleness was judged with the READER's claimTtl, not the one the claim was stamped with: a
@@ -30,6 +30,11 @@ import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { hasRunProbe, resolveApprovals } from '../src/run.js';
 import { runKeys } from '../src/journal.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { scopeOf } from '../src/store-scope.js';
+import { seedRun, seedRunningCall, readToolEntry } from './store-seed.js';
+import { birthIfMissing, STAFF } from '../src/run-identity.js';
+import { birthOnWriteView } from '../src/store/views.js';
 import type { DurableCtx, Journal } from '../src/journal.js';
 
 const warns: string[] = [];
@@ -53,38 +58,54 @@ const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).sli
 const gate = () => { let open!: () => void; const p = new Promise<void>((r) => { open = r; }); return { p, open }; };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const settled = <T>(p: Promise<T>) => p.then((v) => v, (e) => e);
-const recordOf = async (journal: Journal, key: string) => (await journal.get(key)) as { status?: string; output?: unknown } | undefined;
+/** The call's record as the store reads it (`readRun`), by its key. */
+const recordOf = async (journal: Journal, key: string) => {
+  const runId = key.slice(0, key.indexOf(':tool:') >= 0 ? key.indexOf(':tool:') : key.indexOf(':'));
+  return (await readToolEntry(journal as never, runId, key)) as { status?: string; output?: unknown; claimTtlMs?: number } | undefined;
+};
+
+type Cutting = { down?: ReturnType<typeof gate>; after?: (m: string, a: unknown[], r: any) => boolean };
+const worker = new AsyncLocalStorage<Cutting>();
+const wrapped = new WeakSet<object>();
 
 /**
- * The journal as ONE worker sees it. `cut()`: that worker is paused or partitioned from the store â€” every
- * call it makes from then on waits (none fails, none lands) until `heal()`. Other workers are unaffected.
- * `cutAfter(pred)` cuts right after a matching call returns.
+ * ONE worker's view of the store. `run(f)`: what `f` does is that worker's (its engine, its heartbeat, its timers).
+ * `cut()`: that worker is paused or partitioned from the store â€” every store operation it makes from then on waits
+ * (none fails, none lands) until `heal()`. Other workers are unaffected. `cutAfter(pred)` cuts right after a matching
+ * store operation returns (`pred(operation, input, answer)`). The worker's journal is another process's: no liveness
+ * on the store, so its claims are judged by their age (process-liveness.ts bindOwnLiveness, liveness.ts stampIsLive).
  */
-function partitioned(journal: Journal) {
-  let down: ReturnType<typeof gate> | undefined;
-  let after: ((m: string, a: unknown[]) => boolean) | undefined;
-  const j = new Proxy(journal as any, {
-    get(t, p) {
-      // Another process, with no liveness on the store (as one cut off from it is judged, its session gone):
-      // its claims are judged by their age (process-liveness.ts bindOwnLiveness, liveness.ts stampIsLive).
-      if (p === 'processLiveness') return undefined;
-      const v = t[p];
-      if (typeof v !== 'function') return v;
-      return async (...a: unknown[]) => {
-        while (down) await down.p;
-        const r = await v.apply(t, a);
-        if (after && after(String(p), a)) { after = undefined; down = gate(); }
+async function partitioned(journal: Journal) {
+  const state: Cutting = {};
+  const { store } = await scopeOf(journal, 'partitioned');
+  const ops = store.toolCalls as unknown as Record<string, unknown>;
+  if (!wrapped.has(ops)) {
+    wrapped.add(ops);
+    for (const name of Object.keys(ops)) {
+      const real = ops[name];
+      if (typeof real !== 'function') continue;
+      ops[name] = async (...a: unknown[]) => {
+        const me = worker.getStore();
+        while (me?.down) await me.down.p;
+        const r = await (real as (...x: unknown[]) => unknown).apply(ops, a);
+        if (me?.after && me.after(name, a, r)) { me.after = undefined; me.down = gate(); }
         return r;
       };
-    },
-  }) as Journal;
+    }
+  }
+  const t = journal as any;
+  const j = birthOnWriteView(t, (p) => (p === 'processLiveness' ? { value: undefined } : undefined)) as Journal;
   return {
     journal: j,
-    cut() { down = gate(); },
-    cutAfter(pred: (m: string, a: unknown[]) => boolean) { after = pred; },
-    heal() { const d = down; down = undefined; d?.open(); },
+    run: <T>(f: () => Promise<T>): Promise<T> => worker.run(state, f),
+    cut() { state.down = gate(); },
+    cutAfter(pred: (m: string, a: unknown[], r: any) => boolean) { state.after = pred; },
+    heal() { const d = state.down; state.down = undefined; d?.open(); },
   };
 }
+
+/** The run is admitted (its `runs` row) before its calls are made, as production does: what the engine writes under it is a run's record. */
+const born = (storage: Storage, runId: string) => birthIfMissing(storage.runs as never, runId, STAFF, {});
 
 const TTL = 150;
 const ctxOf = (journal: Journal, runId: string, more: Record<string, unknown> = {}) => ({ journal, runId, ...more }) as unknown as DurableCtx;
@@ -95,6 +116,7 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
   it('E3: a worker paused right after its claim does not write a question over the takeover\'s success', async () => {
     const storage = await make();
     const runId = `r-lost-e3-${unique()}`;
+    await born(storage, runId);
     const key = runKeys.tool(runId, 'c1');
     let executions = 0;
     let landed = false;
@@ -103,9 +125,9 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
       recover: async () => (landed ? { done: true as const, output: { chargeId: 'ch_1' } } : { done: false as const }),
       execute: async () => { executions++; landed = true; return { chargeId: `ch_${executions}` }; },
     };
-    const A = partitioned(storage.runs);
-    A.cutAfter((m, a) => m === 'putIfAbsent' && a[0] === key);
-    const a = settled(charge(tool, ctxOf(A.journal, runId)));
+    const A = await partitioned(storage.runs);
+    A.cutAfter((m, _a, r) => m === 'takeClaim' && r?.outcome === 'taken');
+    const a = settled(A.run(() => charge(tool, ctxOf(A.journal, runId))));
     await vi.waitFor(async () => expect((await recordOf(storage.runs, key))?.status).toBe('running'));
     await sleep(TTL * 3);
     // B: a resume of the same run on another worker. The claim is stale; recover() truthfully says "not done".
@@ -122,11 +144,12 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
   });
 
   it.each([
-    ['warn', { limits: { sideEffectDuplicates: 'warn' } }, (k: string) => (m: string, a: unknown[]) => m === 'putIfAbsent' && a[0] === k, false],
-    ['approvalScope attempt (approved resume)', { approvals: { c1: true }, limits: { approvalScope: 'attempt' } }, (k: string) => (m: string, a: unknown[]) => m === 'putIfMatch' && a[0] === k, true],
+    ['warn', { limits: { sideEffectDuplicates: 'warn' } }, () => (m: string, _a: unknown[], r: any) => m === 'takeClaim' && r?.outcome === 'taken', false],
+    ['approved resume', { approvals: { c1: true } }, () => (m: string, _a: unknown[], r: any) => m === 'takeClaim' && r?.outcome === 'taken', true],
   ] as const)('E1 (%s): a worker paused between its claim and its body never runs the body once the call was taken over', async (_label, extra, cutPred, confirm) => {
     const storage = await make();
     const runId = `r-lost-e1-${unique()}`;
+    await born(storage, runId);
     const key = runKeys.tool(runId, 'c1');
     let executions = 0;
     let landed = false;
@@ -139,9 +162,9 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
       await charge(tool, ctxOf(storage.runs, runId));
       expect((await recordOf(storage.runs, key))?.status).toBe('suspended');
     }
-    const A = partitioned(storage.runs);
-    A.cutAfter(cutPred(key));
-    const a = settled(charge(tool, ctxOf(A.journal, runId, extra)));
+    const A = await partitioned(storage.runs);
+    A.cutAfter(cutPred());
+    const a = settled(A.run(() => charge(tool, ctxOf(A.journal, runId, extra))));
     await vi.waitFor(async () => expect((await recordOf(storage.runs, key))?.status).toBe('running'));
     await sleep(TTL * 3);
     const b = await settled(charge(tool, ctxOf(storage.runs, runId, extra)));
@@ -155,6 +178,7 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
   it("E1 sibling ('args' mode, approved resume): the paused worker meets the window record the takeover finished", async () => {
     const storage = await make();
     const runId = `r-lost-e1a-${unique()}`;
+    await born(storage, runId);
     const key = runKeys.toolRequest(runId, 'charge', '');
     let executions = 0;
     let landed = false;
@@ -163,11 +187,11 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
       recover: async () => (landed ? { done: true as const, output: { chargeId: 'ch_1' } } : { done: false as const }),
       execute: async () => { executions++; landed = true; return { chargeId: `ch_${executions}` }; },
     };
-    const extra = { approvals: { c1: true }, limits: { approvalScope: 'attempt' } };
+    const extra = { approvals: { c1: true } };
     expect(((await charge(tool, ctxOf(storage.runs, runId))) as any)?.__gnl_suspend?.kind).toBe('confirm');
-    const A = partitioned(storage.runs);
-    A.cutAfter((m, a) => m === 'putIfMatch' && String(a[0]).startsWith(key));
-    const a = settled(charge(tool, ctxOf(A.journal, runId, extra)));
+    const A = await partitioned(storage.runs);
+    A.cutAfter((m, _a, r) => m === 'takeWindow' && r?.outcome === 'taken');
+    const a = settled(A.run(() => charge(tool, ctxOf(A.journal, runId, extra))));
     await sleep(TTL * 3);
     expect(await settled(charge(tool, ctxOf(storage.runs, runId, extra)))).toEqual({ chargeId: 'ch_1' });
     A.heal();
@@ -178,6 +202,7 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
   it('E1 sibling (lookup): a worker paused inside lookup() past the claim TTL does not start the body afterwards', async () => {
     const storage = await make();
     const runId = `r-lost-e1l-${unique()}`;
+    await born(storage, runId);
     let executions = 0;
     let lookups = 0;
     let landed = false;
@@ -189,8 +214,8 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
       lookup: async () => { if (++lookups === 1) { inLookup.open(); await leaveLookup.p; } return { exists: false as const }; },
       execute: async () => { executions++; landed = true; return { chargeId: `ch_${executions}` }; },
     };
-    const A = partitioned(storage.runs);
-    const a = settled(charge(tool, ctxOf(A.journal, runId)));
+    const A = await partitioned(storage.runs);
+    const a = settled(A.run(() => charge(tool, ctxOf(A.journal, runId))));
     await inLookup.p;
     A.cut(); // the process stalls: its renewals stop reaching the store
     await sleep(TTL * 3);
@@ -204,6 +229,7 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
   it('E3 sibling (a body that returns a question): written only over its own claim', async () => {
     const storage = await make();
     const runId = `r-lost-e3s-${unique()}`;
+    await born(storage, runId);
     const key = runKeys.tool(runId, 'c1');
     let entries = 0;
     const inBodyA = gate();
@@ -217,8 +243,8 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
         return { chargeId: 'ch_2' };
       },
     };
-    const A = partitioned(storage.runs);
-    const a = settled(charge(tool, ctxOf(A.journal, runId)));
+    const A = await partitioned(storage.runs);
+    const a = settled(A.run(() => charge(tool, ctxOf(A.journal, runId))));
     await inBodyA.p;
     A.cut();
     await sleep(TTL * 3);
@@ -232,6 +258,7 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
   it('E6 (the lease residual): a worker paused IN its body past the TTL lands too â€” but never overwrites the takeover\'s record, and both carried one idempotencyKey', async () => {
     const storage = await make();
     const runId = `r-lost-e6-${unique()}`;
+    await born(storage, runId);
     const key = runKeys.tool(runId, 'c1');
     let entries = 0;
     let landings = 0;
@@ -249,8 +276,8 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
         return { chargeId: `ch_${me}` };
       },
     };
-    const A = partitioned(storage.runs);
-    const a = settled(charge(tool, ctxOf(A.journal, runId)));
+    const A = await partitioned(storage.runs);
+    const a = settled(A.run(() => charge(tool, ctxOf(A.journal, runId))));
     await inBodyA.p;
     A.cut();
     await sleep(TTL * 3);
@@ -269,6 +296,7 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
   it('E4: a worker configured with a shorter claimTtl does not take over a live claim stamped with a longer one', async () => {
     const storage = await make();
     const runId = `r-lost-e4-${unique()}`;
+    await born(storage, runId);
     const key = runKeys.tool(runId, 'c1');
     let entries = 0;
     let landings = 0;
@@ -283,7 +311,7 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
     const a = settled(charge(mk(900), ctxOf(storage.runs, runId)));
     await inBodyA.p;
     await sleep(200);
-    expect(((await storage.runs.get(key)) as { claimTtlMs?: number }).claimTtlMs).toBe(900);
+    expect((await recordOf(storage.runs, key))?.claimTtlMs).toBe(900);
     const b = await settled(charge(mk(100), ctxOf(storage.runs, runId)));
     expect((b as Error).name).toBe('RunBusyError');
     finishA.open();
@@ -294,16 +322,19 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
   it('E4 sibling: the approval probe reads the same stamp â€” a claim stamped 900 ms is live at 200 ms whatever the run-wide TTL', async () => {
     const storage = await make();
     const runId = `r-lost-e4p-${unique()}`;
-    const now = storage.runs.now ? await storage.runs.now() : Date.now();
-    await storage.runs.put(runKeys.tool(runId, 'c1'), { status: 'running', startedAt: now - 200, attempts: 1, claimTtlMs: 900, _v: 2 });
+    await born(storage, runId);
+    // Two running claims stamped 900 ms, one 200 ms old and one a second old, written through the store.
+    await seedRun(storage.runs, runId);
+    await seedRunningCall(storage.runs, runId, 1, 'c1', { toolName: 'charge', claimTtlMs: 900, ageMs: 200 });
     expect(await hasRunProbe(storage.runs, runId, 100)('c1')).toBe(true);
-    await storage.runs.put(runKeys.tool(runId, 'c2'), { status: 'running', startedAt: now - 1_000, attempts: 1, claimTtlMs: 900, _v: 2 });
+    await seedRunningCall(storage.runs, runId, 1, 'c2', { toolName: 'charge', claimTtlMs: 900, ageMs: 1_000 });
     expect(await hasRunProbe(storage.runs, runId, 60_000)('c2')).toBe(false);
   });
 
   it("E7: 'args' mode â€” a late deny arriving while the approved call is in its body does not replace the approval", async () => {
     const storage = await make();
     const runId = `r-lost-e7-${unique()}`;
+    await born(storage, runId);
     let executions = 0;
     const inBody = gate();
     const finish = gate();
@@ -318,7 +349,10 @@ describe.each(STORES)('an attempt that lost its call writes and starts nothing â
     await inBody.p;
     expect(await hasRunProbe(storage.runs, runId)('c1')).toBe(true);
     await resolveApprovals(storage.runs, runId, { c1: false }, { hasRun: hasRunProbe(storage.runs, runId) });
-    expect(((await storage.runs.get(runKeys.approval(runId, 'c1'))) as { decision?: boolean }).decision).toBe(true);
+    // The store's recorded answer of c1 is still the yes (the late no was not written over it).
+    const sc = await scopeOf(storage.runs, 'e7');
+    const answers = (await sc.store.toolCalls.readAnswers({ ...sc.at, runId })).filter((x: any) => String(x.id).endsWith('c1'));
+    expect(answers.map((x: any) => x.decision)).toEqual([true]);
     finish.open();
     expect(await a).toEqual({ ok: 1 });
     expect(executions).toBe(1);

@@ -7,7 +7,7 @@
 // (`jobEraser`, `triggerEraser`, `eventEraser`); durable erases what it owns (runs, threads, documents)
 // and every owned log record by the owner's id prefix.
 import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, createGnl, scopeConfigToOrg, eraseSubject, toJournal, withOrgStorage, runOwnerOf, VECTOR_ALL_PARTITIONS } from '../src/index.js';
+import { InMemoryStorage, createGnl, scopeConfigToOrg, eraseSubject, toJournal, withOrgStorage, runOwnerOf, VECTOR_ALL_PARTITIONS } from '@gnldev/durable';
 import { indexDocuments } from '../../rag/src/index.js';
 import { enqueue, createWorker, jobEraser } from '../../queue/src/index.js';
 import { listAllJobs as listJobs } from '../../queue/test/fixtures/k5-list-all.js';
@@ -15,6 +15,7 @@ import { emit, createConsumer, eventEraser } from '../../events/src/index.js';
 import { scheduleWorkflow, pollScheduler, listTriggers, triggerEraser } from '../../scheduler/src/index.js';
 import { workflow, step } from '../../workflow/src/index.js';
 import { createMockModel, finalTextResult } from './mock.js';
+import { storeRows } from './store-rows-dist.js';
 
 const model = () => createMockModel(async () => finalTextResult('ok'));
 
@@ -50,16 +51,14 @@ async function world(orgs: Array<string | undefined>) {
 }
 
 async function everything(storage: InMemoryStorage, vectors: NonNullable<InMemoryStorage['vectors']>): Promise<string> {
-  const keys = await storage.runs.listKeys('');
-  const values = await Promise.all(keys.map(async (k) => `${k}=${JSON.stringify(await storage.runs.get(k))}`));
   const jobs = await listJobs(storage.work!);
-  const kv: string[] = [];
-  for (const j of jobs) for (const m of ['qdone', 'qfail', 'qatt', 'qown']) kv.push(`${m}:${j.id}=${JSON.stringify(await storage.work!.get(`${m}:${j.id}`))}`);
   const events: string[] = [];
   await createConsumer(storage.work!, 'audit', (p) => { events.push(JSON.stringify(p)); }, { name: `probe-${Math.random()}` }).poll();
   const docs = (await vectors.query([1, 0], 100, { [VECTOR_ALL_PARTITIONS]: true })).map((m) => m.text);
   const triggers = (await listTriggers(toJournal(storage.runs))).map((t) => `${t.id}:${JSON.stringify(t.input)}`);
-  return [...values, ...jobs.map((j) => JSON.stringify(j)), ...kv, ...events, ...docs, ...triggers].join('\n');
+  // Every table of the store as well: a job run's frozen input is on `run_details`, a thread's messages on `messages`, and so on.
+  const tables = await storeRows(storage);
+  return [...jobs.map((j) => JSON.stringify(j)), ...events, ...docs, ...triggers, ...tables].join('\n');
 }
 
 describe('eraseSubject with the background erasers', () => {
@@ -68,9 +67,9 @@ describe('eraseSubject with the background erasers', () => {
     const before = await everything(storage, vectors);
     expect(before).toContain('ayse-acme');
     const report = await eraseSubject(storage, 'ayse', { orgId: 'acme', erasers: [jobEraser(storage), triggerEraser(root), eventEraser(work)] });
-    expect(report.byEraser.jobs).toBeGreaterThan(0);
-    expect(report.byEraser.triggers).toBeGreaterThan(0);
-    expect(report.byEraser.events).toBeGreaterThan(0);
+    // CHANGELOG: on a bundled store the person's jobs, events and triggers are erased by the store's own step and counted in
+    // `workRecords`; `byEraser` counts only what a package's eraser still found (usually 0).
+    expect(report.workRecords).toBeGreaterThan(0);
     const after = await everything(storage, vectors);
     // Nothing of hers in acme: no payload, no error text, no run, no key that names her.
     expect(after).not.toContain('ayse-acme');
@@ -99,11 +98,12 @@ describe('eraseSubject with the background erasers', () => {
     expect((await runOwnerOf(acme, `job:${job.id}`)).state).toBe('missing');
   });
 
-  it('a store that cannot delete makes the eraser refuse, instead of reporting a partial erasure', async () => {
+  it('a work store the store did not make (it cannot delete) makes the eraser refuse, instead of reporting a partial erasure', async () => {
     const storage = new InMemoryStorage();
     const work = storage.work!;
-    const blind = { ...storage, work: { ...work, append: work.append.bind(work), list: work.list.bind(work), get: work.get.bind(work), put: work.put.bind(work), ackOnce: work.ackOnce.bind(work), deleteIdPrefix: undefined, deletePrefix: undefined } };
-    await expect(jobEraser(blind as never).erase({ resourceId: 'ayse' })).rejects.toThrow(/cannot be erased/);
-    await expect(eventEraser(blind.work as never).erase({ resourceId: 'ayse' })).rejects.toThrow(/cannot be erased/);
+    const blind = { ...storage, work: { ...work, deleteIdPrefix: undefined, deletePrefix: undefined } };
+    // Jobs and events live on the store's own tables: a hand-made work object has no port, so each eraser refuses at once (nothing erased, nothing reported).
+    await expect(jobEraser(blind as never).erase({ resourceId: 'ayse' })).rejects.toThrow(/did not make/);
+    expect(() => eventEraser(blind.work as never)).toThrow(/did not make/);
   });
 });

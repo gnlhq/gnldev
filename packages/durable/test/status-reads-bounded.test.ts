@@ -8,16 +8,21 @@
 //   - `countRuns({ runIdPrefix })`   — how many runs, counted by the engine
 //   - `listRunsChangedSince(cursor)` — the runs that changed, by `updated_at`
 // Each is held here to the answer the full listing gives (equivalence) and to reading only what it
-// answers about (bounded), on every adapter: InMemory, Sqlite, pg-mem, and real Postgres when
-// GNL_PG_URL is set.
+// answers about (bounded), on every adapter: InMemory, Sqlite, and real Postgres when
+// GNL_PG_URL is set (pg-mem is refused).
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { describe, it, expect, afterAll } from 'vitest';
-import { newDb } from 'pg-mem';
 import {
   InMemoryStorage, InMemoryJournal, toJournal, withOrg, withRootScope, withSubjectJournal, listRunsArray,
-  getOrgUsage, recordRunUsage, type Journal, type JournalReader, type RunSummary, type RunChange,
+  getOrgUsage, type Journal, type JournalReader, type RunSummary, type RunChange,
 } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
+import { scopeOf } from '../src/store-scope.js';
+import { engineOf } from '../src/store/port.js';
+import { DatabaseSync, tempPath } from './store/upgrade/fixture.js';
+import { seedApprove, seedModelStep, seedRun as admitRun } from './store-seed.js';
+import { completeRunOnStore } from '../src/outcome.js';
 import { OPEN_RUN_STATUSES } from '../src/run-cursor.js';
 
 type J = Journal & JournalReader;
@@ -28,7 +33,6 @@ const BACKENDS: [string, () => Promise<J>][] = [
   ['InMemoryJournal', async () => new InMemoryJournal() as unknown as J],
   ['InMemoryStorage', async () => toJournal(new InMemoryStorage())],
   ['SqliteStorage', async () => toJournal(new SqliteStorage(':memory:'))],
-  ['PostgresStorage (pg-mem)', async () => toJournal(new PostgresStorage({ pool: new (newDb().adapters.createPg().Pool)() }))],
 ];
 if (process.env.GNL_PG_URL) {
   BACKENDS.push(['PostgresStorage (real)', async () => {
@@ -48,9 +52,14 @@ const model = (tokens: number) => ({ usage: { inputTokens: tokens / 2, outputTok
 
 /** One run in the status asked for, with a priced model step. `id` carries any org prefix. */
 async function seedRun(j: J, id: string, status: 'completed' | 'suspended' | 'failed' | 'running' | 'canceled', tokens: number) {
-  await j.put(`${id}:model:0`, model(tokens));
-  if (status === 'suspended' || status === 'canceled') await j.put(`${id}:tool:t1`, { status: 'suspended', output: { __gnl_suspend: { toolCallId: 't1', toolName: 'pay', reason: 'approve' } } });
-  if (status === 'failed' || status === 'running' || status === 'canceled') await j.put(`${id}:outcome`, { status, at: 1 });
+  const [view, runId] = viewOf(j, id);
+  const end = status === 'suspended' || status === 'canceled' ? 'suspended' : status === 'running' || status === 'failed' ? 'open' : 'completed';
+  await seedModelStep(view, runId, model(tokens), { end, spend: { inputTokens: Math.ceil(tokens / 2), outputTokens: Math.floor(tokens / 2) }, ...(status === 'failed' || status === 'canceled' ? { outcome: status } : {}) });
+}
+/** The journal an id's scope reads (`org:<org>:` names an organization's), and the id inside it. */
+function viewOf(j: J, id: string): [J, string] {
+  const m = /^org:([^:]+):(.*)$/.exec(id);
+  return m ? [withOrg(j, m[1]!) as J, m[2]!] : [j, id];
 }
 
 /**
@@ -65,42 +74,51 @@ async function mixedStore(j: J) {
     for (let i = 0; i < completed; i++) await seedRun(j, `${p}done-${String(i).padStart(2, '0')}`, 'completed', 10 * mult + i);
     for (const [k, st] of statuses.entries()) if (p !== 'org:globex:' || st === 'suspended') await seedRun(j, `${p}open-${st}`, st, 7 * mult + k);
   }
-  // The counter: about half of each scope's completed runs recorded usage; the rest are legacy.
-  for (const [p, completed] of plan) {
+  // The counter: every completed run was counted by its ending.
+  for (const [p] of plan) {
     const view = (p ? withOrg(j, p.split(':')[1]!) : j) as J;
-    for (let i = 0; i < completed; i += 2) await recordRunUsage(view, `done-${String(i).padStart(2, '0')}`);
     // Counted, then purged: the counter keeps it, the store does not.
     await seedRun(j, `${p}gone`, 'completed', 5);
-    await recordRunUsage(view, 'gone');
-    await j.deletePrefix!(`${p}gone:`);
+    await (await scopeOf(view, 'the test')).store.cancel.purgeRun({ ...(await scopeOf(view, 'the test')).at, runId: 'gone' }); // its rows on the store
   }
 }
 
-/** The same journal with one capability removed — the reader a journal written before it would be. */
-function without<T extends object>(j: T, ...names: string[]): T {
-  return new Proxy(j, {
-    get: (t, p) => {
-      if (names.includes(p as string)) return undefined;
-      const v = Reflect.get(t, p, t);
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-    has: (t, p) => !names.includes(p as string) && Reflect.has(t, p),
-  });
+/**
+ * Runs `use` with members of the journal itself replaced, then puts them back. The journal is the store's own
+ * object (its port, through which getOrgUsage reads the price table, stays); a wrapper of it would have none.
+ */
+async function patched<T>(j: J, members: Record<string, unknown>, use: () => Promise<T>): Promise<T> {
+  const before = Object.keys(members).map((m) => [m, Object.getOwnPropertyDescriptor(j, m)] as const);
+  for (const [m, v] of Object.entries(members)) Object.defineProperty(j, m, { value: v, configurable: true, writable: true });
+  try {
+    return await use();
+  } finally {
+    for (const [m, d] of before) { if (d) Object.defineProperty(j, m, d); else delete (j as unknown as Record<string, unknown>)[m]; }
+  }
 }
 
-/** Counts every run summary the journal HANDS OUT through its listing methods — what a caller reads. */
-function counting(j: J) {
+/** `use` sees the journal with one capability removed — the reader a journal written before it would be. */
+const without = <T>(j: J, name: string, use: () => Promise<T>): Promise<T> => patched(j, { [name]: undefined }, use);
+
+/**
+ * Counts every run row the STORE hands out for the reads in `use`: the run-list statements it sends (`FROM gnl_runs r`) and
+ * the rows they return. A statement with no status filter is a read of the whole listing. (The journal's own members are
+ * not the place to count: a read goes through the store's port, not through a member of the journal object.)
+ */
+async function counting(j: J, use: () => Promise<unknown>) {
   const read = { listed: 0, listRunsCalls: 0, pages: 0 };
-  const proxy = new Proxy(j, {
-    get(t, p) {
-      const v = Reflect.get(t, p, t);
-      if (typeof v !== 'function') return v;
-      if (p === 'listRuns') return async (...a: unknown[]) => { read.listRunsCalls++; const r: any = await v.apply(t, a); read.listed += Array.isArray(r) ? r.length : r.items.length; return r; };
-      if (p === 'listRunsPaged') return async (...a: unknown[]) => { read.pages++; const r: any = await v.apply(t, a); read.listed += r.items.length; return r; };
-      return v.bind(t);
-    },
-  }) as J;
-  return { proxy, read };
+  const engine = engineOf((await scopeOf(j, 'count')).store) as unknown as { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> };
+  const run = engine.query.bind(engine);
+  engine.query = async (sql: string, params?: unknown[]) => {
+    const out = await run(sql, params);
+    if (/FROM "?gnl_runs"? r\b/.test(sql)) {
+      read.listed += out.rows.length;
+      if (/\br\.status\s*(=|IN\b|<>)/i.test(sql)) read.pages++; else read.listRunsCalls++;
+    }
+    return out;
+  };
+  try { await use(); } finally { engine.query = run; }
+  return read;
 }
 
 const open = (rs: RunSummary[]) => rs.filter((r) => r.status !== 'completed');
@@ -144,10 +162,11 @@ describe.each(BACKENDS)('status reads — %s', (_name, make) => {
   it('strict usage gives the answer the full listing gave, for every scope — incl. legacy runs the counter never saw and a purged run it still holds', async () => {
     const j = await make();
     await mixedStore(j);
-    for (const [org, view] of [['acme', j], ['globex', j], [undefined, j], [undefined, withRootScope(j)]] as const) {
+    for (const [org, viewOf] of [['acme', () => j], ['globex', () => j], [undefined, () => j], [undefined, () => withRootScope(j)]] as const) {
+      const view = viewOf();
       const now = await getOrgUsage(view, org);
       // The reader a journal without `countRuns` is: getOrgUsage lists every run, as it always did.
-      const before = await getOrgUsage(without(view, 'countRuns'), org);
+      const before = await without(j, 'countRuns', () => getOrgUsage(viewOf(), org));
       expect(now).toEqual(before);
       expect(now.costUsd).toBeGreaterThan(0);
       // Why the count is a COUNT: the counter's own run total plus the open runs is a different number.
@@ -161,8 +180,7 @@ describe.each(BACKENDS)('status reads — %s', (_name, make) => {
     const j = await make();
     await mixedStore(j);
     for (const org of ['acme', 'globex', undefined]) {
-      const { proxy, read } = counting(j);
-      await getOrgUsage(proxy, org);
+      const read = await counting(j, () => getOrgUsage(j, org));
       const scope = org ? withOrg(j, org) as J : j;
       const all = await listRunsArray(scope);
       expect(read.listRunsCalls, 'the whole-store listing was read').toBe(0);
@@ -200,10 +218,10 @@ describe.each(BACKENDS)('status reads — %s', (_name, make) => {
     await tick();
     // An OLD run gains a step; another run's approval is decided (suspended → completed).
     const t0 = Date.now();
-    await j.put('done-03:model:1', model(4));
+    await seedModelStep(j, 'done-03', model(4), { step: 1 });
     await tick();
-    await j.put('open-suspended:tool:t1', { status: 'succeeded', output: { ok: true } });
-    await j.put('org:globex:done-01:model:1', model(4));
+    await seedApprove(j, 'open-suspended');
+    await seedModelStep(withOrg(j, 'globex'), 'done-01', model(4), { step: 1 });
     const after = (await walk(j, head)).out;
     expect(after.map((r) => r.runId)).toEqual(['done-03', 'open-suspended', 'org:globex:done-01']);
     expect(after.find((r) => r.runId === 'done-03')!.modelSteps).toBe(2);
@@ -231,9 +249,24 @@ describe('the change feed refuses a cursor it never issued', () => {
  * captured from the adapter's own `listRuns`, then asked for its plan.
  */
 describe('gnl_runs_open / gnl_runs_status serve every open-status read', () => {
-  // One status reads `gnl_runs_status` (status, created_at, run_id); the set of every open status reads
-  // `gnl_runs_open` (created_at, run_id) — see the Postgres DDL for why there are two (C+ A2).
-  const indexFor = (q: Record<string, unknown>) => (q.status ? 'gnl_runs_status' : 'gnl_runs_open');
+  // The run list is the store's: its `gnl_runs` table, read through partial indexes. These reads are raw, across organizations
+  // (ordered `created_at, org_id, run_id`), and walk `gnl_runs_open_across` (status, created_at, org_id, run_id); one
+  // organization's read walks its own slice of `gnl_runs_open` (org_id, status, created_at, run_id) (CHANGELOG "An open-status
+  // run list across organizations has its own index"). One status is an equality on the index's `status` column and the set of
+  // every open status is one such walk per status.
+  const indexFor = (_q: Record<string, unknown>) => 'gnl_runs_open_across';
+  /** The store's connection and a way to capture the run-list statements it runs while `fn` reads. */
+  const storeCapture = async (j: any) => {
+    const engine = engineOf((await scopeOf(j, 'plan')).store) as unknown as { query: (sql: string, params?: unknown[]) => Promise<{ rows: any[] }> };
+    const run = engine.query.bind(engine);
+    const capture = async (fn: () => Promise<unknown>) => {
+      const seen: { sql: string; params: unknown[] }[] = [];
+      engine.query = (sql: string, params?: unknown[]) => { if (/FROM "?gnl_runs"? r\b/.test(sql)) seen.push({ sql, params: params ?? [] }); return run(sql, params); };
+      try { await fn(); } finally { engine.query = run; }
+      return seen;
+    };
+    return { run, capture };
+  };
   const OPEN_READS: Record<string, unknown>[] = [
     { status: 'suspended' }, { status: 'canceled' }, { status: 'failed' }, { status: 'running' },
     { statuses: OPEN_RUN_STATUSES },
@@ -245,79 +278,84 @@ describe('gnl_runs_open / gnl_runs_status serve every open-status read', () => {
   const cursorOf = async (runs: any, q: Record<string, unknown>) => (await runs.listRuns({ ...q, limit: 1 })).nextCursor as string | undefined;
 
   it('Sqlite: the plan of each read names the index — first page and a cursor page; a completed read does not', async () => {
-    const s = new SqliteStorage(':memory:');
-    const db = (s as unknown as { db: { prepare: (sql: string) => any } }).db;
-    for (let i = 0; i < 300; i++) await s.runs.put(`r${i}:model:0`, model(2));
+    const path = tempPath('plan.db');
+    const s = new SqliteStorage(path);
+    // 300 completed runs of the store: the planner prefers the partial index (open runs only) over the key's index by size.
+    for (let i = 0; i < 300; i++) await seedRun(toJournal(s), `r${i}`, 'completed', 2);
     for (const [i, st] of ['suspended', 'failed', 'running', 'canceled'].entries()) await seedRun(toJournal(s), `o${i}`, st as never, 2);
     await seedRun(toJournal(s), 'org:acme:o9', 'suspended', 2);
     await seedRun(toJournal(s), 'org:acme:o8', 'suspended', 2);
+    // The plan is asked of a second connection on the store's own file.
+    const { capture } = await storeCapture(toJournal(s));
+    const plan = new DatabaseSync(path);
     const plans = async (q: Record<string, unknown>) => {
-      const seen: { sql: string; args: unknown[] }[] = [];
-      const prepare = db.prepare.bind(db);
-      db.prepare = (sql: string) => {
-        const st = prepare(sql);
-        if (!/FROM gnl_runs r/.test(sql)) return st;
-        return new Proxy(st, { get: (t, p) => (p === 'all' ? (...args: unknown[]) => { seen.push({ sql, args }); return t.all(...args); } : typeof t[p] === 'function' ? t[p].bind(t) : t[p]) });
-      };
-      try {
+      const seen = await capture(async () => {
         const cursor = await cursorOf(s.runs, q);
         await s.runs.listRuns({ ...q, limit: 1, ...(cursor ? { cursor } : {}) });
-      } finally { db.prepare = prepare; }
-      return seen.map(({ sql, args }) => prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map((x: any) => x.detail).join(' | '));
+      });
+      // The page statements are the ones that filter on `r.status`; the follow-up read of the page's rows by id is a key read.
+      return seen.filter(({ sql }) => /\bWHERE\b.*\br\.status\b.*\bORDER BY\b/.test(sql)).map(({ sql, params }) => (plan.prepare(`EXPLAIN QUERY PLAN ${sql.replace(/\$(\d+)/g, '?$1')}`).all(...(params.map((v) => (typeof v === 'number' && Number.isInteger(v) ? BigInt(v) : v)) as never[])) as Array<{ detail: string }>).map((x) => x.detail).join(' | '));
     };
     for (const q of OPEN_READS) {
       const ps = await plans(q);
       expect(ps.length, JSON.stringify(q)).toBeGreaterThanOrEqual(2);
       for (const p of ps) expect(p, JSON.stringify(q)).toMatch(new RegExp(`USING (COVERING )?INDEX ${indexFor(q)}\\b`));
     }
-    for (const p of await plans({ status: 'completed' })) expect(p).not.toMatch(/gnl_runs_open|gnl_runs_status/);
-    // The schema step sees it: dropped, it is reported missing and put back.
-    (s as unknown as { db: { exec: (sql: string) => void } }).db.exec('DROP INDEX gnl_runs_open');
-    expect((await s.checkSchema()).missingIndexes).toEqual(['gnl_runs_open']);
-    await s.upgrade({ only: ['schema'] });
-    expect((await s.checkSchema()).ok).toBe(true);
+    const completedPlans = await plans({ status: 'completed' });
+    expect(completedPlans.length, 'the completed read ran at least one page statement').toBeGreaterThanOrEqual(1);
+    for (const p of completedPlans) expect(p).not.toMatch(/gnl_runs_open|gnl_runs_status/);
+    // (The store's own schema creates the index; `checkSchema` and the `schema` step that put a dropped one back are gone with the
+    // key-value port, CHANGELOG "as are `listStaleRuns`, `exportSchema` and `checkSchema`".)
   });
 
-  it.skipIf(!process.env.GNL_PG_URL)('Postgres (real): the plan of each read names the index, before and after ANALYZE; the schema step builds it CONCURRENTLY', async () => {
+  it.skipIf(!process.env.GNL_PG_URL)('Postgres (real): the plan of each read names the index, before and after ANALYZE', async () => {
     const pg = (await import('pg')).default;
     const admin = new pg.Client({ connectionString: process.env.GNL_PG_URL }); await admin.connect();
     const dbName = `cpa_t_plan_${Date.now().toString(36)}`;
     await admin.query(`CREATE DATABASE ${dbName}`);
     const url = new URL(process.env.GNL_PG_URL!); url.pathname = `/${dbName}`;
-    const pool = new pg.Pool({ connectionString: url.toString(), max: 2 });
+    const pool = new pg.Pool({ connectionString: url.toString(), max: 10 });
     const s = new PostgresStorage({ pool });
     try {
-      await s.init();
-      await pool.query(`INSERT INTO gnl_runs (run_id, status, created_at, updated_at) SELECT 'r' || g, 'completed', g, g FROM generate_series(1, 20000) g`);
+      // Bulk of completed runs of the store (admitted and ended through its own operations, in batches), so the planner
+      // has a real table to choose over; then one open run per open status and two of an organization.
+      // "Fresh" means before any statistics: autovacuum is off for this database's own tables while they are seeded (it would
+      // analyse them in the background), and back on after, before the ANALYZE.
+      const autovacuum = async (on: boolean) => {
+        const { rows } = await pool.query(`SELECT quote_ident(tablename) AS t FROM pg_tables WHERE schemaname = 'public'`);
+        for (const { t } of rows) await pool.query(on ? `ALTER TABLE ${t} RESET (autovacuum_enabled)` : `ALTER TABLE ${t} SET (autovacuum_enabled = false)`);
+      };
+      await (s as any).init?.();
+      await autovacuum(false);
+      await seedRun(toJournal(s), 'r-first', 'completed', 2);
+      await autovacuum(false); // the tables the first run made, if the store makes them lazily
+      const bulk = Array.from({ length: 2000 }, (_, i) => `r${i}`);
+      // A completed run the plan needs is a row in the table, nothing more: admitted and ended, without the model step's claim and answer.
+      const completed = async (id: string) => { await completeRunOnStore(toJournal(s) as never, id, await admitRun(toJournal(s), id)); };
+      for (let i = 0; i < bulk.length; i += 50) await Promise.all(bulk.slice(i, i + 50).map(completed));
       for (const [i, st] of ['suspended', 'failed', 'running', 'canceled'].entries()) await seedRun(toJournal(s), `o${i}`, st as never, 2);
       await seedRun(toJournal(s), 'org:acme:o9', 'suspended', 2);
       await seedRun(toJournal(s), 'org:acme:o8', 'suspended', 2);
+      // The run-list statements are captured off the store's own connection (as the Sqlite cell does), then asked for their plan.
+      const { capture } = await storeCapture(toJournal(s));
+      const query = pool.query.bind(pool) as (sql: string, params?: unknown[]) => Promise<any>;
       const plans = async (q: Record<string, unknown>) => {
-        const seen: { sql: string; params: unknown[] }[] = [];
-        const query = pool.query.bind(pool) as (sql: string, params?: unknown[]) => Promise<any>;
-        (pool as any).query = (sql: string, params?: unknown[]) => { if (/FROM gnl_runs r/.test(sql)) seen.push({ sql, params: params ?? [] }); return query(sql, params); };
-        try {
+        const seen = await capture(async () => {
           const cursor = await cursorOf(s.runs, q);
           await s.runs.listRuns({ ...q, limit: 1, ...(cursor ? { cursor } : {}) });
-        } finally { (pool as any).query = query; }
+        });
         const out: string[] = [];
-        for (const { sql, params } of seen) out.push((await query(`EXPLAIN ${sql}`, params)).rows.map((x: any) => x['QUERY PLAN']).join('\n'));
+        for (const { sql, params } of seen.filter(({ sql }) => /\bWHERE\b.*\br\.status\b.*\bORDER BY\b/.test(sql))) out.push((await query(`EXPLAIN ${sql}`, params)).rows.map((x: any) => x['QUERY PLAN']).join('\n'));
         return out;
       };
       for (const analyzed of [false, true]) {
-        if (analyzed) await pool.query('ANALYZE gnl_runs');
+        if (analyzed) { await autovacuum(true); await pool.query('ANALYZE gnl_runs'); }
         for (const q of OPEN_READS) {
           const ps = await plans(q);
           expect(ps.length, JSON.stringify(q)).toBeGreaterThanOrEqual(2);
           for (const p of ps) expect(p, `${analyzed ? 'analyzed' : 'fresh'} ${JSON.stringify(q)}`).toMatch(new RegExp(`${indexFor(q)}\\b`));
         }
       }
-      await pool.query('DROP INDEX gnl_runs_open');
-      expect((await s.checkSchema()).missingIndexes).toEqual(['gnl_runs_open']);
-      const ran = await s.upgrade({ only: ['schema'] });
-      expect((ran.steps.find((x) => x.name === 'schema')!.detail as { statements: string[] }).statements)
-        .toEqual([`CREATE INDEX CONCURRENTLY IF NOT EXISTS gnl_runs_open ON gnl_runs (created_at, run_id) WHERE status <> 'completed'`]);
-      expect((await s.checkSchema()).ok).toBe(true);
     } finally {
       await s.close().catch(() => {});
       await admin.query(`DROP DATABASE IF EXISTS ${dbName}`);
