@@ -22,31 +22,27 @@
  *
  * No HTTP here: the engine answers `allow | deny | missing`, and each door maps that to its own wire.
  */
-import { runRecordKey, isBookkeepingRest, isRunRecordRest, isComposedRunId, admitRunId, ENGINE_MINT, withMintOf } from './run-id-grammar.js';
-import { claim, runKeys, isVersionedRecord, type Journal, type JournalBatch } from './journal.js';
-import { stampFormat } from './format.js';
+import { createHash } from 'node:crypto';
+import { sweptRunRefusal, type RunTombstone } from './run-tombstone.js';
+import { isBookkeepingRest, isRunRecordRest, isComposedRunId, admitRunId, ENGINE_MINT, withMintOf, isDerivedRunId, callOfRunId } from './run-id-grammar.js';
+import { isVersionedRecord, type Journal, type JournalBatch } from './journal.js';
+import { argsHash, contentFingerprint } from './hash.js';
+import { scopeOf } from './store-scope.js';
+import { startedByOfId } from './store/admission/rules.js';
+import type { AdmitDetails, Admitted, RunLimitColumns, StartedBy, ThreadAccess } from './store/admission/types.js';
+import { warnSameIdDifferentContent, workflowRunKind } from './run-input-warning.js';
 import { RunOwnerMismatchError, RunTargetMismatchError, RunNotFoundError } from './errors.js';
 import { orgScopeOf } from './organization.js';
 import { erasureBaseline, assertNotErased, runErasedSince, RunErasedError } from './erasure-fence.js';
+import { birthOnWriteView } from './store/views.js';
 
 import type { Caller, RunIdentity, GnlToolContext, StaffCaller, UnknownCaller, UserCaller } from './identity-types.js';
 export type { UserCaller, StaffCaller, UnknownCaller, Caller, RunIdentity, GnlToolContext } from './identity-types.js';
+import { STAFF, UNKNOWN, user, staff } from './contract/identity.js';
+export { STAFF, UNKNOWN, user, staff } from './contract/identity.js';
+import type { OwnerRecord, RunKind, RunOwner, RunTarget } from './contract/store-shapes.js';
+export type { OwnerRecord, RunKind, RunOwner, RunTarget } from './contract/store-shapes.js';
 
-export const STAFF: StaffCaller = Object.freeze({ kind: 'staff' }) as StaffCaller;
-export const UNKNOWN: UnknownCaller = Object.freeze({ kind: 'unknown' }) as UnknownCaller;
-
-/** An end user, validated: a user with no id is a bug, not an anonymous caller. */
-export function user(id: string, orgId?: string): UserCaller {
-  if (typeof id !== 'string' || id === '') {
-    throw new TypeError(`@gnldev/durable: a user caller needs a non-empty id — got ${JSON.stringify(id)}`);
-  }
-  return { kind: 'user', id, ...(orgId !== undefined ? { orgId } : {}) };
-}
-
-/** Staff (an operator, or the system itself), said out loud. `orgId` is where it acts, not who it is. */
-export function staff(orgId?: string): StaffCaller {
-  return orgId === undefined ? STAFF : { kind: 'staff', orgId };
-}
 
 /** The `resourceId?: string` shorthand read as a caller. Absent is `unknown` — never staff by omission. */
 export function callerFromResourceId(resourceId: string | undefined, orgId?: string): Caller {
@@ -213,24 +209,8 @@ export function closeLegacyResourceId<T extends object>(options: T): T {
 
 // ─── Ownership: "does this run exist, and whose is it" ─────────────────────────────────────────
 
-/** The owner fields of a `<runId>:input` record. `ownerKind` marks a run born with no end user. */
-export type OwnerRecord = { resourceId?: string; orgId?: string; ownerKind?: 'staff' | 'unknown' } & Record<string, unknown>;
 
-export type RunKind = 'agent' | 'workflow' | 'network' | 'batch' | 'other';
 
-/**
- * The answer to "does this run exist, and whose is it":
- *  - `missing`: no owner record and no rows — the run has not started (a door may start it).
- *  - `owned`: the run exists. `owner` is who it belongs to; `staff` also for a run nobody claimed and
- *    for a run whose record is missing but whose rows are present. `record` is the raw record when
- *    there is one (an agent run's frozen input), `recorded: false` when the owner was inferred.
- *  - `unreadable`: the store failed. Not knowing is not permission: every decision reads it as deny,
- *    and no birth proceeds on it.
- */
-export type RunOwner =
-  | { state: 'missing' }
-  | { state: 'owned'; owner: Caller; kind: RunKind; recorded: boolean; record?: OwnerRecord }
-  | { state: 'unreadable'; error: unknown };
 
 /**
  * A raw (unscoped) journal. The subject view carries the `SUBJECT_VIEW` brand, so a decision cannot
@@ -264,62 +244,28 @@ export function recordOwner(rec: unknown): Caller | undefined {
   return staff(typeof r.orgId === 'string' ? r.orgId : undefined);
 }
 
-function kindOf(rec: OwnerRecord): RunKind {
-  if (typeof rec.workflow === 'string') return 'workflow';
-  if (typeof rec.network === 'string') return 'network';
-  if (typeof rec.batch === 'string') return 'batch';
-  if (rec.prompt !== undefined || rec.messages !== undefined) return 'agent';
-  return 'other';
-}
-
 /**
- * Keys the engine writes under a run's id that say nothing about the run having STARTED: the locks
- * taken before a run starts (the run lock, a queue worker's `lease:lock`, the scheduler's
- * `fire:lock`), a parent's taint copied into a child before the child starts
- * (`proc:__gnl_taint`), frozen configuration written before the owner record (`cfg:lessons`
- * is resolved before the run is entered) and the retention tombstone a sweep leaves after deleting a
- * run (a late retry of a swept run is a new run — `tombstonePolicy` decides that, not ownership).
+ * The ONE reading of "does this run exist, and whose is it", for every run kind and every door: the store's
+ * (B3, §9g.1 (2)): `owned` = the run's `runs` row exists, `missing` = it does not, `kind` = THE KIND
+ * EXPRESSION, `recorded` = `runs.owner_recorded`, `record` = today's `:input` record rebuilt from the columns
+ * (§9g.1 (1b)). A journal whose store cannot be reached (or that carries no port) is `unreadable`: not knowing
+ * is not permission.
  */
-const isBookkeeping = isBookkeepingRest; // the families run-id-grammar.ts marks `bookkeeping`
-/** A run has a handful of bookkeeping keys at most; a probe this wide always sees past them. */
-const PROBE_LIMIT = 16;
-
-/**
- * Whether anything is stored under the run's id although its owner record is not: a run whose record
- * was lost (a crash between a fork's row copy and its record, a record deleted by hand, data from
- * before records existed), or a `:`-prefix of another run's id (`team` over `team:1`), which must
- * not be born: its keys would be ambiguous with the longer run's.
- *
- * BOUNDED: one `listKeys(prefix, { limit: PROBE_LIMIT })` — the store stops early — plus the workflow
- * registry row, which lives outside the prefix. Never a full scan of the prefix: this runs on every new run.
- */
-async function rowsPresent(journal: Journal, runId: string): Promise<boolean> {
-  if ((await journal.get(`wfrun:${runId}`)) !== undefined) return true;
-  const prefix = `${runId}:`;
-  return (await journal.listKeys(prefix, { limit: PROBE_LIMIT })).some((k) => !isBookkeeping(k.slice(prefix.length)));
-}
-
-/** The ONE reading of "does this run exist, and whose is it", for every run kind and every door. */
 export async function runOwnerOf(journal: RawJournal, runId: string): Promise<RunOwner> {
   assertRaw(journal, 'runOwnerOf');
+  let s;
   try {
-    const rec = await journal.get<OwnerRecord>(runKeys.input(runId));
-    const owner = recordOwner(rec);
-    if (owner) return { state: 'owned', owner, kind: kindOf(rec!), recorded: isVersionedRecord(rec), record: rec };
-    if (await rowsPresent(journal, runId)) {
-      // Rows with no record is a run from before owners were recorded — unless the record was written
-      // between the two reads: a birth writes its owner before its first row, so a run being born by
-      // another process shows up here as "no record, rows present". Read the record once more; only a
-      // run that still has none is the legacy, staff-owned case.
-      const again = await journal.get<OwnerRecord>(runKeys.input(runId));
-      const born = recordOwner(again);
-      if (born) return { state: 'owned', owner: born, kind: kindOf(again!), recorded: isVersionedRecord(again), record: again };
-      return { state: 'owned', owner: STAFF, kind: 'other', recorded: false };
-    }
-    return { state: 'missing' };
+    s = await scopeOf(journal, 'runOwnerOf');
   } catch (error) {
     return { state: 'unreadable', error };
   }
+  return s.store.admission.runOwnerOf({ ...s.at, runId });
+}
+
+/** The frozen request's rule fields, by the run's key (§9g.1 (2)); `undefined` when the run has no row. @internal */
+export async function frozenRequestOf(journal: object, runId: string): Promise<import('./store/admission/types.js').FrozenRequest | undefined> {
+  const s = await scopeOf(journal, 'the frozen request');
+  return s.store.admission.readFrozenRequest({ ...s.at, runId });
 }
 
 export type RunDecision = 'allow' | 'deny' | 'missing';
@@ -380,10 +326,54 @@ export function ownerFields(c: Caller): { resourceId?: string; orgId?: string; o
   return { ownerKind: 'unknown' };
 }
 
-/** An id a deletion fenced is never born again (erasure-fence.ts) — throws `RunErasedError`. */
-async function refuseErasedRunId(journal: Journal, runId: string): Promise<void> {
+/** An id a deletion fenced is never born again (erasure-fence.ts) — throws `RunErasedError`. @internal — also the fork's run-id gate (time-travel.ts). */
+export async function refuseErasedRunId(journal: Journal, runId: string): Promise<void> {
   if (await runErasedSince(journal, runId, undefined)) throw new RunErasedError(runId);
 }
+
+/**
+ * THE RUN-ID GATE of a birth the store makes without `claimRunOwner` (a fork, a rollover's next period, a stand-alone
+ * workflow's entry or fork through the store port): `admitRunId` for the id, with the engine's mark `mint(id)` gives
+ * when the engine picked the id, then, with `refuseErased`, the erased-id refusal. Here beside `claimRunOwner`, so every
+ * birth asks the grammar's one gate from this module. @internal
+ */
+export function birthGate(journal: object, o: { mint?: (id: string) => unknown; refuseErased: boolean }): (id: string) => Promise<void> {
+  return async (id) => {
+    const mint = o.mint?.(id);
+    await admitRunId(id, { journal, ...(mint !== undefined ? { mint } : {}) });
+    if (o.refuseErased) await refuseErasedRunId(journal as Journal, id);
+  };
+}
+
+/**
+ * THE TOMBSTONE RULE of a birth, in one place (run-tombstone.ts): an id that has a tombstone is refused with `RunSweptError`
+ * — asked BEFORE the ownership question wherever a door asks that question first (an agent's entry, a workflow's), and again
+ * where the run is born (`claimRunOwner`), so no way in skips it. The ownership question itself is not changed. Two ways
+ * past, both deliberate (rulings 4 and 5): a RAW id run again on purpose (`again`, `tombstonePolicy: 'ignore'`), and an id
+ * whose own record holds a request (a live run: a stale tombstone does not outvote a record that answers). An id derived
+ * from a workKey has no way past: new work is a new workKey. Returns the tombstone the id passed with, if any.
+ * @internal
+ */
+export async function refuseSweptRunId(journal: Journal, runId: string, opts: { again?: boolean } = {}): Promise<RunTombstone | undefined> {
+  // The store's tombstone and frozen request (B3): the organization's `swept` row (`readRunTombstone`), and
+  // `run_details.input IS NOT NULL` for "a record that holds a request" (§9g.1 (2) `hasFrozenInput`).
+  const s = await scopeOf(journal, 'refuseSweptRunId');
+  // The row's `work_scope` is `resource` or `org` by its CHECK (§7d), today's `WorkScopeKind`.
+  const tomb = (await s.store.owners.readRunTombstone({ ...s.at, runId })) as RunTombstone | undefined;
+  if (tomb === undefined) return undefined;
+  const derived = isDerivedRunId(runId);
+  if (opts.again === true && !derived) return tomb;
+  if ((await s.store.admission.readFrozenRequest({ ...s.at, runId }))?.hasInput) return tomb;
+  throw sweptRunRefusal(runId, tomb, derived).error;
+}
+
+/**
+ * Marks a birth that runs a swept id once more on purpose (`tombstonePolicy: 'ignore'` on a raw id): the
+ * birth removes the id's tombstone atomically with the birth record (`claimRunOwner`). Carried on the birth
+ * fields like `ENGINE_MINT`, never written.
+ * @internal
+ */
+export const RUN_AGAIN: unique symbol = Symbol('gnl.runAgain');
 
 /**
  * The rules `claimRunOwner` applies at a birth, asked AHEAD by a package that takes work now under a run
@@ -408,23 +398,156 @@ export async function refuseRunIdThatCannotBeBorn(journal: Journal, runId: strin
  * satisfied the gates that read it by key and was invisible to erasure. Not best-effort either: a
  * birth that cannot record its owner does not start.
  */
-export async function claimRunOwner(journal: RawJournal, runId: string, caller: Caller, fields: Record<string, unknown> = {}): Promise<Caller> {
+export async function claimRunOwner(journal: RawJournal, runId: string, caller: Caller, fields: Record<string | symbol, unknown> = {}, standing?: (record: OwnerRecord | undefined) => void): Promise<Caller> {
   assertRaw(journal, 'claimRunOwner');
   // THE run-id gate, at the one place a run is born (run-id-grammar.ts): its spelling, and — for an id
   // only its composer begins — the composer's mark, which the birth record carries (`withMintOf`,
   // `composerMark`) and which is not written.
-  const { [ENGINE_MINT]: mint, ...record } = fields as Record<string | symbol, unknown>;
-  await admitRunId(runId, { journal, mint });
-  // A run deleted under a live worker stays deleted (erasure-fence.ts): its id is not born again — for
-  // any kind, by any path, before anything of it is written.
-  await refuseErasedRunId(journal, runId);
-  const key = runKeys.input(runId);
-  await claim(journal, key, stampFormat({ at: Date.now(), ...record, ...ownerFields(caller) }));
-  const recorded = recordOwner(await journal.get<OwnerRecord>(key)) ?? callerOf(caller);
-  // Two births racing for one id: the claim has one winner, and a loser that may not act on the
-  // winner's run is refused HERE — for every kind of birth, so no birth site has to remember to look.
-  if (decideRunAccess({ state: 'owned', owner: recorded, kind: 'other', recorded: true }, caller) === 'deny') throw runOwnerRefusal(runId, recorded, caller);
+  const { [ENGINE_MINT]: mint, [RUN_AGAIN]: again, ...record } = fields as Record<string | symbol, unknown>;
+  const as = birthKindOf(record);
+  const details = detailsOfBirth(record);
+  let recorded: Caller;
+  if (as === undefined && Object.keys(details).length === 0) {
+    // A birth that names no kind and carries nothing (a queue's job, a trigger's fire, a primitive's first write):
+    // a BIRTH RECORD the store admits later (§8 "a primitive's first write under an id nobody began"), whose
+    // `kind` the run's own admission sets once.
+    recorded = await birthRecordIn(journal, runId, caller, mint);
+  } else {
+    // Every other birth is an admission (§8 "admit a run"): the run's row, its details and THE TOMBSTONE CHECK
+    // in one transaction, a raw swept id run again under `tombstonePolicy: 'ignore'` (`RUN_AGAIN`), the loser of
+    // a race held to the winner (a caller who may not act on its run is refused, nothing written).
+    const parent = typeof record.parentRunId === 'string' ? record.parentRunId : undefined;
+    const a = await admitIn(journal, {
+      runId, caller, kind: as?.kind ?? 'other', ...(as?.name ? { entityName: as.name } : {}), ...(parent ? { parentRunId: parent } : {}),
+      details, again: again === true, mint, newRun: true,
+    });
+    recorded = a.acting;
+  }
+  if (standing) {
+    const o = await runOwnerOf(journal, runId);
+    standing(o.state === 'owned' ? o.record : undefined);
+  }
   return recorded;
+}
+
+/** What a birth record's fields say the run is (today `kindOf` over the record): a workflow, network, batch or agent run, or nothing. */
+function birthKindOf(r: Record<string, unknown>): { kind: RunKind; name?: string } | undefined {
+  for (const kind of ['workflow', 'network', 'batch'] as const) if (typeof r[kind] === 'string') return { kind, ...(r[kind] !== '' ? { name: r[kind] as string } : {}) };
+  if (typeof r.agent === 'string' || r.prompt !== undefined || r.messages !== undefined) return { kind: 'agent', ...(typeof r.agent === 'string' && r.agent !== '' ? { name: r.agent } : {}) };
+  return undefined;
+}
+
+/** A work key's digest, as admission's index keeps it (`work_key_hash`, §4.2: its sha256). */
+const workKeyHashOf = (workKey: string): string => createHash('sha256').update(workKey).digest('hex');
+
+/**
+ * The admission's details from a birth record's fields (§9g.1 (1)): the frozen request's rule fields (`actor`,
+ * `startedBy` → `starter`), the work key and scope, a workflow's birth digest (`inputHash` → form `json`,
+ * `inputArgsHash` → form `args`), and the run's protections (the limit columns, `limits_source = 'birth'`).
+ * A field with no column is not kept (§9g.1 (1b): its readers read only the named fields).
+ */
+function detailsOfBirth(r: Record<string, unknown>): AdmitDetails {
+  const d: { -readonly [K in keyof AdmitDetails]: AdmitDetails[K] } = {};
+  if (typeof r.actor === 'string') d.actor = r.actor;
+  if (typeof r.startedBy === 'string') d.starter = r.startedBy;
+  if (typeof r.workKey === 'string') { d.workKey = r.workKey; d.workKeyHash = workKeyHashOf(r.workKey); }
+  const ws = r.workScope as { kind?: unknown; value?: unknown } | undefined;
+  if (ws && typeof ws.value === 'string') { d.workScope = ws.value; if (ws.kind === 'resource' || ws.kind === 'org') d.workScopeKind = ws.kind; }
+  if (typeof r.inputArgsHash === 'string') d.inputHash = { hash: r.inputArgsHash, form: 'args' };
+  else if (typeof r.inputHash === 'string') d.inputHash = { hash: r.inputHash, form: 'json' };
+  if ('limits' in r) d.limits = { ...limitColumnsOf(r as never), limitsSource: 'birth' };
+  return d;
+}
+
+/**
+ * A run's protections (today's record fields `limits`, `toolPolicy`, `exclusiveModelStep`, `replayDisclosure`,
+ * `maxSteps`, `run.ts` protectionFields) as the limit columns of `run_details` (§4.2), the inverse of the
+ * store's `protectionsRecordOf`. @internal
+ */
+export function limitColumnsOf(p: { limits?: Record<string, unknown>; toolPolicy?: unknown; exclusiveModelStep?: unknown; replayDisclosure?: unknown; maxSteps?: unknown }): Omit<RunLimitColumns, 'limitsSource' | 'limitsVersion'> {
+  const l = (p.limits ?? {}) as Record<string, any>;
+  const c: Record<string, unknown> = {};
+  for (const k of ['maxCostUsd', 'maxTokens', 'maxToolCalls', 'maxConcurrency', 'taintedSideEffects', 'taintScope', 'taintLifetime', 'strict', 'sideEffectDuplicates'] as const) if (l[k] !== undefined) c[k] = l[k];
+  if (l.loopDetection?.maxRepeats !== undefined) c.loopMaxRepeats = l.loopDetection.maxRepeats;
+  if (l.loopDetection?.onRepeat !== undefined) c.loopOnRepeat = l.loopDetection.onRepeat;
+  if (p.toolPolicy !== undefined) c.toolPolicy = p.toolPolicy;
+  if (p.exclusiveModelStep && typeof p.exclusiveModelStep === 'object') {
+    c.exclusiveModelStep = true;
+    const ttl = (p.exclusiveModelStep as { ttlMs?: unknown }).ttlMs;
+    if (ttl !== undefined) c.exclusiveModelStepTtlMs = ttl;
+  }
+  if (p.replayDisclosure !== undefined) c.replayDisclosure = p.replayDisclosure;
+  if (p.maxSteps !== undefined) c.maxSteps = p.maxSteps;
+  return c as Omit<RunLimitColumns, 'limitsSource' | 'limitsVersion'>;
+}
+
+/** What the engine hands the store's "admit a run" (§8), with the engine's own gates around it. @internal */
+export interface EngineAdmission {
+  readonly runId: string;
+  readonly caller: Caller;
+  readonly kind: RunKind;
+  readonly startedBy?: StartedBy;
+  readonly entityName?: string;
+  readonly parentRunId?: string;
+  readonly requestRootId?: string;
+  readonly threadId?: string;
+  readonly threadAccess?: ThreadAccess;
+  readonly details?: AdmitDetails;
+  readonly writesOutcome?: boolean;
+  /** `tombstonePolicy: 'ignore'` asked (the store honours it for an agent run on a raw id only). */
+  readonly again?: boolean;
+  /** The composer's mark the birth carries (`withMintOf`). */
+  readonly mint?: unknown;
+  /** The run read as missing before this call: THE run-id gate and the erasure fence of a birth are asked first. */
+  readonly newRun: boolean;
+}
+
+/**
+ * "admit a run" (§8) through the journal's store: for a run read as missing, THE run-id gate of a birth first
+ * (`admitRunId`), then the store's one transaction: the owner's marks, THE TOMBSTONE CHECK (an erased id refused with
+ * `RunErasedError`, the erasure fence; a raw swept id run again under `again`), the run's row (born, admitted or entered: a caller
+ * who may not act on an existing run is refused), the thread's owner rule, the details and the limits.
+ * @internal
+ */
+export async function admitIn(journal: object, a: EngineAdmission): Promise<Admitted> {
+  // The erasure fence is not asked here: an `erased` tombstone is THE TOMBSTONE CHECK's own refusal (`RunErasedError`),
+  // read once, in the admission's transaction, before anything of the run is written.
+  if (a.newRun) await admitRunId(a.runId, { journal: journal as Journal, mint: a.mint });
+  const s = await scopeOf(journal, 'admitRun');
+  const startedBy = a.startedBy ?? startedByOfId(a.runId);
+  // A TASK names its launcher's call (`task:<parent>:<toolCallId>`): the store refuses its birth under a condemned launcher
+  // run or call (THE TASK'S ADMISSION, store/admission), in the birth's own transaction.
+  const parentCallId = startedBy === 'task' && a.parentRunId !== undefined ? callOfRunId(a.runId, 'task', a.parentRunId) : undefined;
+  return s.store.admission.admit({
+    ...s.at, runId: a.runId, caller: callerOf(a.caller), kind: a.kind, startedBy,
+    ...(a.entityName !== undefined ? { entityName: a.entityName } : {}), ...(a.parentRunId !== undefined ? { parentRunId: a.parentRunId } : {}),
+    ...(parentCallId !== undefined ? { parentCallId } : {}),
+    ...(a.requestRootId !== undefined ? { requestRootId: a.requestRootId } : {}),
+    ...(a.threadId !== undefined ? { threadId: a.threadId, ...(a.threadAccess ? { threadAccess: a.threadAccess } : {}) } : {}),
+    ...(a.details ? { details: a.details } : {}), ...(a.writesOutcome === false ? { writesOutcome: false } : {}),
+    ...(a.again ? { tombstonePolicy: 'ignore' as const } : {}),
+  });
+}
+
+/**
+ * A BIRTH RECORD (§8 "a primitive's first write under an id nobody began"): the store's plain read (present: nothing
+ * written), then THE run-id gate, then its one transaction (the owner's marks, THE TOMBSTONE CHECK — an erased id is
+ * refused there, the erasure fence —, the first-wins insert for `caller`). A run that was there, or a lost race, answers its recorded owner, and a
+ * caller who may not act on it is refused. @internal
+ */
+async function birthRecordIn(journal: Journal, runId: string, caller: Caller, mint: unknown): Promise<Caller> {
+  const s = await scopeOf(journal, 'birthIfMissing');
+  const b = await s.store.admission.birthIfMissing({
+    ...s.at, runId, caller: callerOf(caller),
+    // The erasure fence is THE TOMBSTONE CHECK's `erased` refusal in the birth's transaction (one read of the tombstone).
+    gate: async (id) => { await admitRunId(id, { journal, mint }); },
+  });
+  if (b.outcome !== 'existed') return b.owner;
+  const o = await s.store.admission.runOwnerOf({ ...s.at, runId });
+  if (o.state === 'unreadable') throw o.error;
+  if (o.state !== 'owned') return callerOf(caller);
+  if (decideRunAccess(o, caller) === 'deny') throw runOwnerRefusal(runId, o.owner, caller);
+  return o.owner;
 }
 
 /**
@@ -443,6 +566,21 @@ export async function claimRunOwner(journal: RawJournal, runId: string, caller: 
  */
 const bornCtx = new WeakSet<object>();
 const BIRTH_ON_WRITE = Symbol('gnl.birthOnWrite');
+/** The view's birth itself, for a record of the run the store writes past the journal (`birthBeforeStoreWrite`). */
+const BIRTH_NOW = Symbol('gnl.birthNow');
+/**
+ * A record of run `runId` that the STORE writes (not a journal write the view sees), handed the ctx's journal: on a
+ * primitive's view of that run, the run is born first, as its first journal write would have born it. The store keeps
+ * a run's record only under a run it holds (R13): without this, a primitive's first record of a run not yet born
+ * (an untrusted tool's taint mark at its invocation, an incident) would be lost. Any other journal: nothing.
+ * @internal — taint.ts, incidents.ts.
+ */
+export async function birthBeforeStoreWrite(journal: unknown, runId: string): Promise<void> {
+  const j = journal as Record<symbol, unknown> | null;
+  if (j === null || typeof j !== 'object' || j[BIRTH_ON_WRITE] !== runId) return;
+  const birth = j[BIRTH_NOW];
+  if (typeof birth === 'function') await (birth as () => Promise<void>)();
+}
 /** storage.ts JOURNAL_SOURCE (not imported: storage.ts imports this module). */
 const JOURNAL_SOURCE = Symbol.for('@gnldev/durable.journalSource');
 /** Marks a ctx the engine built for a run it has just admitted (and so born). @internal */
@@ -459,34 +597,43 @@ export function bornOnFirstWrite(ctx: { journal: Journal; runId: string; identit
   const ofRun = (key: unknown) => typeof key === 'string' && key.startsWith(head) && isRunRecordRest(key.slice(head.length)) && !isBookkeepingRest(key.slice(head.length));
   let born: Promise<void> | undefined;
   const birth = (): Promise<void> => (born ??= birthIfMissing(journal, runId, ctx.identity ? callerOf(ctx.identity) : UNKNOWN, ctx).catch((e) => { born = undefined; throw e; }));
-  ctx.journal = new Proxy(journal, {
-    get(target, prop) {
-      if (prop === BIRTH_ON_WRITE) return runId;
-      // The view is the same store: a claim written through it names this process (the store's liveness
-      // is looked up by the store, process-liveness.ts), or a holder that stalls past its TTL is judged by
-      // its age and run beside (a-primitive-keeps-its-stores-liveness.test.ts).
-      if (prop === JOURNAL_SOURCE) return Reflect.get(target, prop, target) ?? target;
-      const v = Reflect.get(target, prop, target);
-      if (typeof v !== 'function') return v;
-      if (prop === 'put' || prop === 'putIfAbsent' || prop === 'putIfMatch' || prop === 'incrBy') {
-        return async (key: string, ...rest: unknown[]) => { if (ofRun(key)) await birth(); return (v as (...a: unknown[]) => unknown).call(target, key, ...rest); };
-      }
-      if (prop === 'applyBatch') {
-        return async (batch: JournalBatch) => {
+  // A view the store makes over the ctx's journal (store/views.ts `birthOnWriteView`), with its source's port: every
+  // member is the source's, except the writes below.
+  ctx.journal = birthOnWriteView(journal, (prop) => {
+    if (prop === BIRTH_ON_WRITE) return { value: runId };
+    if (prop === BIRTH_NOW) return { value: birth };
+    // The view is the same store: a claim written through it names this process (the store's liveness
+    // is looked up by the store, process-liveness.ts), or a holder that stalls past its TTL is judged by
+    // its age and run beside (a-primitive-keeps-its-stores-liveness.test.ts).
+    if (prop === JOURNAL_SOURCE) return { value: Reflect.get(journal, prop, journal) ?? journal };
+    const v = Reflect.get(journal, prop, journal);
+    if (typeof v !== 'function') return undefined;
+    if (prop === 'put' || prop === 'putIfAbsent' || prop === 'putIfMatch' || prop === 'incrBy') {
+      return { value: async (key: string, ...rest: unknown[]) => { if (ofRun(key)) await birth(); return (v as (...a: unknown[]) => unknown).call(journal, key, ...rest); } };
+    }
+    if (prop === 'applyBatch') {
+      return {
+        value: async (batch: JournalBatch) => {
           const keys = [batch.claim?.key, ...(batch.puts ?? []).map((p) => p.key), ...(batch.incrs ?? []).map((p) => p.key)];
           if (keys.some(ofRun)) await birth();
-          return (v as (b: JournalBatch) => unknown).call(target, batch);
-        };
-      }
-      return (v as (...a: unknown[]) => unknown).bind(target);
-    },
+          return (v as (b: JournalBatch) => unknown).call(journal, batch);
+        },
+      };
+    }
+    return undefined;
   });
 }
 /** A run that does not exist is born for `caller` (the engine's mark read off `marked`); one that does is left as it is. @internal */
 export async function birthIfMissing(journal: Journal, runId: string, caller: Caller, marked: unknown): Promise<void> {
-  const owner = await runOwnerOf(journal as RawJournal, runId);
-  if (owner.state === 'unreadable') throw owner.error;
-  if (owner.state === 'missing') await claimRunOwner(journal as RawJournal, runId, caller, withMintOf({}, marked));
+  // The store's birth (§8 "a primitive's first write under an id nobody began", D:6111): its plain read first (a
+  // run that exists is left as it is: its entry judged who may act), THE run-id gate handed in (`admitRunId`).
+  const s = await scopeOf(journal, 'birthIfMissing');
+  const mint = (withMintOf({}, marked) as Record<symbol, unknown>)[ENGINE_MINT];
+  await s.store.admission.birthIfMissing({
+    ...s.at, runId, caller: callerOf(caller),
+    // The erasure fence is THE TOMBSTONE CHECK's `erased` refusal in the birth's transaction (one read of the tombstone).
+    gate: async (id) => { await admitRunId(id, { journal, mint }); },
+  });
 }
 
 /**
@@ -505,8 +652,100 @@ export async function birthIfMissing(journal: Journal, runId: string, caller: Ca
  * A store without it keeps no owners and no fences, as before.
  */
 export interface RunBirth {
-  beginRun(runId: string, ctx?: { identity?: Caller | RunIdentity; from?: string }): Promise<RunLease>;
+  beginRun(runId: string, ctx?: BeginRunCtx): Promise<RunLease>;
 }
+/**
+ * What a run's entry is told. `input` and `resuming` are for the "same id, different input" warning only
+ * (run-input-warning.ts): the input is fingerprinted ONCE (`workflowInputFingerprint`) — into the birth record of a
+ * new run (the write the entry already makes), or to compare with the record of one started earlier. A call that
+ * brings no input is neither fingerprinted nor compared (K-7b B36); a resume that brings input is (B77), so
+ * `resuming` is not read.
+ */
+export type BeginRunCtx = { identity?: Caller | RunIdentity; from?: string; input?: unknown; resuming?: boolean };
+
+/**
+ * A workflow call's input fingerprint, or none: a call without input brings no content (B36), and an
+ * input with no JSON form (a cycle, a function) has none (B38) — it starts as it always did and is never compared.
+ * The fingerprint is of the serialised form (`contentFingerprint`, B39). Computed once per start (B37). @internal
+ */
+export function workflowInputFingerprint(input: unknown): string | undefined {
+  // A resume that brings input carries content and is compared like any other call (K-7b B77); one without brings none.
+  return input === undefined ? undefined : contentFingerprint(input);
+}
+
+/**
+ * Whether a run started EARLIER carries an input fingerprint other than this call's. A record with none (written
+ * before this, or by a profile that fingerprints elsewhere) and a call with none are never compared. Reads nothing:
+ * the record is the one the entry already read. @internal
+ */
+export function workflowInputChanged(owner: RunOwner, fingerprint: string | undefined): boolean {
+  if (fingerprint === undefined || owner.state !== 'owned') return false;
+  const recorded = owner.record?.inputHash;
+  return typeof recorded === 'string' && recorded !== fingerprint;
+}
+
+/**
+ * What a `critical` / `workKey` workflow start puts on the run's birth record to compare a later resume with, from the
+ * ONE digest that start already takes for its `run_input_mismatch` guard (`argsHash`, K-7b B101): an input that is PLAIN
+ * (no tagged type) keeps that digest as `inputArgsHash`; one that is not keeps the fingerprint of its JSON form
+ * (`inputHash`, as the raw-id path does), the second digest being taken only then. A call without input brings no content.
+ * @internal
+ */
+export function workflowStartRecord(input: unknown, digest: string, plain: boolean): Record<string, string> {
+  if (input === undefined) return {};
+  if (plain) return { inputArgsHash: digest };
+  const fp = workflowInputFingerprint(input);
+  return fp === undefined ? {} : { inputHash: fp };
+}
+
+/**
+ * Whether a resume's `input` differs from the content its `critical` / `workKey` run STARTED with, in the form the birth
+ * record keeps (`workflowStartRecord`) — and `false` whenever that cannot be told for certain: a record with neither
+ * field (written before this, or by a start that has none) and a plain record against an input that is not plain
+ * (a Date and its ISO text are the same content, and the two digests are of different forms). Refuses only what the base's
+ * digest refuses (B110); never reads. @internal
+ */
+export function workflowResumeChanged(owner: RunOwner, input: unknown): boolean {
+  if (input === undefined) return false;
+  // The base's digest of the new input, taken as the base takes it FIRST: an input the base refuses (a `toJSON` that returns
+  // itself, nesting deeper than it goes, any digest error) is refused with the same error, before any step (B110).
+  const form: { plain?: boolean } = {};
+  const digest = argsHash(input, form);
+  if (owner.state !== 'owned') return false;
+  const rec = owner.record;
+  // A run started with a non-plain input keeps the fingerprint of its JSON form: the one case that takes a second digest.
+  if (typeof rec?.inputHash === 'string') {
+    const fp = workflowInputFingerprint(input);
+    return fp !== undefined && fp !== rec.inputHash;
+  }
+  if (typeof rec?.inputArgsHash === 'string') return form.plain === true && digest !== rec.inputArgsHash;
+  return false;
+}
+
+/**
+ * What is certain about a workflow run when it is called again with other input (K-7b B75/B82/B86/B88/B89), from
+ * reads the engine makes anyway: `'canceled'` — its cancel flag was there when the call began; `'open'` — the
+ * engine's own workflow, nothing more certain; `'called'` — a workflow whose step records the engine does not own
+ * (anything but the engine's own workflow): it receives the input and decides itself.
+ */
+export type WorkflowCallDid = 'canceled' | 'open' | 'called';
+
+/** The B75/B82/B89 wording — what is certain, never which steps did what. @internal */
+export function workflowHappened(did: WorkflowCallDid): { sentence: string; usedNew: boolean; fix: string } {
+  if (did === 'called') return { sentence: 'This workflow receives the new input and decides itself what to do with it.', usedNew: true, fix: 'To start fresh, use a new runId' };
+  if (did === 'canceled') return { sentence: 'The run was canceled; no step runs for the new input.', usedNew: false, fix: 'To start fresh with new input, use a new runId' };
+  return {
+    sentence: 'A workflow continues from its recorded steps: steps already recorded keep their results, and steps that had not completed may run with the new input.',
+    usedNew: true,
+    fix: 'To start fresh with new input, use a new runId',
+  };
+}
+
+/** The warning, given once the call has settled (K-7b B75/B82). @internal */
+export function warnWorkflowInputChanged(journal: Journal, runId: string, did: WorkflowCallDid): void {
+  warnSameIdDifferentContent(journal, workflowRunKind, runId, runId, { happened: workflowHappened(did) });
+}
+
 /** A run's entry, as `beginRun` hands it back. @see RunBirth */
 export interface RunLease {
   /** Who the run acts for: its caller for a new run, its recorded owner for one that exists. */
@@ -515,29 +754,42 @@ export interface RunLease {
   live(): Promise<void>;
   /** After the attempt's last write: a run deleted meanwhile has that write taken back, and this throws `RunErasedError`. */
   settle(): Promise<void>;
+  /**
+   * After the call has settled, told what it did: present only when this call brought other input than the run's
+   * recorded one, and then it says so (the "same id, different input" warning). Advice: it never throws.
+   */
+  ended?(known: 'canceled' | 'open'): void;
 }
 /** Gives `journal` its `beginRun` (not enumerable: a spread copy of a view must not carry the view's birth). */
 export function withBirth<J extends Journal>(journal: J): J & RunBirth {
-  const beginRun = (runId: string, ctx?: { identity?: Caller | RunIdentity; from?: string }) => beginRunIn(journal, runId, ctx);
+  const beginRun = (runId: string, ctx?: BeginRunCtx) => beginRunIn(journal, runId, ctx);
   Object.defineProperty(journal, 'beginRun', { value: beginRun, enumerable: false, configurable: true, writable: true });
   return journal as J & RunBirth;
 }
 
 /** THE `beginRun`, through `journal` (a view passes itself, so the owner record lands in its scope). @internal */
-export async function beginRunIn(journal: Journal, runId: string, ctx?: { identity?: Caller | RunIdentity; from?: string }): Promise<RunLease> {
-  const birth = withMintOf({ workflow: '' }, ctx);
+export async function beginRunIn(journal: Journal, runId: string, ctx?: BeginRunCtx): Promise<RunLease> {
+  const fingerprint = workflowInputFingerprint(ctx?.input);
+  const birth = withMintOf({ workflow: '', ...(fingerprint !== undefined ? { inputHash: fingerprint } : {}) }, ctx);
   const parent = (ctx?.identity as { parentRunId?: unknown } | undefined)?.parentRunId;
   const erasure = await erasureBaseline(journal, typeof parent === 'string' ? parent : undefined);
   // A fork is born to its source's owner, like every run born from another; every other entry is the
   // one the agent door makes (`admitRun`).
-  const acting = ctx?.from !== undefined
-    ? await inheritRunOwner(journal as RawJournal, ctx.from, runId, birth)
-    : (await admitRun(journal as RawJournal, runId, ctx?.identity ? callerOf(ctx.identity) : UNKNOWN, birth)).acting;
+  let acting: Caller;
+  let changed = false;
+  if (ctx?.from !== undefined) acting = await inheritRunOwner(journal as RawJournal, ctx.from, runId, birth);
+  else {
+    // A record opened ahead of this run (a trigger's fire) is admitted by this start: the run has begun.
+    const admitted = await admitRun(journal as RawJournal, runId, ctx?.identity ? callerOf(ctx.identity) : UNKNOWN, birth, { startsBirth: true });
+    acting = admitted.acting;
+    changed = workflowInputChanged(admitted.owner, fingerprint);
+  }
   const live = () => assertNotErased(journal, runId, erasure);
   await live();
   return {
     acting,
     live,
+    ...(changed ? { ended: (known: 'canceled' | 'open') => warnWorkflowInputChanged(journal, runId, known) } : {}),
     settle: async () => {
       if (!(await runErasedSince(journal, runId, erasure))) return;
       // Read here, not imported: the deletion plan sits above the journals that hand out this lease.
@@ -588,12 +840,6 @@ export function ownerLabel(c: Caller): string {
   return c.kind === 'user' ? c.id : `(${c.kind})`;
 }
 
-/**
- * What a run was started FOR: an agent, a workflow, a network or a batch. `name` is absent when it is
- * not known — a nameless primitive (`runNetwork` records `network: ''`, `runDurable` without an
- * `agentName`) — and then only the kind is compared.
- */
-export type RunTarget = { kind: 'agent' | 'workflow' | 'network' | 'batch'; name?: string };
 
 /**
  * The target an owner record names, or `undefined` when it names none — a record written before
@@ -664,19 +910,59 @@ export async function admitRun(
   runId: string,
   caller: Caller,
   birth?: Record<string, unknown>,
-): Promise<{ acting: Caller; owner: RunOwner }> {
+  /**
+   * The run's thread (its owner rule is the admission's, §8 "admit a run": one transaction with the run's row) and
+   * whether the run writes its `outcome` (false for a registry-run workflow, PL58a). With a thread, a run that
+   * exists is entered through the admission too, so the thread's owner rule is applied on every entry, as today.
+   * `wfInputHash` (B8): a workflow START's input fingerprint, decided inside the admission (filled where none is
+   * stored, else compared: another one refuses the whole entry with `RunInputMismatchError`).
+   * `enters` (B8, the workflow door): a run that exists is ENTERED through the admission on every call, so the call is
+   * an attempt of its own (`attempt_epoch + 1`) that its ending is fenced by, a run born by another (a trigger's fire)
+   * included; a run with a final ending is entered without a write.
+   * `startsBirth` (an entry that STARTS the run: a stand-alone workflow's `beginRun`, a network's start): a run that
+   * exists as a record opened ahead of its work (a fire, a fork, a queued job: never admitted, no outcome) is ADMITTED
+   * by this start — a workflow through the store's workflow begin, any other kind through the admission (its row
+   * admitted, its kind set, its write-ahead `running`); an admitted run is entered as it is, with no write.
+   */
+  opts: { threadId?: string; writesOutcome?: boolean; enters?: boolean; wfInputHash?: string; startsBirth?: boolean } = {},
+): Promise<{ acting: Caller; owner: RunOwner; attemptEpoch?: number }> {
   const owner = await runOwnerOf(journal, runId);
   if (owner.state === 'unreadable') throw owner.error;
+  // THE TOMBSTONE is read ONCE at a birth, by the admission below in its own transaction (THE TOMBSTONE CHECK, the
+  // authoritative one): a new id goes there. A run's BIRTH RECORD (owned, not yet recorded) is the one case it does not
+  // cover — with the run's row there the admission passes a `swept` row — so that case alone is asked here (`refuseSweptRunId`).
+  if (birth && owner.state === 'owned' && !owner.recorded) await refuseSweptRunId(journal, runId);
   const refuse = (recorded: Caller) => runOwnerRefusal(runId, recorded, caller);
   const acting = actingCaller(owner, caller);
   if (!acting) throw refuse(owner.state === 'owned' ? owner.owner : UNKNOWN);
   const requested = runTargetOf(birth);
   if (requested && owner.state === 'owned') assertRunTarget(owner.record, requested, runId);
-  if (owner.state === 'missing' && birth) {
-    // Two births racing for one id: the claim has one winner, and the loser is held to it (claimRunOwner).
-    const recorded = await claimRunOwner(journal, runId, acting, birth);
-    const born: RunOwner = { state: 'owned', owner: recorded, kind: 'other', recorded: true };
-    return { acting: actingCaller(born, caller)!, owner: born };
+  const { [ENGINE_MINT]: mint, [RUN_AGAIN]: _again, ...record } = (birth ?? {}) as Record<string | symbol, unknown>;
+  const threadId = opts.threadId ?? (typeof record.threadId === 'string' ? record.threadId : undefined);
+  const as = birthKindOf(record);
+  // A start on a record opened ahead of its work: it is admitted now (the run has begun), never left `pending`.
+  const startsRecord = opts.startsBirth === true && owner.state === 'owned' && owner.admitted === false;
+  // A START OF A RUN CARRIED FROM 0.18 (attempt 0: the upgrade gave it no attempt of this version) is entered through the
+  // admission, so it holds an attempt its ending is fenced by, as a run born by this version does (a stand-alone
+  // workflow's `failed` included). The owner read already holds it (`RunOwner.carried`): no read of its own.
+  const enters = opts.enters === true || (opts.startsBirth === true && owner.state === 'owned' && owner.carried === true);
+  if (birth && (owner.state === 'missing' || threadId !== undefined || enters || (startsRecord && as?.kind !== 'workflow'))) {
+    // ONE admission (§8): the run's row and its thread's owner in one transaction. Two births racing for one id: the
+    // insert has one winner, and the loser is held to it (a caller who may not act on its run is refused).
+    const parent = typeof record.parentRunId === 'string' ? record.parentRunId : undefined;
+    const a = await admitIn(journal, {
+      runId, caller: acting, kind: as?.kind ?? 'other', ...(as?.name ? { entityName: as.name } : {}), ...(parent ? { parentRunId: parent } : {}),
+      ...(threadId !== undefined ? { threadId } : {}), ...(opts.writesOutcome === false ? { writesOutcome: false } : {}),
+      details: { ...(owner.state === 'missing' ? detailsOfBirth(record) : {}), ...(opts.wfInputHash !== undefined ? { wfInputHash: opts.wfInputHash } : {}) }, mint, newRun: owner.state === 'missing',
+    });
+    // `attemptEpoch`: the attempt this admission gave the run, what its ending is fenced by.
+    if (owner.state !== 'missing') return { acting, owner, attemptEpoch: a.attemptEpoch };
+    const born: RunOwner = { state: 'owned', owner: a.acting, kind: 'other', recorded: true };
+    return { acting: actingCaller(born, caller)!, owner: born, attemptEpoch: a.attemptEpoch };
+  }
+  if (startsRecord) {
+    const s = await scopeOf(journal, 'admitRun');
+    await s.store.workflow.beginRun({ ...s.at, runId, caller: acting });
   }
   return { acting, owner };
 }

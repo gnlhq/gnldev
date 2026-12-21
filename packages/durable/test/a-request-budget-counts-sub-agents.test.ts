@@ -3,18 +3,23 @@
 // sub-agents' 120 tokens not counted at all (a child registered at birth was cached as absent). Now both
 // ways stop at the budget, and a new step starts only if budget is left. A request an earlier version
 // started keeps no total: its children are registered with the parent and walked, and stop there too.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterAll } from 'vitest';
 import { z } from 'zod';
 import { InMemoryStorage, createGnl, gnlTool, STAFF, runKeys } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
+import { served018 } from './store/upgrade/fixture.js';
 import { createMockModel, toolCallResult, finalTextResult } from './mock.js';
+
+const worlds: Array<{ close(): Promise<void> }> = [];
+afterAll(async () => { for (const w of worlds.splice(0)) await w.close(); });
 
 describe.each([['InMemory', () => new InMemoryStorage()], ['Sqlite', () => new SqliteStorage(':memory:')]])('request budget, %s', (_n, make) => {
   for (const mode of ['direct', 'sub', 'sub, a request an earlier version started'] as const) {
     it(`${mode}: four 15-token model calls on a 60-token budget`, async () => {
-      const storage: any = make();
-      // An earlier version seeded the root's limit state and kept no request total.
-      if (mode.includes('earlier')) await storage.runs.put(runKeys.proc('r', '__gnl_limits_state'), { consecutiveRepeats: 0, subRunIds: [] });
+      // An earlier version seeded the root's limit state and kept no request total: that 0.18 world, upgraded (the total is carried onto the store).
+      const world = mode.includes('earlier') ? await served018(async (old) => { await old.put(runKeys.proc('r', '__gnl_limits_state'), { consecutiveRepeats: 0, subRunIds: [] }); }) : undefined;
+      if (world) worlds.push(world);
+      const storage: any = world ? world.storage : make();
       let calls = 0;
       const t = gnlTool({ description: 't', inputSchema: z.object({}).passthrough(), execute: async () => ({ ok: true }) }, { sideEffect: true, idempotencyWindow: 'run', idempotencyKey: (a: any) => a.k });
       const parent = createMockModel(async ({ prompt }: any) => { calls++; const n = prompt.filter((m: any) => m.role === 'assistant').length;
@@ -34,8 +39,9 @@ describe.each([['InMemory', () => new InMemoryStorage()], ['Sqlite', () => new S
 describe.each([['InMemory', () => new InMemoryStorage()], ['Sqlite', () => new SqliteStorage(':memory:')]])('request budget in flight, %s', (_n, make) => {
   for (const earlier of [false, true]) it(`four parallel sub-agents${earlier ? ' on a request an earlier version started' : ''}: no second call`, async () => {
     let calls = 0;
-    const storage: any = make();
-    if (earlier) await storage.runs.put(runKeys.proc('r', '__gnl_limits_state'), { consecutiveRepeats: 0, subRunIds: [] });
+    const world = earlier ? await served018(async (old) => { await old.put(runKeys.proc('r', '__gnl_limits_state'), { consecutiveRepeats: 0, subRunIds: [] }); }) : undefined;
+    if (world) worlds.push(world);
+    const storage: any = world ? world.storage : make();
     const t = gnlTool({ description: 't', inputSchema: z.object({}).passthrough(), execute: async () => { await new Promise((r) => setTimeout(r, 20)); return { ok: true }; } }, { sideEffect: true, idempotencyWindow: 'run', idempotencyKey: (a: any) => a.k });
     const parent = createMockModel(async ({ prompt }: any) => { calls++;
       return prompt.some((m: any) => m.role === 'tool') ? finalTextResult('ok')

@@ -9,7 +9,9 @@
 // judge asked twice, the memo overwritten, and with a redactor the unredacted output reached the judge
 // model on rescore.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, createGnl, runDurable, streamDurable, runScoreSample } from '@gnldev/durable';
+// The built copy `@gnldev/durable` resolves to (one module copy).
+import { readRunOutputOf } from '../../durable/dist/scoring.js';
+import { InMemoryJournal, createGnl, runDurable, streamDurable, runScoreSample, readRunOutcome } from '@gnldev/durable';
 import { echoModel } from '@gnldev/durable/mock';
 import { scoreRun, type Scorer } from '../src/index.js';
 
@@ -29,13 +31,14 @@ describe('one scoring sample per run, after output processors', () => {
     const j = recording();
     const gnl = createGnl({ journal, agents: { a: { model: echoModel(), processors: [masker], scorers: [j.judge] } } } as any);
     const res: any = await gnl.run('a', { runId: 'p1', prompt: 'hello world' });
-    const memo = await journal.get('p1:proc:eval:rel');
+    const first = await scoreRun(journal, 'p1', [j.judge]); // the run's own scoring left the memo; this replays it
     const r = await scoreRun(journal, 'p1', [j.judge]);
     expect(res.text).not.toMatch(/hello/i);
     expect(j.seen).toEqual([res.text]);
     expect(r.output).toBe(res.text);
     expect(j.calls).toBe(1);
-    expect(await journal.get('p1:proc:eval:rel')).toEqual(memo);
+    expect(await readRunOutputOf(journal, 'p1'), "the store holds the processed output the run returned").toBe(res.text);
+    expect(r.scores).toEqual(first.scores); // the memo was not overwritten: the judge is asked once across all three
   });
 
   it('a redactor on output: a rescore (scoreRun, memo off) never sees the unredacted text', async () => {
@@ -58,7 +61,8 @@ describe('one scoring sample per run, after output processors', () => {
     expect(j.seen).toEqual([res.text]);
     expect(r.output).toBe(res.text);
     expect(j.calls).toBe(1);
-    expect((journal as any).keys().some((k: string) => k.endsWith(':output'))).toBe(false);
+    // Without a processor no separate output is stored (the model text is the output); with one, the row's column holds it (the first case).
+    expect(await readRunOutputOf(journal, 'p3'), 'no separate output is stored for an unprocessed run').toBeUndefined();
   });
 
   it('bare runDurable with an output processor: scoreRun reads what the run returned', async () => {
@@ -75,7 +79,7 @@ describe('one scoring sample per run, after output processors', () => {
     for await (const _ of s.textStream) { /* drain */ }
     const text = await s.text;
     // onFinish runs after the terminal promises settle; let it land.
-    for (let i = 0; i < 20 && (await journal.get('p5:outcome') as any)?.status !== 'completed'; i++) await new Promise((r) => setTimeout(r, 5));
+    for (let i = 0; i < 20 && (await readRunOutcome(journal, 'p5'))?.status !== 'completed'; i++) await new Promise((r) => setTimeout(r, 5));
     const r = await scoreRun(journal, 'p5', [recording().judge], { memo: false });
     expect(text).not.toMatch(/hello/i);
     expect(r.output).toBe(text);
@@ -96,7 +100,7 @@ describe('a streamed run with no output processor', () => {
     const s: any = await streamDurable({ runId: 's1', journal, model: echoModel(), prompt: 'hello stream' } as any);
     for await (const _ of s.textStream) { /* drain */ }
     const text = await s.text;
-    for (let i = 0; i < 20 && (await journal.get('s1:outcome') as any)?.status !== 'completed'; i++) await new Promise((r) => setTimeout(r, 5));
+    for (let i = 0; i < 20 && (await readRunOutcome(journal, 's1'))?.status !== 'completed'; i++) await new Promise((r) => setTimeout(r, 5));
     const r = await scoreRun(journal, 's1', [recording().judge], { memo: false });
     expect(r.output).toBe(text);
     expect(text).toBe('echo: hello stream');

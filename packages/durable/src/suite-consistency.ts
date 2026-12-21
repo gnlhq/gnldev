@@ -79,6 +79,12 @@ function findOwnVersion(startDir: string): string {
   return '0.0.0';
 }
 
+let ownVersionMemo: string | undefined;
+/** @internal — this copy's own `@gnldev/durable` version (memoized; '0.0.0' if not found). */
+export function ownDurableVersion(): string {
+  return (ownVersionMemo ??= findOwnVersion(dirname(fileURLToPath(import.meta.url))));
+}
+
 export interface AssertSuiteConsistentOptions {
   /** Sibling @gnldev/* short names to check (WITHOUT the '@gnldev/' prefix) — default: DEFAULT_SIBLINGS.
    * Only packages that actually RESOLVE (installed) are checked; the rest are skipped silently. */
@@ -108,7 +114,7 @@ export function assertSuiteConsistent(opts: AssertSuiteConsistentOptions = {}): 
   refuseUnknownNames('assertSuiteConsistent', opts, SUITE_CONSISTENCY_NAMES);
   const fromDir = opts.fromDir ?? process.cwd();
   const req = createRequire(join(fromDir, 'noop.js'));
-  const durableVersion = findOwnVersion(dirname(fileURLToPath(import.meta.url)));
+  const durableVersion = ownDurableVersion();
   const mismatches: { pkg: string; version: string }[] = [];
   for (const short of opts.packages ?? DEFAULT_SIBLINGS) {
     const spec = `@gnldev/${short}`;

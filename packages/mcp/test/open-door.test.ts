@@ -15,6 +15,7 @@ function setup(opts: Record<string, unknown> = {}) {
   const server = createMcpServer({
     journal: new InMemoryJournal(),
     tools: { purge: { description: 'purge', execute: async () => { ran.push('purge'); return 'ok'; } } },
+    allowOpenAccess: true,
     ...opts,
   } as any);
   return { server, ran };

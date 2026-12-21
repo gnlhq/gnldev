@@ -17,7 +17,8 @@
 // objects, both hooks) — the bug is in the ENGINE, so the durable package pins it without taking a
 // dependency on the processor package.
 import { describe, it, expect, vi } from 'vitest';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
+import { readRunInput, readRunMemoryContext } from '../src/store-run-view.js';
 import { BasicMemory } from '../src/memory.js';
 import { runDurable, streamDurable } from '../src/run.js';
 import { replayRun } from '../src/regression.js';
@@ -88,7 +89,7 @@ describe('processors + memory: nothing raw reaches the thread', () => {
     // leak by moving the raw text somewhere else.
     expect(JSON.stringify(seen)).not.toContain(SECRET);
     // …and the journal's frozen input stays masked, as before.
-    expect(JSON.stringify(await journal.get(runKeys.input('a1')))).not.toContain(SECRET);
+    expect(JSON.stringify(await readRunInput(journal, 'a1'))).not.toContain(SECRET);
   });
 
   it('LEAK A (write-ahead half) — a run that dies before its first token stores the MASKED question', async () => {
@@ -158,7 +159,7 @@ describe('processors + memory: nothing raw reaches the thread', () => {
 
     expect(r.text).toBe(`cevap: ${MASK}`);
     expect(JSON.stringify(seen)).not.toContain(SECRET);
-    expect(JSON.stringify(await journal.get(runKeys.input('c1')))).not.toContain(SECRET);
+    expect(JSON.stringify(await readRunInput(journal, 'c1'))).not.toContain(SECRET);
     // No threadId either → the memory branch is skipped entirely.
     const r2 = await runDurable({
       runId: 'c2', journal, memory: new BasicMemory(journal), model: replyModel('ok'), processors: [redactor],
@@ -308,7 +309,7 @@ describe('processors that leave no copy of the turn: nothing raw, nothing silent
     expect(await threadDump(memory, 'tg1')).not.toContain(SECRET);
     // Not persisting the question is the only safe answer here, so it must not be silent.
     expect(warn.mock.calls.flat().join(' ')).toContain('no recoverable copy of this turn');
-    const rec: any = await journal.get(runKeys.memoryContext('g1'));
+    const rec: any = await readRunMemoryContext(journal, 'g1');
     expect(rec.incomingUnrecoverable).toBe('messages-dropped');
     expect(rec.incomingCount).toBe(0); // regression.ts slices this many trailing messages — 0 = "refuse"
     warn.mockRestore();
@@ -388,7 +389,7 @@ describe('processors that leave no copy of the turn: nothing raw, nothing silent
 
     expect(await threadDump(memory, 'tg5')).not.toContain(SECRET);
     expect(warn.mock.calls.flat().join(' ')).toContain('boundary-lost');
-    expect(((await journal.get(runKeys.memoryContext('g5-b'))) as any).incomingUnrecoverable).toBe('boundary-lost');
+    expect(((await readRunMemoryContext(journal, 'g5-b')) as any).incomingUnrecoverable).toBe('boundary-lost');
     warn.mockRestore();
   });
 
@@ -406,7 +407,7 @@ describe('processors that leave no copy of the turn: nothing raw, nothing silent
     expect(saved.filter((m: any) => m?.role === 'user').length).toBe(1); // collapsed, as a retry would be
     expect(JSON.stringify(saved)).not.toContain(SECRET);
     // …but the run says so, instead of the turn disappearing without a trace.
-    expect(((await journal.get(runKeys.memoryContext('g6-b'))) as any).incomingDedupedByShape).toBe(true);
+    expect(((await readRunMemoryContext(journal, 'g6-b')) as any).incomingDedupedByShape).toBe(true);
   });
 });
 
@@ -465,13 +466,13 @@ describe('the history/incoming boundary survives processors that MOVE the turn',
     // row per turn rather than compounding (measured to turn 5: 4 markers, all 5 questions intact).
     expect(saved[saved.length - 2]).toMatchObject({ role: 'system', content: '[older turns trimmed]' });
     // …and since the turn WAS recoverable, no loss may be reported.
-    const rec: any = await journal.get(runKeys.memoryContext('h1-b'));
+    const rec: any = await readRunMemoryContext(journal, 'h1-b');
     expect(rec.incomingUnrecoverable).toBeUndefined();
     // 2 = question + the appended marker, i.e. exactly what was persisted. regression.ts slices this
     // many TRAILING messages off the frozen input to isolate the turn, so the count has to agree with
     // the split rather than with the caller's intent — asserted end-to-end in the replay test below.
     expect(rec.incomingCount).toBe(2);
-    const frozen: any = await journal.get(runKeys.input('h1-b'));
+    const frozen: any = await readRunInput(journal, 'h1-b');
     expect(frozen.messages.slice(-rec.incomingCount)[0]).toMatchObject({ content: `mail: ${MASK}` });
   });
 
@@ -598,14 +599,14 @@ describe('the turn ENDS where the caller stopped writing: rows the chain appends
     await runDurable({ ...opts, runId: 'e2-a', model: replyModel('one'), prompt: 'first question' });
     await runDurable({ ...opts, runId: 'e2-b', model: replyModel('two'), prompt: 'second question' });
 
-    const rec: any = await journal.get(runKeys.memoryContext('e2-b'));
+    const rec: any = await readRunMemoryContext(journal, 'e2-b');
     // incomingCount counts the frozen input's trailing block — question + the appended note — because
     // that is the contract regression.ts's stripMemoryContext slices with. chainAppended says how many
     // of those were the chain's, so "what memory holds" is readable as incomingCount - chainAppended.
     expect(rec.incomingCount).toBe(2);
     expect(rec.chainAppended).toBe(1);
     expect(rec.incomingUnrecoverable).toBeUndefined();
-    const frozen: any = await journal.get(runKeys.input('e2-b'));
+    const frozen: any = await readRunInput(journal, 'e2-b');
     expect(frozen.messages.slice(-rec.incomingCount)[0]).toMatchObject({ content: 'second question' });
     // …and the memory-off replay still isolates the turn instead of replaying a slice of history.
     const prompts: any[] = [];
@@ -715,7 +716,7 @@ describe('the turn ENDS where the caller stopped writing: rows the chain appends
     expect(dump).toContain('second question');
     expect(dump).toContain('answer briefly');
     expect(dump).toContain('ek bilgi'); // THE row a veto-less cut would drop
-    const rec: any = await journal.get(runKeys.memoryContext('e4-b'));
+    const rec: any = await readRunMemoryContext(journal, 'e4-b');
     expect(rec.chainAppended).toBeUndefined(); // no row was claimed as chain product
     expect(rec.incomingCount).toBe(3);
   });
@@ -773,7 +774,7 @@ describe('the turn ENDS where the caller stopped writing: rows the chain appends
     expect(withChain.map((m: any) => m.role)).toEqual(without.map((m: any) => m.role));
     expect(withChain.length).toBe(10);
     for (const runId of ['e6-1', 'e6-5']) {
-      const rec: any = await journal.get(runKeys.memoryContext(runId));
+      const rec: any = await readRunMemoryContext(journal, runId);
       expect(rec.chainAppended).toBeUndefined(); // nothing claimed as chain product
       expect(rec.incomingCount).toBe(1);
     }

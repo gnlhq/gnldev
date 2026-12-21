@@ -29,21 +29,17 @@
 // answered or held is kept beside it as a LATE REPORT (call-outcome.ts: the one fenced writer, the one
 // reader) and said aloud — never silently dropped.
 
-import { claim } from './journal.js';
 import type { Journal, ToolJournalRecord } from './journal.js';
 import { stableStringify } from './hash.js';
-import { stampFormat, upgradeFormat } from './format.js';
-import { journalNow, stampIsLive, claimIsLive, holdHere, releaseHold } from './liveness.js';
+import { stampFormat } from './format.js';
+import { journalNow, stampIsLive, holdHere, releaseHold } from './liveness.js';
 import { procStampFor, livenessFor, giveBack, sessionBack, LivenessUnavailableError } from './process-liveness.js';
-import { claimXidInFlight, renewXid, releaseXid, type XidHeld, type XidPlan, type XidRecord } from './xid.js';
-import { keepLateReport, type LateWriter } from './call-outcome.js';
-import { markerIsMine, stampOf, type AttemptStamp } from './call-identity.js';
-
-/** Compare-and-set: `expected === undefined` means "no record" (first writer wins). */
-export async function compareAndSet(journal: Journal, key: string, expected: unknown, next: unknown): Promise<boolean> {
-  if (expected === undefined) return claim(journal, key, next);
-  return journal.putIfMatch(key, expected, next);
-}
+import { type PriorHolder } from './side-success.js';
+import { claimXidIn, inFlightXid, type XidCell, type XidPlan, type XidRecord } from './xid.js';
+import type { HeldSide, SideKey } from './store/tool-calls/side-types.js';
+import { sideId, sideRowOf } from './side-rows.js';
+import { markerIsMine, sameCall, stampOf, type AttemptStamp } from './call-identity.js';
+import type { CallStanding, SideReadings } from './call-standing.js';
 
 /**
  * What a claim given back leaves when there was no record before it. A row cannot be deleted
@@ -54,7 +50,6 @@ export async function compareAndSet(journal: Journal, key: string, expected: unk
  * record, it skipped every gate that answers only a fresh call — a `confirm: true` tool ran straight
  * after the release without asking anyone (measured).
  */
-interface UnstartedRelease { status: 'released'; notStarted: true; releasedAt: number; toolName: string }
 
 export const isUnstartedRelease = (v: unknown): boolean =>
   typeof v === 'object' && v !== null && (v as { status?: unknown }).status === 'released';
@@ -68,6 +63,8 @@ export interface DupMarker {
    * alone. Absent on a marker written before this field: see `ownsLegacyMarker`.
    */
   firstRunId?: string;
+  /** The record of the call that completed it (X4: the call's record is the truth, the marker an index of it). */
+  callKey?: string;
   at: number;
   nudged?: boolean;
   /** Set while the first caller is still executing; finalized on success, released on failure. */
@@ -87,29 +84,91 @@ export interface DupMarker {
    * (audit-measured: executions=0 with no success anywhere). A released marker is claimable.
    */
   released?: boolean;
+  /**
+   * A SUCCESS RECORDED BESIDE A LIVE HOLDER (K12-40). An in-flight marker can belong to a call that is running RIGHT NOW (an
+   * approval took it over from a dead twin, K12-39). A success of ANOTHER call (a person's "it ran" about that dead twin, its
+   * own late success) must not erase it — the next call would be told only "completed" and run beside the live one — and must
+   * not be lost either. So it is recorded here, on the holder's marker, and the marker says both: this holder is in flight,
+   * and that call completed the work. When the holder ends without succeeding (it dies, gives the marker back, is settled as
+   * not run), the marker becomes that completion (`completionOf`): never a silent re-run. A reader older than this field
+   * reads the marker as the in-flight holder, as before. `nonce`: this one writing of it (K12-41) — a writer that gives back
+   * what it wrote takes off only the completion carrying its own nonce, never another writer's completion of the same call.
+   */
+  completedBy?: { runId?: string; toolCallId: string; key?: string; at: number; nonce?: string };
+  /**
+   * THE HOLDER A SUCCESS DISPLACED (K12-44): this marker is a success written over another call's in-flight claim whose holder
+   * was dead or unknown (side-success.ts). The success is the marker — a reader of any version sees the work completed — and
+   * that holder is kept here: its own effect may have happened too. A later answer that it did not run takes off only this.
+   */
+  priorHolder?: PriorHolder;
+}
+
+/** The marker without a completion recorded beside it (K12-40): what its holder wrote. */
+export function withoutCompletion(m: DupMarker): DupMarker {
+  const { completedBy: _c, ...rest } = m;
+  return rest;
+}
+
+/** `stored` is what `wrote` wrote, but for a completion recorded beside it or taken off since (K12-40): still the writer's marker. */
+export const sameHolderMarker = (stored: DupMarker | undefined, wrote: DupMarker): stored is DupMarker =>
+  stored !== undefined && stableStringify(withoutCompletion(stored)) === stableStringify(withoutCompletion(wrote));
+
+/**
+ * THE IN-FLIGHT FORM of a duplicate marker: the attempt of `runId`/`toolCallId` holds these arguments, dated `at`, judged
+ * by its own TTL and by `stamp` (the process and the hold of that attempt, liveness.ts). The one shape an attempt claims
+ * (`Attempt.claimDup`) and the one a call answered "it did not run" is set back to while its run will attempt it again
+ * (the store's `sidesAfterNotRun`).
+ */
+export function inFlightMarker(runId: string, toolCallId: string, at: number, ttlMs: number, stamp: AttemptStamp): DupMarker & { firstRunId: string } {
+  return { firstToolCallId: toolCallId, firstRunId: runId, at, inFlight: true, ttlMs, ...(stamp.proc !== undefined ? { proc: stamp.proc } : {}), ...(stamp.hold !== undefined ? { hold: stamp.hold } : {}) };
 }
 
 /**
- * Claim the duplicate marker, honouring its lifecycle. Absent → normal first-writer claim. Released
- * (a failed attempt gave it back) → taken over by CAS. In-flight but STALE by the shared clock and its
- * holder's own TTL (its writer crashed without releasing) → taken over only by the call that left it.
- * A live marker — someone genuinely executing right now — loses. `cur` is what stands there when lost.
- * `stale`: the marker's writer is gone. @internal — exported for the identity-rule tests; the engine reaches it through `Attempt.claimDup`.
+ * WHERE A DUPLICATE MARKER IS KEPT: its journal key (a windowed call's, until S4), or the store's side row of a call-mode
+ * call (side-rows.ts, B4 S2.2 (c)). The claim's arbitration below is the same over both; only the writes differ: the
+ * journal compares and sets the value the claim built, the store writes its own in-flight value for the claim's holder
+ * over the row's version as read.
  */
-export async function claimDupMarker(
+export interface DupCell {
+  get(): Promise<DupMarker | undefined>;
+  /** First writer wins. */
+  insert(next: DupMarker): Promise<boolean>;
+  /** Over `from` exactly as read; `takeOver`: an approval's takeover (K12-39), the completion beside it goes over too. */
+  replace(from: DupMarker, next: DupMarker, takeOver?: boolean): Promise<boolean>;
+  /** The marker read through its call's record (side-rows.ts `rowMarkerAsItsCallSays`). */
+  asItsCallSays(raw: DupMarker | undefined, seen?: SideReadings): Promise<{ marker: DupMarker | undefined; standing?: CallStanding; stored?: DupMarker }>;
+}
+
+/** The claim of a duplicate marker over its side row (`DupCell`). */
+export async function claimDupIn(
+  cell: DupCell,
   journal: Journal,
-  dupKey: string,
   next: DupMarker & { firstRunId: string },
   staleTtlMs: number,
   windowTtlMs: number | undefined,
-  /** The call's own record before this claim (its earlier attempt's stamp): the proof for a marker with no run named. */
   own: AttemptStamp | undefined,
-): Promise<{ won: boolean; cur?: DupMarker; stale: boolean }> {
-  const raw = await journal.get<DupMarker>(dupKey);
-  if (raw === undefined) return (await claim(journal, dupKey, next)) ? { won: true, stale: false } : { won: false, cur: await journal.get<DupMarker>(dupKey), stale: false };
-  const cur = raw as DupMarker;
+  seen?: SideReadings,
+): Promise<{ won: boolean; cur?: DupMarker; stored?: DupMarker; stale: boolean }> {
+  const stored = await cell.get();
+  if (stored === undefined) {
+    if (await cell.insert(next)) return { won: true, stale: false };
+    const now = await cell.get();
+    return { won: false, ...(now !== undefined ? { cur: now, stored: now } : {}), stale: false };
+  }
+  // Read through its call's record (X4): a completed marker over an open call is that call's attempt in flight. The
+  // gate's reading is reused only for ANOTHER call's record: this call's own record is what its claim just changed.
+  const read = await cell.asItsCallSays(stored, stored.firstToolCallId === next.firstToolCallId ? undefined : seen);
+  const raw = read.stored ?? stored; // what the read left in the store (a stale one given back, one completed or repaired)
+  const cur = read.marker as DupMarker;
   const now = await journalNow(journal);
-  const stale = cur.inFlight === true && !(await stampIsLive(cur.at, cur.ttlMs ?? staleTtlMs, now, cur, journal));
+  // A COMPLETED marker read as in flight (its call's record is open or live) is judged by that record; one stored in
+  // flight by its own stamp — the record may be a later attempt of the same call (this claim's own, live here).
+  const readAsInFlight = raw.inFlight !== true && cur.inFlight === true;
+  const stale = readAsInFlight ? read.standing === 'open'
+    : cur.inFlight === true && !(await stampIsLive(cur.at, cur.ttlMs ?? staleTtlMs, now, cur, journal));
+  // A CALL IS NEVER A DUPLICATE OF ITSELF (AC1): a completed marker that names the call now claiming it is that call's
+  // own index entry, left by a writer killed before its record (the call's record decided this attempt runs).
+  const ownEntry = readAsInFlight && sameCall({ ...(raw.firstRunId ? { runId: raw.firstRunId } : {}), toolCallId: raw.firstToolCallId }, { runId: next.firstRunId, toolCallId: next.firstToolCallId });
   // FAZ-3 windowTtlMs: a COMPLETED marker older than the configured dedup window is not a duplicate
   // of anything anymore — takeable like a released one. A LIVE in-flight marker is never
   // window-expired (a live executor is arbitrated by its TTL alone); a stale one ages out like a
@@ -121,25 +180,24 @@ export async function claimDupMarker(
   // finish left exactly that). Taking it over ran the repeat with no block and no question (measured:
   // 2 executions under 'block' and under the default 'suspend'); the call that left it resumes through
   // its own crash ladder (recover, approval), and this one is a duplicate of something that may have run.
-  const takeable = cur.released === true || windowExpired || (stale && markerIsMine(cur, { runId: next.firstRunId, toolCallId: next.firstToolCallId }, own));
-  if (takeable && (await compareAndSet(journal, dupKey, raw, next))) return { won: true, stale };
+  const mine = markerIsMine(cur, { runId: next.firstRunId, toolCallId: next.firstToolCallId }, own);
+  // THE ATTEMPT THIS CLAIM REPLACED: a marker of this same call held by the very attempt whose claim this one took over
+  // (its hold is the replaced claim's, `own`) is that attempt's index entry, and the call's record has already passed the
+  // call on (a takeover of a dead claim, or a person's "it did not run" for that attempt). It is taken over with the call,
+  // whatever its own stamp still says: read as a live twin, it stopped the attempt the answer started with "started in this
+  // run and has not finished" — a question about the call itself (measured: the R29 attempt-2 cell). A marker held by any
+  // other attempt or call is judged as before.
+  const replaced = mine && cur.inFlight === true && typeof own?.hold === 'string' && cur.hold === own.hold;
+  const takeable = cur.released === true || windowExpired || ownEntry || replaced || (stale && mine);
+  if (takeable && (await cell.replace(raw, next))) return { won: true, stale };
   // `stale`: the marker's writer is gone — what stands here is what a dead attempt left, not a live twin.
-  return { won: false, cur: takeable ? await journal.get<DupMarker>(dupKey) : cur, stale };
+  // `stored`: the value in the store as read (what a takeover's compare-and-set must match, `Attempt.takeOverDup`).
+  if (takeable) {
+    const moved = await cell.get();
+    return { won: false, ...(moved !== undefined ? { cur: moved, stored: moved } : {}), stale };
+  }
+  return { won: false, cur, stored: raw, stale };
 }
-
-/**
- * Does a SUCCESS replace the marker standing there? A released slot, and ANY in-flight claim — this
- * call's own, or another call's: an in-flight marker says "may have happened", and this success is work
- * that did, which every later question (another run's, a resumed dead run's) must read. Left in flight
- * under another call's name, a stale one named nobody as having completed it (the dead run's later
- * question could not say another run had paid). A completed marker of another call stays: first success wins.
- */
-export const successReplacesMarker = (cur: DupMarker): boolean => cur.released === true || cur.inFlight === true;
-
-interface HeldDup { key: string; runId: string; toolCallId: string; claimed: DupMarker }
-
-/** Writes the call's terminal record over `expected` (compare-and-set) with every side write of the choke point. */
-export type TerminalWriter = (record: ToolJournalRecord, expected: unknown, xid: XidHeld | undefined) => Promise<boolean>;
 
 /** Thrown by an attempt that no longer owns its call when asked to write or start anything for it. */
 export class AttemptLost extends Error {
@@ -148,14 +206,39 @@ export class AttemptLost extends Error {
 
 type RunningStamp = { status: 'running'; startedAt: number; attempts: number; claimTtlMs: number; idempotencyKey: string; hold?: string };
 
+/**
+ * WHERE THE CLAIM LIVES, when it is not the journal's record (B4 S2.2 (a'), (c)): a call-mode call's claim is the store's
+ * call row, fenced by its holder (claim epoch and hold id) in every statement; the duplicate marker and the cross-channel
+ * id it holds in flight are the store's side rows (side-rows.ts), claimed under the same holder and written with the
+ * claim in one transaction (renewed with it, given back with it, completed by its success). Absent: the claim is the
+ * journal record at `key`, its marker and id journal records (the windowed `args` mode).
+ */
+export interface ClaimPort {
+  /** Re-dates the claim and the side rows it holds; `lost` (with what replaced it, in words): the claim is no longer this attempt's. */
+  renew(sides: readonly SideKey[]): Promise<{ renewed: true } | { renewed: false; why: string }>;
+  /**
+   * Writes the attempt's account of itself over its own claim (a question, a refusal, a failure, a success) with its side
+   * rows in the same transaction: a success lands on every side row of its plan (THE ONE RULE), any other ending gives
+   * back the ones it holds (`held`) unless `keep` (a question the body itself asked). A SUCCESS that finds the call no
+   * longer its own is still written where the store allows it (over a record that is neither an answer nor live), else
+   * kept as a late report: true only when it was written.
+   */
+  writeOwn(record: ToolJournalRecord, held: readonly HeldSide[], keep: boolean): Promise<boolean>;
+  /** Gives the claim back (the record to what it was before it) with the side rows it holds. False: it was not this attempt's any more. */
+  giveBack(held: readonly HeldSide[], refused?: { readonly output: unknown }): Promise<boolean>;
+  /** The call's duplicate marker, as the store's row, claimed under this claim's holder. */
+  dupCell(dupKey: string): DupCell & { readonly side: SideKey };
+  /** The call's cross-channel id, as the store's row, claimed under this claim's holder. */
+  xidCell(plan: XidPlan): XidCell & { readonly side: SideKey };
+}
+
 export class Attempt {
   /** The tool's own execute has been called: from here on its effect may have happened. */
   started = false;
   /** The body timed out and is still running: the attempt settles its own record when it ends. */
   outlived = false;
-  /** The marker / id this attempt holds in flight; `gone`: no longer the value it wrote (never touched again). */
-  private dup: (HeldDup & { gone: boolean }) | undefined;
-  private xid: (XidHeld & { gone?: boolean }) | undefined;
+  /** The side rows this attempt holds in flight: each with the row a takeover replaced. */
+  private readonly rowHeld = new Map<string, HeldSide>();
   private state: 'held' | 'lost' | 'settled' = 'held';
   /** Every write this attempt makes runs in order: a renewal never lands between a check and a write. */
   private queue: Promise<unknown> = Promise.resolve();
@@ -172,9 +255,8 @@ export class Attempt {
     private stamp: RunningStamp,
     datedAt: number,
     private readonly toolName: string,
-    private readonly writeTerminal: TerminalWriter,
-    /** The run whose attempt this is: a success that finds the call answered is kept as its late report (see the head of this file). */
-    private readonly writer?: LateWriter,
+    /** The claim's own store (the call row, or the window's row). */
+    private readonly port: ClaimPort,
     /**
      * This process's session signal (process-liveness.ts `sessionSignal`) as it stood BEFORE the stamp was
      * dated. Aborted by the time the body is to start: the session went unproven past half its grace since
@@ -197,15 +279,15 @@ export class Attempt {
   /** The call is another attempt's now. */
   private get lost(): boolean { return this.state === 'lost'; }
   /** Holds a duplicate marker or a cross-channel id in flight. */
-  get holdsMarkers(): boolean { return this.dup !== undefined || this.xid !== undefined; }
-  /** The in-flight cross-channel id this attempt holds (completed by its success write). */
-  get heldXid(): XidHeld | undefined { return this.xid; }
+  get holdsMarkers(): boolean { return this.rowHeld.size > 0; }
 
   /**
    * Keeps the claim (and the marker and id it holds) fresh while the attempt is alive: re-dated every
    * third of the TTL, by compare-and-set over the value last written. A renewal that finds the stamp
-   * replaced means the claim was judged stale and taken over: the attempt is LOST — nothing further is
-   * written or started through it. A storage error is retried on the next beat.
+   * replaced (another attempt claimed it, a person answered it, it was settled or erased) means the claim is
+   * not this attempt's any more: the attempt is LOST — nothing further is written or started through it. The
+   * engine's "concluded dead" mark alone does not replace it (see `renew`). A storage error is retried on the
+   * next beat.
    */
   hold(): void {
     const every = Math.min(2_147_483_647, Math.max(1, Math.floor(this.stamp.claimTtlMs / 3)));
@@ -292,12 +374,12 @@ export class Attempt {
   async settle(record: ToolJournalRecord, opts: { keepMarkers?: boolean } = {}): Promise<void> {
     await this.serial(async () => {
       this.stop();
-      if (this.state !== 'held' || !(await this.writeTerminal(record, this.stamp, this.xid))) {
+      if (this.state !== 'held' || !(await this.writeOwn(record, opts.keepMarkers === true))) {
         this.state = 'lost';
         throw new AttemptLost(this.key);
       }
       this.state = 'settled';
-      if (!opts.keepMarkers) await this.releaseMarkers();
+      if (!opts.keepMarkers) this.rowHeld.clear();
     });
   }
 
@@ -324,46 +406,13 @@ export class Attempt {
   async succeed(record: ToolJournalRecord): Promise<boolean> {
     return this.serial(async () => {
       this.stop();
-      if (this.state === 'held') {
-        if (await this.writeTerminal(record, this.stamp, this.xid)) { this.state = 'settled'; return true; }
-        this.state = 'lost';
-      }
-      for (let round = 0; round < 3; round++) {
-        const raw = await this.journal.get<ToolJournalRecord>(this.key);
-        const cur = upgradeFormat(raw, this.key);
-        if (raw === undefined) return false;
-        if (cur?.status === 'succeeded' || cur?.status === 'denied' || cur?.status === 'reflected' || cur?.status === 'refused') { await this.keepLate(record, cur); return false; }
-        // A live claim: that attempt is executing and settles its own record. This success is still a
-        // fact — kept as evidence, which the crash ladder reads before it runs the call again or gives up.
-        if (cur?.status === 'running' && (await claimIsLive(cur, await journalNow(this.journal), this.stamp.claimTtlMs, this.journal))) { await this.keepLate(record, undefined); return false; }
-        if (await this.writeTerminal(record, raw, undefined)) return true;
-      }
-      return false;
+      // The store writes the success over the holder's own claim, else over a row that is neither an answer nor live,
+      // else keeps it as a late report — in the one operation (`endCall`).
+      const written = await this.port.writeOwn(record, this.state === 'held' ? [...this.rowHeld.values()] : [], false);
+      this.rowHeld.clear();
+      this.state = written ? 'settled' : 'lost';
+      return written;
     });
-  }
-
-  /**
-   * A late success that could not be the call's record — the call was answered by another, or a live
-   * attempt holds it: kept as a late report beside it (call-outcome.ts `keepLateReport`, behind the
-   * erasure fence), and said aloud.
-   */
-  private async keepLate(record: ToolJournalRecord, settled: ToolJournalRecord | undefined): Promise<void> {
-    const output = (record as { output?: unknown }).output;
-    const same = settled?.status !== 'succeeded' ? undefined : stableStringify(output) === stableStringify(settled.output);
-    console.warn(
-      `@gnldev/durable: '${this.toolName}' attempt ${this.stamp.attempts} finished its body after it lost the call (${this.key}) — ` +
-      (settled === undefined ? 'a live attempt holds it; '
-        : settled.status !== 'succeeded' ? `it was answered '${settled.status}' meanwhile, which stays what the run was told; `
-        : `it was settled by another${same ? ' (same result); ' : ' (a DIFFERENT result); '}`) +
-      `its effect happened: ${this.writer ? 'kept as a late report beside it' : 'not kept (no run to keep it for)'}.`,
-    );
-    if (!this.writer) return;
-    try {
-      const kept = await keepLateReport(this.journal, this.key, this.writer, { attempt: this.stamp.attempts, output, ...(same !== undefined ? { sameAsSettled: same } : {}) });
-      if (kept === 'not-written') console.warn(`@gnldev/durable: the late result of '${this.toolName}' (${this.key}) could not be kept: other writers kept winning`);
-    } catch (err) {
-      console.warn(`@gnldev/durable: the late result of '${this.toolName}' (${this.key}) could not be kept:`, err);
-    }
   }
 
   /**
@@ -390,7 +439,7 @@ export class Attempt {
    * body that RAN and said nothing was done (`refused()`, call-outcome.ts): the work stays free. Throws
    * `AttemptLost` when the claim is no longer this attempt's (it was taken over: that attempt's call now).
    */
-  async release(): Promise<void> {
+  async release(refused?: { readonly output: unknown }): Promise<void> {
     if (this.lost) throw new AttemptLost(this.key);
     await this.serial(async () => {
       this.stop();
@@ -398,13 +447,8 @@ export class Attempt {
       let said = false;
       await giveBack(this.stamp.hold ?? `${this.key}#${this.stamp.attempts}`, this.journal, async () => {
         try {
-          if (this.state === 'held') {
-            const back = this.prior !== undefined
-              ? this.prior
-              : stampFormat({ status: 'released', notStarted: true, releasedAt: await journalNow(this.journal), toolName: this.toolName } satisfies UnstartedRelease);
-            this.state = (await compareAndSet(this.journal, this.key, this.stamp, back)) ? 'settled' : 'lost';
-          }
-          if (this.state === 'settled') await this.releaseMarkers();
+          if (this.state === 'held') this.state = (await this.port.giveBack([...this.rowHeld.values()], refused)) ? 'settled' : 'lost';
+          if (this.state === 'settled') this.rowHeld.clear();
         } catch (err) {
           if (!said) console.warn(`@gnldev/durable: '${this.toolName}' did nothing, and its claim (${this.key}) could not be given back yet — retried until it lands:`, err);
           said = true;
@@ -420,31 +464,66 @@ export class Attempt {
    * in durable-tool.ts). Stamped with this attempt's TTL so every reader judges its liveness the same
    * way. Lost: `cur` is what stands there. Throws `AttemptLost` when the call is no longer its own.
    */
-  async claimDup(dupKey: string, runId: string, toolCallId: string, windowTtlMs: number | undefined): Promise<{ won: boolean; cur?: DupMarker; stale: boolean }> {
+  async claimDup(dupKey: string, runId: string, toolCallId: string, windowTtlMs: number | undefined, seen?: SideReadings): Promise<{ won: boolean; cur?: DupMarker; stored?: DupMarker; stale: boolean }> {
     return this.serial(async () => {
       if (this.state !== 'held') throw new AttemptLost(this.key);
-      const claimed: DupMarker & { firstRunId: string } = { firstToolCallId: toolCallId, firstRunId: runId, at: await journalNow(this.journal), inFlight: true, ttlMs: this.stamp.claimTtlMs, ...procStampFor(this.journal), ...(this.stamp.hold ? { hold: this.stamp.hold } : {}) };
-      const got = await claimDupMarker(this.journal, dupKey, claimed, this.stamp.claimTtlMs, windowTtlMs, stampOf(this.prior));
-      if (got.won) this.dup = { key: dupKey, runId, toolCallId, claimed, gone: false };
+      const claimed = inFlightMarker(runId, toolCallId, await journalNow(this.journal), this.stamp.claimTtlMs, { ...procStampFor(this.journal), ...(this.stamp.hold ? { hold: this.stamp.hold } : {}) });
+      // The store's side row, claimed under this claim's holder (renewed, given back and completed with the claim).
+      const cell = this.port.dupCell(dupKey);
+      const got = await claimDupIn(cell, this.journal, claimed, this.stamp.claimTtlMs, windowTtlMs, stampOf(this.prior), seen);
+      if (got.won) this.rowHeld.set(sideId(cell.side), cell.side);
       return got;
     });
   }
 
-  /** Claims the cross-channel id in flight (xid.ts claimXidInFlight). Throws `AttemptLost` when the call is no longer its own. */
-  async claimXid(plan: XidPlan, runId: string, toolCallId: string, windowTtlMs: number | undefined): Promise<{ won: boolean; cur?: XidRecord }> {
+  /** Claims the cross-channel id in flight (its side row, `claimXidIn`). Throws `AttemptLost` when the call is no longer its own. */
+  async claimXid(plan: XidPlan, runId: string, toolCallId: string, windowTtlMs: number | undefined): Promise<{ won: boolean; cur?: XidRecord; stored?: XidRecord }> {
     return this.serial(async () => {
       if (this.state !== 'held') throw new AttemptLost(this.key);
-      const got = await claimXidInFlight(this.journal, plan, runId, toolCallId, this.stamp.claimTtlMs, windowTtlMs, this.stamp.hold);
-      if (got.won) { this.xid = got.held; return { won: true }; }
-      return { won: false, cur: got.cur };
+      const cell = this.port.xidCell(plan);
+      const got = await claimXidIn(cell, this.journal, plan, runId, toolCallId, this.stamp.claimTtlMs, windowTtlMs, this.stamp.hold);
+      if (got.won) { this.rowHeld.set(sideId(cell.side), cell.side); return { won: true }; }
+      return { won: false, cur: got.cur, stored: got.stored };
     });
   }
 
-  /** Gives back the duplicate marker it holds (the call settles without running these arguments). */
-  async releaseDup(): Promise<void> {
-    await this.serial(async () => {
-      if (this.state === 'lost') return;
-      await this.releaseHeldDup();
+  /**
+   * AN APPROVAL THAT STANDS FOR A SEEN HOLDER TAKES ITS MARKER OVER (K12-39). A claim lost to a holder the person was shown
+   * (the approval's seen list names it) lets the approved call run; left with that holder, the marker went on naming it, and
+   * every later call whose question listed the same holder ran too, beside this one, unseen. So the marker passes to this
+   * attempt — in flight, in its name and stamp — by compare-and-set from `from`, the exact value the losing claim read (its
+   * `stored`), before the body runs. False: the marker moved since (another claimant, a renewal, a reader that completed or
+   * gave it back); the caller reads it again and judges what stands there now like any holder. No retry here: each move
+   * needs another writer, and the caller re-reads.
+   *
+   * Given back (the call settles without running, or fails), the marker is set back to `from`: the holder it was taken from
+   * may still have run, and a later call must still be asked about it. Throws `AttemptLost` when the call is no longer its own.
+   */
+  async takeOverDup(dupKey: string, runId: string, toolCallId: string, from: DupMarker): Promise<boolean> {
+    return this.serial(async () => {
+      if (this.state !== 'held') throw new AttemptLost(this.key);
+      // A success recorded beside the holder (K12-40) goes over with the marker: taken over, it is still that call's completion.
+      const claimed: DupMarker = { ...inFlightMarker(runId, toolCallId, await journalNow(this.journal), this.stamp.claimTtlMs, { ...procStampFor(this.journal), ...(this.stamp.hold ? { hold: this.stamp.hold } : {}) }), ...(from.completedBy ? { completedBy: from.completedBy } : {}) };
+      // Over the row as read; given back, the row it replaced is restored (the store's give-back, K12-39).
+      const cell = this.port.dupCell(dupKey);
+      const prior = sideRowOf(from);
+      if (!prior || !(await cell.replace(from, claimed, true))) return false;
+      this.rowHeld.set(sideId(cell.side), { ...cell.side, prior });
+      return true;
+    });
+  }
+
+  /** The same takeover for the cross-channel id (K12-39): its owner becomes this call, in flight; given back, `from` is restored. */
+  async takeOverXid(plan: XidPlan, runId: string, toolCallId: string, from: XidRecord): Promise<boolean> {
+    return this.serial(async () => {
+      if (this.state !== 'held') throw new AttemptLost(this.key);
+      // A success recorded beside the holder (K12-43) goes over with the id: taken over, it is still that call's completion.
+      const claimed: XidRecord = { ...inFlightXid(plan, runId, toolCallId, await journalNow(this.journal), this.stamp.claimTtlMs, { ...procStampFor(this.journal), ...(this.stamp.hold ? { hold: this.stamp.hold } : {}) }), ...(from.completedBy ? { completedBy: from.completedBy } : {}) };
+      const cell = this.port.xidCell(plan);
+      const prior = sideRowOf(from);
+      if (!prior || !(await cell.replace(from, claimed, true))) return false;
+      this.rowHeld.set(sideId(cell.side), { ...cell.side, prior });
+      return true;
     });
   }
 
@@ -454,57 +533,38 @@ export class Attempt {
     return next;
   }
 
-  /** Re-dates the stamp to now (CAS over its last value), then the marker and id it holds. False: lost. */
+  /** The attempt's own write of its record: over its own claim (the port's holder fence). */
+  private async writeOwn(record: ToolJournalRecord, keep = false): Promise<boolean> {
+    return this.port.writeOwn(record, [...this.rowHeld.values()], keep);
+  }
+
+  /**
+   * Re-dates the claim and the side rows it holds (the port's renewal, fenced by the holder). False: lost.
+   *
+   * THE HOLDER'S RENEWAL OUTRANKS A READER'S CONCLUSION (AG1, Q2). The engine's "concluded dead" mark (AC7) is
+   * evidence only until the holder proves it is alive: a renewal over a claim whose only change is that mark — nobody
+   * answered it, took it over, settled or erased it — lands, and writes the stamp WITHOUT the mark. The call is live
+   * again from that moment: no reader lists it in doubt and no question stands while its body runs (measured before:
+   * a holder cut off from the store past its TTL came back, could not renew over the mark, and the call stayed listed
+   * while its body ran — a person's "it did not run" then ran the work twice). Without a renewal the mark stays and
+   * the call stays listed and answerable (AC7). Any other change — an answer, a takeover, a settle, an erasure — makes
+   * the compare-and-set lose, and the attempt is lost as before. Costs nothing on the common path: the record is read
+   * only when the compare-and-set over the stamp lost.
+   */
   private async renew(): Promise<boolean> {
     if (this.state !== 'held') return false;
     const datedAt = performance.now();
     const renewed = stampFormat({ ...this.stamp, startedAt: await journalNow(this.journal) });
-    if (!(await compareAndSet(this.journal, this.key, this.stamp, renewed))) {
+    // The store re-dates the claim and every side row it holds in one statement over the holder.
+    const r = await this.port.renew([...this.rowHeld.values()].map(({ kind, scopeKind, scopeId, toolName, digest }) => ({ kind, scopeKind, scopeId, toolName, digest })));
+    if (!r.renewed) {
       this.state = 'lost';
       this.stop();
-      console.warn(
-        `@gnldev/durable: '${this.toolName}' is still running, but its claim (${this.key}) is no longer its own — ` +
-        `it was judged stale and taken over; this attempt writes and starts nothing further for it.`,
-      );
+      console.warn(`@gnldev/durable: '${this.toolName}' is still running, but its claim (${this.key}) is no longer its own — ${r.why}; this attempt writes and starts nothing further for it.`);
       return false;
     }
     this.stamp = renewed;
     this.datedAt = datedAt;
-    // The duplicate marker this attempt holds in flight is the same claim at the arguments' level and
-    // ages the same way: past its TTL it read as a crashed attempt's leftover, and with a dedup window
-    // shorter than the attempt an identical call took it over and ran beside it, under 'block'
-    // (measured). The in-flight cross-channel id ages the same way. Renewed with the claim; one that is
-    // no longer the value last written is not renewed again.
-    if (this.dup && !this.dup.gone) {
-      const renewedDup: DupMarker = { ...this.dup.claimed, at: await journalNow(this.journal) };
-      if (await compareAndSet(this.journal, this.dup.key, this.dup.claimed, renewedDup)) this.dup.claimed = renewedDup;
-      else this.dup.gone = true;
-    }
-    if (this.xid && !this.xid.gone && !(await renewXid(this.journal, this.xid))) this.xid.gone = true;
     return true;
-  }
-
-  private async releaseMarkers(): Promise<void> {
-    await this.releaseHeldDup();
-    if (this.xid) {
-      if (!this.xid.gone) await releaseXid(this.journal, this.xid);
-      this.xid = undefined;
-    }
-  }
-
-  /**
-   * Gives the duplicate marker back as 'released' — by compare-and-set over the value this attempt
-   * wrote, so a marker another attempt took over (a resume of the same call, which the in-flight marker
-   * may stand for) is never touched. Journal clock for the stamp: windowExpired reads `at` with it.
-   */
-  private async releaseHeldDup(): Promise<void> {
-    if (!this.dup) return;
-    const { key, runId, toolCallId, claimed, gone } = this.dup;
-    if (!gone) {
-      const released: DupMarker = { firstToolCallId: toolCallId, firstRunId: runId, at: await journalNow(this.journal), released: true };
-      await compareAndSet(this.journal, key, claimed, released);
-    }
-    // Forgotten once given back — a write that failed is tried again by the retry of the give-back.
-    this.dup = undefined;
   }
 }

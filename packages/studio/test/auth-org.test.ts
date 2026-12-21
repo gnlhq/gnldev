@@ -3,10 +3,15 @@
 // organization sees only itself in /organizations, and the read surface is automatically scoped
 // to its own organization.
 import { describe, it, expect, vi } from 'vitest';
-import { InMemoryJournal, InMemoryStorage, toJournal } from '@gnldev/durable';
+import { InMemoryJournal, InMemoryStorage, toJournal, readOwnBudget, writeBudget, isOrganizationRegistered, registerOrganizationOnStore, withOrg, recordsOf } from '@gnldev/durable';
+import { seedModelStep, readModelStep } from '../../durable/test/store-seed.js';
 import { roleAuth, type AuthProvider } from '@gnldev/auth';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the journal this file makes (and the helper that seeds it) and the code under test that reads it
+// must share one store link, so `@gnldev/durable` is the source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 // The admin here is the PLATFORM operator — unbound on purpose, working across organizations. It says
 // so via the `superAdmin` class rather than by omitting `orgId`: with `org` configured, an unbound
@@ -16,9 +21,13 @@ const AUTH = () => roleAuth({
   viewer: { token: 'viw', orgId: 'acme' },
 });
 
+/** One run of an organization, admitted and completed through the organization's own view of the store. */
+const seedOrgRun = (journal: object, orgId: string, runId: string, text: string) =>
+  seedModelStep(withOrg(journal as never, orgId), runId, { content: [{ type: 'text', text }], finishReason: 'stop' });
+
 async function seed(journal: InMemoryJournal) {
-  await journal.put('org:acme:r-acme:model:0', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
-  await journal.put('org:globex:r-globex:model:0', { content: [{ type: 'text', text: 'g' }], finishReason: 'stop' });
+  await seedOrgRun(journal, 'acme', 'r-acme', 'a');
+  await seedOrgRun(journal, 'globex', 'r-globex', 'g');
 }
 
 describe('@gnldev/studio auth↔org', () => {
@@ -90,7 +99,7 @@ describe('@gnldev/studio auth↔org', () => {
     expect((await put('acme', { tokenLimit: 500 }, 'viw')).status).toBe(403); // viewer can't write
     expect((await put('acme', { tokenLimit: -5 }, 'adm')).status).toBe(400); // validation
     expect((await put('acme', { tokenLimit: 500, usdLimit: 2 }, 'adm')).status).toBe(200);
-    expect(await journal.get('__budget__:acme')).toEqual({ tokenLimit: 500, usdLimit: 2 });
+    expect(await readOwnBudget(journal, 'acme')).toEqual({ tokenLimit: 500, usdLimit: 2 });
 
     // GET /organizations merges the journal budget + returns defaultBudget
     expect((await put('default', { usdLimit: 1 }, 'adm')).status).toBe(200);
@@ -108,7 +117,7 @@ describe('@gnldev/studio auth↔org', () => {
 
     // empty body → the budget is deleted
     expect((await put('acme', {}, 'adm')).status).toBe(200);
-    expect(await journal.get('__budget__:acme')).toBeNull();
+    expect(await readOwnBudget(journal, 'acme')).toBeUndefined();
   });
 
   it('F1: an org-bound admin can only write ITS OWN budget; another org / default returns 403', async () => {
@@ -131,13 +140,13 @@ describe('@gnldev/studio auth↔org', () => {
     expect((await put('acme', { tokenLimit: 100 })).status).toBe(200);   // its own org
     expect((await put('globex', { tokenLimit: 1 })).status).toBe(403);   // another org
     expect((await put('default', { tokenLimit: 1 })).status).toBe(403);  // can't manage the default fallback either
-    expect(await journal.get('__budget__:acme')).toEqual({ tokenLimit: 100 });
-    expect(await journal.get('__budget__:globex')).toBeUndefined();
+    expect(await readOwnBudget(journal, 'acme')).toEqual({ tokenLimit: 100 });
+    expect(await readOwnBudget(journal, 'globex')).toBeUndefined();
   });
 
   it('F4: an org-bound admin (org enabled) can WRITE without a header; reads are scoped to its own org', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('org:acme:r-acme:model:0', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
+    await seedOrgRun(journal, 'acme', 'r-acme', 'a');
     const boundAdmin = roleAuth({ admin: { token: 'acme-adm', orgId: 'acme' } });
     const app = createStudioApi({ reader: journal, auth: boundAdmin, org: {} });
     const H = { authorization: 'Bearer acme-adm' };
@@ -175,14 +184,15 @@ describe('@gnldev/studio auth↔org', () => {
     expect((await call(app, '/organizations', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer viw' }, body: JSON.stringify({ id: 'x' }) })).status).toBe(403);
 
     // Put data + budget under the org, then DELETE → everything should be gone
-    await journal.put('org:acme:r1:model:0', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
-    await journal.put('__budget__:acme', { tokenLimit: 5 });
+    await seedOrgRun(journal, 'acme', 'r1', 'a');
+    await writeBudget(journal, 'acme', { tokenLimit: 5 });
+    expect(await readModelStep(withOrg(journal, 'acme'), 'r1', 0), 'the run step existed before the deletion').toBeTruthy();
     const del = await call(app, '/organizations/acme', { method: 'DELETE', headers: { authorization: 'Bearer adm' } });
     expect(del.status).toBe(200);
     expect((await del.json()).deleted).toBeGreaterThan(0);
-    expect(await journal.get('org:acme:r1:model:0')).toBeUndefined();
-    expect(await journal.get('__org__:acme')).toBeUndefined();
-    expect(await journal.get('__budget__:acme')).toBeUndefined();
+    expect(await readModelStep(withOrg(journal, 'acme'), 'r1', 0)).toBeUndefined();
+    expect(await isOrganizationRegistered(journal, 'acme'), 'its registration is cleared by the purge').toBe(false);
+    expect(await readOwnBudget(journal, 'acme')).toBeUndefined();
 
     // create + delete landed in audit (new action names: org.create/org.delete — the old
     // tenant.create/tenant.delete were fully removed).
@@ -390,8 +400,8 @@ describe('@gnldev/studio auth↔org', () => {
     expect(opList.agents[0].versions[0].model).toBe('m-root');
 
     // Separate prefixes in the journal: root __studio_agent__:bot + org t:acme:__studio_agent__:bot
-    expect(await journal.get('__studio_agent__:bot')).toBeTruthy();
-    expect(await journal.get('org:acme:__studio_agent__:bot')).toBeTruthy();
+    expect(await recordsOf(journal, 'auth-org').getRecord('studio:agent', 'bot')).toBeTruthy();
+    expect(await recordsOf(withOrg(journal, 'acme'), 'auth-org').getRecord('studio:agent', 'bot')).toBeTruthy();
   });
 
   it('F7: x-gnl-actor is PRESERVED for a token-only cred (person trail); if a basic user exists, id wins', async () => {
@@ -419,8 +429,7 @@ describe('@gnldev/studio auth↔org', () => {
     // `:input` because a run has one — run.ts writes it before the first model call, for every run.
     // The purge route now asks for it before deleting a whole prefix (a run row can be minted by a
     // key whose middle segment is `model`/`tool`, and purging THAT deletes somebody's keyspace).
-    await journal.put('r-1:input', { _v: 2, prompt: 'a' });
-    await journal.put('r-1:model:0', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
+    await seedModelStep(journal, 'r-1', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
     const boundAdmin = roleAuth({ admin: { token: 'acme-adm', orgId: 'acme' } });
     const opAdmin = roleAuth({ admin: { token: 'op' } }); // unbound operator
     const boundApp = createStudioApi({ reader: journal, auth: boundAdmin });
@@ -437,7 +446,7 @@ describe('@gnldev/studio auth↔org', () => {
     const purgeRes = await call(boundApp, '/runs/r-1', { method: 'DELETE', headers: { authorization: 'Bearer acme-adm' } });
     expect(purgeRes.status).toBe(403);
     expect((await purgeRes.json()).error).toMatch(/operator required/);
-    expect(await journal.get('r-1:model:0')).toBeTruthy(); // not deleted
+    expect((await journal.listRuns()).map((r) => r.runId)).toContain('r-1'); // not deleted
 
     // An unbound operator can do all of it.
     const opApp = createStudioApi({ reader: journal, auth: opAdmin });
@@ -449,8 +458,8 @@ describe('@gnldev/studio auth↔org', () => {
 
   it('0.2: even if opts.org is NOT given, an org-bound identity\'s read surface is scoped to its own organization', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('org:acme:r-acme:model:0', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
-    await journal.put('org:globex:r-globex:model:0', { content: [{ type: 'text', text: 'g' }], finishReason: 'stop' });
+    await seedOrgRun(journal, 'acme', 'r-acme', 'a');
+    await seedOrgRun(journal, 'globex', 'r-globex', 'g');
     const boundViewer = roleAuth({ viewer: { token: 'viw', orgId: 'acme' } });
     const app = createStudioApi({ reader: journal, auth: boundViewer }); // no org option
 
@@ -464,11 +473,12 @@ describe('@gnldev/studio auth↔org', () => {
     users.mem.set('g@globex.co', { id: 'g@globex.co', roles: ['viewer'], orgId: 'globex', createdAt: 1 });
     const storage = new InMemoryStorage();
     const journal = toJournal(storage.runs);
+    await registerOrganizationOnStore(journal, 'acme'); // a purge of an id the store has no organization row for is refused (CHANGELOG: OrganizationNotFoundError)
     const app = createStudioApi({ reader: journal, auth: AUTH(), users, org: {}, userErasure: { storage } });
     const H = { authorization: 'Bearer adm' };
 
     const del = await call(app, '/organizations/acme', { method: 'DELETE', headers: H });
-    expect(del.status).toBe(200);
+    expect(del.status, await del.clone().text()).toBe(200);
     expect((await del.json()).removedUsers).toBe(1);
     expect(users.mem.has('a@acme.co')).toBe(false);
     expect(users.mem.has('g@globex.co')).toBe(true); // another organization's member is UNTOUCHED
@@ -509,10 +519,10 @@ describe('@gnldev/studio auth↔org', () => {
 
   it('0.4: header-based org resolution (no auth binding) scopes GET /managed-agents to the org — the root store does not leak', async () => {
     const journal = new InMemoryJournal();
-    const app = createStudioApi({ reader: journal, org: {} }); // no auth → only header resolution
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, org: {} }); // no auth → only header resolution
 
-    await journal.put('__studio_agent__:bot', { name: 'bot', active: null, versions: [{ version: 1, model: 'm-root', createdAt: 1 }] });
-    await journal.put('org:acme:__studio_agent__:bot', { name: 'bot', active: null, versions: [{ version: 1, model: 'm-acme', createdAt: 1 }] });
+    await recordsOf(journal, 'auth-org').putRecord('studio:agent', 'bot', { name: 'bot', active: null, versions: [{ version: 1, model: 'm-root', createdAt: 1 }] });
+    await recordsOf(withOrg(journal, 'acme'), 'auth-org').putRecord('studio:agent', 'bot', { name: 'bot', active: null, versions: [{ version: 1, model: 'm-acme', createdAt: 1 }] });
 
     const acmeView = await (await call(app, '/managed-agents', { headers: { 'x-gnl-org': 'acme' } })).json();
     expect(acmeView.agents[0].versions[0].model).toBe('m-acme'); // its own organization, NOT root
@@ -538,21 +548,31 @@ describe('@gnldev/studio auth↔org', () => {
     expect(caps.budgetManage).toBe(true);
   });
 
-  it('2.4: a ghost organization\'s IMPLICIT-DATA branch — no __org__ record, but adding a member to an org with org:<id>: data still accepts 200', async () => {
+  it('2.4: a ghost organization\'s IMPLICIT-DATA branch — unregistered, but a run of it on the store: 200; an unknown org: 400', async () => {
     const users = fakeUserStore();
     const journal = new InMemoryJournal();
-    // 'acme' was never created via POST /organizations (no record) but has data → an implicit organization.
-    await journal.put('org:acme:r-acme:model:0', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
+    // 'acme' was never created via POST /organizations (no record) but has a run on the store → an implicit organization.
+    await seedOrgRun(journal, 'acme', 'r-acme', 'a');
+    // A raw `org:<id>:` key alone no longer exists as a case (CHANGELOG: the key-prefix helpers are removed, "the `org:<id>:`
+    // prefix of 0.18's key-value tables, which no store reads any more"): an id the store holds nothing of is not an organization.
     const app = createStudioApi({ reader: journal, auth: AUTH(), users, org: {} });
     const H = { 'content-type': 'application/json', authorization: 'Bearer adm' };
 
-    expect(await journal.get('__org__:acme')).toBeUndefined(); // no explicit record
+    expect(await isOrganizationRegistered(journal, 'acme')).toBe(false); // no explicit registration
+    expect(await isOrganizationRegistered(journal, 'nobody')).toBe(false);
 
     const res = await call(app, '/users', {
       method: 'POST', headers: H, body: JSON.stringify({ email: 'x@acme.co', orgId: 'acme' }),
     });
     expect(res.status).toBe(200);
     expect((await res.json()).user.orgId).toBe('acme');
+
+    for (const orgId of ['nobody']) {
+      const bad = await call(app, '/users', {
+        method: 'POST', headers: H, body: JSON.stringify({ email: `y@${orgId}.co`, orgId }),
+      });
+      expect(bad.status, orgId).toBe(400);
+    }
   });
 
   it('2.5: the ?token= fallback for /events only works with a basic user/pass cred (no bearer token) → 401 otherwise', async () => {
@@ -571,15 +591,15 @@ describe('@gnldev/studio auth↔org', () => {
     expect((await call(app, `/events?token=${encodeURIComponent(authB64)}`)).status).toBe(401);
   });
 
-  // Audit #2: createStudioApi without auth in production can only be set up with allowOpenAccess: true.
-  it('production + no auth → setup throws; allowOpenAccess: true for deliberate open access', async () => {
-    vi.stubEnv('NODE_ENV', 'production');
+  // K-8: createStudioApi without auth refuses to start in every environment; `allowOpenAccess: true` is the named choice.
+  it('no auth → setup throws in every NODE_ENV; allowOpenAccess: true for deliberate open access', async () => {
     try {
-      // NOTE: this exact message is intentionally left in Turkish — it's asserted from
-      // packages/auth/src/gate.ts (see the comment there: "translate both together", owned by a
-      // separate workstream). Translating only the assertion here would desync it from the real
-      // error the gate throws, so it is deliberately kept as-is.
-      expect(() => createStudioApi({ reader: new InMemoryJournal() })).toThrowError(/auth is required in production/);
+      for (const env of ['production', 'staging', '']) {
+        vi.stubEnv('NODE_ENV', env);
+        expect(() => createStudioApi({ reader: new InMemoryJournal() })).toThrowError(/allowOpenAccess: true/);
+      }
+      vi.stubEnv('NODE_ENV', 'production');
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
       const app = createStudioApi({ reader: new InMemoryJournal(), allowOpenAccess: true });
       expect((await call(app, '/runs')).status).toBe(200);
     } finally {
@@ -638,10 +658,10 @@ describe('@gnldev/studio B2 — an auth provider that binds no identity', () => 
     // second — a supported, tested setup — got EVERY organization's rows. Same leak the comment at the
     // /managed-agents resolution already warns about, two endpoints over.
     const journal = new InMemoryJournal();
-    await journal.put('org:acme:r1:model:0', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
-    await journal.put('org:globex:r2:model:0', { content: [{ type: 'text', text: 'g' }], finishReason: 'stop' });
+    await seedOrgRun(journal, 'acme', 'r1', 'a');
+    await seedOrgRun(journal, 'globex', 'r2', 'g');
     // Two audit rows at the ROOT, tagged by org — that is where the audit log lives.
-    const app = createStudioApi({ reader: journal, org: {} });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, org: {} });
     // Written by an UNBOUND operator (no org header): a write carrying `x-gnl-org` is refused by the
     // v1 read-only rule, and org.budget takes its audit `org` from the target anyway.
     await call(app, '/organizations/acme/budget', {

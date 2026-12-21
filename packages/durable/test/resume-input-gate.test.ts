@@ -16,6 +16,8 @@ import { describe, it, expect } from 'vitest';
 import { stepCountIs } from 'ai';
 import { InMemoryJournal } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
+import { readRunOutcome } from '../src/outcome.js';
+import { frozenRequestOf } from '../src/run-identity.js';
 import { ProcessorTripwire } from '../src/processor.js';
 import type { Processor } from '../src/processor.js';
 import { countToolResults, toolCallResult, finalTextResult, createMockModel } from './mock.js';
@@ -93,11 +95,11 @@ describe('resume turunda girdi kapısı', () => {
 
     const r1 = await payRun(journal, [suffix], { n: 0 }, undefined, 'rg-2');
     expect(r1.interrupts.length, 'askı sahnesi kurulamadı — geçit hiç koşmayacaktı').toBeGreaterThan(0);
-    expect((await journal.get<any>('rg-2:input')).prompt).toBe('ödemeyi yap!');
+    expect((await frozenRequestOf(journal, 'rg-2'))?.input?.prompt).toBe('ödemeyi yap!');
 
     await payRun(journal, [suffix], { n: 0 }, { [TCID]: true }, 'rg-2', { seen });
-    // Donmuş girdi attempt-1'deki hâliyle duruyor: geçit koştu, dönüş değeri atıldı.
-    expect((await journal.get<any>('rg-2:input')).prompt, 'ek ikinci kez uygulandı').toBe('ödemeyi yap!');
+    // Donmuş girdi (the store's frozen input, `run_details.input`) attempt-1'deki hâliyle duruyor: geçit koştu, dönüş değeri atıldı.
+    expect((await frozenRequestOf(journal, 'rg-2'))?.input?.prompt, 'ek ikinci kez uygulandı').toBe('ödemeyi yap!');
     // Ve modele giden metinde de iki ünlem yok — dönüşüm gerçekten üst üste binmedi.
     expect(JSON.stringify(seen)).not.toContain('ödemeyi yap!!');
   });
@@ -160,7 +162,7 @@ describe('resume turunda girdi kapısı', () => {
     banned = true; // politika değişti; sonra kuyruk aynı işi yeniden teslim etti
     const r2 = await runDurable({ runId: 'rg-7', journal, model: model(), processors: [mod], stopWhen: stepCountIs(4), prompt: 'x' } as never);
     expect(r2.text, 'replay kayıtlı cevabı vermeli').toBe('tamam');
-    const outcome = await journal.get<{ status?: string }>('rg-7:outcome');
+    const outcome = await readRunOutcome(journal, 'rg-7');
     expect(outcome?.status, 'bitmiş koşumun kaydı failed ile ezildi').toBe('completed');
   });
 

@@ -11,7 +11,8 @@
 // Asimetri ipucuydu: taşınan üç şeyin üçü de bir kez fark edilmişti. Kimlik hiç fark edilmemişti —
 // oysa alt ajan başka bir kişi değil, aynı isteğin bir kare derini.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, runKeys, nestedAgentRunId } from '../src/journal.js';
+import { InMemoryJournal, nestedAgentRunId } from '../src/journal.js';
+import { runOwnerOf } from '../src/run-identity.js';
 import { createGnl, sealRequestContext } from '../src/registry.js';
 import { mintCallId } from '../src/call-identity.js';
 import { createMockModel, finalTextResult, toolCallResult, countToolResults } from './mock.js';
@@ -33,6 +34,12 @@ function gnlOf(journal: InMemoryJournal, toolCallId: string) {
   } as never);
 }
 
+/** The run's birth record as the store's `runs` row holds it (owner fields, thread, actor) — what `:input` was. */
+async function recordOf(journal: InMemoryJournal, runId: string) {
+  const o = await runOwnerOf(journal as never, runId);
+  return o.state === 'owned' ? (o.record as { resourceId?: string; threadId?: string; actor?: string } | undefined) : undefined;
+}
+
 describe('delegasyon kimliği taşır', () => {
   it('alt koşum ana koşumun sahibiyle doğar', async () => {
     const journal = new InMemoryJournal();
@@ -45,8 +52,9 @@ describe('delegasyon kimliği taşır', () => {
     } as never);
 
     const child = nestedAgentRunId('dg-1', mintCallId(tcid, 'dg-1', 0, 0));
-    const childInput = await journal.get<{ resourceId?: string; threadId?: string; actor?: string }>(runKeys.input(child));
-    expect(childInput, 'alt koşumun :input kaydı hiç yazılmamış').toBeDefined();
+    // The child's birth record is the store's `runs` row (no `:input` key is written since B3): the record it rebuilds.
+    const childInput = await recordOf(journal, child);
+    expect(childInput, 'alt koşumun doğum kaydı (runs satırı) hiç yazılmamış').toBeDefined();
     expect(childInput?.resourceId).toBe('u-ayse');
     expect(childInput?.threadId).toBe('t-ayse');
     // Damga da iner: aksi hâlde alt koşum sahipli AMA kilitsiz olurdu — yarım bir devir.
@@ -58,7 +66,8 @@ describe('delegasyon kimliği taşır', () => {
     const tcid = 'call-devret-2';
     await gnlOf(journal, tcid).run('ana', { runId: 'dg-2', prompt: 'devret' } as never);
     const child = nestedAgentRunId('dg-2', mintCallId(tcid, 'dg-2', 0, 0));
-    const childInput = await journal.get<Record<string, unknown>>(runKeys.input(child));
+    const childInput = await recordOf(journal, child);
+    expect(childInput, 'alt koşumun doğum kaydı (runs satırı) hiç yazılmamış').toBeDefined();
     expect('resourceId' in (childInput ?? {})).toBe(false);
     expect('actor' in (childInput ?? {})).toBe(false);
   });

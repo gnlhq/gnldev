@@ -1,14 +1,19 @@
-// `<runId>:derived:…` — what a reader made out of a run and keeps (Studio's Lab experiments) — is
-// deleted by every path that deletes the run, without any of them knowing the family exists.
+// What a reader made out of a run and keeps (Studio's Lab experiments: `lab:exp` records labelled with the run's id, its
+// person and its family, as the run's row holds them) is deleted by every path that deletes the run, without any of
+// them knowing the family exists.
 import { describe, it, expect, vi, beforeAll } from 'vitest';
 import { SqliteStorage } from '../src/sqlite-storage.js';
-import { InMemoryStorage, runDurable, runKeys, runRecordKey, runRecordPrefix, purgeRun, eraseSubject, sweepRuns, toJournal, withOrg, admitRunId } from '../src/index.js';
+import { InMemoryStorage, runDurable, runKeys, recordsOf, purgeRun, eraseSubject, sweepRuns, toJournal, withOrg, admitRunId } from '../src/index.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 const reply = () => createMockModel(async () => finalTextResult('reply'));
-const keep = (j: any, runId: string, n: number) => j.put(runRecordKey(runId, 'derived', `lab:exp:explain:${n}`), { v: 1, request: { system: 'Ayse prompt' }, result: { text: 'about Ayse' } });
-const derived = (j: any, runId: string) => j.listKeys(runRecordPrefix(runId, 'derived'));
+const keep = async (j: any, runId: string, n: number) => {
+  const records = recordsOf(j, 'test');
+  const id = `explain:${encodeURIComponent(runId)}:${n}`;
+  await records.putRecord('lab:exp', id, { v: 1, id, request: { system: 'Ayse prompt' }, result: { text: 'about Ayse' } }, await records.labelsOfRun(runId));
+};
+const derived = async (j: any, runId: string) => (await recordsOf(j, 'test').listRecords<{ id: string }>('lab:exp')).filter((r: any) => r.labels?.runId === runId);
 
 describe('derived records go with the run', () => {
   for (const [name, make] of [['memory', () => new InMemoryStorage()], ['sqlite', () => new SqliteStorage(':memory:')]] as const) {

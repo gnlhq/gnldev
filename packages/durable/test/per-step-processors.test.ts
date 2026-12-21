@@ -8,6 +8,7 @@ import { tool } from 'ai';
 import { InMemoryJournal } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { ProcessorTripwire } from '../src/processor.js';
+import { frozenRequestOf } from '../src/run-identity.js';
 import type { Processor } from '../src/processor.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
@@ -48,7 +49,9 @@ describe('per-step processor hooks (P2-step)', () => {
     const proc: Processor = { name: 'sys', processInputStep: () => ({ system: 'INJECTED-TRANSIENT' }) };
     await runDurable({ runId: 'r-ps2', journal, model: toolThenText(), tools, prompt: 'go', processors: [proc] });
     // The journaled input record must NOT carry the transient system override.
-    const input = await journal.get<any>('r-ps2:input');
+    // (the frozen request on the store's `run_details`; 0.18: the `r-ps2:input` record)
+    const input = (await frozenRequestOf(journal, 'r-ps2'))?.input;
+    expect(input).toBeDefined();
     expect(JSON.stringify(input)).not.toContain('INJECTED-TRANSIENT');
   });
 

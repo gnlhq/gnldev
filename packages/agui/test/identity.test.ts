@@ -18,9 +18,17 @@
 // id. That half lives in work-key.test.ts. The three tests here pin the identity-LESS path, which is
 // deliberately unchanged: no subject, no address to derive against, so the header stays a raw runId.
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { InMemoryJournal, runOwnerOf, withOrg } from '@gnldev/durable';
+import { OpenAccessNotChosenError } from '@gnldev/auth';
 import { createAguiRoute } from '../src/route.js';
 import { call } from './call.js';
+
+/** The run's frozen request as the store reads it (what `:input` used to hold); undefined when the run has no row. */
+async function inputOf(journal: unknown, runId: string, orgId?: string): Promise<any> {
+  const view = orgId === undefined ? journal : withOrg(journal as never, orgId);
+  const o = await runOwnerOf(view as never, runId);
+  return o.state === 'owned' ? o.record : undefined;
+}
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const mkStream = (arr: any[]) => new ReadableStream({ start(c) { for (const p of arr) c.enqueue(p); c.close(); } });
@@ -44,7 +52,7 @@ function textMock(): any {
 /** Runs the route for real and reads the input the ENGINE froze — where ownership is later read from. */
 async function drive(body: unknown, opts: Record<string, unknown> = {}, headers: Record<string, string> = {}) {
   const journal = new InMemoryJournal();
-  const app = createAguiRoute({ journal, agents: { a: { model: textMock() } } } as never, opts as never);
+  const app = createAguiRoute({ journal, agents: { a: { model: textMock() } } } as never, { allowOpenAccess: true, ...opts } as never);
   const res = await call(app, '/agents/a/run', {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
@@ -59,7 +67,7 @@ afterEach(() => vi.restoreAllMocks());
 describe('agui: the single `identify` hook', () => {
   it('hands the engine the caller the principal maps to — the run is frozen as that user\'s', async () => {
     const { journal } = await drive({ runId: 'ag-1', prompt: 'x', threadId: 'thr-ayse' }, { identify: () => ({ kind: 'subject', id: 'ayse', roles: [] }) });
-    const input = await journal.get<{ resourceId?: string; threadId?: string }>('ag-1:input');
+    const input = await inputOf(journal, 'ag-1');
     expect(input?.resourceId).toBe('ayse');
     // The regression this route already paid for once: a threadId that only reaches the envelope.
     expect(input?.threadId).toBe('thr-ayse');
@@ -70,14 +78,14 @@ describe('agui: the single `identify` hook', () => {
       { runId: 'ag-2', prompt: 'x' },
       { identify: () => ({ kind: 'subject', id: 'from-identify', roles: [] }), resolveThreadId: () => 'from-resolver' },
     );
-    const input = await journal.get<{ resourceId?: string; threadId?: string }>('ag-2:input');
+    const input = await inputOf(journal, 'ag-2');
     expect(input?.threadId).toBe('from-resolver');
     expect(input?.resourceId).toBe('from-identify');
   });
 
   it('a user naming someone in the body names nobody — the body is read for an application only', async () => {
     const { journal } = await drive({ runId: 'ag-3', prompt: 'x', resourceId: 'ayse' }, { identify: () => ({ kind: 'subject', id: 'mallory', roles: [] }) });
-    expect((await journal.get<{ resourceId?: string }>('ag-3:input'))?.resourceId).toBe('mallory');
+    expect((await inputOf(journal, 'ag-3'))?.resourceId).toBe('mallory');
   });
 
   it('an application is the user it names; naming nobody is a 400 and nothing runs', async () => {
@@ -85,14 +93,14 @@ describe('agui: the single `identify` hook', () => {
     const refused = await drive({ runId: 'ag-5', prompt: 'x' }, app);
     expect(refused.res.status).toBe(400);
     expect(refused.text).toMatch(/resourceId is required/);
-    expect(await refused.journal.get('ag-5:input')).toBeUndefined();
+    expect(await inputOf(refused.journal, 'ag-5')).toBeUndefined();
     const named = await drive({ runId: 'ag-6', prompt: 'x', resourceId: 'ayse' }, app);
-    expect((await named.journal.get<{ resourceId?: string }>('ag-6:input'))?.resourceId).toBe('ayse');
+    expect((await inputOf(named.journal, 'ag-6'))?.resourceId).toBe('ayse');
   });
 
   it('an operator is staff: the run is born staff\'s, whatever the body names', async () => {
     const { journal } = await drive({ runId: 'ag-7', prompt: 'x', resourceId: 'ayse' }, { identify: () => ({ kind: 'operator', id: 'ops', roles: ['admin'] }) });
-    const input = await journal.get<{ resourceId?: string; ownerKind?: string }>('ag-7:input');
+    const input = await inputOf(journal, 'ag-7');
     expect(input?.resourceId).toBeUndefined();
     expect(input?.ownerKind).toBe('staff');
   });
@@ -115,13 +123,13 @@ describe('agui: Idempotency-Key with nobody named stays an alias for body.runId'
   it('a request with no body.runId but the header runs under the header value', async () => {
     const { res, journal } = await drive({ prompt: 'x' }, {}, { 'Idempotency-Key': 'hdr-run-1' });
     expect(res.status).toBe(200);
-    expect(await journal.get('hdr-run-1:input')).toBeDefined();
+    expect(await inputOf(journal, 'hdr-run-1')).toBeDefined();
   });
 
   it('body.runId WINS — a gateway header must not redefine the application\'s run', async () => {
     const { journal } = await drive({ runId: 'body-run', prompt: 'x' }, {}, { 'Idempotency-Key': 'hdr-run-2' });
-    expect(await journal.get('body-run:input')).toBeDefined();
-    expect(await journal.get('hdr-run-2:input')).toBeUndefined();
+    expect(await inputOf(journal, 'body-run')).toBeDefined();
+    expect(await inputOf(journal, 'hdr-run-2')).toBeUndefined();
   });
 
   it('neither present → still a 400; the sentence now names both halves of the pair', async () => {
@@ -140,7 +148,7 @@ describe('agui: the regime boundary', () => {
   it('`identify: () => undefined` keeps the HEADER raw — the anonymous deployment still runs', async () => {
     const { res, journal } = await drive({ prompt: 'x' }, { identify: () => undefined }, { 'Idempotency-Key': 'hdr-raw' });
     expect(res.status).toBe(200);
-    expect(await journal.get('hdr-raw:input'), 'ham rejim: başlık id olarak geçer').toBeDefined();
+    expect(await inputOf(journal, 'hdr-raw'), 'ham rejim: başlık id olarak geçer').toBeDefined();
   });
 
   it('…but a DECLARED body.workKey with nobody named is refused — the two names have different rules', async () => {
@@ -165,25 +173,29 @@ describe('agui: the regime boundary', () => {
       { 'Idempotency-Key': 'hdr-empty' },
     );
     expect(res.status).toBe(200);
-    const input = await journal.get<{ resourceId?: string }>('hdr-empty:input');
+    const input = await inputOf(journal, 'hdr-empty');
     expect(input, 'ham id ile doğdu — türetme yok').toBeDefined();
     expect(input?.resourceId, 'boş özne SAHİP olarak dondurulmaz').toBeUndefined();
   });
 
 });
 
-describe('agui: production without any way to name a caller', () => {
+describe('agui: without any way to name a caller (every environment)', () => {
   const withEnv = (value: string | undefined, fn: () => void) => {
     const prev = process.env.NODE_ENV;
     process.env.NODE_ENV = value;
     try { fn(); } finally { process.env.NODE_ENV = prev; }
   };
   const mk = (opts: Record<string, unknown> = {}) =>
-    createAguiRoute({ journal: new InMemoryJournal(), agents: { a: { model: textMock() } } } as never, opts as never);
+    createAguiRoute({ journal: new InMemoryJournal(), agents: { a: { model: textMock() } } } as never, { allowOpenAccess: true, ...opts } as never);
 
   it('refuses to start without `identify`, and names the surface to use instead', () => {
-    withEnv('production', () => { expect(() => mk()).toThrow(/no `identify` in production.*surfaces: \[aguiSurface\(\)\]/s); });
-    withEnv('production', () => { expect(() => mk({ identify: () => undefined })).not.toThrow(); });
+    // K-8: in EVERY environment — the old rule fired only under the exact string `production`.
+    for (const env of ['production', 'Production', 'staging', undefined, '']) {
+      withEnv(env, () => { expect(() => mk({ allowOpenAccess: undefined })).toThrow(OpenAccessNotChosenError); });
+      withEnv(env, () => { expect(() => mk({ allowOpenAccess: undefined })).toThrow(/`identify`.*allowOpenAccess: true.*surfaces: \[aguiSurface\(\)\]/s); });
+      withEnv(env, () => { expect(() => mk({ identify: () => undefined })).not.toThrow(); });
+    }
   });
 
   it('refuses the removed `resolveResourceId` at construction, not silently', () => {

@@ -5,7 +5,7 @@
 // $0 — which means `maxCostUsd` cannot fire at any threshold. Waiting for us to publish a release is
 // the wrong loop for someone whose ceiling is silently not capping anything today.
 //
-// The journal's `__pricing__` document is the answer, and this is the way to edit it without writing a
+// The store's pricing document (`registry:pricing`) is the answer, and this is the way to edit it without writing a
 // script. `set` layers over the shipped table rather than replacing it (see PricingDoc.replace), so
 // adding tomorrow's model cannot un-price gpt-4o as a side effect.
 //
@@ -17,7 +17,7 @@ import type { Command } from './types.js';
 import { flag, flagBool, positionals } from '../args.js';
 import { loadConfig } from '../config.js';
 import type { GnlDevConfig } from '../config.js';
-import { getJournal } from '../journal-util.js';
+import { portJournal } from '../journal-util.js';
 import { loadDurable, projectDirOf } from '../runtime.js';
 import { bold, dim, yellow } from '../ansi.js';
 
@@ -26,38 +26,31 @@ interface Row { inputPer1M: number; outputPer1M: number; cachedInputPer1M?: numb
 interface Doc { version: number; models: Record<string, Row>; replace?: boolean; updatedAt?: number }
 
 /**
- * The document as stored, plus the RAW value it came back as.
+ * The document as stored, plus the REVISION it was read at.
  *
- * The raw value is the compare-and-set operand. Every adapter compares the SERIALISED form (sqlite
- * `value = ?`, postgres serialize(expected), in-memory stableStringify), so a normalised copy —
- * which is what the object below is, with its defaults filled in — never matches and the CAS always
- * loses. Learned the hard way in run-lock.ts; repeated here so it is not learned twice.
+ * The revision is the compare-and-set operand: the write replaces the row only while it is still at the
+ * revision this read saw (`WHERE rev = :seen`), so the comparison is made by the store in one statement and
+ * does not depend on how a value serialises.
  */
-async function readDoc(config: GnlDevConfig, d: typeof Durable): Promise<{ doc: Doc; raw: unknown }> {
-  const journal = getJournal(config, d);
-  const raw = await (journal as { get?: (k: string) => Promise<unknown> }).get?.(d.PRICING_KEY);
-  const asDoc = raw as { version?: number; models?: Record<string, Row>; replace?: boolean; updatedAt?: number } | undefined;
+async function readDoc(config: GnlDevConfig, d: typeof Durable): Promise<{ doc: Doc; rev: number | undefined }> {
+  const stored = await d.readPricingRecord(portJournal(config, d));
+  const asDoc = stored?.doc as { version?: number; models?: Record<string, Row>; replace?: boolean; updatedAt?: number } | undefined;
   return {
-    // COPIED, not aliased. The callers mutate `doc.models` before writing, and sharing the reference with
-    // `raw` mutated the compare-and-set operand too — so `expected` no longer described what is stored
-    // and every second write lost its own CAS. The copy keeps `raw` exactly as it came back.
+    // COPIED, not aliased: the callers mutate `doc.models` before writing.
     doc: {
       version: asDoc?.version ?? 1,
       models: { ...(asDoc?.models ?? {}) },
       replace: asDoc?.replace,
       updatedAt: asDoc?.updatedAt,
     },
-    raw,
+    rev: stored?.rev,
   };
 }
 
-async function writeDoc(config: GnlDevConfig, d: typeof Durable, doc: Doc, expected: unknown): Promise<void> {
-  const journal = getJournal(config, d) as {
-    put?: (k: string, v: unknown) => Promise<void>;
-    putIfMatch?: (k: string, expected: unknown, v: unknown) => Promise<boolean>;
-    putIfAbsent?: (k: string, v: unknown) => Promise<boolean>;
-  };
-  if (!journal.put || !journal.putIfAbsent || !journal.putIfMatch) throw new Error("this journal is read-only — `gnl pricing set` needs a writable journal");
+async function writeDoc(config: GnlDevConfig, d: typeof Durable, doc: Doc, seenRev: number | undefined): Promise<void> {
+  // The write is the store's (its records, `registry:pricing`), reached through the journal's port: a journal holds
+  // no keys of its own to probe, and one with no port is refused by the store's read before this.
+  const journal = portJournal(config, d);
   // The version has to move, or Studio's optimistic lock silently eats this write: Studio loads v3, the
   // CLI saves (still v3), Studio then saves with ifVersion:3, the check passes because nothing moved, and
   // the CLI's change is gone with no conflict reported. A lock that cannot detect the other writer is
@@ -66,21 +59,16 @@ async function writeDoc(config: GnlDevConfig, d: typeof Durable, doc: Doc, expec
   // Compare-and-set for the same reason the version moves at all: this command is read-modify-write, so
   // two `gnl pricing set` runs a second apart silently discarded one of the two edits. A conflict the
   // operator is told about is recoverable; one they are not told about is a price nobody set.
-  // Creating the document is a different operation from replacing it: there is no previous value to
-  // compare against, and putIfMatch against `undefined` is not a comparison every adapter can make.
-  // putIfAbsent is the create-side CAS, and it loses to whoever created it first — which is the same
-  // answer, reported the same way.
-  if (expected === undefined) {
-    const created = await journal.putIfAbsent(d.PRICING_KEY, next);
-    if (!created) {
-      throw new Error(
-        'pricing was created by another writer while this command was running. Nothing was written — ' +
-        're-run the command to apply it on top of the current table.',
-      );
-    }
-    return;
+  // Creating the document is a different operation from replacing it: there is no revision to compare
+  // against, so the store's create-side CAS (insert only while absent) loses to whoever created it first —
+  // the same answer, reported the same way.
+  const won = await d.writePricingIfUnchanged(journal, next, seenRev);
+  if (!won && seenRev === undefined) {
+    throw new Error(
+      'pricing was created by another writer while this command was running. Nothing was written — ' +
+      're-run the command to apply it on top of the current table.',
+    );
   }
-  const won = await journal.putIfMatch(d.PRICING_KEY, expected, next);
   if (!won) {
     throw new Error(
       'pricing changed while this command was running (another `gnl pricing` run, or a Studio save). ' +
@@ -125,7 +113,7 @@ export const pricingCommand: Command = {
     const configPath = flag(ctx.argv, 'config') ?? 'gnl.config.ts';
     const config = await loadConfig(configPath);
     const d = await loadDurable(projectDirOf(configPath));
-    const journal = getJournal(config, d);
+    const journal = portJournal(config, d);
 
     if (sub === 'list') {
       const { doc } = await readDoc(config, d);
@@ -152,7 +140,7 @@ export const pricingCommand: Command = {
 
     if (sub === 'set') {
       if (!target) throw new Error('usage: gnl pricing set <model> --input <usd> --output <usd> [--cached <usd>]');
-      const { doc, raw } = await readDoc(config, d);
+      const { doc, rev } = await readDoc(config, d);
       const row: Row = {
         inputPer1M: money(ctx.argv, 'input', true)!,
         outputPer1M: money(ctx.argv, 'output', true)!,
@@ -160,7 +148,7 @@ export const pricingCommand: Command = {
       const cached = money(ctx.argv, 'cached', false);
       if (cached !== undefined) row.cachedInputPer1M = cached;
       doc.models[target] = row;
-      await writeDoc(config, d, doc, raw);
+      await writeDoc(config, d, doc, rev);
       if (json) { console.log(JSON.stringify({ set: target, ...row }, null, 2)); return; }
       console.log(`${bold(target)}  in ${row.inputPer1M}  out ${row.outputPer1M}${row.cachedInputPer1M !== undefined ? `  cache ${row.cachedInputPer1M}` : ''}`);
       console.log(dim('check it with: gnl pricing test ' + target + ' --in 1000 --out 1000'));
@@ -169,7 +157,7 @@ export const pricingCommand: Command = {
 
     if (sub === 'rm') {
       if (!target) throw new Error('usage: gnl pricing rm <model>');
-      const { doc, raw } = await readDoc(config, d);
+      const { doc, rev } = await readDoc(config, d);
       if (!(target in doc.models)) {
         if (json) { console.log(JSON.stringify({ removed: null, reason: 'no override for this model' }, null, 2)); return; }
         console.log(dim(`no override for '${target}' — nothing to remove (the shipped table is unaffected either way)`));
@@ -186,10 +174,10 @@ export const pricingCommand: Command = {
         throw new Error(
           `removing '${target}' would leave a replace:true pricing document with no models, which prices ` +
           'EVERY model at $0 and stops maxCostUsd capping anything. Either add another model first, or ' +
-          'delete the __pricing__ document to fall back to the table shipped with @gnldev/durable.',
+          'save the table without `replace` (Studio\'s Pricing page) to fall back to the table shipped with @gnldev/durable.',
         );
       }
-      await writeDoc(config, d, doc, raw);
+      await writeDoc(config, d, doc, rev);
       // `rm` ignored --json entirely and printed prose, so `gnl pricing rm x --json | jq` failed on a
       // command that had actually succeeded. Every other subcommand honours the flag; a contract that
       // holds for three of four is one a script cannot rely on.

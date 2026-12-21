@@ -15,12 +15,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
-import { newDb } from 'pg-mem';
-import { InMemoryStorage } from '../src/index.js';
+import { InMemoryStorage, withOrgStorage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { MysqlStorage } from '../src/mysql-storage.js';
-import { MYSQL_SERVERS, MONGO_URL, freshDatabase, freshMongoDatabase, mysqlStores, mongoStores } from './real-backends.js';
+import { MYSQL_SERVERS, MONGO_URL, freshDatabase, freshPostgresDatabase, freshMongoDatabase, mysqlStores, mongoStores } from './real-backends.js';
 import { MongoStorage } from '../src/mongo-storage.js';
 import type { WorkStore, Storage } from '../src/index.js';
 
@@ -36,8 +35,19 @@ type Make = () => Promise<Storage> | Storage;
 const backends: Array<[string, Make]> = [
   ['in-memory', () => new InMemoryStorage()],
   ['sqlite', () => new SqliteStorage(':memory:')],
-  ['postgres (pg-mem)', () => { const { Pool } = newDb().adapters.createPg(); return new PostgresStorage({ pool: new Pool() }); }],
 ];
+// Postgres: a real database of its own (pg-mem is refused by name); only where GNL_PG_URL is set.
+if (process.env.GNL_PG_URL) {
+  const url = process.env.GNL_PG_URL;
+  const opened: PostgresStorage[] = [];
+  afterAll(async () => { for (const p of opened.splice(0)) await p.close().catch(() => {}); });
+  backends.push(['postgres (real)', async () => {
+    const st = new PostgresStorage({ connectionString: await freshPostgresDatabase(url) });
+    await st.init();
+    opened.push(st);
+    return st;
+  }]);
+}
 
 let ns = 0;
 /** A fresh namespace per test, so the live backends can share one database. */
@@ -140,16 +150,16 @@ function contract(name: string, make: Make) {
       expect(written.filter((id) => !seen.has(id))).toEqual([]);
     });
 
-    it('SIBLING — a worker restart between steps: a cursor read back from the KV store resumes at the same record', async () => {
+    it('SIBLING — a worker restart between steps: a cursor read back from the store\'s meta resumes at the same record', async () => {
       const s = await make();
       const w = s.work!;
       const n = freshNs();
       await append(w, n, range('r-', 75));
       const { persisted } = await readFrom(w, n, undefined);
-      await w.put(`${n}:cursor`, persisted); // the queue/events way of keeping it across processes
+      await s.meta!.set(`${n}:cursor`, persisted!); // kept across processes, as a worker keeps its place
       await w.deleteIdPrefix!('r-000'); // r-0000..r-0009 erased while "down"
       await append(w, n, range('s-', 3));
-      const resumed = await w.get<string>(`${n}:cursor`);
+      const resumed = await s.meta!.get(`${n}:cursor`);
       expect((await readFrom(w, n, resumed)).ids).toEqual([...range('r-', 25, 50), ...range('s-', 3)]);
     });
 
@@ -252,79 +262,11 @@ function concurrentProducers(name: string, make: () => Promise<Storage> | Storag
   }
 }
 
-describe('UPGRADE — a SQLite database written by 0.9 (no `seq` column, rows ordered by the producer clock)', () => {
-  // Rows written before sequences are numbered by the first read in the order they were INSERTED
-  // (`rowid`), which is 0.9's `(ts, id)` order except where producer clocks disagreed — the case that
-  // order got wrong. Every row is read exactly once, and a new one after all of them.
-  it('opens, keeps every row readable once (in insertion order), and appends after them', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'gnl-wlog-'));
-    const file = join(dir, 'old.db');
-    try {
-      const old = new DatabaseSync(file);
-      old.exec(`CREATE TABLE gnl_work_log (ns TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, ts INTEGER NOT NULL, PRIMARY KEY (ns, id));
-        CREATE INDEX gnl_work_log_ns ON gnl_work_log (ns, ts);`);
-      const ins = old.prepare('INSERT INTO gnl_work_log (ns, id, payload, ts) VALUES (?, ?, ?, ?)');
-      // Inserted out of clock order on purpose: the 0.9 order is (ts, id), not insertion.
-      for (let i = 59; i >= 0; i--) ins.run('qjob', `old-${String(i).padStart(4, '0')}`, JSON.stringify({ json: { v: i } }), 1_000 + i);
-      old.close();
-
-      const s = new SqliteStorage(file);
-      const inserted = range('old-', 60).reverse();
-      expect((await readFrom(s.work, 'qjob', undefined, 7)).ids).toEqual(inserted);
-      const { persisted } = await readFrom(s.work, 'qjob', undefined);
-      await s.work.append('qjob', { v: 1 }, 'new-0000');
-      expect((await readFrom(s.work, 'qjob', persisted)).ids).toEqual([...inserted.slice(50), 'new-0000']);
-      expect((await s.checkSchema()).ok).toBe(true);
-      await s.close();
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-/** A 0.9 `gnl_work_log` (no `seq`), rows inserted out of clock order, then opened by this version. */
-async function pgUpgrade(pool: { query(sql: string, p?: unknown[]): Promise<unknown> }, open: () => PostgresStorage) {
-  await pool.query(`CREATE TABLE gnl_work_log (ns TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL, ts BIGINT NOT NULL, PRIMARY KEY (ns, id))`);
-  for (let i = 59; i >= 0; i--) {
-    await pool.query('INSERT INTO gnl_work_log (ns, id, payload, ts) VALUES ($1, $2, $3, $4)', ['qjob', `old-${String(i).padStart(4, '0')}`, JSON.stringify({ json: { v: i } }), 1_000 + i]);
-  }
-  const s = open();
-  await s.init();
-  expect((await readFrom(s.work, 'qjob', undefined, 7)).ids).toEqual(range('old-', 60));
-  const { persisted } = await readFrom(s.work, 'qjob', undefined);
-  await s.work.append('qjob', { v: 1 }, 'new-0000');
-  expect((await readFrom(s.work, 'qjob', persisted)).ids).toEqual([...range('old-', 10, 50), 'new-0000']);
-  return s;
-}
-
-describe('UPGRADE — a Postgres database written by 0.9', () => {
-  it('pg-mem: opens, keeps every row readable in the old order, and appends after them', async () => {
-    // pg-mem refuses `CREATE TABLE IF NOT EXISTS` over a table that already exists (it reports the
-    // skipped column list as "unread AST"); real Postgres does not. The coverage check is a pg-mem
-    // self-test, not a Postgres rule, so it is switched off for this one database.
-    const { Pool } = newDb({ noAstCoverageCheck: true }).adapters.createPg();
-    const pool = new Pool();
-    await pgUpgrade(pool, () => new PostgresStorage({ pool }));
-  });
-
-  it.skipIf(!RUN)('live: the same, on a database of its own', async () => {
-    const { Pool } = await import('pg');
-    const admin = new Pool({ connectionString: PG_URL });
-    const name = `gnl_upg_${SEED}`.toLowerCase();
-    await admin.query(`CREATE DATABASE ${name}`);
-    const url = new URL(PG_URL);
-    url.pathname = `/${name}`;
-    const pool = new Pool({ connectionString: url.toString() });
-    try {
-      const s = await pgUpgrade(pool, () => new PostgresStorage({ pool }));
-      expect((await s.checkSchema()).ok).toBe(true);
-    } finally {
-      await pool.end();
-      await admin.query(`DROP DATABASE ${name}`);
-      await admin.end();
-    }
-  }, 60_000);
-});
+// "UPGRADE — a database written by 0.9" (SQLite and Postgres, a `gnl_work_log` without `seq` opened in place and numbered by the
+// first read) is gone: a store of an earlier format is not served at all, and only its upgrade changes it (CHANGELOG "A store
+// of an earlier format is not served at all, by the store's format check"; an-earlier-store-is-changed-only-by-its-upgrade.test.ts
+// W1/W5 asserts the refusal on Sqlite and real Postgres). The cursor promises above (a cursor this store did not issue restarts
+// at the head, erasures behind a cursor do not move it) are asserted on every store by the contract.
 
 describe('SIBLING — adoptIntoOrg moves a log into an organization that already has one', () => {
   // Every bundled store. The first cut covered SQLite and pg-mem only; measured then: the in-memory
@@ -333,35 +275,40 @@ describe('SIBLING — adoptIntoOrg moves a log into an organization that already
   const all: Array<[string, () => Storage | Promise<Storage>]> = [
     ['in-memory', () => new InMemoryStorage()],
     ['sqlite', () => new SqliteStorage(':memory:')],
-    ['postgres (pg-mem)', () => { const { Pool } = newDb().adapters.createPg(); return new PostgresStorage({ pool: new Pool() }); }],
+    ...(process.env.GNL_PG_URL ? [backends.find(([n]) => n === 'postgres (real)')!] : []),
     ...mysqlStores(' (real)'),
     ...mongoStores(' (real)'),
   ];
+  // The organization's log is its own rows (`withOrgStorage(...).work`); adoption moves the root's rows of the same namespace
+  // onto them, after the organization's own, without renaming (CHANGELOG: adoptIntoOrg "no id changes").
   it.each(all)('%s: the moved records land after the organization\'s persisted cursor, and its own records survive', async (_name, make) => {
     const s = await make();
+    const acme = withOrgStorage(s, 'acme').work!;
     await append(s.work!, 'evt:t', range('root-', 5));
-    await append(s.work!, 'org:acme:evt:t', range('org-', 60));
-    const { persisted } = await readFrom(s.work!, 'org:acme:evt:t', undefined);
+    await append(acme, 'evt:t', range('org-', 60));
+    const { persisted } = await readFrom(acme, 'evt:t', undefined);
+    expect(persisted, 'the organization has a persisted cursor').toBeTruthy();
     await s.adoptIntoOrg!('acme', { allowUnregistered: true });
-    expect((await readFrom(s.work!, 'org:acme:evt:t', persisted)).ids).toEqual([...range('org-', 10, 50), ...range('root-', 5)]);
-    expect((await readFrom(s.work!, 'org:acme:evt:t', undefined)).ids).toHaveLength(65);
+    expect((await readFrom(acme, 'evt:t', persisted)).ids).toEqual([...range('org-', 10, 50), ...range('root-', 5)]);
+    expect((await readFrom(acme, 'evt:t', undefined)).ids).toHaveLength(65);
     expect((await readFrom(s.work!, 'evt:t', undefined)).ids).toEqual([]);
-    await s.work!.append('org:acme:evt:t', { v: 1 }, 'after');
-    expect((await readFrom(s.work!, 'org:acme:evt:t', persisted)).ids.at(-1)).toBe('after');
+    await acme.append('evt:t', { v: 1 }, 'after');
+    expect((await readFrom(acme, 'evt:t', persisted)).ids.at(-1)).toBe('after');
   });
   it.each(all)('%s: SIBLING — the organization\'s log was erased (its numbers are spent, no record left): the moved records still land after the cursor', async (_name, make) => {
     const s = await make();
-    await append(s.work!, 'org:acme:evt:t', range('old-', 60));
-    const { persisted } = await readFrom(s.work!, 'org:acme:evt:t', undefined);
-    await s.work!.deletePrefix!('org:acme:evt:t');
+    const acme = withOrgStorage(s, 'acme').work!;
+    await append(acme, 'evt:t', range('old-', 60));
+    const { persisted } = await readFrom(acme, 'evt:t', undefined);
+    expect(await acme.deleteIdPrefix!('old-'), 'the organization\'s records existed').toBe(60);
     await append(s.work!, 'evt:t', range('root-', 5));
     await s.adoptIntoOrg!('acme', { allowUnregistered: true });
-    expect((await readFrom(s.work!, 'org:acme:evt:t', persisted)).ids).toEqual(range('root-', 5));
+    expect((await readFrom(acme, 'evt:t', persisted)).ids).toEqual(range('root-', 5));
   });
   it.each(all)('%s: SIBLING — a log with no organization counterpart moves whole, in its order', async (_name, make) => {
     const s = await make();
     await append(s.work!, 'qjob', range('j-', 70));
     await s.adoptIntoOrg!('acme', { allowUnregistered: true });
-    expect((await readFrom(s.work!, 'org:acme:qjob', undefined, 9)).ids).toEqual(range('j-', 70));
+    expect((await readFrom(withOrgStorage(s, 'acme').work!, 'qjob', undefined, 9)).ids).toEqual(range('j-', 70));
   });
 });

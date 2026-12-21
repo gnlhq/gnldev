@@ -9,6 +9,7 @@
 import { refuseUnknownNames, refuseMisspelledNames, optionNames, type AnyVariantName } from '@gnldev/options';
 import type { CreateGnlConfig, AgentConfig, NetworkConfig, RunOptions, WorkflowRunOpts } from './registry.js';
 import type { RunLimits } from './limits.js';
+import { assertLimitValues, assertStepBound } from './limit-values.js';
 import type { SemanticDupConfig } from './semantic-dup.js';
 import type { SemanticRulesConfig } from './semantic-rules.js';
 import type { DupSpec } from './policy-matrix.js';
@@ -20,6 +21,7 @@ import type { SuggestionsConfig } from './suggestions.js';
 export const CREATE_GNL_NAMES = optionNames<CreateGnlConfig>()([
   'storage', 'journal', 'agents', 'tools', 'memory', 'memoryFactory', 'processors', 'workflows', 'networks',
   'checkSuiteConsistency', 'schemaCompat', 'preset', 'suggestions', 'replayDisclosure', 'questionText', 'stream', 'liveness', 'detached', 'timeouts', 'approvers',
+  'limits',
 ]);
 export const AGENT_NAMES = optionNames<AgentConfig>()([
   'description', 'model', 'tools', 'system', 'guard', 'maxSteps', 'processors', 'agents', 'workflows', 'scorers',
@@ -46,9 +48,26 @@ export const WORKFLOW_RUN_NAMES = optionNames<WorkflowRunOpts>()([
 ]);
 
 const LIMIT_NAMES = optionNames<RunLimits>()([
-  'maxCostUsd', 'maxTokens', 'maxToolCalls', 'maxConcurrency', 'loopDetection', 'sideEffectDuplicates', 'approvalScope',
+  'maxCostUsd', 'maxTokens', 'maxToolCalls', 'maxConcurrency', 'loopDetection', 'sideEffectDuplicates',
   'taintedSideEffects', 'taintScope', 'taintLifetime', 'strict',
 ]);
+/**
+ * Limits as a RECORD holds them (`<runId>:cfg:limits`, frozen at the run's birth): a name gnl no longer takes
+ * is dropped here — a run born on an older release resumes — while a caller who passes it is still refused by
+ * name (refuseRunLimitNames). The one reader of a recorded limit set.
+ */
+export function limitsFromRecord<T extends object>(recorded: T | undefined): T | undefined {
+  if (recorded === null || typeof recorded !== 'object') return recorded;
+  if (!Object.keys(recorded).some((k) => Object.hasOwn(REMOVED_LIMIT_NAMES, k))) return recorded;
+  return Object.fromEntries(Object.entries(recorded).filter(([k]) => !Object.hasOwn(REMOVED_LIMIT_NAMES, k))) as T;
+}
+
+/** Limits gnl took once and no longer does. */
+const REMOVED_LIMIT_NAMES = {
+  approvalScope:
+    'was removed: an approval no longer reaches a call whose process died, whatever its scope. Such a call is asked ' +
+    'about (did its effect happen?) unless the tool has recover() or is idempotent: true. Remove the option.',
+} as const;
 const LOOP_NAMES = optionNames<NonNullable<RunLimits['loopDetection']>>()(['maxRepeats', 'onRepeat']);
 type DupObject = Extract<NonNullable<RunLimits['sideEffectDuplicates']>, object>;
 const DUP_ACTION_NAMES = optionNames<Extract<DupObject, { action: unknown }>>()(['action', 'scope', 'ttlMs', 'semantic']);
@@ -112,7 +131,7 @@ const PROMOTION_NAMES = optionNames<NonNullable<SuggestionsConfig['promotion']>>
  * takes these and reads none of them; @gnldev/cli holds its config type to this list, so a name gnl dev
  * adds and this list lacks fails its typecheck.
  */
-export const PROJECT_CONFIG_NAMES = ['port', 'studio', 'title', 'subjects', 'surfaces', 'auth', 'license', 'licensePublicKey', 'licenseStrict', 'limits'] as const;
+export const PROJECT_CONFIG_NAMES = ['port', 'studio', 'title', 'subjects', 'surfaces', 'auth', 'license', 'licensePublicKey', 'licenseStrict'] as const;
 const CONFIG_FILE_NAMES = [...CREATE_GNL_NAMES, ...PROJECT_CONFIG_NAMES] as const;
 
 /** A gnl config's own names — the engine's and the project file's — without the bags inside it. */
@@ -124,9 +143,11 @@ export function refuseConfigNames(where: string, config: unknown): void {
 export function refuseCreateGnlNames(config: CreateGnlConfig): void {
   refuseConfigNames('createGnl', config);
   refuseUnknownNames('createGnl: timeouts', config.timeouts, TIMEOUT_NAMES);
+  refuseRunLimitNames('createGnl: limits', config.limits);
   refuseUnknownNames('createGnl: stream', config.stream, STREAM_NAMES);
   for (const [name, a] of Object.entries(config.agents ?? {})) {
     refuseUnknownNames(`createGnl: agents.${name}`, a, AGENT_NAMES, AGENT_NAME_NOTES);
+    assertStepBound(`createGnl: agents.${name}`, a?.maxSteps);
     refuseUnknownNames(`createGnl: agents.${name}.scorerSampling`, a?.scorerSampling, SCORER_SAMPLING_NAMES);
   }
   for (const [name, n] of Object.entries(config.networks ?? {})) refuseUnknownNames(`createGnl: networks.${name}`, n, NETWORK_NAMES);
@@ -152,8 +173,10 @@ export function refuseRunNames(where: string, opts: RunOptions): void {
  * limits. One reader of RunLimits, so a limit added to the type is checked everywhere at once.
  */
 export function refuseRunLimitNames(where: string, limits: RunLimits | undefined): void {
-  if (limits === null || typeof limits !== 'object') return;
-  refuseUnknownNames(where, limits, LIMIT_NAMES);
+  if (limits === null || limits === undefined) return;
+  if (typeof limits !== 'object') return assertLimitValues(where, limits);
+  refuseUnknownNames(where, limits, LIMIT_NAMES, REMOVED_LIMIT_NAMES);
+  assertLimitValues(where, limits);
   refuseUnknownNames(`${where}.loopDetection`, limits.loopDetection, LOOP_NAMES);
   const dup = limits.sideEffectDuplicates;
   if (dup && typeof dup === 'object') {
@@ -192,12 +215,14 @@ export const BUDGET_LIMIT_NAMES = optionNames<NonNullable<Parameters<typeof impo
 export const ASSERT_BUDGET_NAMES = optionNames<NonNullable<Parameters<typeof import('./budget.js').assertBudget>[1]>>()(['orgId', 'fallback', 'costCache', 'strictSuspendedCost']);
 export const COMPENSATE_RUN_NAMES = optionNames<NonNullable<Parameters<typeof import('./compensation.js').compensateRun>[1]>>()(['journal', 'tools', 'dryRun']);
 export const AGENT_TOOL_NAMES = optionNames<NonNullable<Parameters<typeof import('./agent-tool.js').createAgentTool>[0]>>()(['journal', 'model', 'tools', 'system', 'guard', 'maxSteps', 'limits', 'actor', 'channel', 'toolPolicy', 'approvals', 'parentRunId']);
-export const PURGE_RUN_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').purgeRun>[3]>>()(['ownershipTrace']);
+export const PURGE_RUN_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').purgeRun>[3]>>()([]);
 export const PURGE_THREAD_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').purgeThread>[2]>>()(['memory', 'vectors', 'allowInFlight']);
-export const PURGE_ORGANIZATION_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').purgeOrganization>[2]>>()(['erasers', 'memory', 'now']);
+export const PURGE_ORGANIZATION_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').purgeOrganization>[2]>>()(['erasers', 'memory']);
+export const PURGE_CROSS_RUN_CLAIMS_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').purgeCrossRunClaims>[1]>>()(['orgId', 'batchSize']);
 export const PURGE_RESOURCE_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').purgeResource>[2]>>()(['vectors', 'memory', 'outsideOrganizations']);
 export const RETENTION_SWEEPER_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').createRetentionSweeper>[1]>>()(['intervalMs', 'sweep', 'logSweep', 'onError']);
-export const SWEEP_RUNS_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').sweepRuns>[1]>>()(['olderThanMs', 'keepSuspended', 'suspendedTtlMs', 'tombstones', 'now']);
+export const SWEEP_RUNS_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').sweepRuns>[1]>>()(['olderThanMs', 'keepSuspended', 'suspendedTtlMs', 'tombstoneTtlMs', 'now']);
+export const PREVIEW_SWEEP_RUNS_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').previewSweepRuns>[1]>>()(['olderThanMs', 'keepSuspended', 'suspendedTtlMs', 'now']);
 export const SWEEP_LOG_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').sweepLog>[2]>>()(['olderThanMs', 'markerFor', 'now']);
 export const SWEEP_THREADS_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').sweepThreads>[1]>>()(['olderThanMs', 'now']);
 export const RUN_COST_NAMES = optionNames<NonNullable<Parameters<typeof import('./cost.js').getRunCost>[2]>>()(['modelId', 'pricing']);
@@ -217,12 +242,12 @@ export const LIST_LOG_NAMES = optionNames<NonNullable<Parameters<typeof import('
 export const TAINT_GUARDIAN_NAMES = optionNames<Parameters<typeof import('./guard.js').taintGuardian>[0]>()(['sensitiveTools', 'onTainted', 'otherwise']);
 export const POLICY_GUARD_NAMES = optionNames<NonNullable<Parameters<typeof import('./policy.js').policyGuard>[1]>>()(['key', 'fallback']);
 export const ROLLOVER_NAMES = optionNames<NonNullable<Parameters<typeof import('./rollover.js').rolloverRun>[2]>>()(['newRunId', 'carry']);
-export const ERASE_SUBJECT_NAMES = optionNames<NonNullable<Parameters<typeof import('./erase.js').eraseSubject>[2]>>()(['orgId', 'erasers', 'memory']);
-export const RESERVED_ROOT_THREADS_NAMES = optionNames<NonNullable<Parameters<typeof import('./erase.js').findReservedRootThreads>[1]>>()(['resourceId']);
+export const ATTACH_VECTOR_STORE_NAMES = optionNames<NonNullable<Parameters<typeof import('./attached-vectors.js').attachVectorStore>[2]>>()(['name']);
+export const ERASE_SUBJECT_NAMES = optionNames<NonNullable<Parameters<typeof import('./erase.js').eraseSubject>[2]>>()(['orgId', 'erasers', 'memory', 'deleteCrossRunCalls']);
+export const FIND_ERASURES_NAMES = optionNames<NonNullable<Parameters<typeof import('./erase.js').findErasures>[2]>>()(['orgId']);
 export const SUBJECT_RUNS_NAMES = optionNames<NonNullable<Parameters<typeof import('./erase.js').subjectRuns>[2]>>()(['orgId']);
 export const CANCEL_RUN_NAMES = optionNames<NonNullable<Parameters<typeof import('./cancel.js').cancelAgentRun>[2]>>()(['reason']);
 export const SUITE_CONSISTENCY_NAMES = optionNames<NonNullable<Parameters<typeof import('./suite-consistency.js').assertSuiteConsistent>[0]>>()(['packages', 'onMismatch', 'fromDir']);
-export const COMPOSITE_NAMES = optionNames<NonNullable<Parameters<typeof import('./storage.js').composite>[0]>>()(['default', 'overrides']);
 export const TOOL_CALLING_MODEL_NAMES = optionNames<NonNullable<Parameters<typeof import('./mock-model.js').toolCallingModel>[0]>>()(['toolName', 'input', 'calls', 'doneText']);
 export const SEMANTIC_IDENTITY_NAMES = optionNames<NonNullable<import('./types.js').ToolDurability['semanticIdentity']>>()(['keys', 'describe', 'amountFields', 'discriminatorFields']);
 export const CONFIRM_NAMES = optionNames<Exclude<Extract<NonNullable<import('./types.js').ToolDurability['confirm']>, object>, (...a: never[]) => unknown>>()(['reason']);
@@ -249,13 +274,9 @@ type StorageAdopt = NonNullable<Parameters<import('./in-memory-storage.js').InMe
 export const ADOPT_INTO_ORG_NAMES = optionNames<StorageAdopt>()(['dryRun', 'allowUnregistered', 'allowInFlight']);
 export const COMPACT_NAMES = optionNames<NonNullable<Parameters<import('./postgres-storage.js').PostgresStorage['compact']>[0]>>()(['full']);
 export const UPGRADE_NAMES = optionNames<import('./upgrade.js').UpgradeOptions>()(['only', 'dryRun']);
-export const LIST_KEYS_NAMES = optionNames<NonNullable<Parameters<import('./journal.js').InMemoryJournal['listKeys']>[1]>>()(['limit']);
-export const LIST_OWNER_RECORDS_NAMES = optionNames<NonNullable<Parameters<import('./journal.js').InMemoryJournal['listOwnerRecords']>[1]>>()(['prefix']);
-export const LIST_STALE_RUNS_NAMES = optionNames<NonNullable<Parameters<import('./journal.js').InMemoryJournal['listStaleRuns']>[1]>>()(['includeSuspended']);
 export const COUNT_RUNS_NAMES = optionNames<NonNullable<Parameters<import('./journal.js').InMemoryJournal['countRuns']>[0]>>()(['runIdPrefix']);
 export const LIST_RUNS_CHANGED_NAMES = optionNames<NonNullable<Parameters<import('./journal.js').InMemoryJournal['listRunsChangedSince']>[1]>>()(['limit', 'since', 'runIdPrefix']);
-export const JOURNAL_CONFORMANCE_NAMES = optionNames<import('./testing.js').JournalConformanceOptions>()(['describe', 'it', 'timeout', 'exactClaim', 'pageWalk', 'clock']);
-export const STORAGE_CONFORMANCE_NAMES = optionNames<import('./testing.js').StorageConformanceOptions>()(['describe', 'it', 'timeout', 'exactClaim', 'pageWalk', 'clock', 'ports', 'workCas', 'serialisesAppends', 'reopen']);
+export const STORAGE_CONFORMANCE_NAMES = optionNames<import('./testing.js').StorageConformanceOptions>()(['describe', 'it', 'timeout', 'ports', 'reopen']);
 export const VECTOR_STORE_CONFORMANCE_NAMES = optionNames<import('./vector-conformance.js').VectorStoreConformanceOptions>()(['describe', 'it', 'timeout', 'exactClaim']);
 
 export const DRAIN_NAMES = optionNames<import('./drain.js').DrainOptions>()(['deadlineMs']);

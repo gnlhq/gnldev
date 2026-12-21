@@ -13,13 +13,17 @@
 // On a door that READS or CONTINUES a run, all three answer alike. On a door that STARTS a run, an absent
 // ordinary id is the caller's to start (it must keep working), so there the foreign and the engine ids
 // answer alike and the ordinary one starts a run.
-import { describe, it, expect } from 'vitest';
-import { InMemoryStorage } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryStorage, toJournal } from '@gnldev/durable';
+import { runOwnerOf } from '../../durable/src/run-identity.js';
 import { workflow, step, waitForResume } from '@gnldev/workflow';
 import { createRestApi } from '../src/index.js';
 import { createChatRoute, chatSurface } from '../../chat-adapter/src/index.js';
 import { createAguiRoute, aguiSurface } from '../../agui/src/route.js';
 import { createA2AServer } from '../../a2a/src/server.js';
+
+// ONE copy of durable: the storage made here, the doors under test and the store read share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const model: any = {
@@ -118,7 +122,7 @@ describe('no door tells a stranger that a run exists', () => {
       expect(foreign.body).not.toContain('ALICE');
       for (const id of ENGINE_IDS) {
         expect(await wire(await door.call(s, id), id), `${name}: '${id}' vs a foreign run`).toEqual(foreign);
-        expect(await (s.storage.runs as any).listKeys(id)).toEqual([]);
+        expect((await runOwnerOf(toJournal(s.storage) as never, id)).state, `'${id}' was born by a stranger's request`).toBe('missing');
       }
       const ordinary = await door.call(s, ORDINARY);
       if (door.starts) {

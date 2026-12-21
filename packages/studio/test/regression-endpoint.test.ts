@@ -23,7 +23,7 @@ describe('GET /runs/:id/regression/:otherId', () => {
     const journal = new InMemoryJournal();
     await runDurable({ runId: 'r1', journal, model: mockModel('same'), prompt: 'x' } as any);
     await runDurable({ runId: 'r2', journal, model: mockModel('same'), prompt: 'x' } as any);
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     const res = await call(app, '/runs/r1/regression/r2');
     expect(res.status).toBe(200);

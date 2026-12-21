@@ -1,11 +1,15 @@
 // The optimizer tab's routes: on only when the host gives `optimizer`; every call handed THIS request's
 // org-scoped reader (an organization's admin diagnoses and replays its own runs, never another's); a
 // replay calls a model, so it takes 'write', is validated against what the host offers, and is audited.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, withOrg } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
 import { PLATFORM_ADMIN_ROLE } from '@gnldev/auth';
 import { createStudioApi, type StudioOptimizer } from '../src/server.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the seeding helper and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const authProvider = {
   authenticate: (req: Request) => {
@@ -23,9 +27,7 @@ const AS = { acme: { authorization: 'Bearer acme' }, globex: { authorization: 'B
 async function seeded() {
   const j = new InMemoryJournal();
   for (const [org, run] of [['acme', 'r-acme'], ['globex', 'r-globex']] as const) {
-    await j.put(`org:${org}:${run}:input`, { prompt: 'hi', agent: 'support', at: 1 });
-    await j.put(`org:${org}:${run}:model:0`, { content: [{ type: 'text', text: 'ok' }], finishReason: 'stop', usage: { inputTokens: { total: 10 }, outputTokens: { total: 1 } } });
-    await j.put(`org:${org}:${run}:outcome`, { status: 'completed', at: 3 });
+    await seedModelStep(withOrg(j as never, org), run, { content: [{ type: 'text', text: 'ok' }], finishReason: 'stop', usage: { inputTokens: { total: 10 }, outputTokens: { total: 1 } } }, { entityName: 'support' });
   }
   return j;
 }
@@ -49,12 +51,12 @@ const post = (app: any, path: string, body: unknown, headers: Record<string, str
 
 describe('the optimizer tab', () => {
   it('capabilities.optimizer only when the host gives one; without it every route answers 501', async () => {
-    const off = createStudioApi({ reader: await seeded() });
+    const off = createStudioApi({ allowOpenAccess: true, reader: await seeded() });
     expect((await (await call(off, '/capabilities')).json()).optimizer).toBe(false);
     expect((await call(off, '/optimizer')).status).toBe(501);
     expect((await call(off, '/optimizer/diagnosis?agent=support')).status).toBe(501);
     expect((await post(off, '/optimizer/replay', { agent: 'support', model: 'cheap/model' })).status).toBe(501);
-    const on = createStudioApi({ reader: await seeded(), optimizer: recordingOptimizer().optimizer });
+    const on = createStudioApi({ allowOpenAccess: true, reader: await seeded(), optimizer: recordingOptimizer().optimizer });
     expect((await (await call(on, '/capabilities')).json()).optimizer).toBe(true);
     expect(await (await call(on, '/optimizer')).json()).toEqual({ agents: ['support'], models: ['cheap/model'] });
   });
@@ -71,7 +73,7 @@ describe('the optimizer tab', () => {
 
   it('a replay is validated against what the host offers, and audited', async () => {
     const { optimizer, replays } = recordingOptimizer();
-    const app = createStudioApi({ reader: await seeded(), optimizer });
+    const app = createStudioApi({ allowOpenAccess: true, reader: await seeded(), optimizer });
     expect((await post(app, '/optimizer/replay', { agent: 'support', model: 'pricey/model' })).status).toBe(400);
     expect((await post(app, '/optimizer/replay', { agent: 'nobody', model: 'cheap/model' })).status).toBe(400);
     expect((await post(app, '/optimizer/replay', { agent: 'support', model: 'cheap/model', limit: 51 })).status).toBe(400);
@@ -95,7 +97,7 @@ describe('the optimizer tab', () => {
   });
 
   it('a diagnosis names an agent the host offers', async () => {
-    const app = createStudioApi({ reader: await seeded(), optimizer: recordingOptimizer().optimizer });
+    const app = createStudioApi({ allowOpenAccess: true, reader: await seeded(), optimizer: recordingOptimizer().optimizer });
     expect((await call(app, '/optimizer/diagnosis')).status).toBe(400);
     expect((await call(app, '/optimizer/diagnosis?agent=nobody')).status).toBe(404);
   });

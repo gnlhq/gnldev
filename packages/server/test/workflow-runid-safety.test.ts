@@ -10,7 +10,7 @@
 // CALLER_CONFLICT_CODES ailesinde (409 + `thread_owner_mismatch`, `resumable` YOK — retry temizlemez),
 // runId süzgeci ise sade bir Error, rotanın son çaresi olan 400'e düşüyor. İkisi de 4xx.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { InMemoryJournal, runOwnerOf } from '@gnldev/durable';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
 
@@ -26,11 +26,11 @@ const post = (api: any, body: unknown) =>
 describe('/workflows/:name/run — kimlik kapıları HTTP tarafında', () => {
   it("rezerve runId 4xx döner ve `mem:input` journal'a yazılmaz", async () => {
     const journal = new InMemoryJournal();
-    const api = createRestApi({ journal, workflows: { w: wf } } as never);
+    const api = createRestApi({ journal, workflows: { w: wf } } as never, { allowOpenAccess: true });
     const res = await post(api, { runId: 'mem', resourceId: 'mallory', input: {} });
     expect(res.status).toBe(400);
     expect((await res.json() as any).error).toMatch(/reserved key family/);
-    expect(await journal.get('mem:input')).toBeUndefined();
+    expect((await runOwnerOf(journal as never, 'mem')).state).toBe('missing');
   });
 
   it("another user's thread is refused with thread_owner_mismatch, before anything is written", async () => {
@@ -39,21 +39,23 @@ describe('/workflows/:name/run — kimlik kapıları HTTP tarafında', () => {
       journal,
       memory: { getMessages: async () => [], append: async () => {}, getThreadResource: async () => 'u-ayse' },
       workflows: { w: wf },
-    } as never);
+    } as never, { allowOpenAccess: true });
     const res = await post(api, { runId: 'hj-1', resourceId: 'mallory', threadId: 't-ayse', input: {} });
     // The server's thread gate answers first now (403), as on the agent doors; same code as the engine's 409.
     expect(res.status).toBe(403);
     const body = await res.json() as any;
     expect(body.code).toBe('thread_owner_mismatch');
     expect(body.resumable).toBeUndefined(); // yeniden deneme bunu temizlemez
-    expect(await journal.get('hj-1:input')).toBeUndefined();
+    expect((await runOwnerOf(journal as never, 'hj-1')).state).toBe('missing');
   });
 
   it('sıradan koşum eskisi gibi 200', async () => {
     const journal = new InMemoryJournal();
-    const api = createRestApi({ journal, workflows: { w: wf } } as never);
+    const api = createRestApi({ journal, workflows: { w: wf } } as never, { allowOpenAccess: true });
     const res = await post(api, { runId: 'ok-1', resourceId: 'u-ayse', input: {} });
     expect(res.status).toBe(200);
     expect((await res.json() as any).ok).toBe(true);
+    // Control: an ordinary run does leave its record, so the two `missing` answers above are a refusal's doing.
+    expect((await runOwnerOf(journal as never, 'ok-1')).state).toBe('owned');
   });
 });

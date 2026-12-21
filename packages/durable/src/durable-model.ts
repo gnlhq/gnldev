@@ -1,15 +1,21 @@
 import { wrapLanguageModel, simulateReadableStream } from 'ai';
-import { requestOf, bornOnFirstWrite } from './run-identity.js';
+import { requestOf, bornOnFirstWrite, birthBeforeStoreWrite } from './run-identity.js';
 import type { LanguageModelV4, LanguageModelV4CallOptions, LanguageModelV4Middleware } from '@ai-sdk/provider';
-import { argsHash, stableStringify } from './hash.js';
+import { argsHash } from './hash.js';
+import { approxTokens, usageAndCostFromModelValue } from './cost.js';
 import { stepMinter, renameAnswerPart, restoreProviderIds } from './call-identity.js';
 import { ctxGet, runKeys } from './journal.js';
-import { AttemptLost, compareAndSet } from './attempt.js';
-import { stampFormat } from './format.js';
+import { scopeOf, type StoreScope } from './store-scope.js';
+import { runEpochOf } from './call-row.js';
+import { moneyOfUsd } from './store/steps/rules.js';
+import type { StepClaim, StepSpend } from './store/steps/types.js';
+import { effectivePricingTable } from './pricing.js';
+import { AttemptLost } from './attempt.js';
+import { stampFormat, upgradeFormat } from './format.js';
 import { enforceStepLimits } from './limits.js';
 import { assertNotCanceled } from './cancel.js';
 import { isDraining, RunDrainedError, procStampFor, bindOwnLiveness } from './process-liveness.js';
-import { claimIsLive, newHoldId, holdHere, releaseHold } from './liveness.js';
+import { holderIsLive, newHoldId, holdHere, releaseHold } from './liveness.js';
 import { assertNotErased } from './erasure-fence.js';
 import { settleModelContent } from './time-travel.js';
 import { RunBusyError, RunUnfinishedError, upstreamFailure, withUpstreamModel } from './errors.js';
@@ -27,16 +33,17 @@ import { DURABLE_MODEL_NAMES, EXCLUSIVE_STEP_NAMES } from './option-names.js';
  * key is reused → retries do not shift the replay key.
  */
 
-// Model-step write-ahead claim record — SAME IDEA as durableTool's 'running'/'succeeded'/'failed'
-// claim pattern, but carries a model-specific field (reqHash).
-type ModelClaimRecord = { status: 'running' | 'succeeded' | 'failed'; startedAt: number; reqHash?: string };
+// THE MODEL STEP ON THE STORE (B4 S2.3): a model step's claim, its answer and a streamed step's partial copy are the
+// store's `steps` row (store/steps), written and read through the journal's port; a journal without one is refused by
+// name (StorePortMissingError). A 0.18 store's `<runId>:model:<n>` keys are moved onto the store once, by `gnl upgrade`;
+// nothing here reads them.
 
 /**
  * the core-hardening review (opt-in): model-step exclusivity. When enabled, the worker that LOSES the
- * claim race gets a `RunBusyError` if the existing record is 'running' and FRESH (startedAt newer
- * than ttlMs ago) → prevents duplicate `doGenerate` (double token cost) under concurrent multi-resume.
- * STALE 'running' (crashed owner) continues with the existing behavior — the fast crash-resume window
- * is NOT BROKEN.
+ * claim race gets a `RunBusyError` if the existing claim is 'running' and its holder is alive (the claim names
+ * this process and this call; with no answer from the store's liveness, its renewal is younger than ttlMs) →
+ * prevents duplicate `doGenerate` (double token cost) under concurrent multi-resume. A claim whose holder is
+ * gone (crashed owner) is taken over — the fast crash-resume window is NOT BROKEN.
  */
 export type ExclusiveStepOptions = { ttlMs?: number };
 
@@ -56,69 +63,109 @@ export type DurableModelOptions = {
 // §5.3: default for the "fresh running" threshold — same order of magnitude as run-lock TTLs (seconds).
 const DEFAULT_EXCLUSIVE_TTL_MS = 30_000;
 
-// H2: use the storage's own clock if available (clock-skew-resistant TTL decision), otherwise Date.now.
-async function journalNow(ctx: DurableCtx): Promise<number> {
-  return ctx.journal.now ? ctx.journal.now() : Date.now();
+/**
+ * The claim one attempt at a model step holds: its token (`hold`, a new one at every take, PF9), whether the
+ * store took it (`held`: a non-exclusive take that met another's claim three times goes on without one, as
+ * today's unconditional put let two attempts call the model), the claim's number (`claimNo`, a late report's key)
+ * and the run's attempt epoch it was taken under.
+ */
+type ModelClaim = { hold: string; held: boolean; claimNo: number; epoch: number };
+
+/** A step as recorded on the store: its record. */
+type RecordedStep = { record: unknown };
+
+/** The store a model step is written through: the journal's port (refused by name when it has none). */
+function stepStore(ctx: DurableCtx): Promise<StoreScope> {
+  return scopeOf(ctx.journal, 'withDurableModel');
 }
 
 /**
- * The claim one attempt at a model step wrote: its later writes to the claim are compare-and-sets over
- * exactly this value, so an attempt whose claim was taken over writes nothing over the taker's.
+ * THE STEP AS RECORDED on the store: the run's replay snapshot (its model entries are the store's rows, read once at
+ * the resume), else the store's row. Undefined: the step has no answer.
  */
-type ModelClaim = { hold: string | undefined; mine: ModelClaimRecord };
+async function readStep(ctx: DurableCtx, s: StoreScope, step: number): Promise<RecordedStep | undefined> {
+  const key = runKeys.model(ctx.runId, step);
+  if (ctx.replayCache?.has(key)) {
+    const v = await ctxGet<unknown>(ctx, key);
+    if (v !== undefined) return { record: v };
+  }
+  const row = await s.store.steps.readModelStep({ ...s.at, runId: ctx.runId, step });
+  return row?.record !== undefined ? { record: upgradeFormat(row.record, key) } : undefined;
+}
 
 /**
- * §5.3: write the model-step 'running' claim — with an optional exclusivity gate.
+ * §5.3: take the model step's 'running' claim on the store's row — with an optional exclusivity gate.
  *
- * exclusive OFF (default): unconditional `put` (overwrites), never throws. Two attempts may then call
- * the model for one step; the step is still answered once (`answerStep`).
- * exclusive ON: tries an atomic `claim` (putIfAbsent); if lost, checks the existing record:
- * 'running' + LIVE (`claimIsLive`: held by an attempt in this process, or by a live process, else younger than
- *     ttlMs) → `RunBusyError` (another worker is processing that step).
- * 'running' + STALE / 'failed' / other → taken over by compare-and-set over the record read (the
- *     double-call risk is deliberately accepted — the FAST resume after a real crash happens in this
- *     window). Two takers of one stale claim: one wins, the other meets a live claim and is busy.
- * NOTE: RunBusyError is thrown WITHOUT touching the claim (the record belongs to the other worker) and
- * since it's not an APICallError, it isn't swallowed by the AI SDK's retry — it reaches the caller as-is.
+ * exclusive OFF (default): the take writes over any claim that is not an answer, never busy. Two attempts may
+ * then call the model for one step; the step is still answered once (`answerOnStore`).
+ * exclusive ON: a 'running' claim whose holder is ALIVE (`holderIsLive`: held by an attempt in this process, or by a
+ * live process; with no answer, renewed within ttlMs by the store's clock) → `RunBusyError`. A claim whose holder is
+ * gone, a failed one, a released one → taken over, with a new token. Two takers of one stale claim: one wins, the
+ * other meets a live claim and is busy.
+ * A step already answered is handed back (`answered`): the caller replays it, nothing is written.
  */
 async function acquireModelClaim(
   ctx: DurableCtx,
-  claimKey: string,
+  s: StoreScope,
+  step: number,
   reqHash: string | undefined,
   exclusive: ExclusiveStepOptions | undefined,
-): Promise<ModelClaim> {
-  if (!exclusive) {
-    const mine: ModelClaimRecord = { status: 'running', startedAt: Date.now(), reqHash };
-    await ctx.journal.put(claimKey, mine);
-    return { hold: undefined, mine };
-  }
+): Promise<ModelClaim | { answered: unknown }> {
+  // A primitive's run is born at its first record (run-identity.ts): the store keeps a step only under a run it holds.
+  await birthBeforeStoreWrite(ctx.journal, ctx.runId);
   // The claim names this process and this call (liveness.ts): a holder that stalls past the step TTL keeps
   // it — judged by the one rule every claim is judged by, not by its age alone.
-  await bindOwnLiveness(ctx.journal);
-  const ttlMs = exclusive.ttlMs ?? DEFAULT_EXCLUSIVE_TTL_MS;
-  for (let round = 0; ; round++) {
-    const now = await journalNow(ctx);
+  if (exclusive) await bindOwnLiveness(ctx.journal);
+  const proc = (procStampFor(ctx.journal) as { proc?: string }).proc;
+  const ttlMs = exclusive?.ttlMs ?? DEFAULT_EXCLUSIVE_TTL_MS;
+  const isLive = async (c: StepClaim): Promise<boolean> =>
+    (await holderIsLive({ ...(c.holdId !== null ? { hold: c.holdId } : {}), ...(c.processId !== null ? { proc: c.processId } : {}) }, ctx.journal)) ?? c.liveByAge;
+  let last: { epoch: number; attempts: number } = { epoch: 0, attempts: 0 };
+  for (let round = 0; round < 3; round++) {
     const hold = newHoldId();
-    const mine = { status: 'running' as const, startedAt: now, reqHash, ...procStampFor(ctx.journal), hold };
-    const existing = await ctx.journal.get<ModelClaimRecord & { proc?: string; hold?: string }>(claimKey);
-    const busy = existing !== undefined && (await claimIsLive(existing, now, ttlMs, ctx.journal));
-    // STALE running (crash) / failed (retry) / leftover succeeded → taken over, over the record read.
-    if (!busy && (await compareAndSet(ctx.journal, claimKey, existing, mine))) {
+    const epoch = await runEpochOf(s, ctx.runId);
+    const out = await s.store.steps.claimModelStep({
+      ...s.at, runId: ctx.runId, step, attemptEpoch: epoch, holdId: hold, ...(proc !== undefined ? { processId: proc } : {}),
+      ...(reqHash !== undefined ? { reqHash } : {}), ...(exclusive ? { exclusive: { ttlMs, isLive } } : {}),
+    });
+    if (out.outcome === 'taken') {
       holdHere(hold, ctx.journal);
-      return { hold, mine };
+      return { hold, held: true, claimNo: out.attempts, epoch };
     }
     releaseHold(hold, ctx.journal); // not written: this round's id is given back
-    if (busy || round >= 2) {
-      throw new RunBusyError(
-        `model step '${claimKey}' is being processed by another worker (claim ${now - (existing?.startedAt ?? now)}ms old, ttl ${ttlMs}ms)`,
-      );
+    if (out.outcome === 'answered') return { answered: out.record };
+    if (out.outcome === 'stale') continue; // a takeover moved the run's attempt meanwhile: taken again under it
+    if (out.outcome === 'ended') {
+      // A run with a final ending starts no model step (the store's gate; the cancel flag names a cancel's reason).
+      await assertNotCanceled(ctx.journal, ctx.runId);
+      throw new Error(`@gnldev/durable: run '${ctx.runId}' has ended; model step ${step} was NOT called`);
     }
+    if (out.outcome === 'no-run') throw new AttemptLost(runKeys.model(ctx.runId, step)); // the run went away under this attempt (an erasure)
+    if (out.outcome !== 'busy') continue;
+    if (exclusive) {
+      throw new RunBusyError(`model step '${runKeys.model(ctx.runId, step)}' is being processed by another worker (claim ${out.claim.attempts}, ttl ${ttlMs}ms)`);
+    }
+    last = { epoch, attempts: out.claim.attempts };
   }
+  // An exclusive step is never called without its claim (three takes lost to a moving attempt epoch).
+  if (exclusive) throw new RunBusyError(`model step '${runKeys.model(ctx.runId, step)}' could not be claimed: the run's attempt moved under three takes`);
+  // Without exclusivity a busy take is another take racing this one: the model is called beside it, as today's
+  // unconditional put allowed, and the step is answered once (the answer is first-wins, with no condition on the holder).
+  return { hold: newHoldId(), held: false, claimNo: last.attempts, epoch: last.epoch };
 }
 
 /** The claim's outcome, written over this attempt's own claim only: one that was taken over is the taker's to settle. */
-async function settleModelClaim(ctx: DurableCtx, claimKey: string, claimed: ModelClaim, status: 'succeeded' | 'failed', reqHash: string | undefined): Promise<void> {
-  await compareAndSet(ctx.journal, claimKey, claimed.mine, { status, startedAt: Date.now(), reqHash });
+async function settleModelClaim(ctx: DurableCtx, s: StoreScope, step: number, claimed: ModelClaim, status: 'succeeded' | 'failed'): Promise<void> {
+  if (!claimed.held) return;
+  await s.store.steps.settleModelStep({ ...s.at, runId: ctx.runId, step, holdId: claimed.hold, state: status });
+}
+
+/** What one model call cost, as the provider reported it, priced by the store's price table: the counters' units. */
+async function spendOf(ctx: DurableCtx, record: unknown): Promise<StepSpend | undefined> {
+  const u = usageAndCostFromModelValue(record, { pricing: await effectivePricingTable(ctx.journal) });
+  if (!u) return undefined;
+  const whole = (n: number) => (Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0);
+  return { inputTokens: whole(u.inputTokens), outputTokens: whole(u.outputTokens), totalTokens: whole(u.totalTokens), costUsd: moneyOfUsd(u.costUsd), model: u.modelId };
 }
 
 /**
@@ -130,24 +177,37 @@ async function settleModelClaim(ctx: DurableCtx, claimKey: string, claimed: Mode
  * set of side effects beside the first (measured: two charges for one step). The answer is the run's
  * history; nothing writes over it.
  *
- * `mine` is what this attempt has tried to write to the step so far (the write-ahead copies of its own
- * stream; empty on the generate path): the next write is a compare-and-set over the last of them. A
- * write whose outcome it never saw (the journal threw) may or may not have landed, so what stands
- * there is read: nothing, or a copy of its own, is still its own to write over. Returns the step's
- * answer as recorded — this attempt's own when it won, or the one that was there (`lost: true`).
+ * On the store's row (`answerModelStep`): first wins over no answer, or over this attempt's own partial copy (its
+ * token); a retry after a commit it never saw finds its own token (`own`). The spend is counted in the same
+ * transaction — the winner's on the run and its request, a loser's once through its late report. Returns the
+ * step's answer as recorded — this attempt's own when it won, or the one that was there (`lost: true`).
  */
-async function answerStep(ctx: DurableCtx, key: string, mine: object[], next: object): Promise<{ lost: boolean; recorded: unknown }> {
-  let expected: unknown = mine[mine.length - 1];
-  mine.push(next);
-  for (let round = 0; round < 3; round++) {
-    if (await compareAndSet(ctx.journal, key, expected, next)) return { lost: false, recorded: next };
-    const raw = await ctx.journal.get<unknown>(key);
-    if (raw !== undefined && !mine.some((m) => stableStringify(m) === stableStringify(raw))) break;
-    expected = raw;
-  }
-  const recorded = await ctxGet<unknown>(ctx, key);
-  if (recorded === undefined) throw new AttemptLost(key); // the step's record went away under this attempt (an erasure)
-  return { lost: true, recorded };
+async function answerOnStore(ctx: DurableCtx, s: StoreScope, step: number, claimed: ModelClaim, record: object): Promise<{ lost: boolean; recorded: unknown }> {
+  const key = runKeys.model(ctx.runId, step);
+  const spend = await spendOf(ctx, record);
+  const out = await s.store.steps.answerModelStep({
+    ...s.at, runId: ctx.runId, step, holdId: claimed.hold, attemptEpoch: claimed.epoch, claimNo: claimed.claimNo, record,
+    ...(spend ? { spend } : {}), requestRootId: ctx.identity ? requestOf(ctx.identity) : ctx.runId,
+  });
+  if (out.outcome === 'won' || out.outcome === 'own') return { lost: false, recorded: record };
+  // The run went away under this attempt (an erasure): its spend went to the request's late report.
+  if (out.outcome === 'run-deleted' || out.recorded === undefined) throw new AttemptLost(key);
+  return { lost: true, recorded: upgradeFormat(out.recorded, key) };
+}
+
+/**
+ * A streamed step's write-ahead copy at a tool call (PL98f): over nothing, or over this attempt's own last copy.
+ * False: another attempt's copy or answer stands.
+ */
+async function copyOnStore(ctx: DurableCtx, s: StoreScope, step: number, claimed: ModelClaim, record: object): Promise<boolean> {
+  const out = await s.store.steps.recordPartialCopy({ ...s.at, runId: ctx.runId, step, holdId: claimed.hold, record });
+  return out.outcome === 'written';
+}
+
+/** THE CHARGE (PL99b): a replay that reads a partial record of the store charges its estimate once. */
+async function chargeIfPartial(ctx: DurableCtx, s: StoreScope, step: number, hit: RecordedStep): Promise<void> {
+  if ((hit.record as { partial?: unknown } | null)?.partial !== true) return;
+  await s.store.steps.chargePartialEstimate({ ...s.at, runId: ctx.runId, step, pricing: { pricing: await effectivePricingTable(ctx.journal) } });
 }
 
 // DETERMINISTIC components of the model request: messages/tool schema/sampling parameters.
@@ -205,14 +265,16 @@ function safeRequestHash(params: LanguageModelV4CallOptions): string | undefined
  */
 async function warnOnModelDivergence(
   ctx: DurableCtx,
-  claimKey: string,
-  key: string,
+  s: StoreScope,
+  step: number,
   reqHash: string | undefined,
   label: string,
 ): Promise<void> {
   if (ctx.replay !== 'strict' || reqHash === undefined) return;
-  const claimed = await ctxGet<ModelClaimRecord>(ctx, claimKey);
-  if (claimed?.reqHash !== undefined && claimed.reqHash !== reqHash) {
+  const key = runKeys.model(ctx.runId, step);
+  // The claim's hash, on the step's row.
+  const claimed = (await s.store.steps.readModelStep({ ...s.at, runId: ctx.runId, step }))?.reqHash;
+  if (claimed !== undefined && claimed !== reqHash) {
     console.warn(`@gnldev/durable: divergence — ${label} (${key}) produced a different request on replay (informational; run not stopped)`);
   }
 }
@@ -341,7 +403,7 @@ function asStreamRecord(hit: unknown): StreamStepRecord {
   return { parts, rest };
 }
 
-function asGenerateRecord(hit: unknown): unknown {
+export function asGenerateRecord(hit: unknown): unknown {
   const h = hit as StreamStepRecord;
   if (!Array.isArray(h?.parts)) return hit;
   const parts = completeIfTruncated(h) as any[];
@@ -451,18 +513,17 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
       return prompt === params.prompt ? params : { ...params, prompt: prompt as typeof params.prompt };
     },
     wrapGenerate: async ({ doGenerate, params }) => {
-      const key = runKeys.model(ctx.runId, step);
-      // Invisible to parseJournalKey (runKeys.proc) → does NOT AFFECT reader/time-travel/forkRun;
-      // only this middleware's write-ahead ledger.
-      const claimKey = runKeys.proc(ctx.runId, `__gnl_model_claim:${step}`);
+      const s = await stepStore(ctx);
       const reqHash = safeRequestHash(params);
-      const hit = await ctxGet(ctx, key);
-
-      if (hit !== undefined) {
+      const hit = await readStep(ctx, s, step);
+      // A step recorded already is replayed: read as the content it generated (asGenerateRecord), the divergence
+      // checked, the limits checked again.
+      const replay = async (recorded: RecordedStep): Promise<Awaited<ReturnType<typeof doGenerate>>> => {
         // A step the stream path journaled is read as the content it generated (see asGenerateRecord).
-        const generated = asGenerateRecord(hit);
+        const generated = asGenerateRecord(recorded.record);
         // Replay divergence — see warnOnModelDivergence documentation (opt-in, soft).
-        await warnOnModelDivergence(ctx, claimKey, key, reqHash, 'model step');
+        await warnOnModelDivergence(ctx, s, step, reqHash, 'model step');
+        await chargeIfPartial(ctx, s, step, recorded);
         step++;
         // Check on REPLAY too (not just on a fresh call) — if the same runId is called
         // repeatedly without the limit CHANGING, it re-throws IMMEDIATELY at the SAME step (progress
@@ -470,7 +531,8 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
         // is raised, this point is passed through.
         if (ctx.limits) await enforceStepLimits(ctx.journal as unknown as JournalReader, ctx.runId, ctx.limits, {}, ctx.identity ? requestOf(ctx.identity) : ctx.runId);
         return generated as Awaited<ReturnType<typeof doGenerate>>;
-      }
+      };
+      if (hit !== undefined) return replay(hit);
 
       // Write-ahead 'running' claim BEFORE the model call. Purpose: the crash window
       // BETWEEN the model response and journaling it becomes VISIBLE on resume (studio/time-travel can
@@ -492,8 +554,12 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
       if (isDraining()) throw new RunDrainedError(ctx.runId);
       // A new step spends budget: none left (the request's — a sibling may have used it), no step.
       if (ctx.limits) await enforceStepLimits(ctx.journal as unknown as JournalReader, ctx.runId, ctx.limits, {}, ctx.identity ? requestOf(ctx.identity) : ctx.runId, 'before');
-      const claimed = await acquireModelClaim(ctx, claimKey, reqHash, opts?.exclusiveStep);
+      const took = await acquireModelClaim(ctx, s, step, reqHash, opts?.exclusiveStep);
+      // Answered meanwhile (a twin, a takeover): this step's record, replayed.
+      if ('answered' in took) return replay({ record: upgradeFormat(took.answered, runKeys.model(ctx.runId, step)) });
+      const claimed = took;
       let result: Awaited<ReturnType<typeof doGenerate>>;
+      let recorded: object | undefined;
       try {
         // Y1: opt-in step timeout — a timeout falls into the catch, claim becomes 'failed' (retry key does not shift).
         const raw = opts?.stepTimeoutMs
@@ -506,13 +572,15 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
         const generated = Array.isArray(raw.content) ? { ...raw, content: raw.content.map((part) => renameAnswerPart(part, mint)) } : raw;
         // H13: format stamp (a copy — _v does not leak into result). The step is answered once: an
         // answer recorded meanwhile is this step's, and this attempt returns it instead of its own.
-        const answered = await answerStep(ctx, key, [], stampFormat({ ...(generated as object), ...configuredModelId }));
+        const mine = stampFormat({ ...(generated as object), ...configuredModelId });
+        const answered = await answerOnStore(ctx, s, step, claimed, mine);
         result = answered.lost ? (asGenerateRecord(answered.recorded) as typeof generated) : generated;
-        await settleModelClaim(ctx, claimKey, claimed, 'succeeded', reqHash);
+        if (!answered.lost) recorded = mine;
+        await settleModelClaim(ctx, s, step, claimed, 'succeeded');
       } catch (error) {
         // Transient error: mark the claim as 'failed' → the NEXT attempt (retry/resume) continues
         // immediately — the existing "retry does not shift the replay key" behavior is PRESERVED (step did not advance).
-        await settleModelClaim(ctx, claimKey, claimed, 'failed', reqHash);
+        await settleModelClaim(ctx, s, step, claimed, 'failed');
         throw explainMissingMethod(withUpstreamModel(error, model), model, 'doGenerate');
       } finally {
         releaseHold(claimed.hold, ctx.journal);
@@ -521,22 +589,24 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
       // Checked AFTER the step is SUCCESSFULLY journaled (journal is already consistent) —
       // RunLimitExceededError is thrown from here on breach; since it's OUTSIDE the try/catch, it does
       // NOT MARK the claim as 'failed' (the step genuinely succeeded, only the run's CONTINUATION is being stopped).
-      if (ctx.limits) await enforceStepLimits(ctx.journal as unknown as JournalReader, ctx.runId, ctx.limits, {}, ctx.identity ? requestOf(ctx.identity) : ctx.runId);
+      // The step this attempt recorded is named: its spend is the store's counters', its usage and price read here.
+      if (ctx.limits) await enforceStepLimits(ctx.journal as unknown as JournalReader, ctx.runId, ctx.limits, {}, ctx.identity ? requestOf(ctx.identity) : ctx.runId, 'after', recorded);
       return result;
     },
     // Streaming: record/replay stream chunks (reconstruct with simulateReadableStream).
     wrapStream: async ({ doStream, params }) => {
       const key = runKeys.model(ctx.runId, step);
-      const claimKey = runKeys.proc(ctx.runId, `__gnl_model_claim:${step}`);
+      const s = await stepStore(ctx);
       const reqHash = safeRequestHash(params);
-      const stored = await ctxGet<unknown>(ctx, key);
-      if (stored !== undefined) {
+      const stored = await readStep(ctx, s, step);
+      const replay = async (recorded: RecordedStep) => {
         // A step the generate path journaled is read as the parts a provider streams for it (asStreamRecord).
-        const hit = asStreamRecord(stored);
+        const hit = asStreamRecord(recorded.record);
         // A write-ahead (truncated) record is still replayed — but never in silence (see warnOnPartialReplay).
         warnOnPartialReplay(ctx, hit, key, step);
         // SAME divergence check as generate (see warnOnModelDivergence).
-        await warnOnModelDivergence(ctx, claimKey, key, reqHash, 'model stream step');
+        await warnOnModelDivergence(ctx, s, step, reqHash, 'model stream step');
+        await chargeIfPartial(ctx, s, step, recorded);
         step++;
         // SAME replay-recheck as generate (see wrapGenerate) — does not leak progress.
         if (ctx.limits) await enforceStepLimits(ctx.journal as unknown as JournalReader, ctx.runId, ctx.limits, {}, ctx.identity ? requestOf(ctx.identity) : ctx.runId);
@@ -544,7 +614,8 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
           stream: simulateReadableStream({ chunks: completeIfTruncated(hit), initialDelayInMs: 0, chunkDelayInMs: 0 }),
           ...hit.rest,
         } as any;
-      }
+      };
+      if (stored !== undefined) return replay(stored);
       // SAME write-ahead claim as generate (see above — rationale there).
       // §5.3: SAME opt-in exclusivity gate as generate (see acquireModelClaim).
       // P2-cancel: durable cross-worker cancel gate — checked ONLY on the FRESH path (a replayed step
@@ -558,7 +629,9 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
       if (isDraining()) throw new RunDrainedError(ctx.runId);
       // A new step spends budget: none left (the request's — a sibling may have used it), no step.
       if (ctx.limits) await enforceStepLimits(ctx.journal as unknown as JournalReader, ctx.runId, ctx.limits, {}, ctx.identity ? requestOf(ctx.identity) : ctx.runId, 'before');
-      const claimed = await acquireModelClaim(ctx, claimKey, reqHash, opts?.exclusiveStep);
+      const took = await acquireModelClaim(ctx, s, step, reqHash, opts?.exclusiveStep);
+      if ('answered' in took) return replay({ record: upgradeFormat(took.answered, key) });
+      const claimed = took;
       let result: Awaited<ReturnType<typeof doStream>>;
       try {
         // Y1: in stream, the timeout is applied to the doStream call (up to the first byte) — see DurableModelOptions.
@@ -566,7 +639,7 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
           ? await withTimeout(doStream(), opts.stepTimeoutMs, `model stream step ${step}`)
           : await doStream();
       } catch (error) {
-        await settleModelClaim(ctx, claimKey, claimed, 'failed', reqHash);
+        await settleModelClaim(ctx, s, step, claimed, 'failed');
         throw explainMissingMethod(withUpstreamModel(error, model), model, 'doStream');
       } finally {
         // Held while the provider is asked (the call a twin would repeat), not while the caller reads the
@@ -574,6 +647,9 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
         releaseHold(claimed.hold, ctx.journal);
       }
       const { stream, ...rest } = result;
+      // What the request cost to send, estimated now: if this process dies before the stream finishes, the step's
+      // usage is unknown and the limits charge this instead of 0 (cost.ts partialStepUsage).
+      const estimatedInputTokens = approxTokens((() => { try { return JSON.stringify(params.prompt) ?? ''; } catch { return ''; } })());
       const myStep = step;
       step++;
       const parts: any[] = [];
@@ -606,7 +682,6 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
       // already handed its reader, so an attempt that finds the step answered by another stops its
       // stream there with `AttemptLost` — before the tool call that would have run its own plan — and
       // its run's next attempt replays the recorded answer.
-      const mine: object[] = [];
       // How the stream went, for flush: the failure of the stream itself, an adapter's report that it was
       // cut (openai-compatible's way of saying what the others' default `finish` says), an error it carried.
       let sourceFailure: { error: unknown } | undefined;
@@ -622,8 +697,8 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
           parts.push(chunk);
           if (chunk?.type === 'tool-call') {
             try {
-              const answered = await answerStep(ctx, runKeys.model(ctx.runId, myStep), mine, stampFormat({ parts: parts.slice(), rest, partial: true, ...configuredModelId }));
-              if (answered.lost) {
+              const written = await copyOnStore(ctx, s, myStep, claimed, stampFormat({ parts: parts.slice(), rest, partial: true, estimatedInputTokens, ...configuredModelId }));
+              if (!written) {
                 controller.error(new AttemptLost(runKeys.model(ctx.runId, myStep)));
                 return;
               }
@@ -663,18 +738,19 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
           // as the abort says; anything else was cut.
           const finish = parts.filter((p) => p?.type === 'finish').at(-1);
           if (sourceFailure || cutReported || carriedError || finish?.finishReason?.unified === 'error' || endedUnfinished(parts, v2)) {
-            await settleModelClaim(ctx, claimKey, claimed, 'failed', reqHash);
+            await settleModelClaim(ctx, s, myStep, claimed, 'failed');
             const aborted = params.abortSignal?.aborted === true;
             if (sourceFailure && (aborted || keepsItsOwnName(sourceFailure.error))) throw sourceFailure.error;
             if (aborted || carriedError || (finish?.finishReason?.unified === 'error' && !cutReported)) return;
             throw new RunUnfinishedError(ctx.runId, myStep, sourceFailure?.error);
           }
           // Happy path: the final record is written with the full `parts` (H13), over this attempt's own copy.
-          const answered = await answerStep(ctx, runKeys.model(ctx.runId, myStep), mine, stampFormat({ parts, rest, ...configuredModelId }));
-          await settleModelClaim(ctx, claimKey, claimed, 'succeeded', reqHash);
+          const final = stampFormat({ parts, rest, ...configuredModelId });
+          const answered = await answerOnStore(ctx, s, myStep, claimed, final);
+          await settleModelClaim(ctx, s, myStep, claimed, 'succeeded');
           if (answered.lost) throw new AttemptLost(runKeys.model(ctx.runId, myStep));
           // SAME post-hoc check as generate (see wrapGenerate) — the step is already journaled.
-          if (ctx.limits) await enforceStepLimits(ctx.journal as unknown as JournalReader, ctx.runId, ctx.limits, {}, ctx.identity ? requestOf(ctx.identity) : ctx.runId);
+          if (ctx.limits) await enforceStepLimits(ctx.journal as unknown as JournalReader, ctx.runId, ctx.limits, {}, ctx.identity ? requestOf(ctx.identity) : ctx.runId, 'after', final);
         },
       });
       return { stream: failureInBand(stream as ReadableStream<any>).pipeThrough(recorder), ...rest } as any;

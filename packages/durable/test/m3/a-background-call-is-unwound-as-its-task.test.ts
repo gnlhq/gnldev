@@ -6,6 +6,7 @@ import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { compensateRun, readRunOutcome, runCompensated, runKeys } from '../../src/index.js';
 import { mintCallId } from '../../src/call-identity.js';
 import { app, turn, until, sleep } from '../audit-b/helpers.js';
+import { readToolEntry } from '../store-seed.js';
 
 // The model's `call-1` is a GNL id by the time it is journaled (step 0, index 0 of the run).
 const cidOf = (runId: string) => mintCallId('call-1', runId, 0, 0);
@@ -70,7 +71,7 @@ describe('unwinding a background call', () => {
     expect({ outputs: compensated.length, first: first.entries.map((e) => e.status), condemned: await runCompensated(storage.runs as any, `task:k4:${cidOf('k4')}`) })
       .toEqual({ outputs: 0, first: ['uncertain'], condemned: true });
     release();
-    expect(await until(async () => (await storage.runs.get<any>(runKeys.tool(`task:k4:${cidOf('k4')}`, cidOf('k4'))))?.status === 'succeeded')).toBe(true);
+    expect(await until(async () => (await readToolEntry(storage.runs as any, `task:k4:${cidOf('k4')}`, runKeys.tool(`task:k4:${cidOf('k4')}`, cidOf('k4'))))?.status === 'succeeded')).toBe(true);
     const again = await compensateRun('k4', { journal: storage.runs as any, tools });
     const third = await compensateRun(`task:k4:${cidOf('k4')}`, { journal: storage.runs as any, tools });
     expect({ effects, outputs: compensated.map((c) => c.output), again: again.entries.map((e) => e.status), third: third.entries.map((e) => e.status) })

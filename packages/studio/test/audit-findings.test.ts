@@ -80,6 +80,7 @@ describe('#27 (server side) a managed workflow step hands the runner the same ct
   function appWithSpy(calls: unknown[][]) {
     const defs = new Map<string, WorkflowDef>([['m1', { name: 'm1', steps: [{ id: 's1', agentName: 'writer', prompt: 'Topic: {{input}}' }] }]]);
     return createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       gnl: {
         listAgents: () => [{ name: 'writer' }],

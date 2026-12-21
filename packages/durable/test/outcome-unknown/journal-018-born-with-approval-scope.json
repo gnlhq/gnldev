@@ -1,0 +1,185 @@
+{
+ "_comment": "Rows a 0.18 process (main @ 7cfef901, PostgresStorage) left in Postgres for two runs born by runDurable with limits { approvalScope: <attempt|call>, maxToolCalls: 5 } and suspended on the confirm question of a side-effecting tool. Captured unedited; restored into a store made by the current version.",
+ "runs": [
+  {
+   "runId": "born-018-approval-scope-attempt",
+   "scope": "attempt",
+   "asked": "call-pay.gnl-51z87rwj-0-0"
+  },
+  {
+   "runId": "born-018-approval-scope-call",
+   "scope": "call",
+   "asked": "call-pay.gnl-wv4vp2vh-0-0"
+  }
+ ],
+ "tables": {
+  "gnl_run_journal": [
+   {
+    "key": "born-018-approval-scope-attempt:outcome",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"running\",\"at\":1794596683512,\"attempt\":1794596683510}}",
+    "created_at": "1794596683513",
+    "owner": null,
+    "ord": "3"
+   },
+   {
+    "key": "born-018-approval-scope-attempt:input",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"at\":1794596683520,\"prompt\":\"pay order A-1\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"0a943a55e7ae31f2\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794596683501",
+    "owner": null,
+    "ord": "2"
+   },
+   {
+    "key": "born-018-approval-scope-attempt:cfg:limits",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"approvalScope\":\"attempt\",\"maxToolCalls\":5}}",
+    "created_at": "1794596683523",
+    "owner": null,
+    "ord": "5"
+   },
+   {
+    "key": "born-018-approval-scope-attempt:model:0",
+    "run_id": "born-018-approval-scope-attempt",
+    "kind": "model",
+    "suspended": false,
+    "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-pay.gnl-51z87rwj-0-0\",\"toolName\":\"pay\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"r7\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794596683559",
+    "owner": null,
+    "ord": "7"
+   },
+   {
+    "key": "born-018-approval-scope-attempt:proc:__gnl_model_claim:0",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794596683561,\"reqHash\":\"c65f90be1f4f1011\"}}",
+    "created_at": "1794596683556",
+    "owner": null,
+    "ord": "6"
+   },
+   {
+    "key": "born-018-approval-scope-attempt:tool:call-pay.gnl-51z87rwj-0-0",
+    "run_id": "born-018-approval-scope-attempt",
+    "kind": "tool",
+    "suspended": true,
+    "value": "{\"json\":{\"status\":\"suspended\",\"output\":{\"__gnl_suspend\":{\"toolCallId\":\"call-pay.gnl-51z87rwj-0-0\",\"toolName\":\"pay\",\"args\":{\"order\":\"A-1\"},\"reason\":\"'pay' requires explicit confirmation before it runs.\",\"kind\":\"confirm\",\"needs\":\"confirm\"}},\"toolName\":\"pay\",\"idempotencyKey\":\"born-018-approval-scope-attempt:call-pay.gnl-51z87rwj-0-0\",\"_v\":2}}",
+    "created_at": "1794596683570",
+    "owner": null,
+    "ord": "8"
+   },
+   {
+    "key": "born-018-approval-scope-attempt:proc:__gnl_limits_state",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"lastToolName\":null,\"lastArgsHash\":null,\"consecutiveRepeats\":0,\"subRunIds\":[\"call-pay.gnl-51z87rwj-0-0\"]},\"meta\":{\"values\":{\"lastToolName\":[\"undefined\"],\"lastArgsHash\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794596683575",
+    "owner": null,
+    "ord": "9"
+   },
+   {
+    "key": "born-018-approval-scope-call:outcome",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"running\",\"at\":1794596684330,\"attempt\":1794596684329}}",
+    "created_at": "1794596684331",
+    "owner": null,
+    "ord": "12"
+   },
+   {
+    "key": "born-018-approval-scope-call:input",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"at\":1794596684338,\"prompt\":\"pay order A-1\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"0a943a55e7ae31f2\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794596684322",
+    "owner": null,
+    "ord": "11"
+   },
+   {
+    "key": "born-018-approval-scope-call:cfg:limits",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"approvalScope\":\"call\",\"maxToolCalls\":5}}",
+    "created_at": "1794596684341",
+    "owner": null,
+    "ord": "14"
+   },
+   {
+    "key": "born-018-approval-scope-call:model:0",
+    "run_id": "born-018-approval-scope-call",
+    "kind": "model",
+    "suspended": false,
+    "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-pay.gnl-wv4vp2vh-0-0\",\"toolName\":\"pay\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"r7\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794596684373",
+    "owner": null,
+    "ord": "16"
+   },
+   {
+    "key": "born-018-approval-scope-call:proc:__gnl_model_claim:0",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794596684375,\"reqHash\":\"c65f90be1f4f1011\"}}",
+    "created_at": "1794596684371",
+    "owner": null,
+    "ord": "15"
+   },
+   {
+    "key": "born-018-approval-scope-call:tool:call-pay.gnl-wv4vp2vh-0-0",
+    "run_id": "born-018-approval-scope-call",
+    "kind": "tool",
+    "suspended": true,
+    "value": "{\"json\":{\"status\":\"suspended\",\"output\":{\"__gnl_suspend\":{\"toolCallId\":\"call-pay.gnl-wv4vp2vh-0-0\",\"toolName\":\"pay\",\"args\":{\"order\":\"A-1\"},\"reason\":\"'pay' requires explicit confirmation before it runs.\",\"kind\":\"confirm\",\"needs\":\"confirm\"}},\"toolName\":\"pay\",\"idempotencyKey\":\"born-018-approval-scope-call:call-pay.gnl-wv4vp2vh-0-0\",\"_v\":2}}",
+    "created_at": "1794596684385",
+    "owner": null,
+    "ord": "17"
+   },
+   {
+    "key": "born-018-approval-scope-call:proc:__gnl_limits_state",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"lastToolName\":null,\"lastArgsHash\":null,\"consecutiveRepeats\":0,\"subRunIds\":[\"call-pay.gnl-wv4vp2vh-0-0\"]},\"meta\":{\"values\":{\"lastToolName\":[\"undefined\"],\"lastArgsHash\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794596684390",
+    "owner": null,
+    "ord": "18"
+   }
+  ],
+  "gnl_runs": [
+   {
+    "run_id": "born-018-approval-scope-attempt",
+    "model_steps": 1,
+    "tool_calls": 1,
+    "suspended_count": 1,
+    "outcome": "running",
+    "status": "suspended",
+    "created_at": "1794596683506",
+    "updated_at": "1794596683571",
+    "thread_id": null,
+    "resource_id": ""
+   },
+   {
+    "run_id": "born-018-approval-scope-call",
+    "model_steps": 1,
+    "tool_calls": 1,
+    "suspended_count": 1,
+    "outcome": "running",
+    "status": "suspended",
+    "created_at": "1794596684326",
+    "updated_at": "1794596684385",
+    "thread_id": null,
+    "resource_id": ""
+   }
+  ]
+ }
+}

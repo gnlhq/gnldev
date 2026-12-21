@@ -11,6 +11,7 @@ import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { createGnl, drainProcess, scopeConfigToOrg } from '../../../src/index.js';
 import { openStore, type Conn } from '../stores.js';
 import { srcMods } from './src-mods.js';
+import { execRecordsOf } from '../../fixtures/exec-store.js';
 import { streamingModel } from '../../detached/models.js';
 import { tool } from 'ai';
 import { z } from 'zod';
@@ -44,8 +45,7 @@ const orgOf = (id?: string) => (id ? createGnl(scopeConfigToOrg(base, id).config
 const log = (s: string) => appendFileSync(`${cfg.dir}/${cfg.role}.log`, `${Date.now()} ${s}\n`);
 writeFileSync(`${cfg.dir}/${cfg.role}.pid`, String(process.pid));
 const execs = async () => {
-  const keys: string[] = await storage.runs.listKeys('__exec__');
-  return Promise.all(keys.map(async (k) => [k, await storage.runs.get(k)] as const));
+  return (await execRecordsOf(storage.runs)).map((r) => [r.runId, r] as const);
 };
 
 if (cfg.role === 'A') {

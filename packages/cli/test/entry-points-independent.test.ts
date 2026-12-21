@@ -154,9 +154,14 @@ describe('nothing in the repo imports a moved symbol from the root path', () => 
   // catches a sibling that was overlooked — the failure mode of every previous round.
   it('across sources, tests, docs and templates', () => {
     const moved = 'buildDevApp|serveDev|loadDevRuntime|resolveAuthProvider|DevRuntimeModules|projectDirOf|resolveFromProject|loadDurable|loadServer|loadStudioAi|loadStudio|loadMemory|loadAuth|loadNodeServer|loadHono';
-    const hits = execFileSync('git', ['grep', '-nE', `from '@gnldev/cli'`, '--', '*.ts', '*.tsx', '*.mjs', '*.js', '*.md'], {
-      cwd: join(cliRoot, '..', '..'), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    }).split('\n').filter(Boolean).filter((l) => new RegExp(moved).test(l));
+    // `git grep` exits 1 when nothing matches at all; that is the clean state, not a failure (exit 2+ is).
+    let grep = '';
+    try {
+      grep = execFileSync('git', ['grep', '-nE', `from '@gnldev/cli'`, '--', '*.ts', '*.tsx', '*.mjs', '*.js', '*.md'], {
+        cwd: join(cliRoot, '..', '..'), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch (e: any) { if (e?.status !== 1) throw e; }
+    const hits = grep.split('\n').filter(Boolean).filter((l) => new RegExp(moved).test(l));
 
     expect(hits, 'a consumer still imports a dev-server symbol from the root entry').toEqual([]);
   });

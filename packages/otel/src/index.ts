@@ -1,7 +1,7 @@
 // @gnldev/otel — converts the journal into a real OpenTelemetry trace and sends it to a SpanExporter (or an
 // OTLP endpoint). Deterministic ids → idempotent; post-hoc from the journal → complete even after a crash,
 // consistent across replays = exactly-once / crash-proof observability (frameworks that live-instrument cannot offer this).
-import { runRecordKey } from '@gnldev/durable';
+import { readRunOutcome } from '@gnldev/durable';
 import {
   BasicTracerProvider,
   SimpleSpanProcessor,
@@ -10,7 +10,7 @@ import {
 } from '@opentelemetry/sdk-trace-base';
 import { trace, context, SpanKind, SpanStatusCode } from '@opentelemetry/api';
 import { getRunCost } from '@gnldev/durable';
-import type { JournalReader, ModelPricing } from '@gnldev/durable';
+import type { Journal, JournalReader, ModelPricing } from '@gnldev/durable';
 import { traceIdFor, spanIdFor, QueueIdGenerator, mapEntry } from './spans.js';
 import { serviceResource } from './sdk-resource.js';
 import { refuseUnknownNames } from '@gnldev/options';
@@ -84,12 +84,10 @@ export async function exportRun(
   const entries = await reader.readRun(runId);
   // The run's recorded outcome. Without it, a run that DIED — a 401 on the first call, a cost ceiling —
   // produced no error-bearing entry and was therefore exported as OK with $0 of cost: the single most
-  // misleading signal this exporter could send. `get` is optional on a bare JournalReader, so this
-  // degrades to the old derivation rather than throwing.
-  const outcome = typeof (reader as { get?: unknown }).get === 'function'
-    ? await (reader as unknown as { get<T>(k: string): Promise<T | undefined> })
-        .get<{ status?: string; error?: string }>(runRecordKey(runId, 'outcome')).catch(() => undefined)
-    : undefined;
+  // misleading signal this exporter could send. The outcome lives on the store; a bare JournalReader with
+  // no store behind it reads none and degrades to the entry-derived status rather than throwing.
+  const outcome: { status?: string; error?: string } | undefined =
+    await readRunOutcome(reader as unknown as Journal, runId);
   // A run with no journal entries and no outcome did not happen — exporting it produced a root span
   // marked OK and `completed` for a runId nothing ever ran under. Refused, before any span is made.
   if (entries.length === 0 && outcome === undefined) {

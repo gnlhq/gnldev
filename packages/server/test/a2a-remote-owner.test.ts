@@ -7,7 +7,7 @@
 // with an operator credential the remote run was staff's. The ADR's resolution, now held here: the tool
 // reads the user from the run's identity channel and names her to the remote (`resourceId`).
 import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, createGnl, runOwnerOf, toJournal, user, staff } from '@gnldev/durable';
+import { InMemoryStorage, createGnl, runOwnerOf, toJournal, listRunsArray, user, staff } from '@gnldev/durable';
 import { createRestApi } from '../src/index.js';
 import { createA2ATool } from '../../a2a/src/index.js';
 
@@ -34,6 +34,9 @@ function remote(kind: 'application' | 'operator') {
   return { storage, fetchImpl };
 }
 
+/** The remote's runs, from the store's run listing. */
+const remoteRunIds = async (r: { storage: InMemoryStorage }): Promise<string[]> => (await listRunsArray(toJournal(r.storage.runs) as never)).map((x: any) => String(x.runId));
+
 describe('a2a: whose is the remote run', () => {
   for (const kind of ['application', 'operator'] as const) {
     it(`service credential as ${kind}: the remote run belongs to the calling run's end user`, async () => {
@@ -42,7 +45,7 @@ describe('a2a: whose is the remote run', () => {
       const local = createGnl({ storage: new InMemoryStorage(), agents: { a: { model: delegating, tools: { remote: tool }, maxSteps: 3 } } } as never);
       const out = await local.run('a', { runId: 'local-1', prompt: 'hi', caller: user('u-ayse') });
       const steps = JSON.stringify((out as { steps?: unknown }).steps ?? out);
-      const remoteIds = (await r.storage.runs.listKeys!('')).filter((k) => k.endsWith(':input')).map((k) => k.slice(0, -':input'.length));
+      const remoteIds = await remoteRunIds(r);
       const owners = await Promise.all(remoteIds.map(async (id) => {
         const o = await runOwnerOf(toJournal(r.storage.runs) as never, id);
         return `${id} -> ${o.state === 'owned' ? `${o.owner.kind}${o.owner.kind === 'user' ? `:${o.owner.id}` : ''}` : o.state}`;
@@ -55,7 +58,7 @@ describe('a2a: whose is the remote run', () => {
 
   /** The remote's runs, each with its owner as the engine reads it. */
   async function remoteOwners(r: ReturnType<typeof remote>): Promise<string[]> {
-    const ids = (await r.storage.runs.listKeys!('')).filter((k) => k.endsWith(':input')).map((k) => k.slice(0, -':input'.length));
+    const ids = await remoteRunIds(r);
     return Promise.all(ids.map(async (id) => {
       const o = await runOwnerOf(toJournal(r.storage.runs) as never, id);
       return o.state === 'owned' ? `${o.owner.kind}${o.owner.kind === 'user' ? `:${o.owner.id}` : ''}` : o.state;

@@ -2,7 +2,7 @@
 // (or `task:…`) as an ordinary run of their own BEFORE the engine makes it. The owner's wake must still
 // happen exactly once, and the stranger must not own a run in the derived-id space.
 import { describe, it, expect } from 'vitest';
-import { readRunOutcome, eraseSubject } from '../../src/index.js';
+import { readRunOutcome, eraseSubject, toJournal, runOwnerOf } from '../../src/index.js';
 import { mintCallId } from '../../src/call-identity.js';
 import { app, turn, until, sleep, textOf } from './helpers.js';
 
@@ -17,16 +17,18 @@ describe('B1 derived run ids cannot be taken first by a stranger', () => {
     let strangerRefused = false;
     try { await turn(gnl, { runId: `cont:h1:${call('h1')}`, threadId: 'M', prompt: 'hello', resourceId: 'mallory' }); }
     catch { strangerRefused = true; }
-    const ownerRec: any = await storage.runs.get(`cont:h1:${call('h1')}:input`);
     await until(() => effects.length === 1, 3_000);
     const woke = await until(async () => {
       const msgs = await gnl.memory!.getMessages('T');
       return msgs.some((m: any) => m.role === 'user' && textOf(m).startsWith('Background task'));
     }, 3_000);
     await sleep(300);
+    // The continuation's recorded owner, read from the store once the wake ran (the run exists: it has an outcome below).
+    const contOwner = await runOwnerOf(storage.runs as any, `cont:h1:${call('h1')}`);
+    expect(contOwner.state, 'the continuation run is recorded with an owner').toBe('owned');
     expect({
       strangerRefused,
-      continuationOwnedByStranger: JSON.stringify(ownerRec ?? null).includes('mallory'),
+      continuationOwnedByStranger: JSON.stringify(contOwner).includes('mallory'),
       ownerWoken: woke,
       contCalls: calls.filter((c) => c === 'cont').length,
       contOutcome: (await readRunOutcome(storage.runs as any, `cont:h1:${call('h1')}`))?.status,
@@ -45,7 +47,7 @@ describe('B1 derived run ids cannot be taken first by a stranger', () => {
       strangerRefused,
       launcherResult: results,
       effects: effects.length,
-      taskOwnedByStranger: JSON.stringify((await storage.runs.get(`task:h2:${call('h2')}:input`)) ?? null).includes('mallory'),
+      taskOwnedByStranger: JSON.stringify(await runOwnerOf(storage.runs as any, `task:h2:${call('h2')}`)).includes('mallory'),
     }).toEqual({ strangerRefused: true, launcherResult: [{ status: 'started', taskId: `task:h2:${call('h2')}` }], effects: 1, taskOwnedByStranger: false });
   });
 
@@ -70,7 +72,7 @@ describe('B1 derived run ids cannot be taken first by a stranger', () => {
     let strangerOwns = true;
     try { await turn(gnl, { runId: `cont:h4:${call('h4')}`, threadId: 'M', prompt: 'hello', resourceId: 'mallory' }); } catch { strangerOwns = false; }
     await sleep(500);
-    const keys = async () => ((await (storage.runs as any).listKeys(`cont:h4:${call('h4')}:`)) as string[]).length;
+    const keys = async () => (await toJournal(storage.runs as any).readRun(`cont:h4:${call('h4')}`)).length;
     const before = await keys();
     await eraseSubject(storage as any, 'alice');
     // Either the stranger never owned the id, or her run outlives alice's erasure.

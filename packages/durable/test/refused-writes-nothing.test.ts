@@ -8,29 +8,43 @@
 // outcome record belongs to the admitted run only.
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { readRunOutcome } from '../src/outcome.js';
+import { scopeOf } from '../src/store-scope.js';
 import { runDurable } from '../src/run.js';
-import { user, STAFF, type Caller } from '../src/run-identity.js';
+import { user, STAFF, runOwnerOf, type Caller } from '../src/run-identity.js';
+import { readRunInput } from '../src/store-run-view.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
 const AYSE = user('ayse');
 const MALLORY = user('mallory');
 const ok = () => createMockModel(async () => finalTextResult('ok'));
 
-/** A journal whose reads of the listed keys fail, as a store that is down would. */
-function failing(j: InMemoryJournal, keys: string[]) {
-  return new Proxy(j, {
-    get(t, p) {
-      if (p === 'get') return async (k: string) => { if (keys.includes(k)) throw new Error('EIO (injected)'); return t.get(k); };
-      const v = Reflect.get(t, p, t);
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  });
+/**
+ * A store whose read of run `runId`'s owner record fails, as a store that is down would: the store's own operations that
+ * read it (admission, birth, owner read) answer the error for that run. Answers the journal (the store made it).
+ */
+let healAll = () => {};
+async function failing(j: InMemoryJournal, runId: string): Promise<InMemoryJournal> {
+  const { store } = await scopeOf(j, 'test');
+  const ops = store.admission as unknown as Record<string, (i: { runId?: string }) => Promise<unknown>>;
+  const originals: Array<[string, (i: { runId?: string }) => Promise<unknown>]> = [];
+  for (const name of ['admit', 'birthIfMissing', 'runOwnerOf']) {
+    const real = ops[name]!.bind(ops);
+    originals.push([name, ops[name]!]);
+    ops[name] = (i) => (i.runId === runId ? Promise.reject(new Error('EIO (injected)')) : real(i));
+  }
+  // The store is healthy again for the test's own reads (the snapshot reads the run's owner too).
+  healAll = () => { for (const [name, fn] of originals) ops[name] = fn; };
+  return j;
 }
 
-/** Every key of run `r`, with its value. */
+/** Everything the store holds of run `r`: its records, the input it froze, its outcome and its owner (read after the injected fault is healed). */
 async function snapshot(j: InMemoryJournal, runId: string): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
-  for (const k of await j.listKeys(`${runId}:`)) out[k] = JSON.stringify(await j.get(k));
+  for (const e of await j.readRun(runId)) out[e.key] = JSON.stringify(e.value);
+  out['<input>'] = JSON.stringify(await readRunInput(j, runId));
+  out['<outcome>'] = JSON.stringify(await readRunOutcome(j, runId));
+  out['<owner>'] = JSON.stringify(await runOwnerOf(j, runId));
   return out;
 }
 
@@ -38,7 +52,8 @@ async function snapshot(j: InMemoryJournal, runId: string): Promise<Record<strin
 async function aysesRun(): Promise<InMemoryJournal> {
   const j = new InMemoryJournal();
   await runDurable({ runId: 'r', journal: j, model: ok(), prompt: 'SECRET', caller: AYSE });
-  expect((await j.get<{ status: string }>(runKeys.outcome('r')))?.status).toBe('completed');
+  expect((await readRunOutcome(j, 'r'))?.status).toBe('completed');
+  expect((await j.readRun('r')).length, 'the run has its records on the store').toBeGreaterThan(0);
   return j;
 }
 
@@ -48,7 +63,8 @@ describe('the owner record is unreadable: nobody writes under the run', () => {
     it(`${name}: refused with the store's error, and the run is untouched`, async () => {
       const j = await aysesRun();
       const before = await snapshot(j, 'r');
-      await expect(runDurable({ runId: 'r', journal: failing(j, [runKeys.input('r')]) as never, model: ok(), prompt: 'x', caller })).rejects.toThrow(/EIO/);
+      await expect(runDurable({ runId: 'r', journal: await failing(j, 'r') as never, model: ok(), prompt: 'x', caller })).rejects.toThrow(/EIO/);
+      healAll();
       expect(await snapshot(j, 'r')).toEqual(before);
     });
   }
@@ -72,8 +88,11 @@ describe('siblings: every refusal before admission leaves the run as it was', ()
 
   it('an unreadable record for an id nobody has used: nothing is born under it', async () => {
     const j = new InMemoryJournal();
-    await expect(runDurable({ runId: 'fresh', journal: failing(j, [runKeys.input('fresh')]) as never, model: ok(), prompt: 'x', caller: MALLORY })).rejects.toThrow(/EIO/);
-    expect(await j.listKeys('fresh:')).toEqual([]);
+    await expect(runDurable({ runId: 'fresh', journal: await failing(j, 'fresh') as never, model: ok(), prompt: 'x', caller: MALLORY })).rejects.toThrow(/EIO/);
+    healAll();
+    expect(await j.readRun('fresh')).toEqual([]);
+    expect(await readRunInput(j, 'fresh')).toBeUndefined();
+    expect(await readRunOutcome(j, 'fresh')).toBeUndefined();
   });
 });
 
@@ -82,6 +101,6 @@ describe('the fix does not silence a real failure', () => {
     const j = new InMemoryJournal();
     const boom = createMockModel(async () => { throw new Error('provider 401'); });
     await expect(runDurable({ runId: 'f', journal: j, model: boom, prompt: 'x', caller: AYSE })).rejects.toThrow(/401/);
-    expect(await j.get(runKeys.outcome('f'))).toMatchObject({ status: 'failed' });
+    expect(await readRunOutcome(j, 'f')).toMatchObject({ status: 'failed' });
   });
 });

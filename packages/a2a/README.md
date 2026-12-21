@@ -50,8 +50,8 @@ notifications), `-32040` the door refused the caller (`data.status` is the HTTP 
 ### Options
 - `identify` — who is calling (@gnldev/auth `Identify`, the function you hand every door). An
   **application** credential names the end user it acts for in `params.metadata.resourceId`; naming
-  nobody is refused. Without `identify` every caller is anonymous: an anonymous task is reachable by
-  every anonymous caller who knows its id, and the host rule below applies.
+  nobody is refused. Without `identify` the server refuses to be built, in every environment, unless `allowOpenAccess: true`; with it every caller is anonymous: an anonymous task is reachable by
+  every anonymous caller who knows its id, and the host rule below applies. With `identify`, a request that names nobody is answered 401 unless `allowOpenAccess: true`.
 - `authorize` — the provider's `authorize`, asked for `agents:run` (`message/send`), `runs:read`
   (`tasks/get`, and `catalog:read` for the card) and `run:cancel` (`tasks/cancel`).
 - `onDecision` — each request's outcome, to your provider's hook (`auth.onDecision`).

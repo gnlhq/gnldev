@@ -4,6 +4,7 @@
   "emptyTitle": "No pending approvals",
   "emptyDescription": "Nothing needs your approval right now. Runs that pause for human input show up here.",
   "decisionNotice": "Decisions apply immediately. This cannot be undone.",
+  "outcomeQuestion": "Did this call's effect happen? An approval does not answer this; answer it in `gnl pending`.",
   "openInInspector": "Open in Inspector",
   "approve": "Approve",
   "deny": "Deny",

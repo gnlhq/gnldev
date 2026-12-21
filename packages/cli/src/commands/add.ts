@@ -125,6 +125,12 @@ export const addCommand: Command = {
       writeFileSync(target, recipeContents(r, picked));
       console.log(`${green('✓')} created ${bold(r.file)}`);
     }
+    // The auth recipe reads GNL_ADMIN_TOKEN and has no default, so the project's local `.env` gets a random one
+    // (never overwriting a value that is there) — the same credential `gnl init` generates.
+    if (r.id === 'auth') {
+      const { ensureDevToken } = await import('../scaffold.js');
+      if (ensureDevToken(resolve('.'))) console.log(`${green('✓')} wrote a random ${bold('GNL_ADMIN_TOKEN')} to ${bold('.env')}   (git-ignored; deploy with your own value)`);
+    }
     // A recipe whose output is a PROCESS brings the script that starts it. Printed instructions are
     // not enough here: a file you cannot run is indistinguishable from a file that does not work.
     if (r.script) {

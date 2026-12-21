@@ -11,7 +11,7 @@ import '../i18n';
  *
  * DEFAULT_PRICING is compiled into @gnldev/durable, so it is stale the day it ships and knows nothing
  * about a model released last week. An unpriced model counts as $0, and a $0 step cannot exceed any
- * `maxCostUsd` — so the ceiling stops capping without ever failing. Editing the journal's `__pricing__`
+ * `maxCostUsd` — so the ceiling stops capping without ever failing. Editing the store's pricing
  * document is the fix that does not require waiting for a release; this screen is how you do it.
  *
  * Two things this deliberately shows that a plain settings form would not:

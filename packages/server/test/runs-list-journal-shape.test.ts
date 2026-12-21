@@ -10,9 +10,16 @@
 //   GET /runs?status=…    → 500, same
 //
 // Not a Postgres-only fault as first reported: it is every persistent adapter, SQLite included.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { createRestApi } from '../src/index.js';
 import { InMemoryStorage } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
+
+// ONE copy of durable: the journal this file makes, the helper that seeds it and the code under test that reads it
+// must share one store link (a second copy refuses the first copy's journal by design), so `@gnldev/durable` is the
+// source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const model = {
@@ -36,7 +43,7 @@ describe('GET /runs when the host passes storage.runs as `journal` (the document
   it('answers a legacy array with no params, and a real page with them', async () => {
     const journal = pagedJournal();
     await seed(journal, ['r1', 'r2', 'r3', 'r4', 'r5']);
-    const api = createRestApi({ journal, agents: {} } as any);
+    const api = createRestApi({ journal, agents: {} } as any, { allowOpenAccess: true });
     const hit = async (u: string) => {
       const res = await api.fetch(new Request(`http://x${u}`));
       return { status: res.status, body: await res.json() as any };
@@ -65,10 +72,8 @@ describe('GET /runs when the host passes storage.runs as `journal` (the document
     const journal = pagedJournal();
     await seed(journal, ['finished']);
     // A run abandoned mid-work: its write-ahead exists, no terminal ever lands.
-    await journal.put('stuck:input', { _v: 1, at: Date.now(), prompt: 'x' });
-    await journal.put('stuck:model:0', { content: [] });
-    await journal.put('stuck:outcome', { status: 'running', at: Date.now() });
-    const api = createRestApi({ journal, agents: {} } as any);
+    await seedModelStep(journal, 'stuck', { content: [] }, { end: 'open' });
+    const api = createRestApi({ journal, agents: {} } as any, { allowOpenAccess: true });
     const hit = async (u: string) => {
       const res = await api.fetch(new Request(`http://x${u}`));
       return { status: res.status, body: await res.json() as any };
@@ -92,11 +97,9 @@ describe('GET /runs when the host passes storage.runs as `journal` (the document
     // A run still in flight — write-ahead recorded, no terminal — which is what an operator actually
     // cancels. (Cancelling a run that has ALREADY ended deliberately does not relabel it; that rule
     // is proven in durable's canceled-status suite, and it is why this seed is not just a finished run.)
-    await journal.put('stopped:input', { _v: 1, at: Date.now(), prompt: 'x' });
-    await journal.put('stopped:model:0', { content: [] });
-    await journal.put('stopped:outcome', { status: 'running', at: Date.now() });
+    await seedModelStep(journal, 'stopped', { content: [] }, { end: 'open' });
     await cancelAgentRun(journal, 'stopped', { reason: 'operator' });
-    const api = createRestApi({ journal, agents: {} } as any);
+    const api = createRestApi({ journal, agents: {} } as any, { allowOpenAccess: true });
     const hit = async (u: string) => {
       const res = await api.fetch(new Request(`http://x${u}`));
       return { status: res.status, body: await res.json() as any };

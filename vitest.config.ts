@@ -18,6 +18,8 @@ export default defineConfig({
     // Every file runs under the birth witness: no record is written under a run id that was never born
     // (test/birth-witness.setup.ts). It replaces a hand-kept list of entry points.
     setupFiles: ['test/birth-witness.setup.ts', 'test/pg-connection-budget.setup.ts'],
+    // The run's test databases: their tag, and the count of any left at the end (test/test-databases.global.ts).
+    globalSetup: ['test/legacy-018.global.ts', 'test/test-databases.global.ts'],
     /**
      * Vitest's default is 5s, which this suite exceeds under load rather than because anything is slow.
      * Measured twice on one machine: `pricing-command.test.ts` timed out during a full run and passed

@@ -451,6 +451,7 @@ export function Observability() {
             <option value="suspended">{statusLabel('suspended')}</option>
             <option value="failed">{statusLabel('failed')}</option>
             <option value="canceled">{statusLabel('canceled')}</option>
+            <option value="pending">{statusLabel('pending')}</option>
           </select>
           <button
             type="button"

@@ -2,10 +2,13 @@
 // Workflows (registry + run + resume), Scorers, A2A Networks, MCP Servers.
 import { serve } from '@hono/node-server';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
-import { createGnl, toJournal } from '@gnldev/durable';
+import { z } from 'zod';
+import { tool } from 'ai';
+import { createGnl, runDurable, toJournal } from '@gnldev/durable';
 import { createStudioApp, createStudioRunner } from '@gnldev/studio';
 import { workflow, step, waitFor } from '@gnldev/workflow';
 import { scoreRun, contains, exactMatch } from '@gnldev/evals';
+import { agentModel, finalText, mkModel } from './mock.js';
 
 const storage = new SqliteStorage('gnl-demo.db');
 const journal = storage.runs;
@@ -13,10 +16,16 @@ const journal = storage.runs;
 // `createStudioRunner` takes the paginated journal. Same rows either way — `toJournal` is stateless.
 const reader = toJournal(journal);
 
-// Networks demo: seed an a2a-shaped edge (the real createA2ATool output looks exactly like this: {text,remoteAgent,runId}).
-// Since the demo's local a2a mock doesn't write these fields, we add them here to show the Networks view.
-await journal.put('demo-router:tool:call-1', { status: 'succeeded', output: { text: 'research complete', remoteAgent: 'researcher', runId: 'a2a:demo-1' } });
-await journal.put('a2a:demo-1:model:0', { content: [{ type: 'text', text: 'remote agent response' }], finishReason: 'stop' });
+// Networks demo: an a2a-shaped edge, made by two ordinary durable runs (the real createA2ATool output looks exactly
+// like this: {text,remoteAgent,runId}). The demo's local a2a mock does not produce one, so a router run calls a tool
+// that answers in that shape, and the remote run it names is a run of its own.
+const delegate = tool({
+  description: 'Delegate research to the remote agent',
+  inputSchema: z.object({}),
+  execute: async () => ({ text: 'research complete', remoteAgent: 'researcher', runId: 'a2a:demo-1' }),
+});
+await runDurable({ runId: 'demo-router', journal, model: agentModel('delegate', 'call-1', {}), tools: { delegate }, prompt: 'research this' });
+await runDurable({ runId: 'a2a:demo-1', journal, model: mkModel(async () => finalText('remote agent response')), prompt: 'research this' });
 
 // Order workflow: sequential + parallel composite (completes).
 const orderWf = workflow<{ orderId?: string }>()
@@ -53,6 +62,8 @@ const githubMcp = {
 
 const app = createStudioApp({
   reader,
+  // A local demo on loopback: open access, said out loud (Studio refuses to start with no auth otherwise).
+  allowOpenAccess: true,
   resume: async () => ({ text: 'demo resume' }),
   // Governance demo: org budgets (usage bar + overage badge in the Organizations view).
   // `perOrg`, not `perTenant` — the key was renamed with the rest of the org vocabulary, and the old

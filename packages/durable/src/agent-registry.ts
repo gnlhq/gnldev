@@ -6,7 +6,7 @@
 // approved agent's behavior can't be silently altered. Opt-in at the server (requireAgentApproval) —
 // existing deployments are byte-for-byte unchanged until they turn it on.
 //
-// Journal-backed, root-level (`__agent_registry__:<name>`): approval is a PLATFORM decision (should this
+// Store-backed, root-level (`ext_records` namespace `registry:agent`, key `<name>`): approval is a PLATFORM decision (should this
 // code-agent serve AT ALL), not per-org — an agent's per-org visibility is a separate axis
 // (agentVisibleToOrg). withOrg still prefixes it if used through an org view, but the canonical registry
 // lives at the root (platform-admin surface), same as `__audit__`.
@@ -14,11 +14,28 @@ import type { Journal } from './journal.js';
 import { assertJournalGuarantees } from './journal.js';
 import { argsHash } from './hash.js';
 import type { AgentConfig } from './registry.js';
+import { scopeOf } from './store-scope.js';
 
-/** Registry key for an agent's approval record. Root-level, not runId-scoped (invisible to parseJournalKey). */
+/**
+ * The journal key today's 0.18 stores kept an agent's approval record under. Since B2 the record is one row of
+ * `ext_records` `registry:agent` (record key = the agent's name) on the journal's own store; these two names stay
+ * exported only because the root entry keeps every name it had (contract-subpath test), and name no live key.
+ */
 export const AGENT_REGISTRY_PRE = '__agent_registry__:';
 export function agentRegistryKey(name: string): string {
   return `${AGENT_REGISTRY_PRE}${name}`;
+}
+
+const NAMESPACE = 'registry:agent';
+
+async function readRecord(journal: unknown, name: string, where: string): Promise<AgentRegistryRecord | undefined> {
+  const s = await scopeOf(journal, where);
+  return (await s.store.owners.getRecord<AgentRegistryRecord>({ ...s.at, namespace: NAMESPACE, key: name }))?.value;
+}
+
+async function writeRecord(journal: unknown, rec: AgentRegistryRecord, where: string): Promise<void> {
+  const s = await scopeOf(journal, where);
+  await s.store.owners.putRecord({ ...s.at, namespace: NAMESPACE, key: rec.name, value: rec });
 }
 
 export type AgentApprovalStatus =
@@ -87,24 +104,23 @@ export function fingerprintAgent(name: string, cfg: AgentConfig): string {
  * exactly-once ledger); a concurrent double-boot just writes the same value.
  */
 export async function recordAgent(journal: Journal, name: string, fingerprint: string): Promise<AgentRegistryRecord> {
-  const key = agentRegistryKey(name);
   const now = Date.now();
-  const existing = await journal.get<AgentRegistryRecord>(key);
+  const existing = await readRecord(journal, name, 'recordAgent');
   if (!existing) {
     const rec: AgentRegistryRecord = { name, status: 'pending', fingerprint, firstSeenAt: now, updatedAt: now };
-    await journal.put(key, rec);
+    await writeRecord(journal, rec, 'recordAgent');
     return rec;
   }
   // Approved but the config drifted → re-approval required.
   if (existing.status === 'approved' && existing.approvedFingerprint !== fingerprint) {
     const rec: AgentRegistryRecord = { ...existing, status: 'changed', fingerprint, updatedAt: now };
-    await journal.put(key, rec);
+    await writeRecord(journal, rec, 'recordAgent');
     return rec;
   }
   // Otherwise keep the status; refresh the currently-seen fingerprint (cheap, keeps the record honest).
   if (existing.fingerprint !== fingerprint) {
     const rec: AgentRegistryRecord = { ...existing, fingerprint, updatedAt: now };
-    await journal.put(key, rec);
+    await writeRecord(journal, rec, 'recordAgent');
     return rec;
   }
   return existing;
@@ -112,9 +128,8 @@ export async function recordAgent(journal: Journal, name: string, fingerprint: s
 
 /** Approve an agent — status `approved`, pinning the CURRENT fingerprint (later drift re-triggers). */
 export async function approveAgent(journal: Journal, name: string, by: string, note?: string): Promise<AgentRegistryRecord> {
-  const key = agentRegistryKey(name);
   const now = Date.now();
-  const existing = await journal.get<AgentRegistryRecord>(key);
+  const existing = await readRecord(journal, name, 'approveAgent');
   const base: AgentRegistryRecord = existing ?? { name, status: 'pending', fingerprint: '', firstSeenAt: now, updatedAt: now };
   const rec: AgentRegistryRecord = {
     ...base,
@@ -125,24 +140,23 @@ export async function approveAgent(journal: Journal, name: string, by: string, n
     updatedAt: now,
     ...(note !== undefined ? { note } : {}),
   };
-  await journal.put(key, rec);
+  await writeRecord(journal, rec, 'approveAgent');
   return rec;
 }
 
 /** Block an agent — status `blocked` (not servable regardless of fingerprint). */
 export async function blockAgent(journal: Journal, name: string, by: string, note?: string): Promise<AgentRegistryRecord> {
-  const key = agentRegistryKey(name);
   const now = Date.now();
-  const existing = await journal.get<AgentRegistryRecord>(key);
+  const existing = await readRecord(journal, name, 'blockAgent');
   const base: AgentRegistryRecord = existing ?? { name, status: 'pending', fingerprint: '', firstSeenAt: now, updatedAt: now };
   const rec: AgentRegistryRecord = { ...base, status: 'blocked', approvedBy: by, updatedAt: now, ...(note !== undefined ? { note } : {}) };
-  await journal.put(key, rec);
+  await writeRecord(journal, rec, 'blockAgent');
   return rec;
 }
 
 /** Reads one agent's registry record (undefined if never recorded). */
 export async function agentApprovalStatus(journal: Journal, name: string): Promise<AgentRegistryRecord | undefined> {
-  return journal.get<AgentRegistryRecord>(agentRegistryKey(name));
+  return readRecord(journal, name, 'agentApprovalStatus');
 }
 
 /**
@@ -158,12 +172,7 @@ export async function isAgentServable(journal: Journal, name: string): Promise<b
 /** Lists every agent registry record. */
 export async function listAgentRegistry(journal: Journal): Promise<AgentRegistryRecord[]> {
   assertJournalGuarantees(journal, 'listAgentRegistry');
-  const keys = await journal.listKeys(AGENT_REGISTRY_PRE);
-  const out: AgentRegistryRecord[] = [];
-  for (const k of keys) {
-    const rec = await journal.get<AgentRegistryRecord>(k);
-    if (rec) out.push(rec);
-  }
-  out.sort((a, b) => b.updatedAt - a.updatedAt);
-  return out;
+  // The namespace's rows, newest `updatedAt` first (the store sorts them: store/system ops `listAgentRegistry`).
+  const s = await scopeOf(journal, 'listAgentRegistry');
+  return s.store.system.listAgentRegistry<AgentRegistryRecord>(s.at);
 }

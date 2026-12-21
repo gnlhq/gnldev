@@ -5,6 +5,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { z } from 'zod';
 import { InMemoryJournal } from '../src/journal.js';
 import { createGnl } from '../src/registry.js';
+import { readIncidents } from '../src/incidents.js';
 import { normalizeId, identityUnusableReason, extractSemFields } from '../src/semantic-dup.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
@@ -26,7 +27,8 @@ async function twoCalls(keys: string[], first: unknown, second: unknown) {
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   const r1: any = await gnl.run('shop', { runId: 'm1', threadId: 'T1', resourceId: 'u', prompt: 'order' } as any);
   const r2: any = await gnl.run('shop', { runId: 'm2', threadId: 'T2', resourceId: 'u', prompt: 'order' } as any);
-  const incs = await Promise.all((await journal.listKeys('')).filter((k) => k.includes('incident')).map((k) => journal.get(k)));
+  // Both runs' incidents (the store's rows of kind `incident`).
+  const incs = [...(await readIncidents(journal, 'm1')), ...(await readIncidents(journal, 'm2'))];
   return { ran: ran.length, asked: (r2.interrupts ?? []).length, r1, incidents: JSON.stringify(incs) };
 }
 const A2 = { sku: 'A', qty: 2 }, B1 = { sku: 'B', qty: 1 };
@@ -91,6 +93,7 @@ describe('d25/20 — tanım/çağrı anında dizi/nesne artık reddedilmiyor', (
   });
   it('çağrıda "identity-unusable" incident yazılmaz', async () => {
     const o = await twoCalls(['items'], { items: [A2, B1] }, { items: [B1, A2] });
+    expect(JSON.parse(o.incidents).length).toBeGreaterThan(0); // the runs' incidents are read (the question's own is there)
     expect(o.incidents).not.toContain('identity-unusable');
   });
   it('değere bağlı ret sürer: fonksiyon ve geçersiz tarih hâlâ kullanılamaz', () => {

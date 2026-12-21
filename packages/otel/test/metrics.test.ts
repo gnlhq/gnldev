@@ -13,20 +13,37 @@
 //      cannot change it either.
 //   2. Never assert on a SINGLE run. With 16 shards a single run lands on one shard, and a broken
 //      reader that happens to look at that shard gets the right answer 1 time in 16.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, recordRunMetrics, rebuildMetrics, withOrg, METRICS_ALL_KEY, readCounter } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, rebuildMetrics, withOrg, METRICS_ALL_KEY, readCounter, purgeRun } from '@gnldev/durable';
 import type { Journal } from '@gnldev/durable';
+import { completeRunOnStore } from '../../durable/src/outcome.js';
+import { scopeOf } from '../../durable/src/store-scope.js';
+import { engineOf } from '../../durable/src/store/port.js';
+import { seedModelStep, seedToolCall } from '../../durable/test/store-seed.js';
+import { setInputAt } from '../../durable/test/store/endings/fixture.js';
 import { toOtlpMetricsJson, nextEpoch } from '../src/metrics.js';
 
-/** A completed run with known usage, seeded straight into the journal (no `ai` import — see otel.test.ts). */
-async function seedRun(journal: Journal, runId: string, opts: { tokens: number; durationMs?: number; agent?: string } = { tokens: 10 }) {
-  const start = 1_700_000_000_000;
-  await journal.put(`${runId}:model:0`, {
-    usage: { inputTokens: opts.tokens / 2, outputTokens: opts.tokens / 2, totalTokens: opts.tokens },
-    ts: start,
+// ONE copy of durable (see failed-run-export.test.ts): the journals this file makes, the store helpers that seed them
+// and the exporter that reads them must share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
+/**
+ * A completed run with known usage, written through the STORE's own operations (what the engine writes — the counters
+ * are the store's `daily_stats`, counted by the run's ending in its own transaction). No `ai` import — see otel.test.ts.
+ * `durationMs` moves the run's start (the input's freeze) that far before the store's clock, so the ending measures it.
+ */
+async function seedRun(journal: Journal, runId: string, opts: { tokens: number; durationMs?: number; agent?: string; costUsd?: string } = { tokens: 10 }) {
+  const epoch = await seedModelStep(journal, runId, { content: [] }, {
+    end: 'open',
+    ...(opts.agent ? { entityName: opts.agent } : {}),
+    spend: { inputTokens: Math.ceil(opts.tokens / 2), outputTokens: Math.floor(opts.tokens / 2), ...(opts.costUsd ? { costUsd: opts.costUsd } : {}) },
   });
-  await journal.put(`${runId}:tool:c0`, { status: 'succeeded', output: {}, ts: start + (opts.durationMs ?? 100) });
-  await recordRunMetrics(journal, journal as never, runId, opts.agent ? { agentName: opts.agent } : undefined);
+  await seedToolCall(journal, runId, epoch, 'c0');
+  if (opts.durationMs !== undefined) {
+    const s = await scopeOf(journal, 'otel-test');
+    await setInputAt(s.store, s.at.orgId ?? '', runId, opts.durationMs);
+  }
+  await completeRunOnStore(journal as never, runId, epoch);
 }
 
 /** Metrics are keyed by name in the payload; this is how every assertion below reaches one. */
@@ -57,10 +74,16 @@ describe('toOtlpMetricsJson — counter semantics', () => {
     const payload = await toOtlpMetricsJson(journal, { startTime: EPOCH, now: T1 });
     expect(metricByName(payload, 'gnl.runs').sum.dataPoints[0].asInt).toBe('32');
 
-    // The same read done wrong, pinned so the difference is visible rather than argued: one shard
-    // holds a fraction of 32, never all of it.
-    const oneShard = await journal.getCounters!(METRICS_ALL_KEY);
-    expect(oneShard?.runs ?? 0).toBeLessThan(32);
+    // The same read done wrong, pinned so the difference is visible rather than argued: the store keeps the counter in
+    // several physical `daily_stats` rows (one per shard); any ONE of them holds a fraction of 32, never all of it.
+    const s = await scopeOf(journal, 'otel-test');
+    const e: any = engineOf(s.store);
+    const rows: Array<{ runs: number | string }> = (await e.query(
+      `SELECT shard, SUM(runs) AS runs FROM ${e.dialect.table('daily_stats')} WHERE org_id = $1 AND agent = '' AND day = '' GROUP BY shard`, [s.at.orgId ?? ''],
+    )).rows;
+    expect(rows.length, 'the counter must be spread over more than one physical row').toBeGreaterThan(1);
+    for (const r of rows) expect(Number(r.runs)).toBeLessThan(32);
+    expect(rows.reduce((n, r) => n + Number(r.runs), 0)).toBe(32);
   });
 
   /**
@@ -117,9 +140,11 @@ describe('toOtlpMetricsJson — money', () => {
    */
   it('sends derived USD once, and does not also send raw micros', async () => {
     const journal = new InMemoryJournal();
-    // 4 runs whose combined cost is a fraction of a cent, written straight to the counter so the
-    // amount is exact rather than whatever a pricing table happens to produce.
-    await journal.incrBy!(METRICS_ALL_KEY, { runs: 4, costUsdMicros: 123, tokens: 40 });
+    // 4 runs whose combined cost is a fraction of a cent, recorded as the step's own spend so the amount
+    // is exact rather than whatever a pricing table happens to produce; the store counts it as micro-USD.
+    await seedRun(journal, 'r0', { tokens: 10, costUsd: '0.000123' });
+    for (let i = 1; i < 4; i++) await seedRun(journal, `r${i}`, { tokens: 10 });
+    expect((await readCounter(journal, METRICS_ALL_KEY))?.costUsdMicros).toBe(123);
 
     const payload = await toOtlpMetricsJson(journal, { startTime: EPOCH, now: T1 });
     const usd = metricByName(payload, 'gnl.cost.usd');
@@ -130,10 +155,12 @@ describe('toOtlpMetricsJson — money', () => {
     // dollars and reports 123.000123 — two units in one dimension, and no single number is wrong.
     expect(metricByName(payload, 'gnl.cost.usd_micros')).toBeUndefined();
 
-    // Regression lock on WHERE the derivation happens: `readCounter` sums shards but does not
-    // derive, and the deriving helper is not exported. An exporter that trusted `readCounter` to
-    // hand it `costUsd` would send nothing at all.
-    expect((await readCounter(journal, METRICS_ALL_KEY))?.costUsd).toBeUndefined();
+    // The store's counter record carries the integer micros AND the exact USD sum it derived itself; the export divides
+    // the integer micros exactly once and never sends the store's derived `costUsd` as a second series.
+    const stored = await readCounter(journal, METRICS_ALL_KEY);
+    expect(stored?.costUsdMicros).toBe(123);
+    expect(stored?.costUsd).toBeCloseTo(0.000123, 9);
+    expect(usd.sum.dataPoints[0].asDouble).toBe(stored!.costUsdMicros! / 1_000_000);
   });
 });
 
@@ -144,10 +171,10 @@ describe('toOtlpMetricsJson — duration', () => {
    */
   it('builds one histogram from the bucket counts, not five separate counters', async () => {
     const journal = new InMemoryJournal();
-    await journal.incrBy!(METRICS_ALL_KEY, {
-      runs: 10, durMs: 23_400,
-      durLt1s: 4, durLt5s: 3, durLt15s: 2, durLt60s: 1, durGte60s: 0,
-    });
+    // Ten runs whose durations the store measures (the input's freeze to the ending): 4 under 1s, 3 under 5s,
+    // 2 under 15s, 1 under 60s, none over.
+    const ages = [100, 200, 300, 400, 2_000, 3_000, 4_000, 8_000, 12_000, 30_000];
+    for (const [i, ms] of ages.entries()) await seedRun(journal, `d${i}`, { tokens: 2, durationMs: ms });
 
     const payload = await toOtlpMetricsJson(journal, { startTime: EPOCH, now: T1 });
     const h = metricByName(payload, 'gnl.run.duration');
@@ -160,7 +187,10 @@ describe('toOtlpMetricsJson — duration', () => {
     expect(dp.bucketCounts).toEqual(['4', '3', '2', '1', '0']);
     // The three have to agree, or the dashboard's average latency is invented.
     expect(dp.count).toBe('10');
-    expect(dp.sum).toBe(23_400);
+    // The sum is the store's own measured total (each run lasted its start offset plus the real time the test took).
+    const stored = await readCounter(journal, METRICS_ALL_KEY);
+    expect(dp.sum).toBe(stored?.durMs);
+    expect(dp.sum).toBeGreaterThanOrEqual(ages.reduce((a, b) => a + b, 0));
     expect(dp.bucketCounts.reduce((s: number, c: string) => s + Number(c), 0)).toBe(Number(dp.count));
 
     // The buckets must not ALSO appear as their own counters — that is the shape the raw fields
@@ -218,25 +248,27 @@ describe('toOtlpMetricsJson — organizations', () => {
     for (let i = 0; i < 5; i++) await seedRun(a, `ra${i}`, { tokens: 10 });
     for (let i = 0; i < 40; i++) await seedRun(b, `rb${i}`, { tokens: 10 });
 
-    // Every key the export asks for, captured at the ROOT — which is where the prefix is either
-    // present or missing. Asserting only the total would be a tripwire and nothing more: an
-    // in-memory journal matches counters by exact key, so it cannot reproduce the leak an
-    // engine-level scan over the counter table produces, and this test would then pass no matter
-    // what the implementation read. Checking the keys catches the reachable half — reading the
-    // BARE `__metrics__:all` from an org handle, which returns zero and looks like a quiet tenant.
-    const asked: string[] = [];
-    const rootGet = journal.getCounters!.bind(journal);
-    (journal as unknown as { getCounters: (k: string) => unknown }).getCounters = (k: string) => {
-      asked.push(k);
-      return rootGet(k);
-    };
+    // Every counter read the export makes, captured at the STORE — where the organization is either present or
+    // missing. Asserting only the total would be a tripwire and nothing more; checking the scope of each read catches
+    // the reachable half: reading the ROOT scope (no organization) from an org handle, which returns zero and looks
+    // like a quiet tenant, or the other tenant's scope, which reports its traffic under this name.
     const scoped = withOrg(journal, 'a') as unknown as Journal;
+    const asked: unknown[] = [];
+    const s = await scopeOf(scoped, 'otel-test');
+    const reads = s.store.reads as unknown as { readMetricsCounter: (a: { via: unknown; key: string }) => unknown };
+    const real = reads.readMetricsCounter.bind(reads);
+    reads.readMetricsCounter = (a) => { asked.push(a.via); return real(a); };
 
     const payload = await toOtlpMetricsJson(scoped, { startTime: EPOCH, now: T1, orgId: 'a' });
     expect(metricByName(payload, 'gnl.runs').sum.dataPoints[0].asInt).toBe('5'); // not 45
 
     expect(asked.length).toBeGreaterThan(0);
-    for (const k of asked) expect(k, 'a counter read escaped the organization prefix').toMatch(/^org:a:/);
+    for (const k of asked) expect(k, 'a counter read escaped the organization scope').toBe(s.at.via);
+    reads.readMetricsCounter = real;
+
+    // The other tenant, read the same way, reports its own 40 — and the root handle reports neither.
+    expect(metricByName(await toOtlpMetricsJson(b, { startTime: EPOCH, now: T1 }), 'gnl.runs').sum.dataPoints[0].asInt).toBe('40');
+    expect(metricByName(await toOtlpMetricsJson(journal, { startTime: EPOCH, now: T1 }), 'gnl.runs').sum.dataPoints[0].asInt).toBe('0');
   });
 
   /**
@@ -316,8 +348,8 @@ describe('toOtlpMetricsJson — empty and reset', () => {
     expect(metricByName(before, 'gnl.runs').sum.dataPoints[0].asInt).toBe('10');
 
     // Half the runs are purged, then the counters are rebuilt from what is left.
-    for (let i = 0; i < 5; i++) await journal.deletePrefix!(`r${i}:`);
-    await rebuildMetrics(journal, journal as never);
+    for (let i = 0; i < 5; i++) await purgeRun(journal, `r${i}`);
+    await rebuildMetrics(journal);
 
     epoch = nextEpoch(epoch, Number((await readCounter(journal, METRICS_ALL_KEY))?.runs ?? 0), T2);
     const after = await toOtlpMetricsJson(journal, { startTime: epoch.startTime, now: T2 });

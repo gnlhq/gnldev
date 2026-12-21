@@ -33,7 +33,7 @@ const post = (app: any, path: string, headers: Record<string, string> = {}) =>
 describe('POST /jobs/:id/retry', () => {
   it('re-queues a failed job via queue.retry (enqueue was called), lands in audit', async () => {
     const queue = fakeQueue([{ id: 'j1', type: 'refund', status: 'failed', attempts: 5 }]);
-    const app = createStudioApi({ reader: new InMemoryJournal(), queue });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), queue });
 
     const res = await post(app, '/jobs/j1/retry', { 'x-gnl-actor': 'ops@acme.co' });
     expect(res.status).toBe(200);
@@ -66,7 +66,7 @@ describe('POST /jobs/:id/retry', () => {
       { id: 'pending-1', type: 'refund', status: 'pending', attempts: 1 },
       { id: 'done-1', type: 'refund', status: 'done', attempts: 1 },
     ]);
-    const app = createStudioApi({ reader: new InMemoryJournal(), queue });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), queue });
 
     for (const id of ['pending-1', 'done-1', 'no-such-job']) {
       const res = await post(app, `/jobs/${id}/retry`);
@@ -78,13 +78,13 @@ describe('POST /jobs/:id/retry', () => {
   });
 
   it('501 if queue.retry is not implemented (listJobs only)', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal(), queue: { listJobs: () => [] } });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), queue: { listJobs: () => [] } });
     const res = await post(app, '/jobs/j1/retry');
     expect(res.status).toBe(501);
   });
 
   it('501 also if queue is not given at all (feature check comes AFTER the write permission check)', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const res = await post(app, '/jobs/j1/retry');
     expect(res.status).toBe(501);
   });
@@ -136,6 +136,7 @@ describe('GET /jobs', () => {
     // `pickFields` skips `undefined`, so a partial host row stays a partial row instead of gaining
     // four null-ish keys the UI would then render as columns.
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       queue: { listJobs: () => [{ id: 'j1', status: 'pending' }] as never },
     });

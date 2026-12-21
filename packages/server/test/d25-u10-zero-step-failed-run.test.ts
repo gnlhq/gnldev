@@ -11,7 +11,7 @@ const failing: any = { specificationVersion: 'v2', provider: 'mock', modelId: 'm
 describe('U10 zero-step failed run', () => {
   it('listed, but not readable', async () => {
     const storage = new InMemoryStorage();
-    const api = createRestApi({ storage, agents: { a: { model: failing } } } as never, { protectionsBanner: false }) as (r: Request) => Promise<Response>;
+    const api = createRestApi({ storage, agents: { a: { model: failing } } } as never, { allowOpenAccess: true, protectionsBanner: false }) as (r: Request) => Promise<Response>;
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const run = await api(new Request('http://localhost/agents/a/run', { method: 'POST', headers: { 'content-type': 'application/json', host: 'localhost' }, body: JSON.stringify({ runId: 'u10-r1', prompt: 'hi' }) }));
     console.log('POST /agents/a/run ->', run.status);

@@ -8,7 +8,7 @@
 // answered `new` for the same state, and the budget gate waved the retry through as a "resume" in an
 // organization that was over its budget.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, BUDGET_PRE, claimRunOwner, withOrg, user, STAFF, type RawJournal } from '@gnldev/durable';
+import { InMemoryJournal, writeBudget, claimRunOwner, withOrg, user, STAFF, type RawJournal } from '@gnldev/durable';
 import { workflow, step, waitForResume } from '@gnldev/workflow';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
@@ -49,10 +49,10 @@ function setup() {
         w: workflow<unknown>().then(step('s', async () => 'x')).then(waitForResume<{ ok: boolean }>('ok')),
       },
     } as never,
-    { org: {}, protectionsBanner: false } as never,
+    { allowOpenAccess: true, org: {}, protectionsBanner: false } as never,
   );
   const acme = withOrg(journal, 'acme') as unknown as RawJournal;
-  return { api, journal, acme, overBudget: async () => journal.put(BUDGET_PRE + 'acme', { tokenLimit: 1 }) };
+  return { api, journal, acme, overBudget: async () => writeBudget(journal, 'acme', { tokenLimit: 1 }) };
 }
 
 describe('an owner record alone is not prior work', () => {

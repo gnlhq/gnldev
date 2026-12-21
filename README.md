@@ -20,8 +20,8 @@ Built on the Vercel AI SDK, it doesn't touch the AI SDK's agentic loop (`generat
 **"exactly-once effect"** here — call-scoped dedup with a safe default, whose exact name is
 [**at-most-once for side effects**](./packages/durable/README.md#what-never-charged-twice-actually-means): the guarantee
 is carried all the way to the provider itself via `recover()`/`idempotencyKey`, and when the outcome is
-genuinely unknown (e.g. after a crash), the system **blocks and asks for approval** instead of silently
-retrying. If you know the AI SDK, you already know this.
+genuinely unknown (after a crash, or after a side-effecting tool threw), the system **asks the outcome question**
+instead of silently retrying: `recover()` first, then `idempotent: true`, then a person in `gnl pending`. If you know the AI SDK, you already know this.
 
 ```ts
 import { runDurable, gnlTool } from '@gnldev/durable';
@@ -69,8 +69,8 @@ same tool call (`toolCallId`) is never silently run twice (call-scoped, CAS-guar
 opt-in `idempotency: 'args'` the same **arguments**
 are never silently run twice either, even when the model re-plans the call under a brand-new `toolCallId` (the dominant
 real-world duplicate case — see below); a call whose outcome is unknown is first checked against
-the provider via `recover()`, and if it's still unknown, the system **blocks and asks a human for
-approval** instead of silently retrying. When your tool carries the injected `idempotencyKey` downstream
+the provider via `recover()`, and if it's still unknown, the system **waits and asks a person
+("did it happen?")** instead of silently retrying. When your tool carries the injected `idempotencyKey` downstream
 (or answers `recover()`), the chain completes to end-to-end exactly-once — a joint guarantee, stated as
 one ([what "never charged twice" actually means](packages/durable/README.md#what-never-charged-twice-actually-means)) —
 **plus deterministic replay + time-travel.** Every feature is
@@ -130,7 +130,7 @@ suspending. For those, use `runDurable`. Runnable example (no API key):
 
 | Only us | Parity (+ durable twist) |
 |---|---|
-| [at-most-once](./packages/durable/README.md#what-never-charged-twice-actually-means) tool/model/MCP/RAG effects · **LLM-aware args-based idempotency** (`idempotency: 'args'` / `idempotencyKey` — dedups the model re-planning the same call under a new `toolCallId`) · deterministic replay (opt-in `replay: 'strict'` → **tool-argument** drift throws `DivergenceError`; a diverging **model step** only `console.warn`s even under strict, and isn't checked at all under the lenient default — replay is an **opt-in assurance**, not an imposed constraint) · time-travel + fork · **deterministic model fallback** (the winner is written to the journal, resume sticks with it) · **org-scoped journal** (`withOrg` — organization isolation + inherits the same guarantee) · **edge-native**: **57.4 KiB gzip** core, **125.1 KiB** gzip including the AI SDK = 4.1% of the CF Workers free-tier limit (measured with `pnpm --filter @gnldev/showcase bundle` — esbuild, minified, esm/browser) · durable queue (lock renewal via heartbeat) · event bus (exactly-once marking + at-least-once delivery) · cross-network A2A (opt-in HMAC-SHA256 signing) · idempotent OTEL · cross-run cache · outbound-call **timeouts** (`timeouts: {modelStepMs,toolMs,claimTtlMs}` → `StepTimeoutError`) · **fail-closed auth** (setup errors out in production if no provider is configured) · **approval decisions are first-class in the journal** (in the approved-but-crashed-before-the-tool-ran scenario, resume applies the decision from the journal even if the `approvals` parameter isn't passed) | agent loop · **requestContext DI** (dynamic model/system/tools) · memory (recall/schema-WM/thread/OM) · workflows (evented) · MCP (client+server) · evals (+datasets) · auto-REST/OpenAPI (409/422 resumable contract) · processors · RAG (+rerank) · cost ledger |
+| [at-most-once](./packages/durable/README.md#what-never-charged-twice-actually-means) tool/model/MCP/RAG effects · **LLM-aware args-based idempotency** (`idempotency: 'args'` / `idempotencyKey` — dedups the model re-planning the same call under a new `toolCallId`) · deterministic replay (opt-in `replay: 'strict'` → **tool-argument** drift throws `DivergenceError`; a diverging **model step** only `console.warn`s even under strict, and isn't checked at all under the lenient default — replay is an **opt-in assurance**, not an imposed constraint) · time-travel + fork · **deterministic model fallback** (the winner is written to the journal, resume sticks with it) · **org-scoped journal** (`withOrg` — organization isolation + inherits the same guarantee) · **edge-native**: **57.4 KiB gzip** core, **125.1 KiB** gzip including the AI SDK = 4.1% of the CF Workers free-tier limit (measured with `pnpm --filter @gnldev/showcase bundle` — esbuild, minified, esm/browser) · durable queue (lock renewal via heartbeat) · event bus (exactly-once marking + at-least-once delivery) · cross-network A2A (opt-in HMAC-SHA256 signing) · idempotent OTEL · cross-run cache · outbound-call **timeouts** (`timeouts: {modelStepMs,toolMs,claimTtlMs}` → `StepTimeoutError`) · **fail-closed auth** (every door refuses to start in every environment when nothing says who the caller is; open access is one named option, `allowOpenAccess: true`) · **approval decisions are first-class in the journal** (a resume applies a recorded decision even if the `approvals` parameter isn't passed) · **an approval never re-runs a call whose outcome is unknown**: a side-effecting call whose process died, or whose body threw (any thrown value, including the `timeouts.toolMs` limit), is never run again on the strength of an earlier approval, whether it failed before or after its effect — gnl cannot tell the two apart, so it asks the tool's `recover()`, then honours `idempotent: true`, then asks a person (`gnl pending`). A tool that throws `ToolDidNotRunError` says nothing was done: that is a plain failure for the model | agent loop · **requestContext DI** (dynamic model/system/tools) · memory (recall/schema-WM/thread/OM) · workflows (evented) · MCP (client+server) · evals (+datasets) · auto-REST/OpenAPI (409/422 resumable contract) · processors · RAG (+rerank) · cost ledger |
 
 ## Requirements
 
@@ -179,7 +179,7 @@ on either. The table below covers the ones you interact with directly.
 | **`@gnldev/processors`** | piiRedactor · moderationProcessor · toolFilter · **`toolSearch` (semantic tool selection, journaled)** · tokenLimit · promptInjectionDetector · outputLimit |
 | **`@gnldev/evals`** | **16 built-in scorers** — 8 LLM-judge (faithfulness/hallucination/…), 4 model-free text, 3 rule-based (exactMatch/contains/regexScore) + embeddingSimilarity, which takes an embedding function you supply · llmJudge · `scoreRun` · `evalDataset` (resumable) · **`createDatasetsManager`** (version history + experiment `compare`) |
 | **`@gnldev/mcp`** | MCP client (`mcpTools`) **+ server** (`createMcpServer`, server-side journal dedup keyed by the caller the transport authenticated) |
-| **`@gnldev/server`** | `createRestApi` + OpenAPI · **fail-closed auth** (setup errors out in production if no provider is configured; opt in explicitly with `allowOpenAccess: true`) · **409/422 resumable contract** (blocked/limit errors return `resumable`/`retry` from a single `BLOCKED_ERROR_CODES` source of truth) |
+| **`@gnldev/server`** | `createRestApi` + OpenAPI · **fail-closed auth** (setup errors out, in every environment, if no provider is configured; opt in explicitly with `allowOpenAccess: true`) · **409/422 resumable contract** (blocked/limit errors return `resumable`/`retry` from a single `BLOCKED_ERROR_CODES` source of truth) |
 | **`@gnldev/otel`** | `exportRunToOtlp` + **`otlpPresets`** (Langfuse/Braintrust/Honeycomb/Datadog/Collector + generic API-key OTLP) · **live mode** (`@gnldev/otel/live`) |
 | **`@gnldev/queue`** | durable job queue + worker · **lock renewal via heartbeat** (prevents takeover during long-running handlers) + opt-in empty-poll backoff |
 | **`@gnldev/events`** | event bus (fan-out) — exactly-once marking + at-least-once delivery; handlers must be idempotent · **dead-letter** (`maxAttempts`/`retryDelayMs` spaced retries, then per-consumer quarantine — `listDeadEvents`/`retryDeadEvent`, visible and releasable in Studio) · opt-in empty-poll backoff |
@@ -265,7 +265,7 @@ take only the core into an agent you already have. What sets it apart is the fou
 **call-scoped exactly-once effect + deterministic replay**. "Exactly-once" here isn't an absolute physical
 guarantee — it means **call-scoped dedup with a safe default**: the same `toolCallId` never runs again, a
 call whose outcome is unknown is tracked all the way to the provider via `recover()`/`idempotencyKey`, and
-if it's still unknown the system **blocks and asks for approval instead of silently retrying** (the sentinel that
+if it's still unknown the system **waits and asks a person instead of silently retrying** (the sentinel that
 keeps a re-planned call from slipping past is in `packages/durable/test/blocked-sentinel.test.ts`;
 the recover ladder is in `packages/durable/test/crash-window.test.ts`) — which is exactly what an
 opaque step-snapshot durable agent doesn't give you. Older agent frameworks are broader in places and more
@@ -302,7 +302,7 @@ collapses the duplicate. That is a sound pattern, and it leaves three things to 
 
 gnl puts the dedup in the journal instead: keyed by `toolCallId` by default, by argument hash or a
 logical key when you opt in, across runs when you ask for it — and when the outcome genuinely cannot
-be known (crash between the effect and its record) it **blocks and asks a human** rather than
+be known (crash between the effect and its record) it **waits and asks a human** rather than
 guessing in either direction. Correctness is the default, not a per-call-site obligation. The other
 practical difference: this is a library over storage you already run (`node:sqlite`, Postgres,
 your own adapter), not a platform to deploy onto. That adapter is a contract, not a shape: the
