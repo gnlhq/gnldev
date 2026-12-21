@@ -23,6 +23,7 @@ import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { createDatabaseSync, dropDatabaseSync } from '../../../test/support/pg-admin.js';
 import { enqueue } from '../src/index.js';
 import { listAllJobs as listJobs } from './fixtures/k5-list-all.js';
+import { hostRowRuns } from './fixtures/host-rows.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const tsxLoader = join(dirname(createRequire(import.meta.url).resolve('tsx/package.json')), 'dist', 'loader.mjs');
@@ -117,11 +118,11 @@ for (const kind of ['sqlite', 'postgres'] as const) describe.skipIf(kind === 'po
       a.p.kill('SIGKILL');
       await a.exited;
       expect(await until(async () => !(await pendingWork(journal)).blocking, 10_000), 'a dead holder holds nothing').toBe(true);
-      expect((await journal.listKeys!('__hand__:')).length, "the dead holder's shadow is still there").toBe(1);
+      expect((await hostRowRuns(journal)).length, "the dead holder's shadow is still there").toBe(1);
       writeFileSync(st.go, '');
       const b = start(st, 'B', 'plain', 3);
       expect(await until(async () => (await listJobs(s.work!)).find((j) => j.id === id)!.status === 'done', 20_000), 'B took the job over').toBe(true);
-      expect(await until(async () => (await journal.listKeys!('__hand__:')).length === 0, 10_000), 'no shadow is left').toBe(true);
+      expect(await until(async () => (await hostRowRuns(journal)).length === 0, 10_000), 'no shadow is left').toBe(true);
       b.p.kill('SIGTERM');
       await b.exited;
       expect(lines(st.effects).filter((l) => l.startsWith('effect'))).toEqual(['effect B']);

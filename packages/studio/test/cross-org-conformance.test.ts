@@ -23,10 +23,25 @@
 // 403 to everyone passes it. The `org-scoped` verdict therefore also runs an OWNERSHIP CONTROL where
 // seeded data makes one possible — acme must SEE what globex must not — and the routes with no control
 // are listed by name in the report rather than counted as proven.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, withOrg, claimRunOwner, recordIncident, recordProcessorReport, completeRunOnStore, STAFF, appendAuditLine, recordsOf } from '@gnldev/durable';
+import { seedModelStep, seedToolCall } from '../../durable/test/store-seed.js';
+import { admitIn } from '../../durable/src/run-identity.js';
+import { recordRunScores } from '../../durable/src/metrics.js';
+import { engineOf } from '../../durable/src/store/port.js';
+import { scheduleWorkflow } from '../../scheduler/src/index.js';
+import { scopeOf } from '../../durable/src/store-scope.js';
+import { frozenRequestOf } from '../../durable/src/run-identity.js';
 import { createStudioApi } from '../src/server.js';
 import { compileManagedWorkflow } from '../src/managed-workflow.js';
+
+// ONE copy of durable: the journal this file makes, the helpers that seed it and the code under test that reads it
+// must share one store link (a second copy refuses the first copy's journal by design), so `@gnldev/durable` is the
+// source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+vi.mock('@gnldev/durable/contract', async () => await import('../../durable/src/contract.js'));
+vi.mock('@gnldev/durable/scheduler-store', async () => await import('../../durable/src/scheduler-store.js'));
+vi.mock('@gnldev/scheduler', async () => await import('../../scheduler/src/index.js'));
 
 const MARKER = 'ACME-CONFIDENTIAL-PAYLOAD';
 
@@ -214,6 +229,8 @@ function concrete(path: string): string {
     if (m === ':version') return '2'; // the DRAFT version — v1 is active and cannot be deleted
     if (m === ':otherId') return 'r-acme-2';
     if (m === ':runId') return 'r-acme';
+    // A workflow run's id under the workflow routes: acme's own workflow run (a run of kind workflow), not its agent run.
+    if (m === ':id' && path.startsWith('/workflows')) return 'wf-acme-workflow-1001';
     if (path.startsWith('/threads')) return 't-acme';
     if (path.startsWith('/users')) return 'u-acme';
     if (path.startsWith('/jobs')) return 'j1';
@@ -234,84 +251,100 @@ function concrete(path: string): string {
  * answer differ from globex's" rather than "is it non-empty" — the second passes when a route is broken
  * for everyone.
  */
-async function seedOrg(j: InMemoryJournal, org: string, run: string, text: string, cost: number) {
-  const p = `org:${org}:${run}`;
-  const usage = { inputTokens: { total: 5 }, outputTokens: { total: 7 } };
-  await j.put(`${p}:input`, { prompt: text, at: 1, agent: text });
-  // Thread state with no `mem:` owner — what a run with no resourceId leaves behind, and the only
-  // thing `GET /retention/orphans` has to answer with. Seeded per-org and with the org's own text so
-  // the ownership control has two DIFFERENT answers to compare; without it both callers would read
-  // an empty list and "no leak" would be satisfied by a route that tells nobody anything.
-  await j.put(`org:${org}:xthr:thread-${text}:sem-pay-h1`, { v: 1, canonical: `pay: ${text}`, at: 1 });
-  await j.put(`${p}:model:0`, { content: [{ type: 'text', text }], finishReason: 'stop', usage, modelId: 'm', at: 2 });
-  await j.put(`${p}:outcome`, { status: 'completed', at: 3 });
-  await j.put(`org:${org}:__metrics__run:${run}`, { runId: run, agentName: text, status: 'completed', costUsd: cost, totalTokens: 9, startTs: 1, durationMs: 5 });
-  // MATERIALIZED counters, per organization. `GET /metrics` has a fast path guarded by
-  // `summary.all`, and without these the summary is `undefined`, the whole block is skipped, and the
-  // endpoint answers from its legacy scan. Measured: this suite drove `/metrics` as an org-scoped
-  // caller and still could not see the `countRunsByStatus` 500, because it never reached the branch
-  // the defect lived in. A route with a fast path and a fallback is only half-tested by a fixture that
-  // reaches one of them.
-  await j.incrBy!(`org:${org}:__metrics__:all`, { runs: 1, tokens: cost * 100, costUsdMicros: cost });
-  await j.put(`${p}:proc:eval:quality`, { v: cost });
-  // The shapes each read route actually parses, taken from its reader rather than guessed. An earlier
-  // seed wrote `${p}:proc:redactor` for processors — wrong prefix (`readProcessorReports` scans
-  // `:procreport:`) and wrong shape (every one of these is wrapped in `{ v }`), so the route answered
-  // `{"reports":[]}` to both callers and looked uncontrollable.
-  await j.put(`${p}:procreport:redactor`, { v: { name: text, phase: 'input', ts: 1, findings: [text] } });
-  await j.put(`${p}:incident:call-1`, { v: { toolCallId: 'call-1', at: 1, kind: 'blocked', detail: text } });
-  await j.put(`${p}:net:route:0`, { v: { to: text, why: text } });
-  await j.put(`${p}:net:step:0`, { v: { agent: text, output: text } });
-  await j.put(`${p}:memctx`, { recalled: [], recentCount: 1, note: text });
-  // An AGENT-TO-AGENT edge, which is what `GET /a2a-network` extracts: a `tool` entry whose
-  // `value.output.remoteAgent` is set (server.ts:3782). Nothing of this shape was seeded before, so the
-  // route answered `[]` to both callers and read as isolation. The route's OTHER gate is the `a2a`
-  // option itself (`if (!a2a) return c.json([])`, server.ts:3775) — it is a plain boolean and makeApi
-  // now sets it, because without it the handler never looks at any data at all.
-  await j.put(`${p}:tool:a2a-1`, { status: 'completed', output: { remoteAgent: `${text}-remote`, runId: `${run}-remote` } });
-  await j.put(`${p}:wf:step-a`, { output: text });
-  await j.put(`org:${org}:wfrun:${run}`, { runId: run, workflowName: 'acme-workflow', status: 'completed', at: 1 });
+/** A run's input (and memory context) as the engine freezes them on the store. */
+async function freezeRun(view: object, runId: string, epoch: number, input: object, memoryLayout?: object) {
+  const s = await scopeOf(view, 'freezeRun');
+  const frozen = await s.store.messages.freezeInput({ ...s.at, runId, attemptEpoch: epoch, freeze: { input, origin: 'host', ...(memoryLayout ? { memoryLayout } : {}) } } as never);
+  expect(frozen).toBe('frozen');
+}
+
+async function seedOrg(j: InMemoryJournal, org: string, run: string, text: string, cost: number, parked = false) {
+  const orgJ = withOrg(j, org);
+  const sc = await scopeOf(orgJ, 'seedOrg');
+  // THE RUN, on the store: admitted, its model step answered, its input frozen (with the memory context the engine
+  // freezes beside it), its processor and network records written, then ended as the engine's finish ends it —
+  // which writes the run's metrics. Nothing of it is a journal key. A PARKED run is left on a tool call that asked a
+  // person instead (what `GET /approvals` reconstructs), so it is not ended.
+  const content: unknown[] = [{ type: 'text', text }];
+  if (parked) content.push({ type: 'tool-call', toolCallId: 'call-1', toolName: `${text}-tool`, input: '{}' });
+  const epoch = await seedModelStep(orgJ, run, { content, finishReason: parked ? 'tool-calls' : 'stop', usage: { inputTokens: 5, outputTokens: 7, totalTokens: 12 } },
+    { end: 'open', entityName: text, spend: { inputTokens: 5, outputTokens: 7, costUsd: String(cost) } });
+  await freezeRun(orgJ, run, epoch, { prompt: text },
+    { v: 1, threadId: `t-${org}`, recalled: [{ threadId: `t-${org}`, seq: 0, role: 'user', preview: text }], recentCount: 1, incomingCount: 1, echoTrimmed: 0, layout: { v: 1, n: 1, status: 'exact', incoming: [0, 1], token: `T-${text}` } });
+  await recordProcessorReport({ journal: orgJ, runId: run } as never, 'redactor', 'input', { findings: [text] });
+  const net = sc.at;
+  const store = sc.store;
+  await store.records.networkRecord({ ...net, runId: run, key: { kind: 'route', iteration: 0 }, compute: async () => ({ to: text, why: text }) } as never);
+  await store.records.networkRecord({ ...net, runId: run, key: { kind: 'step', iteration: 0 }, compute: async () => ({ agent: text, output: text }) } as never);
+  // An AGENT-TO-AGENT edge, which is what `GET /a2a-network` extracts: a tool call of the run whose answer names a
+  // remote agent. Nothing of this shape was seeded before, so the route answered `[]` to both callers and read as
+  // isolation. The route's OTHER gate is the `a2a` option itself and makeApi sets it.
+  await seedToolCall(orgJ, run, epoch, 'a2a-1', { remoteAgent: `${text}-remote`, runId: `${run}-remote` });
+  // A step of a workflow run recorded under the run (`GET /workflows/run/:runId` reads its steps).
+  await store.workflow.writeStepOutput({ ...net, runId: run, stepKey: 'wf:step-a', output: { output: text } } as never);
+  // Thread state with no thread row — what a run with no resourceId leaves behind, and the only thing
+  // `GET /retention/orphans` has to answer with: a call's duplicate marker filed under a thread scope of the
+  // organization. Seeded per-org and with the org's own text so the ownership control has two DIFFERENT answers to
+  // compare; without it both callers would read an empty list and "no leak" would be satisfied by a route that tells nobody anything.
+  if (run !== 'r-acme-2') {
+    const call = { callId: `c-${run}-dup-1`, toolCallId: 'dup-1', toolName: 'pay', callAddress: `${run}:tool:dup-1`, argsHash: '0000000000000007', sideEffect: true };
+    const taken = await store.toolCalls.takeClaim({ ...net, runId: run, attemptEpoch: epoch, call, claimTtlMs: 60_000, holdId: `h-${run}-dup-1` } as never);
+    if ((taken as { outcome: string }).outcome !== 'taken') throw new Error(`the claim was not taken: ${JSON.stringify(taken)}`);
+    const key = { kind: 'dup' as const, scopeKind: 'thread', scopeId: `thread-${text}`, toolName: 'pay', digest: '0000000000000007' };
+    await store.toolCalls.claimSide({ ...net, runId: run, holder: (taken as { holder: unknown }).holder, claimTtlMs: 60_000, side: key, toolCallId: 'dup-1' } as never);
+    await store.toolCalls.endCall({ ...net, runId: run, holder: (taken as { holder: unknown }).holder, ending: { state: 'succeeded', result: { ok: true } }, sides: [{ ...key, ref: { runId: run, toolCallId: 'dup-1', key: `${run}:tool:dup-1` } }] } as never);
+  }
+  // The run's score memo (`GET /runs/:id/scores` reads it): what a scorer recorded for the run, the run's own cost here.
+  await store.records.scoreMemo({ ...net, runId: run, scorer: 'quality', basis: 'seed', compute: async () => ({ v: cost }) } as never);
+  if (parked) {
+    // The call asked a person: the run is parked on it, as the engine's gate 'before-claim' parks it.
+    await store.toolCalls.askPerson({
+      ...net, runId: run, attemptEpoch: epoch,
+      call: { callId: `c-${run}-call-1`, toolCallId: 'call-1', toolName: `${text}-tool`, callAddress: `${run}:tool:call-1`, argsHash: '0000000000000007', sideEffect: false },
+      pass: 'before-claim', kind: 'confirm', needs: 'confirm', questionId: 'call-1', prompt: { title: text },
+      sentinel: { __gnl_suspend: { toolCallId: 'call-1', toolName: `${text}-tool`, reason: text, kind: 'confirm' } }, denialReason: 'Confirmation denied.',
+    } as never);
+  } else {
+    await completeRunOnStore(orgJ as never, run, epoch);
+    // MATERIALIZED counters, per organization. `GET /metrics` has a fast path guarded by `summary.all`, and without
+    // these the summary is `undefined`, the whole block is skipped, and the endpoint answers from its legacy scan.
+    // A route with a fast path and a fallback is only half-tested by a fixture that reaches one of them.
+    await recordRunScores(orgJ as never, run, undefined, { quality: cost });
+  }
+  // An incident is the store's row of a run it holds (`steps` of kind `incident`): the organization's run, then its incident.
+  await claimRunOwner(orgJ as never, run, STAFF);
+  await recordIncident(orgJ as never, run, { toolCallId: 'call-1', at: 1, source: 'loop-detection', action: 'block', toolName: 'pay', message: text, detail: { text } });
   // TWO versions, one active. `DELETE /managed-agents/:name/versions/:version` refuses the active one
   // with 409, so a single-version record makes that route answer identically to every caller for a
   // reason that has nothing to do with organizations.
-  await j.put(`org:${org}:__studio_agent__:acme-bot`, {
+  await recordsOf(orgJ, 'seedOrg').putRecord('studio:agent', 'acme-bot', {
     name: 'acme-bot', active: 1,
     versions: [{ version: 1, system: text, at: 1 }, { version: 2, system: `${text} v2`, at: 2 }],
   });
-  // NOTE — there is deliberately no `org:<org>:__audit__:…` seed here. There used to be one, and it was
-  // dead: `GET /audit` reads the ROOT journal (`listLog(rootRw, '__audit__')`, server.ts:1741) because
-  // `__audit__` is not org-prefixed on purpose — an audit log erased by the purge it records is not an
-  // audit log. An org-PREFIXED key is invisible to that read, so the only rows the route ever showed
-  // were the ones other tests' write routes happened to leave behind, which is what made it look
-  // "order-dependent". The real rows are seeded into the root log in `seeded()` below.
-  await j.put(`org:${org}:sched:def:t-${org}`, { id: `t-${org}`, cron: '* * * * *', agent: text });
-  await j.put(`org:${org}:sched:state:t-${org}`, { id: `t-${org}`, nextAt: 2, lastAt: 1 });
-  // The conversation store below is a factory over the org-scoped journal, so its keys are org-prefixed.
-  await j.put(`org:${org}:threads`, [{ id: `t-${org}`, title: text }]);
-  await j.put(`org:${org}:thread:t-${org}`, [{ role: 'user', content: text }]);
-  await j.put(`org:${org}:wm:t-${org}`, text);
+  // NOTE — the audit lines are written once per organization in `seeded()`, through the audit table (`GET /audit` reads
+  // that table: an organization's lines are filed under it, and a purge of the organization does not erase them).
+  // A trigger of the organization, in the store's scheduler tables (`GET /scheduler/triggers` lists them).
+  await scheduleWorkflow(j as never, { id: `t-${org}`, name: 'acme-workflow', cron: '* * * * *', input: { agent: text }, orgId: org } as never);
 }
 
 async function seeded() {
   const journal = new InMemoryJournal();
-  await seedOrg(journal, 'acme', 'r-acme', MARKER, 3);
+  await seedOrg(journal, 'acme', 'r-acme', MARKER, 3, true);
   // A SECOND acme run, so aggregate endpoints differ by more than coincidence: with one run each, the
   // counts matched and `acme.body !== globex.body` passed for the wrong reason. It is also the second
   // run `GET /runs/:id/regression/:otherId` needs.
   await seedOrg(journal, 'acme', 'r-acme-2', MARKER, 2);
-  await seedOrg(journal, 'globex', 'r-globex', 'GLOBEX-OWN', 1);
+  await seedOrg(journal, 'globex', 'r-globex', 'GLOBEX-OWN', 1, true);
   // One run per organization for the optimizer's agent, carrying the organization's own text: the
   // optimizer stand-in answers with what the reader it is handed can see.
   for (const [org, text] of [['acme', MARKER], ['globex', 'GLOBEX-OWN']] as const) {
-    await journal.put(`org:${org}:r-opt:input`, { _v: 1, prompt: text, at: 1, agent: 'support' });
-    await journal.put(`org:${org}:r-opt:model:0`, { content: [{ type: 'text', text }], finishReason: 'stop', usage: { inputTokens: { total: 5 }, outputTokens: { total: 7 } } });
+    const orgJ = withOrg(journal, org);
+    const epoch = await seedModelStep(orgJ, 'r-opt', { content: [{ type: 'text', text }], finishReason: 'stop', usage: { inputTokens: 5, outputTokens: 7, totalTokens: 12 } }, { end: 'open', entityName: 'support' });
+    await freezeRun(orgJ, 'r-opt', epoch, { prompt: text });
+    await completeRunOnStore(orgJ as never, 'r-opt', epoch);
   }
-  // A run left SUSPENDED on a tool call, which is what `GET /approvals` reconstructs.
-  await suspendRun(journal, 'acme', 'r-acme', MARKER);
-  // The SAME shape under globex, so the control is "two different pending queues" rather than "one
-  // organization has a queue and the other has nothing". An empty-vs-non-empty comparison also passes
-  // when the route is broken for one caller for a reason that has nothing to do with organizations.
-  await suspendRun(journal, 'globex', 'r-globex', 'GLOBEX-OWN');
+  // The runs `r-acme` and `r-globex` are PARKED on a tool call (`seedOrg`'s last argument): what `GET /approvals` reconstructs,
+  // as two DIFFERENT pending queues rather than one organization with a queue and the other with nothing.
 
   // WORKFLOW RUN HISTORY for `GET /workflows/:name/runs`. The route does NOT read `wfrun:` records —
   // measured against the handler (server.ts:3401): it scans `listKeys('wf-<name>-')` and splits each key
@@ -320,44 +353,19 @@ async function seeded() {
   // `wf-acme-workflow-` prefix, so the scan matched nothing and the route answered `[]` to everybody.
   // Distinct startedAt stamps per organization, so the two answers differ by content and not by luck.
   for (const [org, at] of [['acme', 1001], ['globex', 2002]] as const) {
-    await journal.put(`org:${org}:wf-acme-workflow-${at}:wf:s1`, { output: org });
-    await journal.put(`org:${org}:wf-acme-workflow-${at}:wf:s2`, { output: org });
+    const orgJ = withOrg(journal, org);
+    const id = `wf-acme-workflow-${at}`;
+    await admitIn(orgJ, { runId: id, caller: STAFF, kind: 'workflow', newRun: true, mint: id, entityName: 'acme-workflow', writesOutcome: false });
+    const sc = await scopeOf(orgJ, 'seeded');
+    for (const step of ['s1', 's2']) await sc.store.workflow.writeStepOutput({ ...sc.at, runId: id, stepKey: `wf:${step}`, output: { output: org } } as never);
+    await sc.store.workflow.completeRun({ ...sc.at, runId: id, workflowName: 'acme-workflow' } as never);
   }
 
-  // THE AUDIT LOG, in the ROOT journal where `GET /audit` actually reads it, in the record shape
-  // `listLog` requires (`{ id, payload, at }` — durable-log.ts:22/66). The route filters on the `org`
-  // FIELD INSIDE each row (server.ts:1757), which is what carries the isolation here.
-  // `at` must clear the org's purge cutoff (server.ts:1751); no organization is purged in this fixture
-  // so the cutoff is 0, and any positive stamp clears it.
+  // THE AUDIT LOG, through the audit table where `GET /audit` reads it: one line per organization, filed under it.
   for (const [org, actor] of [['acme', MARKER], ['globex', 'GLOBEX-OWN']] as const) {
-    await journal.put(`__audit__:seed-${org}`, {
-      id: `seed-${org}`, at: 1_000,
-      payload: { actor, action: 'run', target: `r-${org}`, org, detail: actor },
-    });
+    await appendAuditLine(journal, { actor, action: 'run', targetKind: 'run', targetId: `r-${org}`, orgId: org, detail: actor });
   }
   return journal;
-}
-
-/**
- * Leaves `run` SUSPENDED on a tool call, in the shape BOTH readers of that state need.
- *
- * Two independent things had to be true and only one was. `listRuns` derives `status: 'suspended'` from
- * the tool record (journal.ts:796) — that part worked. But `GET /approvals` builds its answer from
- * `reconstructState(entries).pending` (server.ts:1692), and `pending` is populated ONLY from MODEL
- * entries carrying a `tool-call` part (time-travel.ts:133-143). With no such entry the run was listed as
- * suspended and had nothing pending, so the route answered `{items:[]}` to every caller.
- */
-async function suspendRun(j: InMemoryJournal, org: string, run: string, text: string) {
-  const p = `org:${org}:${run}`;
-  await j.put(`${p}:model:1`, {
-    content: [{ type: 'tool-call', toolCallId: 'call-1', toolName: `${text}-tool`, input: '{}' }],
-    finishReason: 'tool-calls', usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } }, modelId: 'm', at: 4,
-  });
-  await j.put(`${p}:tool:call-1`, {
-    status: 'suspended', toolName: `${text}-tool`, output: { __gnl_suspend: { toolCallId: 'call-1', reason: text } },
-  });
-  // A completed run is not pending anything — the outcome is removed on purpose.
-  await j.put(`${p}:outcome`, undefined);
 }
 
 /**
@@ -442,20 +450,38 @@ function hostObjects(optIn: boolean) {
 /** What the optimizer stand-in answers: the inputs of the agent's runs the handed reader can see. */
 async function optimizerSeen(journal: any, agent: string) {
   const page = await journal.listRunsPaged({ agent, limit: 100 });
-  return { runs: await Promise.all(page.items.map(async (r: any) => (await journal.get(`${r.runId}:input`))?.prompt)) };
+  return { runs: await Promise.all(page.items.map(async (r: any) => (await frozenRequestOf(journal, r.runId))?.input?.prompt)) };
 }
 
 async function makeApi(optIn = false) {
   const journal = await seeded();
-  const mem = (j: { get: (k: string) => Promise<unknown>; put: (k: string, v: unknown) => Promise<void> }) => ({
-    listAllThreads: async () => ((await j.get('threads')) as unknown[]) ?? [],
-    getMessages: async (id: string) => ((await j.get(`thread:${id}`)) as unknown[]) ?? [],
-    getWorkingMemory: async (id: string) => (await j.get(`wm:${id}`)) as string | undefined,
-    updateThread: async (id: string, patch: unknown) => { await j.put(`thread-meta:${id}`, patch); },
-    deleteThread: async (id: string) => { await j.put(`thread:${id}`, []); },
-    truncateMessagesAfter: async (id: string) => { await j.put(`thread:${id}`, []); return 1; },
-    appendMessages: async () => {},
-  });
+  // The host's conversation store, kept by the fake itself: one entry per (organization, thread), the organization being the
+  // one the reader it is handed is scoped to AT THE CALL (the factory is handed the ALS-aware reader). A thread of a
+  // host's own store is not a row of Studio's, so the controls below read this state where the write landed.
+  const memState = new Map<string, unknown>();
+  for (const org of ['acme', 'globex']) {
+    const text = org === 'acme' ? MARKER : 'GLOBEX-OWN';
+    memState.set(`${org}:threads`, [{ id: `t-${org}`, title: text }]);
+    memState.set(`${org}:thread:t-${org}`, [{ role: 'user', content: text }]);
+    memState.set(`${org}:wm:t-${org}`, text);
+  }
+  const mem = (j: object) => {
+    // The organization of the call is read from the reader it is handed (ALS-aware: it lists only the calling organization's
+    // runs). A reader that listed both organizations' runs would name no organization here, so the control would fail.
+    const k = async (rest: string) => {
+      const seen = new Set((await (j as { listRuns(): Promise<Array<{ runId: string }>> }).listRuns()).flatMap((r) => (r.runId.startsWith('r-globex') ? ['globex'] : r.runId.startsWith('r-acme') ? ['acme'] : [])));
+      return `${seen.size === 1 ? [...seen][0] : '<ambiguous>'}:${rest}`;
+    };
+    return {
+      listAllThreads: async () => (memState.get(await k('threads')) as unknown[]) ?? [],
+      getMessages: async (id: string) => (memState.get(await k(`thread:${id}`)) as unknown[]) ?? [],
+      getWorkingMemory: async (id: string) => memState.get(await k(`wm:${id}`)) as string | undefined,
+      updateThread: async (id: string, patch: unknown) => { memState.set(await k(`thread-meta:${id}`), patch); },
+      deleteThread: async (id: string) => { memState.set(await k(`thread:${id}`), []); },
+      truncateMessagesAfter: async (id: string) => { memState.set(await k(`thread:${id}`), []); return 1; },
+      appendMessages: async () => {},
+    };
+  };
   const api = createStudioApi({
     // The studio's OWN compiler, from its `./workflow` sub-export — one import and one option. Without it
     // `canRunManaged` is false and both run routes answer 501 to everybody, which is not an ownership
@@ -484,17 +510,17 @@ async function makeApi(optIn = false) {
     // was handed — so a stranger naming acme's run sees nothing of it.
     lab: {
       catalog: () => ({ agents: ['support'], models: ['openai/gpt-4o-mini'] }),
-      plan: async (j: any, req: { runId: string }) => ({ input: await j.get(`${req.runId}:input`) }),
-      explain: async (j: any, req: { runId: string }) => ({ input: await j.get(`${req.runId}:input`) }),
-      capsuleBase: async (j: any, req: { runId: string }) => ({ input: await j.get(`${req.runId}:input`) }),
-      capsule: async (j: any, req: { runId: string }) => ({ input: await j.get(`${req.runId}:input`) }),
+      plan: async (j: any, req: { runId: string }) => ({ input: (await frozenRequestOf(j, req.runId))?.input }),
+      explain: async (j: any, req: { runId: string }) => ({ input: (await frozenRequestOf(j, req.runId))?.input }),
+      capsuleBase: async (j: any, req: { runId: string }) => ({ input: (await frozenRequestOf(j, req.runId))?.input }),
+      capsule: async (j: any, req: { runId: string }) => ({ input: (await frozenRequestOf(j, req.runId))?.input }),
       // The runs the reader it was handed can list: a stranger's reader lists the stranger's own.
       threadPlan: async (j: any) => { const runs = await j.listRuns(); return { total: runs.length, turns: runs.map((r: { runId: string }) => ({ runId: r.runId, agent: r.runId })) }; },
-      thread: async (j: any, req: { runId: string }) => ({ input: await j.get(`${req.runId}:input`) }),
-      prunePlan: async (j: any, req: { runId: string }) => ({ input: await j.get(`${req.runId}:input`) }),
-      prune: async (j: any, req: { runId: string }) => ({ input: await j.get(`${req.runId}:input`) }),
-      wordsPlan: async (j: any, req: { runId: string }) => ({ input: await j.get(`${req.runId}:input`) }),
-      words: async (j: any, req: { runId: string }) => ({ input: await j.get(`${req.runId}:input`) }),
+      thread: async (j: any, req: { runId: string }) => ({ input: (await frozenRequestOf(j, req.runId))?.input }),
+      prunePlan: async (j: any, req: { runId: string }) => ({ input: (await frozenRequestOf(j, req.runId))?.input }),
+      prune: async (j: any, req: { runId: string }) => ({ input: (await frozenRequestOf(j, req.runId))?.input }),
+      wordsPlan: async (j: any, req: { runId: string }) => ({ input: (await frozenRequestOf(j, req.runId))?.input }),
+      words: async (j: any, req: { runId: string }) => ({ input: (await frozenRequestOf(j, req.runId))?.input }),
       scenarios: () => [],
       formPlan: (req: unknown) => req,
       bestForm: async (req: unknown) => req,
@@ -556,7 +582,7 @@ async function makeApi(optIn = false) {
     },
     ...(({ __dishonest: _d, ...rest }) => rest)(hostObjects(optIn) as never),
   } as never) as unknown as ((r: Request) => Promise<Response>) & { routeTable: readonly { method: string; path: string }[] };
-  return { api, journal };
+  return { api, journal, memState };
 }
 
 /** Reads a response body, giving up on an open stream rather than hanging. */
@@ -632,10 +658,18 @@ async function drive(api: (r: Request) => Promise<Response>, route: { method: st
   return { status: res.status, body: await bodyOf(res) };
 }
 
-const snapshot = async (j: InMemoryJournal) => {
-  const keys = (await j.listKeys('')).filter((k) => k.startsWith('org:acme:'));
+/** Every row acme owns, per table, as JSON (the store's rows with an `org_id` of `acme`), plus acme's entries of the host's own conversation store. */
+const snapshot = async (j: InMemoryJournal, memState: Map<string, unknown>) => {
+  const sc = await scopeOf(j, 'snapshot');
+  const e: any = engineOf(sc.store);
+  const tabs = ((await e.query(`SELECT m.name AS tab FROM sqlite_master m JOIN pragma_table_info(m.name) c WHERE m.type = 'table' AND c.name = 'org_id' ORDER BY m.name`, [])).rows as Array<{ tab: string }>).map((t) => t.tab);
   const out: Record<string, string> = {};
-  for (const k of keys.sort()) out[k] = JSON.stringify(await j.get(k));
+  const show = (_k: string, v: unknown) => (typeof v === 'bigint' ? `${v}n` : v instanceof Uint8Array ? `0x${Buffer.from(v).toString('hex')}` : v);
+  for (const tab of tabs) {
+    const rows = ((await e.query(`SELECT * FROM "${tab}" WHERE org_id = 'acme'`, [])).rows as unknown[]).map((r) => JSON.stringify(r, show)).sort();
+    rows.forEach((r, i) => { out[`${tab}#${i}`] = r; });
+  }
+  for (const [k, v] of memState) if (k.startsWith('acme:')) out[`host:${k}`] = JSON.stringify(v);
   return out;
 };
 
@@ -682,13 +716,14 @@ describe("one organization's request cannot reach another's data", () => {
   }, 120_000);
 
   // The write direction. A read-only probe cannot see `POST /runs/org:globex:victim/cancel`.
-  it('no globex request modifies an acme journal key', async () => {
-    const { api, journal } = await makeApi();
-    const before = await snapshot(journal);
+  it('no globex request modifies an acme row', async () => {
+    const { api, journal, memState } = await makeApi();
+    const before = await snapshot(journal, memState);
+    expect(Object.keys(before).length, 'acme owns rows, or the comparison below is vacuous').toBeGreaterThan(20);
 
     for (const r of api.routeTable) await drive(api, r, AS.globex);
 
-    const after = await snapshot(journal);
+    const after = await snapshot(journal, memState);
     const changed = Object.keys(before).filter((k) => before[k] !== after[k]);
     const removed = Object.keys(before).filter((k) => !(k in after));
     expect([...changed, ...removed], 'a request from one organization altered another\'s stored data').toEqual([]);
@@ -858,10 +893,12 @@ describe('the ownership control — acme must SEE what globex must not', () => {
     /** `EVENTS_POLL_MS` in server.ts — one tick of the poll loop. */
     const POLL_MS = 2000;
 
-    /** A run, in the two keys `listRuns` needs to see one appear. */
+    /** A run that appears: admitted on the store and completed, which is what the change feed (`listRunsChangedSince`) reads. */
     async function addRun(j: InMemoryJournal, org: string, run: string) {
-      await j.put(`org:${org}:${run}:input`, { prompt: 'later', at: 9, agent: 'later' });
-      await j.put(`org:${org}:${run}:outcome`, { status: 'completed', at: 9 });
+      const view = withOrg(j, org);
+      const epoch = await seedModelStep(view, run, { content: [{ type: 'text', text: 'later' }], finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } }, { end: 'open', entityName: 'later' });
+      await freezeRun(view, run, epoch, { prompt: 'later' });
+      await completeRunOnStore(view as never, run, epoch);
     }
 
     /**
@@ -1009,46 +1046,46 @@ describe('the ownership control — acme must SEE what globex must not', () => {
    * leave it untouched (or it is a cross-organization write).
    */
   describe('routes that answer a constant are controlled by where the write landed', () => {
-    const KEY = { acme: 'org:acme:thread:t-acme', globex: 'org:globex:thread:t-acme' };
+    const KEY = { acme: 'acme:thread:t-acme', globex: 'globex:thread:t-acme' };
 
     /** Seeds one message under BOTH organizations' copies of the same thread id. */
-    async function seedBothThreads(journal: InMemoryJournal) {
-      await journal.put(KEY.acme, [{ role: 'user', content: MARKER }]);
-      await journal.put(KEY.globex, [{ role: 'user', content: 'GLOBEX-OWN' }]);
+    async function seedBothThreads(memState: Map<string, unknown>) {
+      memState.set(KEY.acme, [{ role: 'user', content: MARKER }]);
+      memState.set(KEY.globex, [{ role: 'user', content: 'GLOBEX-OWN' }]);
     }
 
     it.each([
       ['DELETE /threads/:id', 'DELETE', '/threads/:id'],
       ['DELETE /threads/:id/messages', 'DELETE', '/threads/:id/messages'],
     ])('%s empties the caller\'s own thread and no one else\'s', async (_label, method, path) => {
-      const { api, journal } = await makeApi(true);
-      await seedBothThreads(journal);
+      const { api, memState } = await makeApi(true);
+      await seedBothThreads(memState);
 
       // The stranger first: its identical request must not touch acme's copy.
       await drive(api, { method, path }, AS.globex);
-      expect(await journal.get(KEY.acme),
+      expect(memState.get(KEY.acme),
         "a stranger's delete reached another organization's thread").toEqual([{ role: 'user', content: MARKER }]);
 
       // Then the owner: the same request must actually do something.
       await drive(api, { method, path }, AS.acme);
-      expect(await journal.get(KEY.acme),
+      expect(memState.get(KEY.acme),
         'the owner\'s delete did nothing — the isolation above is blanket refusal, not ownership').toEqual([]);
     }, 30_000);
 
     it('PATCH /threads/:id writes metadata under the caller\'s own organization', async () => {
-      const { api, journal } = await makeApi(true);
-      await seedBothThreads(journal);
+      const { api, memState } = await makeApi(true);
+      await seedBothThreads(memState);
 
       await drive(api, { method: 'PATCH', path: '/threads/:id' }, AS.acme);
       await drive(api, { method: 'PATCH', path: '/threads/:id' }, AS.globex);
 
-      expect(await journal.get('org:acme:thread-meta:t-acme'),
+      expect(memState.get('acme:thread-meta:t-acme'),
         'the owner\'s patch did not land under its own organization').toBeTruthy();
-      expect(await journal.get('org:globex:thread-meta:t-acme'),
+      expect(memState.get('globex:thread-meta:t-acme'),
         'the stranger\'s patch landed somewhere other than its own organization').toBeTruthy();
       // The two are separate rows: neither caller can see or overwrite the other's.
-      expect(await journal.get('org:acme:thread-meta:t-acme'))
-        .not.toBe(await journal.get('org:globex:thread-meta:t-acme'));
+      expect(memState.get('acme:thread-meta:t-acme'))
+        .not.toBe(memState.get('globex:thread-meta:t-acme'));
     }, 30_000);
   });
 
@@ -1205,7 +1242,7 @@ describe('the ownership control — acme must SEE what globex must not', () => {
    * owner's write must change the owner's record and leave the other organization's alone.
    */
   describe('managed-agent writes act on the caller\'s own record only', () => {
-    const KEY = { acme: 'org:acme:__studio_agent__:acme-bot', globex: 'org:globex:__studio_agent__:acme-bot' };
+    const agentRecord = (j: InMemoryJournal, org: string, name = 'acme-bot') => recordsOf(withOrg(j, org), 'cross-org').getRecord('studio:agent', name).then((r) => r?.value);
     type Rec = { active?: number | null; versions?: { version: number }[] } | undefined;
 
     it('DELETE /managed-agents/:name removes only the caller\'s record', async () => {
@@ -1214,8 +1251,8 @@ describe('the ownership control — acme must SEE what globex must not', () => {
 
       // The leak assertion comes FIRST so that a mutant which misdirects the write trips THIS one, not the
       // owner assertion below — otherwise the isolation half is never the reason the test fails.
-      expect(await journal.get(KEY.globex), "acme's delete removed another organization's agent").toBeTruthy();
-      expect(await journal.get(KEY.acme), 'the owner\'s record survived its own delete').toBeFalsy();
+      expect(await agentRecord(journal, 'globex'), "acme's delete removed another organization's agent").toBeTruthy();
+      expect(await agentRecord(journal, 'acme'), 'the owner\'s record survived its own delete').toBeFalsy();
     }, 30_000);
 
     it('POST /managed-agents/:name/promote changes only the caller\'s active version', async () => {
@@ -1223,17 +1260,17 @@ describe('the ownership control — acme must SEE what globex must not', () => {
       // Promote v2 in acme; globex must keep v1 active.
       await drive(api, { method: 'POST', path: '/managed-agents/:name/promote' }, AS.acme);
 
-      expect((await journal.get(KEY.globex) as Rec)?.active,
+      expect((await agentRecord(journal, 'globex') as Rec)?.active,
         "acme's promote changed which version is live in another organization").toBe(1);
-      expect((await journal.get(KEY.acme) as Rec)?.active, 'the owner\'s promote did nothing').toBe(2);
+      expect((await agentRecord(journal, 'acme') as Rec)?.active, 'the owner\'s promote did nothing').toBe(2);
     }, 30_000);
 
     it('DELETE /managed-agents/:name/versions/:version removes it from the caller\'s record only', async () => {
       const { api, journal } = await makeApi(true);
       await drive(api, { method: 'DELETE', path: '/managed-agents/:name/versions/:version' }, AS.acme);
 
-      const acme = await journal.get(KEY.acme) as Rec;
-      const globex = await journal.get(KEY.globex) as Rec;
+      const acme = await agentRecord(journal, 'acme') as Rec;
+      const globex = await agentRecord(journal, 'globex') as Rec;
       expect(globex?.versions?.map((v) => v.version),
         "acme's version delete reached another organization's record").toEqual([1, 2]);
       expect(acme?.versions?.map((v) => v.version), 'the draft version was not removed for its owner').toEqual([1]);
@@ -1245,14 +1282,13 @@ describe('the ownership control — acme must SEE what globex must not', () => {
       // creation rather than growth: `shared-agent` is in `gnl.listAgents()` (the route rejects a name
       // with no code counterpart, 422), and neither org has versioned it. Both callers get the byte-
       // identical answer {ok,name,version:1,active:1} — measured — so only the landing site separates them.
-      const K = (org: string) => `org:${org}:__studio_agent__:shared-agent`;
       const body = JSON.stringify({ name: 'shared-agent', model: 'openai/gpt-4o-mini' });
       const hdrs = { ...AS.acme, 'content-type': 'application/json' };
       await api(new Request('http://x/managed-agents', { method: 'POST', headers: hdrs, body }));
 
-      expect(await journal.get(K('globex')),
+      expect(await agentRecord(journal, 'globex', 'shared-agent'),
         "acme's new managed version appeared under another organization").toBeFalsy();
-      expect(await journal.get(K('acme')), 'the owner\'s version was not stored under its own organization').toBeTruthy();
+      expect(await agentRecord(journal, 'acme', 'shared-agent'), 'the owner\'s version was not stored under its own organization').toBeTruthy();
     }, 30_000);
   });
 

@@ -5,6 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { createGnl } from '../src/registry.js';
+import { scopeOf } from '../src/store-scope.js';
 
 /** Minimal WorkflowLike stub: records every opts object runResumable was called with, and lets the
  *  test script canned per-call responses (suspended → canceled → completed, in order). */
@@ -96,12 +97,8 @@ describe('registry: FLOW-08 — workflow name auto-populated into the wfrun: reg
       run: async () => 'unused',
       async runResumable(_input: unknown, ctx: { runId: string; journal: any }, opts?: { workflowName?: string }) {
         // Mirrors @gnldev/workflow's putStatus: workflowName written ONLY when present (additive).
-        await journal.put(`wfrun:${ctx.runId}`, {
-          runId: ctx.runId,
-          status: 'completed',
-          ...(opts?.workflowName !== undefined ? { workflowName: opts.workflowName } : {}),
-          updatedAt: Date.now(),
-        });
+        const s = await scopeOf(journal, 'p04');
+        await s.store.workflow.completeRun({ ...s.at, runId: ctx.runId, ...(opts?.workflowName !== undefined ? { workflowName: opts.workflowName } : {}) });
         return { status: 'completed' as const, output: 'done' };
       },
     };
@@ -117,7 +114,9 @@ describe('registry: FLOW-08 — workflow name auto-populated into the wfrun: reg
     // Caller passes only runId — no workflowName anywhere in the call.
     await gnl.runWorkflow('approval-flow', {}, { runId: 'flow08-real-1' });
 
-    const record = await journal.get<{ runId: string; workflowName?: string }>('wfrun:flow08-real-1');
+    const s = await scopeOf(journal, 'p04');
+    const record = await s.store.workflow.readStatus({ ...s.at, runId: 'flow08-real-1' });
+    expect(record, 'the run has its status row').toBeDefined();
     expect(record?.workflowName).toBe('approval-flow');
   });
 });

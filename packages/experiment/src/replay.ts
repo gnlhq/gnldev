@@ -15,10 +15,10 @@ import {
   effectivePricingTable,
   reconstructState,
   restoreProviderIds,
-  runKeys,
   settleModelContent,
   usageAndCostFromModelValue,
   type ModelPricing,
+  readRunInput,
 } from '@gnldev/durable';
 import { refuseUnknownNames } from '@gnldev/options';
 import { REPLAY_NAMES } from './option-names.js';
@@ -54,7 +54,7 @@ export interface CounterfactualOptions {
    * outputs is tried without changing the agent.
    */
   prepareStep?: Parameters<typeof generateText>[0]['prepareStep'];
-  /** Prices, for both sides. The journal's `__pricing__`/the defaults when omitted. */
+  /** Prices, for both sides. The store's pricing document over the defaults when omitted (read through the journal's store port). */
   pricing?: Record<string, ModelPricing>;
   /**
    * Results for calls the recorded run never made, written by someone who knows what the tool would have
@@ -179,7 +179,7 @@ export async function recordedTrace(source: JournalSource, runId: string): Promi
 /** The same calls with what each returned. Calls no model; the run is only read. */
 export async function recordedResults(source: JournalSource, runId: string): Promise<Array<{ toolName: string; args: unknown; output: unknown }>> {
   const journal = readerOf(source);
-  const input = await journal.get<{ prompt?: unknown; messages?: unknown }>(runKeys.input(runId));
+  const input = await readRunInput(journal, runId);
   if (!input) throw new ReplaySourceError(`@gnldev/experiment: no recorded input for run '${runId}' — only a run started by GNL can be replayed`);
   const entries = await journal.readRun(runId);
   const seed = Array.isArray(input.messages) ? { messages: input.messages } : { prompt: input.prompt as string };
@@ -196,7 +196,7 @@ export async function replayCounterfactual(opts: CounterfactualOptions): Promise
   refuseUnknownNames('replayCounterfactual', opts, REPLAY_NAMES);
   const { runId } = opts;
   const journal = readerOf(opts.journal);
-  const input = await journal.get<{ prompt?: unknown; messages?: unknown; system?: unknown }>(runKeys.input(runId));
+  const input = await readRunInput(journal, runId);
   if (!input) throw new ReplaySourceError(`@gnldev/experiment: no recorded input for run '${runId}' — only a run started by GNL can be replayed`);
   const entries = await journal.readRun(runId);
   const seed = Array.isArray(input.messages) ? { messages: input.messages } : { prompt: input.prompt as string };

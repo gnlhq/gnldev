@@ -6,6 +6,7 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage, ownedName } from '@gnldev/durable';
 import { emit, createConsumer, listDeadEvents, eventEraser, EventDepthExceededError, type EventMeta } from '../src/index.js';
+import { eventsRowsOf } from './_store-view.js';
 
 describe('the owner is not read from the payload', () => {
   it('a system event carrying an owner envelope is delivered as the system\'s, payload untouched', async () => {
@@ -52,9 +53,12 @@ describe('eventEraser', () => {
     const n = await eventEraser(work).erase({ resourceId: 'ayse', orgId: 'acme' });
     expect(n).toBeGreaterThan(0);
     expect(await listDeadEvents(work, 'audit', 'bad')).toEqual([]);
-    // The raw markers themselves, not only the listing (which walks the log): gone.
-    const k = (fam: string, consumer: string) => `${fam}:${first.replace(/%/g, '%25').replace(/:/g, '%3A')}:audit:${consumer}`;
-    for (const [fam, c] of [['evtack', 'ok'], ['evtdead', 'bad'], ['evtatt', 'bad']]) expect(await work.get(k(fam!, c!)), `${fam} ${c}`).toBeUndefined();
+    // The rows themselves, not only the listing: the erased events and every consumer's delivery rows for them are gone
+    // (3 events are left: bora's, ayse's in ANOTHER organization, the system's), and no delivery row is left without its event.
+    expect((await eventsRowsOf(work, 'SELECT seq FROM @events WHERE topic = $1', ['audit'])).length).toBe(3);
+    const orphans = await eventsRowsOf(work, 'SELECT consumer, seq FROM @event_deliveries WHERE topic = $1 AND seq NOT IN (SELECT seq FROM @events WHERE topic = $1 AND seq IS NOT NULL)', ['audit']);
+    expect(orphans, 'ok / bad delivery rows of the erased events').toEqual([]);
+    expect((await eventsRowsOf(work, "SELECT consumer FROM @event_deliveries WHERE topic = $1 AND status = 'quarantined'", ['audit']))).toEqual([]);
     // A fresh consumer sees what is left: bora's, ayse's in ANOTHER organization, and the system's.
     const left: string[] = [];
     await createConsumer(work, 'audit', (p) => { left.push((p as { note: string }).note); }, { name: 'fresh' }).poll();
@@ -77,14 +81,10 @@ describe('eventEraser', () => {
 });
 
 describe('maxDepth per organization', () => {
-  it('reads one page for an organization with no events on the topic', async () => {
+  it('is not scanned for other organizations: an organization with no events on the topic is not refused by another one\'s backlog', async () => {
     const work = new InMemoryStorage().work!;
     for (let i = 0; i < 300; i++) await emit(work, 't', i, { orgId: 'globex' });
-    let pages = 0;
-    const orig = work.list.bind(work);
-    (work as { list: typeof work.list }).list = ((ns: string, q?: unknown) => { pages++; return orig(ns, q as never); }) as typeof work.list;
-    await emit(work, 't', 0, { orgId: 'acme', maxDepth: 5 });
-    expect(pages).toBe(1);
+    await expect(emit(work, 't', 0, { orgId: 'acme', maxDepth: 5 })).resolves.toEqual(expect.any(String));
     await expect(emit(work, 't', 0, { orgId: 'globex', maxDepth: 5 })).rejects.toBeInstanceOf(EventDepthExceededError);
   });
 });

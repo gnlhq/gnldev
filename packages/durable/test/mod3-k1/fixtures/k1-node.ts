@@ -11,6 +11,9 @@ import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
 import { createGnl, drainProcess, scopeConfigToOrg } from '../../../src/index.js';
 import { openStore, type Conn } from '../stores.js';
 import { srcMods } from './src-mods.js';
+import { execRecordsOf } from '../../fixtures/exec-store.js';
+import { scopeOf } from '../../../src/store-scope.js';
+import { engineOf } from '../../../src/store/port.js';
 import { streamingModel } from '../../detached/models.js';
 import { tool } from 'ai';
 import { z } from 'zod';
@@ -21,20 +24,17 @@ const cfg = JSON.parse(process.argv[2]!) as {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const storage: any = openStore(srcMods, cfg.conn);
 storage.pool?.on?.('error', () => {});
-// `dieInClaim` (MongoDB): the process is killed inside the transaction of its tool call's claim, the claim and
-// the run's document written and nothing committed — what a SIGKILL at the wrong moment leaves on the server.
+// `dieInClaim` (MongoDB): the process is killed inside the transaction of its tool call's claim (`toolCalls.takeClaim`),
+// the claim and the run's document written and nothing committed — what a SIGKILL at the wrong moment leaves on the
+// server. The store's own engine runs the transaction body; the kill takes the place of its commit.
 if (cfg.dieInClaim) {
-  const runs = storage.runs;
-  const claim = runs.putIfAbsent.bind(runs);
-  let armed = false;
-  runs.putIfAbsent = (key: string, value: unknown) => { if (key.includes(':tool:')) armed = true; return claim(key, value); };
-  const start = storage.client.startSession.bind(storage.client);
-  storage.client.startSession = (...a: unknown[]) => {
-    const s = start(...a);
-    const commit = s.commitTransaction.bind(s);
-    s.commitTransaction = async () => { if (armed) { process.kill(process.pid, 'SIGKILL'); await sleep(60_000); } return commit(); };
-    return s;
-  };
+  const engine: any = engineOf((await scopeOf(storage, 'k1-node')).store);
+  const transaction = engine.transaction.bind(engine);
+  engine.transaction = (fn: (tx: unknown) => Promise<unknown>, o?: { label?: string }) => transaction(async (tx: unknown) => {
+    const out = await fn(tx);
+    if (o?.label === 'toolCalls.takeClaim') { process.kill(process.pid, 'SIGKILL'); await sleep(60_000); }
+    return out;
+  }, o);
 }
 const words = Array.from({ length: 20 }, (_, i) => `w${i} `);
 const model = streamingModel({ words, gapMs: 50, tool: { name: 'slow', input: { n: 1 } } });
@@ -44,8 +44,7 @@ const orgOf = (id?: string) => (id ? createGnl(scopeConfigToOrg(base, id).config
 const log = (s: string) => appendFileSync(`${cfg.dir}/${cfg.role}.log`, `${Date.now()} ${s}\n`);
 writeFileSync(`${cfg.dir}/${cfg.role}.pid`, String(process.pid));
 const execs = async () => {
-  const keys: string[] = await storage.runs.listKeys('__exec__');
-  return Promise.all(keys.map(async (k) => [k, await storage.runs.get(k)] as const));
+  return (await execRecordsOf(storage.runs)).map((r) => [r.runId, r] as const);
 };
 
 if (cfg.role === 'A') {

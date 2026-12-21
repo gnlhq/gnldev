@@ -3,7 +3,7 @@
 import { describe, it, expect } from 'vitest';
 import { tool } from 'ai';
 import { z } from 'zod';
-import { runDurable, gnlTool, InMemoryJournal, PRICING_KEY } from '@gnldev/durable';
+import { runDurable, gnlTool, InMemoryJournal, writePricing } from '@gnldev/durable';
 import { createMockModel } from '../../durable/test/mock.js';
 import { replayCounterfactual, ReplaySourceError } from '../src/index.js';
 
@@ -105,7 +105,7 @@ describe('a counterfactual replay never runs a tool', () => {
 
   it('without a table both sides are priced from the journal\'s own __pricing__, not two different tables', async () => {
     const { journal, trap } = await recordedRun();
-    await journal.put(PRICING_KEY, { version: 1, models: pricing });
+    await writePricing(journal, { version: 1, models: pricing });
     const r = await replayCounterfactual({
       journal, runId: 'r1', tools: trap as any,
       model: planned('small-model', [{ toolName: 'lookup', args: { orderId: '42' } }, { toolName: 'refund', args: { orderId: '42', amount: 30 } }, { text: 'ok' }]),

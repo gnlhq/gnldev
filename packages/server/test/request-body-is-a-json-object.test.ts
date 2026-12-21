@@ -22,11 +22,11 @@ const agents = () => ({ a: { model, maxSteps: 2 } });
 type Door = { name: string; send: (body: string) => Promise<Response>; valid: string };
 const req = (h: any, url: string, body: string, headers: Record<string, string> = {}) => h(new Request(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body }));
 const doors = (): Door[] => {
-  const rest = createRestApi({ journal: new InMemoryJournal(), agents: agents() } as any, { protectionsBanner: false } as any) as any;
-  const signed = createRestApi({ journal: new InMemoryJournal(), agents: agents() } as any, { protectionsBanner: false, a2aSecret: 's' } as any) as any;
-  const agui = createAguiRoute({ journal: new InMemoryJournal(), agents: agents() } as any) as any;
-  const chat = createChatRoute({ journal: new InMemoryJournal(), agents: agents() } as any) as any;
-  const studio = createStudioApi({ reader: new InMemoryJournal(), gnl: { listAgents: () => [{ name: 'a' }], run: async () => ({ text: 'ok', interrupts: [] }) } } as any) as any;
+  const rest = createRestApi({ journal: new InMemoryJournal(), agents: agents() } as any, { allowOpenAccess: true, protectionsBanner: false } as any) as any;
+  const signed = createRestApi({ journal: new InMemoryJournal(), agents: agents() } as any, { allowOpenAccess: true, protectionsBanner: false, a2aSecret: 's' } as any) as any;
+  const agui = createAguiRoute({ journal: new InMemoryJournal(), agents: agents() } as any, { allowOpenAccess: true }) as any;
+  const chat = createChatRoute({ journal: new InMemoryJournal(), agents: agents() } as any, { allowOpenAccess: true }) as any;
+  const studio = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), gnl: { listAgents: () => [{ name: 'a' }], run: async () => ({ text: 'ok', interrupts: [] }) } } as any) as any;
   const sign = (body: string) => { const ts = String(Date.now()); return { 'x-gnl-timestamp': ts, 'x-gnl-signature': createHmac('sha256', 's').update(a2aSigningInput(ts, { method: 'POST', path: '/agents/a/run', body })).digest('hex') }; };
   return [
     { name: 'REST /run', send: (b) => req(rest, 'http://x/agents/a/run', b), valid: JSON.stringify({ runId: 'r1', prompt: 'hi' }) },

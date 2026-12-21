@@ -18,7 +18,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 setTimeout(() => process.exit(0), cfg.lifeMs).unref?.();
 
 const storage = new PostgresStorage({ connectionString: cfg.url });
-await storage.runs.get('warm');
+await storage.init(); // opens the store (the key-value 'warm' read is gone)
 if (cfg.bindLiveness) await storeLiveness(storage.runs, { own: () => storage.processLiveness() }); // what createGnl's executor does at start
 
 const runner: WorkflowRunner = {

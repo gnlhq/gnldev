@@ -28,6 +28,9 @@ import { runDurable } from '../src/run.js';
 import { compensateRun } from '../src/compensation.js';
 import { gnlTool } from '../src/types.js';
 import { mintCallId } from '../src/call-identity.js';
+import { argsHash } from '../src/hash.js';
+import { scopeOf } from '../src/store-scope.js';
+import { crossRunWindow, windowOnStore } from './store-window-rows.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 const guard = async () => ({ action: 'require-approval' as const, reason: 'big amount' });
@@ -100,9 +103,8 @@ describe('a cross-run tool suspended for approval', () => {
       approvals: { [b.interrupts![0]!.toolCallId]: false },
     } as never);
 
-    const authoritative = (await journal.listKeys('')).find((k) => k.startsWith('xrun:'))!;
-    const record = await journal.get(authoritative) as { status?: string };
-    expect(record?.status, 'the denial was a silent no-op — the record stayed suspended').toBe('denied');
+    const record = await windowOnStore(journal, crossRunWindow('charge', argsHash({ orderId: 'X' })));
+    expect(record?.state, 'the denial was a silent no-op — the record stayed suspended').toBe('denied');
     expect(executed).toBe(0);
   });
 
@@ -170,9 +172,14 @@ describe('a cross-run tool suspended for approval', () => {
     } as never);
     await runDurable({ runId: 'runA', journal, model: model('call-A'), tools: { charge }, guard, prompt: 'go' } as never);
 
-    const authoritativeKey = (await journal.listKeys('')).find((k) => k.startsWith('xrun:'))!;
-    const authoritative = await journal.get(authoritativeKey) as { resolvedToolCallIds?: string[] };
-    const mirror = (await journal.readRun('runA')).find((e) => e.kind === 'tool')!.value as { resolvedToolCallIds?: string[] };
+    const sc = await scopeOf(journal, 'test');
+    const callsA = (await sc.store.toolCalls.listRunCalls({ ...sc.at, runId: 'runA' } as never)) as any[];
+    const callsB = (await sc.store.toolCalls.listRunCalls({ ...sc.at, runId: 'runB' } as never)) as any[];
+    const names = new Map<string, string>([...callsA, ...callsB].map((c) => [c.callId, c.toolCallId]));
+    const row = await windowOnStore(journal, crossRunWindow('charge', argsHash({ orderId: 'X' })));
+    const authoritative = { resolvedToolCallIds: (row?.resolvedCallIds ?? []).map((i) => names.get(i) ?? i) };
+    const copy = callsA.find((c) => c.source);
+    const mirror = { resolvedToolCallIds: ((copy?.resolvedCallIds ?? []) as string[]).map((i) => names.get(i) ?? i) };
 
     expect(authoritative.resolvedToolCallIds, 'run A never recorded that its own id was served').toContain(mintCallId('call-A', 'runA', 0, 0));
     expect(mirror.resolvedToolCallIds, 'the run\'s copy disagrees with the record about who has been served')

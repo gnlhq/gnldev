@@ -3,36 +3,37 @@
 // person's first message — and `metadata`. Measured on the 0.9.0 memory fixture: after both erasures of
 // u1, `gnl_threads[org:acme:t-run].title` still held u1's first message.
 import { describe, it, expect } from 'vitest';
-import { newDb } from 'pg-mem';
 import { InMemoryStorage, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
+import { scopeOf } from '../src/store-scope.js';
+import { engineOf } from '../src/store/port.js';
+import { freshPostgresDatabase } from './real-backends.js';
 
+// The thread's row as the store holds it (`gnl_threads`), whatever the engine: the facts a soft delete leaves.
 type Raw = (id: string) => Promise<Record<string, unknown> | undefined>;
+const rawOf = (s: Storage): Raw => async (id) => {
+  const sc = await scopeOf(s, 'test');
+  const e = engineOf(sc.store);
+  if (e.family !== 'sql') throw new Error('a SQL engine is expected here');
+  const r = await e.query(`SELECT * FROM ${e.dialect.table('threads')} WHERE org_id = $1 AND thread_id = $2`, [sc.at.orgId ?? '', id]);
+  return r.rows[0] as Record<string, unknown> | undefined;
+};
+const show = (v: unknown) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? x.toString() : x));
+const PG_URL = process.env.GNL_PG_URL;
 const engines: Array<[string, () => Promise<{ s: Storage; raw: Raw }>]> = [
-  ['InMemoryStorage', async () => {
-    const s = new InMemoryStorage();
-    return { s, raw: async (id) => (s.memory as unknown as { threads: Map<string, Record<string, unknown>> }).threads.get(id) };
-  }],
-  ['SqliteStorage', async () => {
-    const s = new SqliteStorage(':memory:');
-    return { s: s as unknown as Storage, raw: async (id) => (s as unknown as { db: { prepare(q: string): { get(...a: unknown[]): Record<string, unknown> | undefined } } }).db.prepare('SELECT * FROM gnl_threads WHERE id = ?').get(id) };
-  }],
-  ['PostgresStorage (pg-mem)', async () => {
-    const { Pool } = newDb().adapters.createPg();
-    const pool = new Pool();
-    const s = new PostgresStorage({ pool } as never);
-    await (s as unknown as { init?: () => Promise<void> }).init?.();
-    return { s: s as unknown as Storage, raw: async (id) => (await pool.query('SELECT * FROM gnl_threads WHERE id = $1', [id])).rows[0] };
-  }],
+  ['InMemoryStorage', async () => { const s = new InMemoryStorage(); return { s, raw: rawOf(s) }; }],
+  ['SqliteStorage', async () => { const s = new SqliteStorage(':memory:') as unknown as Storage; return { s, raw: rawOf(s) }; }],
+  ...(PG_URL ? [['PostgresStorage (real)', async () => { const s = new PostgresStorage({ connectionString: await freshPostgresDatabase(PG_URL) }) as unknown as Storage; return { s, raw: rawOf(s) }; }] as [string, () => Promise<{ s: Storage; raw: Raw }>]] : []),
 ];
 
 describe.each(engines)('deleteThread leaves no title or metadata behind (%s)', (_n, make) => {
   it('the record a soft delete keeps names nothing the person wrote', async () => {
     const { s, raw } = await make();
     await s.memory!.upsertThread({ id: 't1', resourceId: 'u1', title: 'SECRET first message', metadata: { note: 'SECRET' }, createdAt: 1, updatedAt: 1 });
+    expect(show(await raw('t1') ?? {}), 'the thread row existed and held the person\'s words before the delete').toContain('SECRET');
     await s.memory!.deleteThread('t1');
     expect(await s.memory!.getThread('t1')).toBeUndefined();
-    expect(JSON.stringify(await raw('t1') ?? {})).not.toContain('SECRET');
+    expect(show(await raw('t1') ?? {})).not.toContain('SECRET');
   });
 });

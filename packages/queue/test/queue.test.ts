@@ -4,6 +4,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { InMemoryStorage, runDurable } from '@gnldev/durable';
 import { enqueue, createWorker, retryJob, QueueDepthExceededError, type JobHandler } from '../src/index.js';
 import { listAllJobs as listJobs } from './fixtures/k5-list-all.js';
+import { storeOf, leaseOf } from './fixtures/queue-store-view.js';
 
 function mockModel(crash: { active: boolean }): any {
   return {
@@ -102,7 +103,7 @@ describe('@gnldev/queue', () => {
     expect(statuses.every((s) => s.status === 'done')).toBe(true);
 
     // k5 E: every finished job has left the ready set — no later poll reads it again.
-    expect(await storage.work.takeReady('qready', { now: Date.now() + 3_600_000, holder: { hold: 'probe', ttlMs: 1 } })).toBeUndefined();
+    expect((await (await storeOf(storage.work)).queue.takeJob({ owner: 'probe', leaseMs: 1 })).job).toBeUndefined();
   });
 
   it('the cursor does not skip a job awaiting retry; moves to the next job once it goes terminal', async () => {
@@ -129,179 +130,167 @@ describe('@gnldev/queue', () => {
     expect(order).toEqual(['flaky', 'second']);
   });
 
-  // Y2 — heartbeat: on a long handler, the lock TTL expiring and letting a second worker take over
-  // (the "job double-runs" bug) is prevented by the heartbeat renewing every ttlMs/3.
-  // DETERMINISM: fake timers, same reasoning as the transient-renew test below — on the wall clock
-  // each heartbeat tick has only ~ttlMs*2/3 (~34ms) of slack, and a longer event-loop stall under
-  // full-suite load lets the lease REALLY expire (a legitimate takeover, not a lock defect).
-  it('Y2: short ttl + long handler → heartbeat keeps the lock alive, the second worker cannot take over, the job runs ONCE', async () => {
-    vi.useFakeTimers();
-    try {
-      const storage = new InMemoryStorage();
-      const runs = { n: 0 };
-      const handler: JobHandler = async () => {
-        runs.n++;
-        await new Promise((r) => setTimeout(r, 150)); // much longer than ttlMs (50)
-      };
-      // heartbeat option not given → default ON.
-      const w1 = createWorker(storage, { t: handler }, { owner: 'w1', ttlMs: 50 });
-      const w2 = createWorker(storage, { t: handler }, { owner: 'w2', ttlMs: 50 });
-      await enqueue(storage.work, 't', {}, { id: 'j' });
+  // Y2 — heartbeat: on a long handler, the lease expiring and letting a second worker take over (the "job
+  // double-runs" bug) is prevented by the heartbeat renewing every ttlMs/3.
+  // The lease is a row on the STORE's clock, which a fake timer does not move: these cells run on the real clock, with a
+  // lease (ttlMs) of 400 ms against a handler of 1200 ms, so a heartbeat tick that is late by 250 ms still keeps it alive.
+  it('Y2: short ttl + long handler → heartbeat keeps the lease alive, the second worker cannot take over, the job runs ONCE', async () => {
+    const storage = new InMemoryStorage();
+    const runs = { n: 0 };
+    const handler: JobHandler = async () => {
+      runs.n++;
+      await new Promise((r) => setTimeout(r, 1200)); // three times the ttl (400)
+    };
+    // heartbeat option not given → default ON.
+    const w1 = createWorker(storage, { t: handler }, { owner: 'w1', ttlMs: 400 });
+    const w2 = createWorker(storage, { t: handler }, { owner: 'w2', ttlMs: 400 });
+    await enqueue(storage.work, 't', {}, { id: 'j' });
 
-      // w1 takes the job and runs the handler (150ms), while w2 keeps retrying like a poll.
-      const w1p = w1.runOnce();
-      await vi.advanceTimersByTimeAsync(0); // let w1 claim the lock and enter the handler
-      const pokes: Promise<boolean>[] = [];
-      for (let i = 0; i < 4; i++) { // pokes at t=30/60/90/120 — all while the handler is running
-        await vi.advanceTimersByTimeAsync(30);
-        const rec = await (storage.runs as any).get('job:j:lease:lock'); // explicit lease check
-        expect(rec.owner).toBe('w1');
-        expect(rec.expires).toBeGreaterThan(Date.now()); // the heartbeat keeps extending it
-        pokes.push(w2.runOnce());
+    const w1p = w1.runOnce();
+    await new Promise((r) => setTimeout(r, 50)); // w1 holds the job and is in the handler
+    const pokes: Promise<boolean>[] = [];
+    const leases: number[] = [];
+    for (let i = 0; i < 4; i++) { // pokes at ~350/650/950/1250 ms: the first lease would have ended at 400
+      await new Promise((r) => setTimeout(r, i === 0 ? 300 : 300));
+      const lease = await leaseOf(storage.work, 'job:j'); // explicit lease check, from the store's row
+      if (i < 3) {
+        expect(lease?.owner, `poke ${i}`).toBe('w1');
+        expect(lease!.expiresAt, `poke ${i}`).toBeGreaterThan(Date.now()); // the heartbeat keeps extending it
+        leases.push(lease!.expiresAt);
       }
-      await vi.advanceTimersByTimeAsync(200);
-      await Promise.all([w1p, ...pokes]);
-
-      expect(runs.n).toBe(1); // heartbeat kept extending the TTL → w2 never took over
-      expect((await listJobs(storage.work))[0]!.status).toBe('done');
-    } finally {
-      vi.useRealTimers();
+      pokes.push(w2.runOnce());
     }
-  });
+    await Promise.all([w1p, ...pokes]);
 
-  // Review finding: if renew() THROWS (a transient network/journal hiccup — NOT a token mismatch),
-  // `lockLost` used to be flipped to true by mistake → qdone never gets written even if the handler
-  // finishes successfully, AND release() genuinely frees the lock (the token still matches) → a
-  // second worker could RE-RUN the job. Fix: only renew returning FALSE (a real token mismatch)
-  // makes lockLost true; a throw is just logged, and the next tick retries.
-  // DETERMINISM (flake fix): this test runs on FAKE TIMERS. The earlier real-time version measured
-  // the race on the WALL CLOCK: after the first renew THROWS, the lock (ttlMs=50, acquired at t=0)
-  // is only extended by the NEXT heartbeat tick at ttlMs/3*2 = ~32ms — a margin of ~18ms. Under
-  // full-suite load (288 files, parallel workers) the event loop stalls longer than that, so the
-  // tick lands after t=50, the lock GENUINELY expires and the second worker CORRECTLY takes over
-  // (queue job runs are at-least-once; exactly-once applies to the EFFECTS via the RunJournal) →
-  // `runs.n` became 2 intermittently. That was a test-timing artifact, not a lock/fencing defect.
-  // With fake timers every heartbeat tick, handler sleep and poke happens at an exact VIRTUAL
-  // time, so the lease is provably still alive at each poke regardless of machine load.
-  it('Y2: renew throws on the first call (transient error), succeeds afterwards → job runs ONCE, qdone is written, the second worker cannot take over', async () => {
-    vi.useFakeTimers();
+    expect(leases[2]!, 'the lease end moved: it was renewed, not the first one').toBeGreaterThan(leases[0]!);
+    expect(runs.n).toBe(1); // heartbeat kept extending the lease → w2 never took over
+    expect((await listJobs(storage.work))[0]!.status).toBe('done');
+  }, 15_000);
+
+  // Review finding: if a renewal THROWS (a transient network/store hiccup — NOT a lost lease), the worker used to
+  // assume the lease lost by mistake → the job's end was never written even when the handler finished, AND a second
+  // worker could RE-RUN the job. Only a renewal answering `lost`, or `maxRenewFailures` throws in a row, revokes the
+  // handler's right to run (`lease-lost`); one throw is just logged, and the next tick retries.
+  it('Y2: renew throws on the first call (transient error), succeeds afterwards → job runs ONCE, is done, the second worker cannot take over', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       const storage = new InMemoryStorage();
       const runs = { n: 0 };
-      const handler: JobHandler = async () => {
+      let revoked: boolean | undefined;
+      const handler: JobHandler = async (_p, ctx) => {
         runs.n++;
-        await new Promise((r) => setTimeout(r, 150)); // much longer than ttlMs (50) → several renew ticks happen
+        await new Promise((r) => setTimeout(r, 1200)); // three times the ttl (400) → several renew ticks happen
+        revoked = ctx.signal.aborted;
       };
-      let putIfMatchCalls = 0;
-      const origPutIfMatch = (storage.runs as any).putIfMatch.bind(storage.runs);
-      vi.spyOn(storage.runs as any, 'putIfMatch').mockImplementation(async (...args: any[]) => {
-        putIfMatchCalls++;
-        if (putIfMatchCalls === 1) throw new Error('transient network error'); // only the FIRST renew throws
-        return origPutIfMatch(...args);
+      const q = (await storeOf(storage.work)).queue;
+      let renewCalls = 0;
+      const origRenew = q.renewJobLease.bind(q);
+      vi.spyOn(q, 'renewJobLease').mockImplementation(async (...args: any[]) => {
+        renewCalls++;
+        if (renewCalls === 1) throw new Error('transient network error'); // only the FIRST renew throws
+        return origRenew(...args);
       });
-      const w1 = createWorker(storage, { t: handler }, { owner: 'w1', ttlMs: 50 });
-      const w2 = createWorker(storage, { t: handler }, { owner: 'w2', ttlMs: 50 });
+      const w1 = createWorker(storage, { t: handler }, { owner: 'w1', ttlMs: 400 });
+      const w2 = createWorker(storage, { t: handler }, { owner: 'w2', ttlMs: 400 });
       await enqueue(storage.work, 't', {}, { id: 'j' });
 
       const w1p = w1.runOnce();
-      await vi.advanceTimersByTimeAsync(0); // let w1 claim the lock and enter the handler
-      const lockKey = 'job:j:lease:lock';
+      await new Promise((r) => setTimeout(r, 50));
       const pokes: Promise<boolean>[] = [];
-      // 4 pokes at t=30/60/90/120 — all WHILE the 150ms handler is still running.
       for (let i = 0; i < 4; i++) {
-        await vi.advanceTimersByTimeAsync(30); // virtual time: the heartbeat ticks (every 16ms) run in order
-        // EXPLICIT LEASE CHECK: the lock must still be LIVE and OURS at every poke — this is what
-        // the test is really about (the single transient renew error must not orphan the lease).
-        const rec = await (storage.runs as any).get(lockKey);
-        expect(rec.owner).toBe('w1');
-        expect(rec.expires).toBeGreaterThan(Date.now());
-        pokes.push(w2.runOnce()); // w2 sees a live lock → acquireRunLock returns null → no takeover
+        await new Promise((r) => setTimeout(r, 300));
+        // EXPLICIT LEASE CHECK: the lease must still be LIVE and OURS at every poke — this is what the test is
+        // really about (the single transient renew error must not orphan the lease).
+        if (i < 3) {
+          const lease = await leaseOf(storage.work, 'job:j');
+          expect(lease?.owner).toBe('w1');
+          expect(lease!.expiresAt).toBeGreaterThan(Date.now());
+        }
+        pokes.push(w2.runOnce()); // w2 sees a live lease → no takeover
       }
-      await vi.advanceTimersByTimeAsync(200); // let the 150ms handler finish + the terminal write land
       await Promise.all([w1p, ...pokes]);
-      expect(await w2.runOnce()).toBe(false); // job is terminal (qdone) → nothing left for w2 to claim
+      expect(await w2.runOnce()).toBe(false); // job is terminal → nothing left for w2 to claim
 
-      expect(putIfMatchCalls).toBeGreaterThan(1); // the first renew threw, later ones went through
+      expect(renewCalls).toBeGreaterThan(1); // the first renew threw, later ones went through
       expect(runs.n).toBe(1); // despite the transient renew error, the job ran only ONCE (w2 did not take over)
-      expect((await listJobs(storage.work))[0]!.status).toBe('done'); // qdone was written (lockLost was not flipped to true by mistake)
+      expect(revoked, 'one throw does not revoke the handler\'s right to run').toBe(false);
+      expect((await listJobs(storage.work))[0]!.status).toBe('done');
     } finally {
       warn.mockRestore();
-      vi.useRealTimers();
     }
-  });
+  }, 15_000);
 
-  // The FLAKE'S OTHER HALF, pinned deterministically: if renew ticks are actually MISSED long
-  // enough for the lease to expire on the clock (transient renew errors + a stalled event loop —
-  // exactly what happened under full-suite load), a takeover is LEGITIMATE and the job body runs
-  // again (queue runs are at-least-once; exactly-once applies to the EFFECTS of a durable handler).
-  // What must NEVER break in that window is RESULT INTEGRITY: the takeover is a single atomic CAS
-  // (no split-brain), and the stale worker can neither write the result nor release the new owner's
-  // lock. `maxRenewFailures: 10` isolates the TTL-expiry path (lockLost is not assumed from the
-  // consecutive-throw heuristic here).
-  it('lease REALLY expires (missed renews) → takeover is atomic, the job re-runs, but the stale worker writes NOTHING', async () => {
-    vi.useFakeTimers();
+  // The FLAKE'S OTHER HALF, pinned: if renew ticks are actually MISSED long enough for the lease to expire on the
+  // store's clock, a takeover is LEGITIMATE and the job body runs again (queue runs are at-least-once; exactly-once
+  // applies to the EFFECTS of a durable handler). What must NEVER break in that window is RESULT INTEGRITY: the
+  // takeover is one atomic claim (no split-brain), one attempt more is counted, and the job's end is ONE result — the
+  // CHANGELOG's "a handler that finished after its worker lost the job makes it `done` at once (a fact), whoever holds
+  // it": the second end finds it done and writes nothing more. `maxRenewFailures: 1000` isolates the TTL-expiry path.
+  it('lease REALLY expires (missed renews) → takeover is atomic, the job re-runs, the job ends done ONCE with its two attempts', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       const storage = new InMemoryStorage();
       const runs: string[] = [];
       const handler: JobHandler = async () => {
         runs.push('start');
-        await new Promise((r) => setTimeout(r, 150));
+        await new Promise((r) => setTimeout(r, 400));
       };
-      let renewBroken = true; // while true, every renew CAS throws → the lock is never extended
-      const origPutIfMatch = (storage.runs as any).putIfMatch.bind(storage.runs);
-      vi.spyOn(storage.runs as any, 'putIfMatch').mockImplementation(async (...args: any[]) => {
+      let renewBroken = true; // while true, every renew throws → the lease is never extended
+      const q = (await storeOf(storage.work)).queue;
+      const origRenew = q.renewJobLease.bind(q);
+      vi.spyOn(q, 'renewJobLease').mockImplementation(async (...args: any[]) => {
         if (renewBroken) throw new Error('transient network error');
-        return origPutIfMatch(...args);
+        return origRenew(...args);
       });
-      const qdoneWrites: unknown[] = [];
-      const origPut = storage.work.put.bind(storage.work);
-      vi.spyOn(storage.work, 'put').mockImplementation(async (k: string, v: unknown) => {
-        if (k === 'qdone:j') qdoneWrites.push(v);
-        return origPut(k, v);
+      const written: string[] = [];
+      const origEnd = q.endJob.bind(q);
+      vi.spyOn(q, 'endJob').mockImplementation(async (...args: any[]) => {
+        const a = await origEnd(...args);
+        written.push(`${args[0].ending.kind}:${a}`);
+        return a;
       });
-      const w1 = createWorker(storage, { t: handler }, { owner: 'w1', ttlMs: 50, maxRenewFailures: 10 });
-      const w2 = createWorker(storage, { t: handler }, { owner: 'w2', ttlMs: 50, maxRenewFailures: 10 });
+      const w1 = createWorker(storage, { t: handler }, { owner: 'w1', ttlMs: 60, maxRenewFailures: 1000 });
+      const w2 = createWorker(storage, { t: handler }, { owner: 'w2', ttlMs: 60, maxRenewFailures: 1000 });
       await enqueue(storage.work, 't', {}, { id: 'j' });
 
       const w1p = w1.runOnce();
-      await vi.advanceTimersByTimeAsync(0); // w1 holds the lock until t=50; its renews (t=16/32/48) all throw
-      await vi.advanceTimersByTimeAsync(55); // virtual clock passes the lease end — the lock is now genuinely stale
-      const stale = await (storage.runs as any).get('job:j:lease:lock');
-      expect(stale.owner).toBe('w1');
-      expect(stale.expires).toBeLessThan(Date.now()); // proof: EXPIRED, not "stolen"
+      await new Promise((r) => setTimeout(r, 150)); // past the lease end (60): the lease is genuinely stale
+      const stale = await leaseOf(storage.work, 'job:j');
+      expect(stale?.owner).toBe('w1');
+      expect(stale!.expiresAt).toBeLessThan(Date.now()); // proof: EXPIRED, not "stolen"
       renewBroken = false;
-      const w2p = w2.runOnce(); // takes over the expired lock via CAS (acquireRunLock putIfMatch)
-      await vi.advanceTimersByTimeAsync(250); // both handlers finish (w1 at t=150, w2 at t=205)
+      const w2p = w2.runOnce(); // takes the job over (reclaim of the expired lease, then its own take)
       await Promise.all([w1p, w2p]);
 
       expect(runs.length).toBe(2); // at-least-once: the takeover legitimately re-ran the body
-      const owner = await (storage.runs as any).get('job:j:lease:lock');
-      expect(owner.owner).toBe('w2'); // w1's release() was a no-op (token fencing) — it never freed w2's lock
-      expect(qdoneWrites.length).toBe(1); // ONE result: the stale w1 was blocked (lockLost + qown CAS)
-      expect(await storage.work.get('qatt:j')).toBeUndefined(); // and it corrupted no attempt counter either
-      expect((await listJobs(storage.work))[0]!.status).toBe('done');
+      const [job] = await listJobs(storage.work);
+      expect(job!.status).toBe('done');
+      expect(job!.attempts, 'the takeover counted one attempt, the stale worker none more').toBe(2);
+      expect(written.filter((w) => w.startsWith('done:written')).length, `ONE result (${written.join(', ')})`).toBe(1);
+      expect(await leaseOf(storage.work, 'job:j'), 'nobody holds the lease of a finished job').toBeUndefined();
     } finally {
       warn.mockRestore();
-      vi.useRealTimers();
     }
-  });
+  }, 15_000);
 
-  // Phase 8 (review leftover): if renew throws `maxRenewFailures` (default 3) times IN A ROW,
-  // lockLost=true is now assumed (the transient error has become persistent — the lock has likely
-  // expired via TTL, the worker can't be certain: best approximation until WorkStore fencing). The
-  // single-hiccup test above (throws once, then succeeds) keeps passing UNCHANGED — this is a separate test.
-  it('renew THROWING 3 times in a row makes lockLost=true assumed → qdone is not written (job stays pending)', async () => {
+  // Phase 8 (review leftover): if renew throws `maxRenewFailures` (default 3) times IN A ROW, the lease is assumed lost: the
+  // handler's right to run is revoked (`ctx.signal` aborts, reason `lease-lost`). The job's END is not the worker's
+  // account of itself: the CHANGELOG's "a handler that finished after its worker lost the job makes it `done` at once (a
+  // fact), whoever holds it" — so the handler that returns is `done` (the old "job stays pending" is gone with the qown fence).
+  it('renew THROWING 3 times in a row makes the lease assumed lost → the handler\'s signal aborts (lease-lost); the handler that returns is done', async () => {
     const storage = new InMemoryStorage();
     const runs = { n: 0 };
-    const handler: JobHandler = async () => {
+    let aborted: boolean | undefined;
+    let reason: unknown;
+    const handler: JobHandler = async (_p, ctx) => {
       runs.n++;
       await new Promise((r) => setTimeout(r, 200)); // much longer than ttlMs (30) → many renew ticks
+      aborted = ctx.signal.aborted; reason = ctx.signal.reason;
     };
-    let putIfMatchCalls = 0;
-    vi.spyOn(storage.runs as any, 'putIfMatch').mockImplementation(async () => {
-      putIfMatchCalls++;
+    const q = (await storeOf(storage.work)).queue;
+    let renewCalls = 0;
+    vi.spyOn(q, 'renewJobLease').mockImplementation(async () => {
+      renewCalls++;
       throw new Error('persistent network error'); // EVERY renew throws
     });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -310,35 +299,43 @@ describe('@gnldev/queue', () => {
 
     await worker.runOnce();
 
-    expect(putIfMatchCalls).toBeGreaterThanOrEqual(3); // at least 3 consecutive throws happened
+    expect(renewCalls).toBeGreaterThanOrEqual(3); // at least 3 consecutive throws happened
     expect(runs.n).toBe(1); // the handler still ran once
-    expect((await listJobs(storage.work))[0]!.status).toBe('pending'); // lockLost → qdone was NOT WRITTEN
+    expect(aborted, 'after 3 throws in a row the right to run is revoked').toBe(true);
+    expect(String((reason as { message?: string } | undefined)?.message ?? reason)).toMatch(/lease/i);
+    expect((await listJobs(storage.work))[0]!.status).toBe('done'); // it finished: a fact
     warn.mockRestore();
   });
 
-  it('renew fails twice in a row + a success in between resets the counter → lockLost is not triggered', async () => {
+  it('renew fails twice in a row + a success in between resets the counter → the right to run is not revoked', async () => {
     const storage = new InMemoryStorage();
     const runs = { n: 0 };
-    const handler: JobHandler = async () => {
+    let aborted: boolean | undefined;
+    const handler: JobHandler = async (_p, ctx) => {
       runs.n++;
       await new Promise((r) => setTimeout(r, 200));
+      aborted = ctx.signal.aborted;
     };
     let calls = 0;
-    const origPutIfMatch = (storage.runs as any).putIfMatch.bind(storage.runs);
-    vi.spyOn(storage.runs as any, 'putIfMatch').mockImplementation(async (...args: any[]) => {
+    const q = (await storeOf(storage.work)).queue;
+    const origRenew = q.renewJobLease.bind(q);
+    vi.spyOn(q, 'renewJobLease').mockImplementation(async (...args: any[]) => {
       calls++;
       // Pattern: throw, throw, SUCCESS (counter resets), throw, throw, ... — never 3 IN A ROW.
-      if (calls % 3 === 0) return origPutIfMatch(...args);
+      if (calls % 3 === 0) return origRenew(...args);
       throw new Error('intermittent transient error');
     });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const worker = createWorker(storage, { t: handler }, { owner: 'w1', ttlMs: 30 });
     await enqueue(storage.work, 't', {}, { id: 'j' });
 
     await worker.runOnce();
+    warn.mockRestore();
 
     expect(calls).toBeGreaterThanOrEqual(3);
     expect(runs.n).toBe(1);
-    expect((await listJobs(storage.work))[0]!.status).toBe('done'); // never reached 3 in a row → no lockLost, qdone was written
+    expect(aborted, 'never 3 in a row → the right to run stays').toBe(false);
+    expect((await listJobs(storage.work))[0]!.status).toBe('done');
   });
 
   describe('backpressure: enqueue maxDepth (opt-in)', () => {
@@ -398,40 +395,16 @@ describe('@gnldev/queue', () => {
     expect(runs.n).toBeGreaterThanOrEqual(2);
   });
 
-  // 8.2 — WorkStore fencing: the qown CAS blocks a stale worker's TERMINAL WRITE (qdone/qfail/qatt).
-  // NOTE: this does NOT prevent the double-RUN itself (that's heartbeat/Y2's job) — if a real takeover
-  // happens during the heartbeat-tick window (before lockLost is set), it blocks the stale worker from
-  // overwriting the winner's RESULT and making it inconsistent, via the in-engine CAS. Here we isolate
-  // that this is INDEPENDENT of lockLost.
-  it('8.2: the qown CAS blocks a stale worker\'s terminal write WITHOUT lockLost (in-engine fencing)', async () => {
-    const storage = new InMemoryStorage();
-    const ran = { n: 0 };
-    // qown gets overwritten with a different token IN THE MIDDLE of the handler = a simulation of a
-    // second worker taking over with a new acquireRunLock token. heartbeat:false → lockLost is NEVER
-    // set → the ONLY mechanism blocking the terminal write is the qown CAS (the window 8.2 closes).
-    const handler: JobHandler = async () => {
-      ran.n++;
-      await storage.work.put('qown:job-x', 'taking-over-worker-token');
-    };
-    const worker = createWorker(storage, { t: handler }, { ttlMs: 5000, heartbeat: false });
-    await enqueue(storage.work, 't', {}, { id: 'job-x' });
-
-    expect(await worker.runOnce()).toBe(true);
-    expect(ran.n).toBe(1); // the handler ran
-    // qown was taken over → stillOwns() putIfMatch(qown, myToken, myToken) is FALSE → qdone was NOT WRITTEN.
-    expect(await storage.work.get('qdone:job-x')).toBeUndefined();
-    expect((await listJobs(storage.work))[0]!.status).toBe('pending'); // the worker that took over will write its own result
-  });
-
   // Audit: poll storm — with an empty queue, setInterval(200ms) across 1000 workers led to tens of
   // thousands of queries per second. start()/stop() now use a self-rescheduling setTimeout chain; on an
   // empty poll the interval grows ×2 (backoff default ON), resets to pollMs once a job is claimed, and never overlaps.
   describe('poll backoff (poll storm prevention)', () => {
     it('on an empty queue, consecutive poll intervals grow', async () => {
       const storage = new InMemoryStorage();
-      const origTake = storage.work.takeReady.bind(storage.work);
+      const q = (await storeOf(storage.work)).queue;
+      const origTake = q.takeJob.bind(q);
       const times: number[] = [];
-      vi.spyOn(storage.work, 'takeReady').mockImplementation((...args: any[]) => {
+      vi.spyOn(q, 'takeJob').mockImplementation((...args: any[]) => {
         times.push(Date.now()); // k5 E: one take per poll
         return (origTake as any)(...args);
       });
@@ -497,9 +470,10 @@ describe('@gnldev/queue', () => {
       vi.useFakeTimers();
       try {
         const storage = new InMemoryStorage();
-        const origTake = storage.work.takeReady.bind(storage.work);
+        const q = (await storeOf(storage.work)).queue;
+        const origTake = q.takeJob.bind(q);
         let calls = 0;
-        vi.spyOn(storage.work, 'takeReady').mockImplementation((...args: any[]) => {
+        vi.spyOn(q, 'takeJob').mockImplementation((...args: any[]) => {
           calls++; // k5 E: one take per poll
           return (origTake as any)(...args);
         });
@@ -515,10 +489,11 @@ describe('@gnldev/queue', () => {
 
     it('no overlap: a new tick does not start while a slow poll is still running', async () => {
       const storage = new InMemoryStorage();
-      const origList = storage.work.list.bind(storage.work);
+      const q = (await storeOf(storage.work)).queue;
+      const origList = q.takeJob.bind(q);
       let active = 0;
       let maxActive = 0;
-      vi.spyOn(storage.work, 'list').mockImplementation(async (...args: any[]) => {
+      vi.spyOn(q, 'takeJob').mockImplementation(async (...args: any[]) => {
         active++;
         maxActive = Math.max(maxActive, active);
         const res = await (origList as any)(...args);

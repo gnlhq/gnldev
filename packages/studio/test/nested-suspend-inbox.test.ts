@@ -9,9 +9,13 @@
 //
 // Bu dosya satırın KİMLİĞİNİ ve o kimliğin GERÇEKTEN İŞE YARADIĞINI birlikte mühürlüyor: uçtan uca,
 // listeden okunan id ile onay gönderildiğinde koşum tamamlanıyor ve yan etki bir kez koşuyor.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { InMemoryJournal, createGnl, nestedAgentRunId, mintCallId } from '@gnldev/durable';
+import { callStatesOnStore } from '../../durable/test/store-side-rows.js';
 import { createStudioApi } from '../src/server.js';
+
+// ONE copy of durable: the store read below and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const drive = (api: unknown) => api as (r: Request) => Promise<Response>;
 
@@ -63,7 +67,7 @@ describe('onay gelen kutusu: iç içe askı', () => {
     const charges = { n: 0 };
     await gnlOf(journal, charges).run('ana', { runId: RUN_ID, prompt: 'devret' } as never);
 
-    const api = drive(createStudioApi({ reader: journal }));
+    const api = drive(createStudioApi({ allowOpenAccess: true, reader: journal }));
     const body = await (await api(new Request('http://s/approvals'))).json() as {
       items: Array<{ runId: string; toolCallId: string; toolName: string; reason?: string }>;
     };
@@ -83,6 +87,7 @@ describe('onay gelen kutusu: iç içe askı', () => {
     await gnlOf(journal, charges).run('ana', { runId: RUN_ID, prompt: 'devret' } as never);
 
     const api = drive(createStudioApi({
+      allowOpenAccess: true,
       reader: journal,
       resume: async (runId, approvals) =>
         gnlOf(journal, charges).run('ana', { runId, prompt: 'devret', approvals } as never) as never,
@@ -99,7 +104,7 @@ describe('onay gelen kutusu: iç içe askı', () => {
     expect(out.interrupts ?? [], 'onaydan sonra hâlâ askıda').toEqual([]);
     expect(charges.n).toBe(1);
     const child = nestedAgentRunId(RUN_ID, PROXY_TCID);
-    expect((await journal.get<{ status?: string }>(`${child}:tool:${CHILD_TCID}`))?.status).toBe('succeeded');
+    expect((await callStatesOnStore(journal, child))[CHILD_TCID]).toBe('succeeded');
   });
 
   it('sıradan (iç içe olmayan) askının satırı değişmez', async () => {
@@ -116,7 +121,7 @@ describe('onay gelen kutusu: iç içe askı', () => {
       },
     } as never);
     await gnl.run('pay', { runId: 'nsi-2', prompt: 'öde' } as never);
-    const api = drive(createStudioApi({ reader: journal }));
+    const api = drive(createStudioApi({ allowOpenAccess: true, reader: journal }));
     const body = await (await api(new Request('http://s/approvals'))).json() as {
       items: Array<{ runId: string; toolCallId: string; toolName: string; args?: unknown; reason?: string }>;
     };

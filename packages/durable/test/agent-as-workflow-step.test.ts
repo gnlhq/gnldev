@@ -136,9 +136,10 @@ describe('an agent as a workflow step', () => {
     await wf.run({ x: 1 }, { runId: 'wf-3', journal: journal as never });
     expect(seen, 'each agent step produced its own answer').toEqual(['one', 'two']);
 
-    const keys = await (journal as any).listKeys('');
-    expect(keys.some((k: string) => k.startsWith('wf-3:first:')), 'the first agent wrote under its own step id').toBe(true);
-    expect(keys.some((k: string) => k.startsWith('wf-3:second:')), 'and the second under its own').toBe(true);
+    // The store's runs: each agent step is its own run, named under the workflow's run id and its own step id.
+    const runs = ((await (journal as any).listRuns({ limit: 100 })) as Array<{ runId: string }>).map((r) => r.runId);
+    expect(runs.some((id) => id.startsWith('wf-3:first')), 'the first agent wrote under its own step id').toBe(true);
+    expect(runs.some((id) => id.startsWith('wf-3:second')), 'and the second under its own').toBe(true);
   });
 
   it('the agent\'s own args-based dedup still works under a workflow prefix', async () => {

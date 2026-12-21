@@ -12,8 +12,9 @@
 // observation vectors.
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage, withOrgStorage, type Storage, type Observation } from '@gnldev/durable';
-import { SqliteStorage } from '../../durable/src/sqlite-storage.js';
+import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { AgentMemory } from '../src/index.js';
+import { seedObsOnStore } from './store-rows.js';
 
 const SECRET = 'ACME-SECRET-42';
 const DIMS = ['password', 'weather', 'car'];
@@ -78,7 +79,7 @@ for (const [name, make] of engines) {
     it('SIBLING: observations are per thread — a root thread with the same id as acme\'s holds none of acme\'s', async () => {
       const storage = make();
       const obs: Observation = { id: 'obs-0', text: SECRET, createdAt: 1, sourceIds: ['0'], level: 0 };
-      await withOrgStorage(storage, 'acme').memory!.putObservations('t-1', [obs]);
+      await seedObsOnStore(withOrgStorage(storage, 'acme'), 't-1', [obs]);
       const root = new AgentMemory({ storage });
       expect(await root.recallObservations('t-1', 'ACME')).toEqual([]);
     });
@@ -92,10 +93,10 @@ for (const [name, make] of engines) {
       const omEmbed = async (texts: string[]) => Promise.all(texts.map(embed));
       const model = {} as never;
       const acmeStorage = withOrgStorage(storage, 'acme');
-      const acmeObs: Observation = { id: 'obs-0', text: 'the user owns a car', createdAt: 1, sourceIds: ['0'], level: 0, threadId: 't-1', fromSeq: 0, toSeq: 0 };
-      const rootObs: Observation = { id: 'obs-0', text: 'the user asked about weather', createdAt: 1, sourceIds: ['0'], level: 0, threadId: 't-1', fromSeq: 0, toSeq: 0 };
-      await acmeStorage.memory!.putObservations('t-1', [acmeObs]);
-      await storage.memory!.putObservations('t-1', [rootObs]);
+      const acmeObs: Observation = { id: 'obs-0', text: 'the user owns a car', createdAt: 1, sourceIds: ['0'], level: 0, threadId: 't-1', fromSeq: 1, toSeq: 1 };
+      const rootObs: Observation = { id: 'obs-0', text: 'the user asked about weather', createdAt: 1, sourceIds: ['0'], level: 0, threadId: 't-1', fromSeq: 1, toSeq: 1 };
+      await seedObsOnStore(acmeStorage, 't-1', [acmeObs]);
+      await seedObsOnStore(storage, 't-1', [rootObs]);
       await acmeStorage.vectors!.upsert([{ id: 'om:t-1:0:0', text: acmeObs.text, embedding: await embed(acmeObs.text), metadata: { source: 'observational-memory', threadId: 't-1', level: 0, obsId: 'obs-0' } }]);
       const root = new AgentMemory({ storage, observationalMemory: { enabled: true, observerModel: model, omVectors: { store: storage.vectors!, embed: omEmbed } } });
       const hits = await root.recallObservationsSemantic('t-1', 'car', { topK: 1 });

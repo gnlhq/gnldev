@@ -8,7 +8,7 @@ export const devCommand: Command = {
   name: 'dev',
   group: 'project',
   summary: 'Hot-reload dev: REST API + Studio Playground (single port)',
-  usage: 'gnl dev [--config gnl.config.ts] [--port 3000] [--host 127.0.0.1] [--allow-open-network]',
+  usage: 'gnl dev [--config gnl.config.ts] [--port 3000] [--host 127.0.0.1] [--allow-open-network] [--allow-open-access]',
   async run(ctx) {
     const configPath = flag(ctx.argv, 'config') ?? 'gnl.config.ts';
     // The actual server runs in the tsx-watch child (dev-entry.ts), so the bind choice travels by env
@@ -18,6 +18,7 @@ export const devCommand: Command = {
     // else already on the port gave a raw Node EADDRINUSE traceback out of a watch process.
     const port = flag(ctx.argv, 'port') ?? process.env.PORT;
     const allowOpen = flagBool(ctx.argv, 'allow-open-network');
+    const allowOpenAccess = flagBool(ctx.argv, 'allow-open-access');
     const { spawn } = await import('node:child_process');
     const { createRequire } = await import('node:module');
     const { dirname, join } = await import('node:path');
@@ -67,6 +68,7 @@ export const devCommand: Command = {
         GNL_HOST: host,
         GNL_PORT: port,
         GNL_ALLOW_OPEN_NETWORK: allowOpen ? '1' : undefined,
+        GNL_ALLOW_OPEN_ACCESS: allowOpenAccess ? '1' : undefined,
       },
     });
     // Forward termination to the tsx child. Without this a SIGTERM to `gnl dev` exited the parent and

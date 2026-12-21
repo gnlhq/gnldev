@@ -11,7 +11,7 @@
 // ids the view prefixes, is unaffected.
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage, withOrgStorage, ReservedThreadIdError, type Storage } from '@gnldev/durable';
-import { SqliteStorage } from '../../durable/src/sqlite-storage.js';
+import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { AgentMemory } from '../src/index.js';
 
 const SECRET = 'ACME-SECRET-42';

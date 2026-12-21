@@ -12,13 +12,16 @@ const PG_URL = BASE_URL;
 const closers: Array<() => Promise<void>> = [];
 afterAll(async () => { for (const c of closers) await c(); });
 
-const STORES: Array<[string, () => Promise<JournalLike>]> = [['in-memory', async () => new InMemoryJournal() as never]];
+// A store is opened by its first call, and opening takes longer than a test's 400 ms sleep: each store is warmed
+// here, so the time a test reads before it suspends a run is not spent opening the store.
+const warmed = async (journal: JournalLike): Promise<JournalLike> => { await getWorkflowRunStatus(journal, 'k3-warm-up'); return journal; };
+const STORES: Array<[string, () => Promise<JournalLike>]> = [['in-memory', async () => warmed(new InMemoryJournal() as never)]];
 if (PG_URL) {
   STORES.push([BACKEND, async () => {
     const s = await newStorage(await scopeUrl('waker', { isolate: true }));
     await s.init();
     closers.push(() => s.close());
-    return toJournal(s) as never;
+    return warmed(toJournal(s) as never);
   }]);
 }
 const uid = () => `k3-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;

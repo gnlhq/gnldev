@@ -5,15 +5,32 @@ import { cosineSimilarity } from 'ai';
 import { InMemoryStorage } from '@gnldev/durable';
 import { AgentMemory, createOmRecallTool } from '../src/index.js';
 import type { Observation, OmVectorItem, OmVectorMatch } from '../src/index.js';
+import { convOf, obsOnStore, seedObsOnStore } from './store-rows.js';
 
 const u = (content: string) => ({ role: 'user', content });
 
-function observerModel(counter: { calls: number }): any {
+/**
+ * The partial crash on the store: the observer's answer is stored as the thread's step `observe:<n>`, and the process
+ * dies before the observation is committed (the first `commitObservation` throws). A second memory over the same store
+ * then re-enters the SAME pass.
+ */
+async function crashBeforeFirstCommit(storage: InMemoryStorage): Promise<void> {
+  const c = await convOf(storage);
+  const real = c.memory.commitObservation.bind(c.memory);
+  let crashed = false;
+  (c.memory as any).commitObservation = async (i: any) => {
+    if (!crashed) { crashed = true; throw new Error('crash before the commit'); }
+    return real(i);
+  };
+}
+
+function observerModel(counter: { calls: number; last?: string }): any {
   return {
     specificationVersion: 'v2', provider: 'mock', modelId: 'obs', supportedUrls: {},
     doGenerate: async ({ prompt }: any) => {
       counter.calls++;
       const userText = (prompt ?? []).map((m: any) => (typeof m.content === 'string' ? m.content : '')).join(' ');
+      counter.last = `OBS(${userText.length})`;
       return { content: [{ type: 'text', text: `OBS(${userText.length})` }], finishReason: 'stop', usage: {}, warnings: [] };
     },
     doStream: async () => { throw new Error('no'); },
@@ -29,7 +46,7 @@ describe('Track 4 observational memory', () => {
 
     const ctx = await mem.loadContext('th', {});
     expect(counter.calls).toBe(1);
-    const obs = await storage.memory.getObservations('th');
+    const obs = await obsOnStore(storage, 'th');
     expect(obs.length).toBe(1);
     expect(ctx.messages[0].role).toBe('system');
     expect(ctx.messages[0].content).toContain('Observations');
@@ -42,20 +59,18 @@ describe('Track 4 observational memory', () => {
     const cfg = () => ({ enabled: true, observerModel: observerModel(counter), observation: { messageThreshold: 4 } });
     const mem = new AgentMemory({ storage, observationalMemory: cfg() });
     for (let i = 0; i < 10; i++) await mem.append('th', [u(`message ${i}`)]);
-    await mem.loadContext('th', {});
+    await crashBeforeFirstCommit(storage);
+    await expect(mem.loadContext('th', {})).rejects.toThrow('crash before the commit');
     expect(counter.calls).toBe(1);
-    const obsText1 = (await storage.memory.getObservations('th'))[0]!.text;
+    expect(await obsOnStore(storage, 'th')).toEqual([]); // the answer is stored as a step, the observation is not committed
 
-    // Partial-crash simulation: reset OM progress → compact re-enters the SAME seq=0.
-    // The RunJournal memoization KEY (observe:0) is preserved → the LLM IS NOT CALLED.
-    await storage.runs.put('om:th:observeSeq', 0);
-    await storage.runs.put('om:th:observedSeq', -1);
-    await storage.memory.putObservations('th', []);
-
+    // A second instance re-enters the SAME pass (observe:0): the stored answer is used → the LLM IS NOT CALLED.
     const mem2 = new AgentMemory({ storage, observationalMemory: cfg() });
     await mem2.loadContext('th', {});
     expect(counter.calls).toBe(1); // replay: NO second LLM call
-    expect((await storage.memory.getObservations('th'))[0]!.text).toBe(obsText1);
+    const obs = await obsOnStore(storage, 'th');
+    expect(obs).toHaveLength(1);
+    expect(obs[0]!.text).toBe(counter.last); // the same summary the first call produced
   });
 
   it('Reflector: compresses observations once they accumulate past the threshold (level-1)', async () => {
@@ -66,7 +81,7 @@ describe('Track 4 observational memory', () => {
     await mem.loadContext('th', {});
     for (let i = 0; i < 4; i++) await mem.append('th', [u(`b${i}`)]);
     await mem.loadContext('th', {});
-    const obs = await storage.memory.getObservations('th');
+    const obs = await obsOnStore(storage, 'th');
     expect(obs.some((o) => o.level === 1)).toBe(true);
   });
 
@@ -76,7 +91,7 @@ describe('Track 4 observational memory', () => {
     for (let i = 0; i < 5; i++) await mem.append('th', [u(`m${i}`)]);
     const ctx = await mem.loadContext('th', {});
     expect(ctx.messages).toHaveLength(2);
-    expect(await storage.memory.getObservations('th')).toEqual([]);
+    expect(await obsOnStore(storage, 'th')).toEqual([]);
   });
 });
 
@@ -90,19 +105,19 @@ describe('Track 4 OM retrieval mode (P2-memory)', () => {
     for (let i = 0; i < 10; i++) await mem.append('th', [u(`message ${i}`)]);
     await mem.loadContext('th', {});
 
-    const obs = await storage.memory.getObservations('th');
+    const obs = await obsOnStore(storage, 'th');
     expect(obs.length).toBe(1);
     expect(obs[0]!.threadId).toBe('th');
-    // messageThreshold=4 (keepBudget=2): the block distilled is the seq-ascending prefix [0..7] (8
-    // messages), matching the existing "obs.length===1" compaction test above.
-    expect(obs[0]!.fromSeq).toBe(0);
-    expect(obs[0]!.toSeq).toBe(7);
+    // messageThreshold=4 (keepBudget=2): the block distilled is the seq-ascending prefix [1..8] (8
+    // messages; positions start at 1), matching the existing "obs.length===1" compaction test above.
+    expect(obs[0]!.fromSeq).toBe(1);
+    expect(obs[0]!.toSeq).toBe(8);
   });
 
   it('old-shape observations (no range fields) remain readable and recallable', async () => {
     const storage = new InMemoryStorage();
-    await storage.memory.putObservations('th', [
-      { id: 'obs-legacy', text: 'legacy summary about Ada', createdAt: Date.now(), sourceIds: ['0', '1'], level: 0 },
+    await seedObsOnStore(storage, 'th', [
+      { id: 'obs-0', text: 'legacy summary about Ada', createdAt: Date.now(), sourceIds: ['0', '1'], level: 0 },
     ]);
     const mem = new AgentMemory({ storage });
 
@@ -121,7 +136,7 @@ describe('Track 4 OM retrieval mode (P2-memory)', () => {
 
     const results = await mem.recallObservations('th', 'obs'); // case-insensitive
     expect(results.length).toBe(1);
-    expect(results[0]!.range).toEqual({ threadId: 'th', fromSeq: 0, toSeq: 7 });
+    expect(results[0]!.range).toEqual({ threadId: 'th', fromSeq: 1, toSeq: 8 });
   });
 
   it('recallObservations: no keyword match → []', async () => {
@@ -142,7 +157,7 @@ describe('Track 4 OM retrieval mode (P2-memory)', () => {
     for (let i = 0; i < 10; i++) await mem.append('th', [u(`message ${i}`)]);
     await mem.loadContext('th', {});
 
-    const expanded = await mem.expandObservation('th', 0, 7);
+    const expanded = await mem.expandObservation('th', 1, 8);
     expect(expanded).toHaveLength(8);
     expect(expanded[0]).toEqual(u('message 0'));
     expect(expanded[7]).toEqual(u('message 7'));
@@ -217,35 +232,45 @@ describe('Track 4 OM vector-indexed retrieval (D4-om)', () => {
     });
     const mem = new AgentMemory({ storage, observationalMemory: cfg() });
     for (let i = 0; i < 10; i++) await mem.append('th', [u(`message ${i}`)]);
-    await mem.loadContext('th', {});
-
+    // Partial-crash / replay (same shape as the "durable twist" test above): the observer's answer is stored, the
+    // process dies before the commit. The replay re-enters the SAME observe:0 — the LLM is not called again, the embed
+    // runs once (as the thread's memoized step), and the vector store holds exactly ONE row under the deterministic id.
+    await crashBeforeFirstCommit(storage);
+    await expect(mem.loadContext('th', {})).rejects.toThrow('crash before the commit');
     expect(llmCounter.calls).toBe(1);
-    expect(embedCounter.calls).toBe(1);
-    expect(store.items).toHaveLength(1);
-    expect(store.items[0]!.id).toBe('om:th:0:0'); // deterministic: om:<threadId>:<level>:<seq>
-    expect(store.items[0]!.metadata).toEqual({ source: 'observational-memory', threadId: 'th', level: 0, fromSeq: 0, toSeq: 7, obsId: 'obs-0' });
-
-    // Partial-crash / replay simulation (same shape as the "durable twist" test above): reset OM progress
-    // so compaction re-enters the SAME seq=0. Both the LLM call AND the embed call are journal-memoized →
-    // neither runs again; the vector store still holds exactly ONE row (upsert overwrites the same id).
-    await storage.runs.put('om:th:observeSeq', 0);
-    await storage.runs.put('om:th:observedSeq', -1);
-    await storage.memory.putObservations('th', []);
+    expect(store.items).toHaveLength(0); // nothing was indexed before the commit
 
     const mem2 = new AgentMemory({ storage, observationalMemory: cfg() });
     await mem2.loadContext('th', {});
 
     expect(llmCounter.calls).toBe(1); // no second LLM call (existing guarantee, unaffected)
-    expect(embedCounter.calls).toBe(1); // no second embed call (D4-om: same memoization mechanism)
+    expect(embedCounter.calls).toBe(1); // one embed call for the one observation
     expect(store.items).toHaveLength(1); // NOT duplicated
+    expect(store.items[0]!.id).toBe('om:th:0:0'); // deterministic: om:<threadId>:<level>:<seq>
+    expect(store.items[0]!.metadata).toEqual({ source: 'observational-memory', threadId: 'th', level: 0, fromSeq: 1, toSeq: 8, obsId: 'obs-0' });
+  });
+
+  it('a plain compaction (no crash) indexes the new observation once, under its deterministic id', async () => {
+    const storage = new InMemoryStorage();
+    const llmCounter = { calls: 0 };
+    const embedCounter = { calls: 0 };
+    const store = new FakeVectorStore();
+    const mem = new AgentMemory({ storage, observationalMemory: { enabled: true, observerModel: observerModel(llmCounter), observation: { messageThreshold: 4 }, omVectors: { store, embed: countingFakeEmbed(embedCounter) } } });
+    for (let i = 0; i < 10; i++) await mem.append('th', [u(`message ${i}`)]);
+    await mem.loadContext('th', {});
+
+    expect(llmCounter.calls).toBe(1);
+    expect(embedCounter.calls).toBe(1);
+    expect(store.items).toHaveLength(1);
     expect(store.items[0]!.id).toBe('om:th:0:0');
+    expect(store.items[0]!.metadata).toEqual({ source: 'observational-memory', threadId: 'th', level: 0, fromSeq: 1, toSeq: 8, obsId: 'obs-0' });
   });
 
   it('recallObservationsSemantic finds the semantically-closest observation where a keyword match would miss it', async () => {
     const storage = new InMemoryStorage();
     const carObs: Observation = { id: 'obs-0', text: 'The user owns a car and drives to work.', createdAt: Date.now(), sourceIds: ['0'], level: 0, fromSeq: 0, toSeq: 3, threadId: 'th' };
     const bananaObs: Observation = { id: 'obs-1', text: 'The user eats a banana every morning.', createdAt: Date.now(), sourceIds: ['4'], level: 0, fromSeq: 4, toSeq: 7, threadId: 'th' };
-    await storage.memory.putObservations('th', [carObs, bananaObs]);
+    await seedObsOnStore(storage, 'th', [carObs, bananaObs]);
 
     const store = new FakeVectorStore();
     await store.upsert([
@@ -265,33 +290,34 @@ describe('Track 4 OM vector-indexed retrieval (D4-om)', () => {
 
   it('threadId isolation: a query from thread A never returns thread B\'s observations, even at a tied score', async () => {
     const storage = new InMemoryStorage();
-    const obsA: Observation = { id: 'obs-A0', text: 'The user drives a car.', createdAt: Date.now(), sourceIds: ['0'], level: 0, fromSeq: 0, toSeq: 1, threadId: 'A' };
-    const obsB: Observation = { id: 'obs-B0', text: 'The user also drives a car.', createdAt: Date.now(), sourceIds: ['0'], level: 0, fromSeq: 0, toSeq: 1, threadId: 'B' };
-    await storage.memory.putObservations('A', [obsA]);
-    await storage.memory.putObservations('B', [obsB]);
+    const obsA: Observation = { id: 'obs-0', text: 'The user drives a car.', createdAt: Date.now(), sourceIds: ['0'], level: 0, fromSeq: 0, toSeq: 1, threadId: 'A' };
+    const obsB: Observation = { id: 'obs-0', text: 'The user also drives a car.', createdAt: Date.now(), sourceIds: ['0'], level: 0, fromSeq: 0, toSeq: 1, threadId: 'B' };
+    await seedObsOnStore(storage, 'A', [obsA]);
+    await seedObsOnStore(storage, 'B', [obsB]);
 
     const store = new FakeVectorStore();
     await store.upsert([
-      { id: 'om:A:0:0', text: obsA.text, embedding: fakeEmbedOne(obsA.text), metadata: { threadId: 'A', level: 0, fromSeq: 0, toSeq: 1, obsId: 'obs-A0' } },
-      { id: 'om:B:0:0', text: obsB.text, embedding: fakeEmbedOne(obsB.text), metadata: { threadId: 'B', level: 0, fromSeq: 0, toSeq: 1, obsId: 'obs-B0' } },
+      { id: 'om:A:0:0', text: obsA.text, embedding: fakeEmbedOne(obsA.text), metadata: { threadId: 'A', level: 0, fromSeq: 0, toSeq: 1, obsId: 'obs-0' } },
+      { id: 'om:B:0:0', text: obsB.text, embedding: fakeEmbedOne(obsB.text), metadata: { threadId: 'B', level: 0, fromSeq: 0, toSeq: 1, obsId: 'obs-0' } },
     ]);
     const mem = new AgentMemory({ storage, observationalMemory: { enabled: true, observerModel: observerModel({ calls: 0 }), omVectors: { store, embed: countingFakeEmbed({ calls: 0 }) } } });
 
     const resultsA = await mem.recallObservationsSemantic('A', 'vehicle', { topK: 5 });
     expect(resultsA).toHaveLength(1);
-    expect(resultsA[0]!.id).toBe('obs-A0');
+    expect(resultsA[0]!.text).toBe(obsA.text); // A's own observation (the store's ids are per thread: both are obs-0)
     expect(resultsA.every((r) => r.range?.threadId === 'A')).toBe(true);
 
     const resultsB = await mem.recallObservationsSemantic('B', 'vehicle', { topK: 5 });
     expect(resultsB).toHaveLength(1);
-    expect(resultsB[0]!.id).toBe('obs-B0');
+    expect(resultsB[0]!.text).toBe(obsB.text);
+    expect(resultsB.every((r) => r.range?.threadId === 'B')).toBe(true);
   });
 
   it('threshold is honored: a low-scoring observation is excluded above the threshold, included below it', async () => {
     const storage = new InMemoryStorage();
     const carObs: Observation = { id: 'obs-0', text: 'The user drives a car.', createdAt: Date.now(), sourceIds: ['0'], level: 0, fromSeq: 0, toSeq: 1, threadId: 'th' };
     const bananaObs: Observation = { id: 'obs-1', text: 'The user eats a banana.', createdAt: Date.now(), sourceIds: ['2'], level: 0, fromSeq: 2, toSeq: 3, threadId: 'th' };
-    await storage.memory.putObservations('th', [carObs, bananaObs]);
+    await seedObsOnStore(storage, 'th', [carObs, bananaObs]);
 
     const store = new FakeVectorStore();
     await store.upsert([
@@ -327,7 +353,7 @@ describe('Track 4 OM vector-indexed retrieval (D4-om)', () => {
   it('createOmRecallTool bound to recallObservationsSemantic gains the semantic path automatically', async () => {
     const storage = new InMemoryStorage();
     const carObs: Observation = { id: 'obs-0', text: 'The user owns a car.', createdAt: Date.now(), sourceIds: ['0'], level: 0, fromSeq: 0, toSeq: 3, threadId: 'th' };
-    await storage.memory.putObservations('th', [carObs]);
+    await seedObsOnStore(storage, 'th', [carObs]);
     const store = new FakeVectorStore();
     await store.upsert([{ id: 'om:th:0:0', text: carObs.text, embedding: fakeEmbedOne(carObs.text), metadata: { threadId: 'th', level: 0, fromSeq: 0, toSeq: 3, obsId: 'obs-0' } }]);
     const mem = new AgentMemory({ storage, observationalMemory: { enabled: true, observerModel: observerModel({ calls: 0 }), omVectors: { store, embed: countingFakeEmbed({ calls: 0 }) } } });

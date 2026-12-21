@@ -7,10 +7,25 @@
 //   five server limits, spelled right            → only `{"maxToolCalls":5}` frozen on the run
 // A request's own `limits` may only tighten the four numbers; any other name is refused with 400
 // instead of being dropped.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { z } from 'zod';
 import { InMemoryStorage, createGnl } from '@gnldev/durable';
+import { scopeOf } from '../../durable/src/store-scope.js';
 import { createRestApi, pipeAgentStream } from '../src/index.js';
+
+// ONE copy of durable: the store link a journal carries is the source copy's, so `@gnldev/durable` is the source copy for
+// the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
+// A run's limits are the store's run columns (what `<runId>:cfg:limits` was): read through the store, in the shape the
+// four server limits and the numbers take as columns.
+const limitsOf = async (storage: any, runId: string) => {
+  const s = await scopeOf(storage.runs, 'limits');
+  const c: any = await s.store.admission.readRunLimits({ ...s.at, runId });
+  if (!c) return undefined;
+  const { limitsSource: _s, limitsVersion: _v, loopMaxRepeats, loopOnRepeat, ...rest } = c;
+  return { ...rest, ...(loopMaxRepeats !== undefined ? { loopDetection: { maxRepeats: loopMaxRepeats, onRepeat: loopOnRepeat } } : {}) };
+};
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 let toolRuns = 0;
@@ -52,12 +67,13 @@ describe('createRestApi: a misspelled option is refused when the API is built', 
 });
 
 describe('every limit the server sets reaches the run', () => {
-  it('the five of them, frozen as given', async () => {
+  it('the four of them, frozen as given', async () => {
     const c = cfg();
-    const api = createRestApi(c, { ...open, limits: { maxToolCalls: 5, taintedSideEffects: 'block', sideEffectDuplicates: 'block', approvalScope: 'attempt', strict: true, loopDetection: { maxRepeats: 4, onRepeat: 'reflect' } } });
+    const api = createRestApi(c, { ...open, limits: { maxToolCalls: 5, taintedSideEffects: 'block', sideEffectDuplicates: 'block', strict: true, loopDetection: { maxRepeats: 4, onRepeat: 'reflect' } } });
     await (await run(api, { runId: 'r1' })).text();
-    expect(await c.storage.runs.get('r1:cfg:limits')).toEqual({
-      maxToolCalls: 5, taintedSideEffects: 'block', sideEffectDuplicates: 'block', approvalScope: 'attempt', strict: true, loopDetection: { maxRepeats: 4, onRepeat: 'reflect' },
+    // CHANGELOG: "the agent's `maxSteps` are written with the run's birth" — the default (12) is on the record too.
+    expect(await limitsOf(c.storage, 'r1')).toEqual({
+      maxSteps: 12, maxToolCalls: 5, taintedSideEffects: 'block', sideEffectDuplicates: 'block', strict: true, loopDetection: { maxRepeats: 4, onRepeat: 'reflect' },
     });
   });
 
@@ -65,7 +81,7 @@ describe('every limit the server sets reaches the run', () => {
     const c = cfg();
     const api = createRestApi(c, { ...open, limits: { maxToolCalls: 5, taintedSideEffects: 'block' } });
     await (await run(api, { runId: 'r2', limits: { maxToolCalls: 9, maxTokens: 100 } })).text();
-    expect(await c.storage.runs.get('r2:cfg:limits')).toEqual({ maxToolCalls: 5, maxTokens: 100, taintedSideEffects: 'block' });
+    expect(await limitsOf(c.storage, 'r2')).toEqual({ maxSteps: 12, maxToolCalls: 5, maxTokens: 100, taintedSideEffects: 'block' });
     const own = await run(api, { limits: { taintedSideEffects: 'off' } });
     expect(own.status).toBe(400);
     expect((await own.json()).error).toMatch(/`limits\.taintedSideEffects` is the server's to set/);

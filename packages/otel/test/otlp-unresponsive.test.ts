@@ -21,19 +21,18 @@
 // happened to clear, the test that must not be interfered with lives apart from the machinery.
 import { describe, it, expect } from 'vitest';
 import net from 'node:net';
-import { InMemoryJournal } from '@gnldev/durable';
+import { InMemoryJournal, runDurable } from '@gnldev/durable';
 import { exportRunToOtlp } from '../src/otlp.js';
 
-/** Enough of a run for the exporter to have a span to send — no model, no runDurable, no wall time. */
+/** A real, finished run (one model step, no tool) for the exporter to have a span to send. */
 async function seeded(runId: string): Promise<InMemoryJournal> {
   const journal = new InMemoryJournal();
-  await journal.put(`${runId}:input`, { prompt: 'x' });
-  await journal.put(`${runId}:model:0`, {
-    content: [{ type: 'text', text: 'ok' }],
-    finishReason: 'stop',
-    usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-    response: { modelId: 'gpt-test' },
-  });
+  const model: any = {
+    specificationVersion: 'v2', provider: 'mock', modelId: 'gpt-test', supportedUrls: {},
+    doGenerate: async () => ({ content: [{ type: 'text', text: 'ok' }], finishReason: 'stop', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 }, warnings: [], response: { modelId: 'gpt-test' } }),
+    doStream: async () => { throw new Error('no stream'); },
+  };
+  await runDurable({ runId, journal, model, prompt: 'x' });
   return journal;
 }
 

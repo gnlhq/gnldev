@@ -1,0 +1,140 @@
+{
+ "runId": "r018-dnr-sqlite",
+ "store": "sqlite",
+ "effects": "payCard-body 143702\nbank-charged 143702\n",
+ "seen": "{\"pid\":143702,\"results\":0,\"seen\":\"{}\"}\n{\"pid\":143702,\"results\":1,\"seen\":\"{\\\"payCard\\\":{\\\"type\\\":\\\"error-text\\\",\\\"value\\\":\\\"Error: payCard failed before charging: the card network refused\\\"}}\"}\n",
+ "tables": {
+  "gnl_run_journal": [
+   {
+    "key": "r018-dnr-sqlite:input",
+    "run_id": null,
+    "kind": null,
+    "suspended": 0,
+    "value": "{\"json\":{\"at\":1794688108792,\"prompt\":\"pay for A-1 and ship it\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"689e1cf1d680f805\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+    "created_at": 1794688108789,
+    "owner": null,
+    "ord": 0
+   },
+   {
+    "key": "r018-dnr-sqlite:outcome",
+    "run_id": null,
+    "kind": null,
+    "suspended": 0,
+    "value": "{\"json\":{\"status\":\"running\",\"at\":1794688108790,\"attempt\":1794688108790}}",
+    "created_at": 1794688108790,
+    "owner": null,
+    "ord": 0
+   },
+   {
+    "key": "r018-dnr-sqlite:proc:__gnl_model_claim:0",
+    "run_id": null,
+    "kind": null,
+    "suspended": 0,
+    "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688108826,\"reqHash\":\"6812a0812e385a80\"}}",
+    "created_at": 1794688108824,
+    "owner": null,
+    "ord": 0
+   },
+   {
+    "key": "r018-dnr-sqlite:model:0",
+    "run_id": "r018-dnr-sqlite",
+    "kind": "model",
+    "suspended": 0,
+    "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-card.gnl-37pxvyby-0-0\",\"toolName\":\"payCard\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"did-not-run-answer\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+    "created_at": 1794688108826,
+    "owner": null,
+    "ord": 1
+   },
+   {
+    "key": "r018-dnr-sqlite:tool:call-card.gnl-37pxvyby-0-0",
+    "run_id": "r018-dnr-sqlite",
+    "kind": "tool",
+    "suspended": 0,
+    "value": "{\"json\":{\"status\":\"failed\",\"error\":\"Error: payCard failed before charging: the card network refused\",\"attempts\":1,\"sideEffect\":true,\"toolName\":\"payCard\",\"idempotencyKey\":\"r018-dnr-sqlite:call-card.gnl-37pxvyby-0-0\",\"_v\":2}}",
+    "created_at": 1794688108835,
+    "owner": null,
+    "ord": 2
+   },
+   {
+    "key": "r018-dnr-sqlite:proc:dup-payCard-2668005b4cba7183",
+    "run_id": null,
+    "kind": null,
+    "suspended": 0,
+    "value": "{\"json\":{\"firstToolCallId\":\"call-card.gnl-37pxvyby-0-0\",\"firstRunId\":\"r018-dnr-sqlite\",\"at\":1794688108839,\"released\":true}}",
+    "created_at": 1794688108837,
+    "owner": null,
+    "ord": 0
+   },
+   {
+    "key": "r018-dnr-sqlite:proc:__gnl_model_claim:1",
+    "run_id": null,
+    "kind": null,
+    "suspended": 0,
+    "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688108843,\"reqHash\":\"6303f6fd5a65f2f7\"}}",
+    "created_at": 1794688108843,
+    "owner": null,
+    "ord": 0
+   },
+   {
+    "key": "r018-dnr-sqlite:model:1",
+    "run_id": "r018-dnr-sqlite",
+    "kind": "model",
+    "suspended": 0,
+    "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-bank.gnl-37pxvyby-1-0\",\"toolName\":\"payBank\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"},{\"type\":\"tool-call\",\"toolCallId\":\"call-ship.gnl-37pxvyby-1-1\",\"toolName\":\"ship\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"did-not-run-answer\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+    "created_at": 1794688108843,
+    "owner": null,
+    "ord": 3
+   },
+   {
+    "key": "r018-dnr-sqlite:tool:call-ship.gnl-37pxvyby-1-1",
+    "run_id": "r018-dnr-sqlite",
+    "kind": "tool",
+    "suspended": 1,
+    "value": "{\"json\":{\"status\":\"suspended\",\"output\":{\"__gnl_suspend\":{\"toolCallId\":\"call-ship.gnl-37pxvyby-1-1\",\"toolName\":\"ship\",\"args\":{\"order\":\"A-1\"},\"reason\":\"'ship' requires explicit confirmation before it runs.\",\"kind\":\"confirm\",\"needs\":\"confirm\"}},\"toolName\":\"ship\",\"idempotencyKey\":\"r018-dnr-sqlite:call-ship.gnl-37pxvyby-1-1\",\"_v\":2}}",
+    "created_at": 1794688108846,
+    "owner": null,
+    "ord": 4
+   },
+   {
+    "key": "r018-dnr-sqlite:tool:call-bank.gnl-37pxvyby-1-0",
+    "run_id": "r018-dnr-sqlite",
+    "kind": "tool",
+    "suspended": 0,
+    "value": "{\"json\":{\"status\":\"succeeded\",\"output\":{\"paid\":\"bank\"},\"argsHash\":\"2668005b4cba7183\",\"toolName\":\"payBank\",\"idempotencyKey\":\"r018-dnr-sqlite:call-bank.gnl-37pxvyby-1-0\",\"resolvedToolCallIds\":[\"call-bank.gnl-37pxvyby-1-0\"],\"resolvedBy\":[{\"runId\":\"r018-dnr-sqlite\",\"toolCallId\":\"call-bank.gnl-37pxvyby-1-0\"}],\"_v\":2}}",
+    "created_at": 1794688108847,
+    "owner": null,
+    "ord": 5
+   },
+   {
+    "key": "r018-dnr-sqlite:proc:dup-payBank-2668005b4cba7183",
+    "run_id": null,
+    "kind": null,
+    "suspended": 0,
+    "value": "{\"json\":{\"firstToolCallId\":\"call-bank.gnl-37pxvyby-1-0\",\"firstRunId\":\"r018-dnr-sqlite\",\"at\":1794688108849}}",
+    "created_at": 1794688108848,
+    "owner": null,
+    "ord": 0
+   }
+  ],
+  "gnl_runs": [
+   {
+    "run_id": "r018-dnr-sqlite",
+    "model_steps": 2,
+    "tool_calls": 3,
+    "suspended_count": 1,
+    "outcome": "running",
+    "status": "suspended",
+    "created_at": 1794688108789,
+    "updated_at": 1794688108849,
+    "thread_id": null,
+    "resource_id": ""
+   }
+  ],
+  "gnl_run_journal_ord": [
+   {
+    "k": 1,
+    "n": 5
+   }
+  ]
+ }
+}

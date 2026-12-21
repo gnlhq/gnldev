@@ -27,17 +27,17 @@ describe('gnl.config `limits`', () => {
   });
 
   it('caps the runs `gnl dev` serves; without it the same run completes', async () => {
-    const capped = buildDevApp({ journal: new InMemoryJournal(), agents: { a: { model } }, studio: false, limits: { maxTokens: 10 } } as never, rt);
+    const capped = buildDevApp({ journal: new InMemoryJournal(), agents: { a: { model } }, studio: false, limits: { maxTokens: 10 } } as never, rt, undefined, { allowOpenAccess: true });
     const res = await run(capped, 'capped');
     expect(res.status).not.toBe(200);
     expect(await res.text()).toContain('maxTokens');
 
-    const open = buildDevApp({ journal: new InMemoryJournal(), agents: { a: { model } }, studio: false } as never, rt);
+    const open = buildDevApp({ journal: new InMemoryJournal(), agents: { a: { model } }, studio: false } as never, rt, undefined, { allowOpenAccess: true });
     expect((await run(open, 'open')).status).toBe(200);
   });
 
   it('a request can tighten the bound but not loosen it', async () => {
-    const app = buildDevApp({ journal: new InMemoryJournal(), agents: { a: { model } }, studio: false, limits: { maxTokens: 10 } } as never, rt);
+    const app = buildDevApp({ journal: new InMemoryJournal(), agents: { a: { model } }, studio: false, limits: { maxTokens: 10 } } as never, rt, undefined, { allowOpenAccess: true });
     const res = await run(app, 'loosen', { limits: { maxTokens: 1_000_000 } });
     expect(res.status).not.toBe(200);
   });

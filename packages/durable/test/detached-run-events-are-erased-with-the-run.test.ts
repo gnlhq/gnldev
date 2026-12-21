@@ -12,8 +12,10 @@ it('erasing the subject erases its detached run events', async () => {
   await runs.start({ runId: 'e1', launch: (signal) => streamDurable({ journal, runId: 'e1', model, prompt: 'my secret', resourceId: 'alice', abortSignal: signal } as any) });
   for await (const _ of runs.follow({ runId: 'e1' })) { /* until completed */ }
   expect((await readRunEvents(journal, 'e1')).length).toBeGreaterThan(3);
+  const held = JSON.stringify(await journal.readRun('e1'));
+  expect(held.length, 'the run held records before the erasure').toBeGreaterThan(2);
   await eraseSubject(storage, 'alice');
   expect(await readRunEvents(journal, 'e1')).toEqual([]);
-  expect((await journal.listKeys('')).filter((k: string) => k.includes('secret') || k.startsWith('e1:'))).toEqual([]);
+  expect(await journal.readRun('e1'), 'nothing of the run is left under its id').toEqual([]);
   await runs.close();
 });

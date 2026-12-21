@@ -19,6 +19,13 @@ const storage = new SqliteStorage('runs.db');
 // Producer: idempotent enqueue (same id → single job). Takes the WORK store, not the run journal.
 await enqueue(storage.work, 'send-email', { to: 'a@x.com' }, { id: 'email:order-1' });
 
+// Enqueue the same id with a DIFFERENT type or payload and the first job still wins (it runs once, with its own
+// payload), but the process prints one `console.warn` per job id: what happened (and whether the type, the
+// payload or both differ), why, and to use a new id (`id: 'import-42-v2'`). It never prints the payload, and
+// compares it in its JSON form (a Date and its ISO text are the same payload). A job id the queue generates is never compared; a job
+// stored by an older version has no fingerprint and never warns. The stored job is read only when the write says the
+// id was already there, so a new id costs nothing extra.
+
 // Consumer: retried on handler crashes (dead-letter after maxAttempts). Takes the whole storage —
 // it needs the work store to lock jobs and the run journal to keep the side effect at-most-once.
 const worker = createWorker(storage, {

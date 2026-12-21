@@ -9,7 +9,8 @@
 //
 // Every door is reduced to one verb: `turn(org, threadId, text)` — one user turn by user `u1` of
 // organization `org` (or of no organization, when `org` is undefined) on `threadId`.
-import { InMemoryStorage, withOrgStorage, workingMemoryScope, type Storage } from '@gnldev/durable';
+import { InMemoryStorage, withOrgStorage, type Storage } from '@gnldev/durable';
+import { AgentMemory } from '../../memory/src/index.js';
 import { roleAuth, signSubjectToken } from '@gnldev/auth';
 import { createRestApi } from '../src/index.js';
 import { chatSurface } from '../../chat-adapter/src/index.js';
@@ -83,14 +84,13 @@ export const embed = async (t: string): Promise<number[]> => (/invoice/i.test(t)
 /** The texts of `threadId` as stored in `org`'s partition (or the root store when `org` is undefined). */
 export async function storedTexts(storage: Storage, org: string | undefined, threadId: string): Promise<string> {
   const view = org === undefined ? storage : withOrgStorage(storage, org);
-  const page = await view.memory!.getMessages(threadId, { limit: 1000 } as never);
-  return JSON.stringify((page as { items: unknown[] }).items);
+  return JSON.stringify(await new AgentMemory({ storage: view, recentN: 1000 }).getMessages(threadId));
 }
 
 /** Working memory of `threadId` (thread scope) in `org`'s partition. */
 export async function storedWorkingMemory(storage: Storage, org: string | undefined, threadId: string): Promise<unknown> {
   const view = org === undefined ? storage : withOrgStorage(storage, org);
-  return view.memory!.getWorkingMemory(workingMemoryScope.thread(threadId));
+  return JSON.parse((await new AgentMemory({ storage: view, workingMemory: { scope: 'thread' } } as never).getWorkingMemory(threadId)) ?? 'null');
 }
 
 // ── doors ───────────────────────────────────────────────────────────────────────────────────────
@@ -142,7 +142,7 @@ export const restRoleAuth: DoorFactory = {
 export const restOrgHeader: DoorFactory = {
   name: 'REST /run, organization from the x-gnl-org header (`org` option)',
   build(config) {
-    const api = createRestApi(config as never, { org: {}, protectionsBanner: false } as never) as unknown as (r: Request) => Promise<Response>;
+    const api = createRestApi(config as never, { allowOpenAccess: true, org: {}, protectionsBanner: false } as never) as unknown as (r: Request) => Promise<Response>;
     return {
       name: this.name, orgs: ['acme', 'globex'],
       turn: (org, threadId, text) => restCall(api, '/agents/a/run', { runId: `r-${next()}`, threadId, prompt: text, resourceId: 'u1' }, { 'x-gnl-org': org }),
@@ -154,7 +154,7 @@ export const restOrgHeader: DoorFactory = {
 export const restChatSurface: DoorFactory = {
   name: 'chatSurface on createRestApi (x-gnl-org)',
   build(config) {
-    const api = createRestApi(config as never, { org: {}, protectionsBanner: false, surfaces: [chatSurface()] } as never) as unknown as (r: Request) => Promise<Response>;
+    const api = createRestApi(config as never, { allowOpenAccess: true, org: {}, protectionsBanner: false, surfaces: [chatSurface()] } as never) as unknown as (r: Request) => Promise<Response>;
     return {
       name: this.name, orgs: ['acme', 'globex'],
       // Only the NEW message is sent, so an earlier turn can reach the prompt only through memory.
@@ -169,7 +169,7 @@ export const restChatSurface: DoorFactory = {
 export const restAguiSurface: DoorFactory = {
   name: 'aguiSurface on createRestApi (x-gnl-org)',
   build(config) {
-    const api = createRestApi(config as never, { org: {}, protectionsBanner: false, surfaces: [aguiSurface()] } as never) as unknown as (r: Request) => Promise<Response>;
+    const api = createRestApi(config as never, { allowOpenAccess: true, org: {}, protectionsBanner: false, surfaces: [aguiSurface()] } as never) as unknown as (r: Request) => Promise<Response>;
     return {
       name: this.name, orgs: ['acme', 'globex'],
       turn: (org, threadId, text) => restCall(api, '/agents/a/agui', { runId: `r-${next()}`, threadId, prompt: text, resourceId: 'u1' }, { 'x-gnl-org': org }),

@@ -22,7 +22,7 @@
 // mongodb://127.0.0.1:56027/?directConnection=true).
 import { describe, it, expect, afterAll } from 'vitest';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -167,13 +167,20 @@ describe.each(BACKENDS.filter((b) => b !== 'mongo'))('k3 D1\' [%s] — live twin
     it.concurrent(`run · ids=${ids}: B is asked, not run beside the live A`, async () => {
       const dir = cellDir(`live-${backend}-${ids}`);
       const base = { ...(await storeEnv(backend, dir)), EFFECTS: join(dir, 'eff'), DOOR: 'run', IDS: ids };
-      const a = runProc({ ...base, ROLE: 'hang', HANG_MS: '8000' }, { waitFor: 'BODY_START' });
+      // A holds in its body until this test releases it, and releases it only after B has been asked and has answered: "A is alive
+      // while B is asked and approved" is true by construction, on any host. HANG_MS is only the upper bound should the release never come.
+      const release = join(dir, 'release');
+      const a = runProc({ ...base, ROLE: 'hang', HANG_MS: '60000', RELEASE: release }, { waitFor: 'BODY_START' });
       await a.ready;
       const b = await runProc({ ...base, ROLE: 'serve', CONFIRM: '1' }).done;
+      const releasedAt = Date.now();
+      writeFileSync(release, '');
       const ar = await a.done;
       const bAns = b.lines.T2_APPROVED ?? b.lines.T2;
       console.log(`[D1' ${backend} ${ids}] B confirm q: ${b.lines.T2?.interrupts?.[0]?.reason?.slice(0, 80)} | B after approval: ${show(bAns)} | A: ${ar.lines.T1?.status} ${ar.lines.T1?.text} | final effects ${ar.lines.T1_DONE?.effects}`);
       expect(b.lines.APPROVING_T2, 'precondition: B was asked its confirm question').toBeDefined();
+      expect(ar.lines.BODY_START, 'precondition: A reached its body').toBeDefined();
+      expect(ar.lines.BODY_END?.t, 'precondition: A was still in its body when B was asked and approved (it left only on release)').toBeGreaterThanOrEqual(releasedAt);
       expect(bAns.effects, 'B ran beside the live A').toBe(1);
       expect(asked(bAns)).toBe(true);
       expect(ar.lines.T1_DONE.effects).toBe(1);

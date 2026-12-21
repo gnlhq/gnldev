@@ -7,15 +7,17 @@
 // agent-tool; the sub-agent's own journal separately handles mid-crash resume). The loop is
 // bounded by `maxIterations` (default 6); once the limit is exceeded, the router is "forced to
 // finalize" — an unbounded router loop is structurally impossible.
-import { runRecordKey, runRecordPrefix, composeRunId, minted, withMintOf } from './run-id-grammar.js';
+import { runRecordKey, composeRunId, minted, withMintOf } from './run-id-grammar.js';
 import { generateText } from 'ai';
-import { claim, frozenGet, assertJournalGuarantees } from './journal.js';
 import type { Journal } from './journal.js';
+import { scopeOf } from './store-scope.js';
+import type { NetworkKey } from './store/records/types.js';
 import type { Interrupt } from './guard.js';
 import { toolDescriptionText } from './types.js';
 import { admitRun, UNKNOWN } from './run-identity.js';
 import type { Caller } from './identity-types.js';
 import { refuseNetworkRunNames } from './option-names.js';
+import { classifyRunError, completeRunOnStore, currentAttemptEpoch, failRunOnStore } from './outcome.js';
 
 /** The router's single-turn decision: either give a task to an agent OR write the final answer. */
 export type RouteDecision =
@@ -163,7 +165,7 @@ export interface NetworkResult {
   suspended?: { i: number; agent: string; task: string };
 }
 
-/** Network journal keys — do not match the `:(model|tool):` pattern → invisible to parseJournalKey. */
+/** A network's 0.18 journal keys (its records are the store's `steps` rows now; `gnl upgrade` moves these) and its step runs' ids. */
 export const netKeys = {
   route: (runId: string, i: number | 'final') => runRecordKey(runId, 'net', `route:${i}`),
   step: (runId: string, i: number) => runRecordKey(runId, 'net', `step:${i}`),
@@ -278,8 +280,39 @@ export async function runNetwork(opts: RunNetworkOptions): Promise<NetworkResult
   // A run birth like every other (run-identity.ts admitRun): the owner is recorded before the first
   // row, a run someone else owns is refused, and a re-entry acts for the recorded owner. Without it
   // this exported primitive wrote route rows under no owner record (read as staff's, not recorded).
-  await admitRun(opts.journal, opts.runId, opts.caller ?? UNKNOWN, withMintOf({ network: '' }, opts));
-  return runNetworkAdmitted(opts);
+  const { attemptEpoch } = await admitRun(opts.journal, opts.runId, opts.caller ?? UNKNOWN, withMintOf({ network: '' }, opts), { startsBirth: true });
+  return endsNetworkRun(opts.journal, opts.runId, attemptEpoch, () => runNetworkAdmitted(opts));
+}
+
+/**
+ * A network run's ENDING, written when its loop ends (the status never lies): `completed` when the router answers (or
+ * the iteration limit forces its answer), `failed` with the error when the loop throws a run failure, nothing while a
+ * member waits on a person (the run stays `running`, its member reads `suspended`) or for an error that is not the
+ * run's failure (a cancel, an erasure, a refused caller: their own write stands). Each ending is the store's ending
+ * transaction (`completeRun` / `failRun`: the outcome and its counts, `org_run_counts` and the daily stats, as an agent
+ * run's), fenced by this entry's attempt (`attemptEpoch`, the admission's; else the run's current one, read before the
+ * loop). A canceled run keeps `canceled` (the ending answers `ended`). When a concurrent re-entry moved the attempt on,
+ * the ending is written at the current one: the network's frozen records, not the epoch, keep its effect once.
+ * @internal — `runNetwork` and `gnl.runNetwork` end their run through it.
+ */
+export async function endsNetworkRun(journal: Journal, runId: string, attemptEpoch: number | undefined, body: () => Promise<NetworkResult>): Promise<NetworkResult> {
+  const epoch = attemptEpoch ?? (await currentAttemptEpoch(journal, runId));
+  const end = async (write: (e: number) => Promise<string>): Promise<void> => {
+    let at = epoch ?? (await currentAttemptEpoch(journal, runId));
+    if (at === undefined) return;
+    if ((await write(at)) !== 'stale') return;
+    at = await currentAttemptEpoch(journal, runId);
+    if (at !== undefined) await write(at);
+  };
+  let result: NetworkResult;
+  try {
+    result = await body();
+  } catch (err) {
+    if (classifyRunError(err) === 'failure') await end((e) => failRunOnStore(journal, runId, e, err));
+    throw err;
+  }
+  if (result.interrupts.length === 0) await end((e) => completeRunOnStore(journal, runId, e));
+  return result;
 }
 
 function requireAgents(opts: RunNetworkOptions): void {
@@ -298,12 +331,22 @@ export async function runNetworkAdmitted(opts: RunNetworkOptions): Promise<Netwo
   const maxIterations = opts.maxIterations ?? 6;
   const steps: NetworkStep[] = [];
   const obs = opts.observer;
+  // The network's route, veto and step records are the run's `steps` rows on the store ("a network's route, veto and
+  // step records", store/records): a route or a step is stored first-wins (a lost insert returns the winner's), a veto
+  // is one insert. A journal with no store port is refused (StorePortMissingError). A 0.18 store's `<runId>:net:…` keys
+  // are moved by `gnl upgrade`; nothing here reads them.
+  const s = await scopeOf(opts.journal, 'runNetwork');
+  const runId = opts.runId;
+  const read = async <T>(key: NetworkKey): Promise<{ v: T } | undefined> =>
+    (await s.store.records.readNetworkRecord({ ...s.at, runId, key })) as { v: T } | undefined;
+  const frozen = <T>(key: NetworkKey, compute: () => Promise<T>): Promise<T> =>
+    s.store.records.networkRecord<T>({ ...s.at, runId, key, compute });
 
   for (let i = 0; i < maxIterations; i++) {
-    const routeKey = netKeys.route(opts.runId, i);
-    const routeFromCache = (await opts.journal.get(routeKey)) !== undefined;
+    const routeKey: NetworkKey = { kind: 'route', iteration: i };
+    const routeFromCache = (await read(routeKey)) !== undefined;
     if (obs) await notify(obs.onRouteStart, i, summarizeHistory(steps));
-    const decision = await frozenGet(opts.journal, routeKey, () => decideOnce(opts, steps, null));
+    const decision = await frozen(routeKey, () => decideOnce(opts, steps, null));
     if (obs) await notify(obs.onRouteDecision, i, decision, routeFromCache);
     if (decision.action === 'final') {
       if (obs) await notify(obs.onFinal, decision.answer);
@@ -319,9 +362,8 @@ export async function runNetworkAdmitted(opts: RunNetworkOptions): Promise<Netwo
     // and even resume couldn't fix it. On calling again with the same runId after approval: the
     // route decision is frozen (the router does not run), the sub-agent resumes from its own
     // journal, and once it completes, the step freezes then.
-    const stepKey = netKeys.step(opts.runId, i);
-    const vetoKey = netKeys.veto(opts.runId, i);
-    const stepHit = await opts.journal.get<{ v: Omit<NetworkStep, 'i'> }>(stepKey);
+    const stepKey: NetworkKey = { kind: 'step', iteration: i };
+    const stepHit = await read<Omit<NetworkStep, 'i'>>(stepKey);
     let res: Omit<NetworkStep, 'i'>;
     if (stepHit !== undefined) {
       // Already fully resolved (executed OR vetoed) in an earlier attempt — pure replay: notify with
@@ -334,7 +376,7 @@ export async function runNetworkAdmitted(opts: RunNetworkOptions): Promise<Netwo
     } else {
       // P2-network: a veto may have been journaled in an earlier attempt that crashed BEFORE the step
       // itself froze (the two-claim window) — replay that SAME veto instead of asking again.
-      const vetoHit = await opts.journal.get<{ v: { replaceResult?: string } }>(vetoKey);
+      const vetoHit = await read<{ replaceResult?: string }>({ kind: 'veto', iteration: i });
       let vetoed: boolean;
       let replaceResult: string | undefined;
       if (vetoHit !== undefined) {
@@ -348,14 +390,12 @@ export async function runNetworkAdmitted(opts: RunNetworkOptions): Promise<Netwo
         vetoed = !!(verdict && (verdict as DelegationVeto).skip === true);
         if (vetoed) {
           replaceResult = (verdict as DelegationVeto).replaceResult;
-          await claim(opts.journal, vetoKey, { v: { replaceResult } });
+          await s.store.records.recordNetworkVeto({ ...s.at, runId, iteration: i, replaceResult });
         }
       }
       if (vetoed) {
-        res = { agent: decision.agent, task: decision.task, text: replaceResult ?? '' };
-        if (!(await claim(opts.journal, stepKey, { v: res }))) {
-          res = (await opts.journal.get<{ v: Omit<NetworkStep, 'i'> }>(stepKey))!.v; // read the race winner
-        }
+        const vetoedRes: Omit<NetworkStep, 'i'> = { agent: decision.agent, task: decision.task, text: replaceResult ?? '' };
+        res = await frozen(stepKey, async () => vetoedRes); // a lost insert returns the race winner's
         if (obs) await notify(obs.onAgentFinish, i, decision.agent, { text: res.text });
       } else {
         // The step's run is the engine's: the target begins it with these marked arguments.
@@ -367,10 +407,8 @@ export async function runNetworkAdmitted(opts: RunNetworkOptions): Promise<Netwo
             interrupts: r.interrupts, suspended: { i, agent: decision.agent, task: decision.task },
           };
         }
-        res = { agent: decision.agent, task: decision.task, text: r.text, ...(r.status ? { status: r.status } : {}), ...(r.failed ? { failed: r.failed } : {}) };
-        if (!(await claim(opts.journal, stepKey, { v: res }))) {
-          res = (await opts.journal.get<{ v: Omit<NetworkStep, 'i'> }>(stepKey))!.v; // read the race winner
-        }
+        const ran: Omit<NetworkStep, 'i'> = { agent: decision.agent, task: decision.task, text: r.text, ...(r.status ? { status: r.status } : {}), ...(r.failed ? { failed: r.failed } : {}) };
+        res = await frozen(stepKey, async () => ran); // a lost insert returns the race winner's
         if (obs) await notify(obs.onAgentFinish, i, decision.agent, { text: res.text });
       }
     }
@@ -381,10 +419,10 @@ export async function runNetworkAdmitted(opts: RunNetworkOptions): Promise<Netwo
   // still can't produce a final in 2 attempts, best-effort INSTEAD OF CRASHING: the last step's text (derived from frozen steps → deterministic).
   let answer: string;
   try {
-    const finalKey = netKeys.route(opts.runId, 'final');
-    const finalFromCache = (await opts.journal.get(finalKey)) !== undefined;
+    const finalKey: NetworkKey = { kind: 'route', iteration: 'final' };
+    const finalFromCache = (await read(finalKey)) !== undefined;
     if (obs) await notify(obs.onRouteStart, maxIterations, summarizeHistory(steps));
-    const forced = await frozenGet(opts.journal, finalKey, () => decideOnce(opts, steps, 'final'));
+    const forced = await frozen(finalKey, () => decideOnce(opts, steps, 'final'));
     if (obs) await notify(obs.onRouteDecision, maxIterations, forced, finalFromCache);
     answer = forced.action === 'final' ? forced.answer : (steps[steps.length - 1]?.text ?? '');
   } catch {
@@ -394,29 +432,28 @@ export async function runNetworkAdmitted(opts: RunNetworkOptions): Promise<Netwo
   return { runId: opts.runId, text: answer, steps, iterations: maxIterations, stopped: 'max-iterations', interrupts: [] };
 }
 
-/** Extracts a network run's dynamic tree from the journal (studio Networks view / observability). */
+/**
+ * Extracts a network run's dynamic tree from the store (studio Networks view / observability). The loop writes route
+ * `i` before step `i` and reaches iteration `i + 1` only after step `i` froze, so the routes are `0…n` with no gap:
+ * they are read up to the first one absent, each with its step (absent while suspended), then the final route.
+ * A journal with no store port is refused (StorePortMissingError).
+ */
 export async function getNetworkTrace(
   journal: Journal,
   runId: string,
 ): Promise<{ routes: { i: number | 'final'; decision: RouteDecision }[]; steps: NetworkStep[] }> {
-  assertJournalGuarantees(journal, 'getNetworkTrace');
-  const prefix = runRecordPrefix(runId, 'net');
-  const keys = await journal.listKeys(prefix);
+  const s = await scopeOf(journal, 'getNetworkTrace');
+  const read = (key: NetworkKey) => s.store.records.readNetworkRecord({ ...s.at, runId, key });
   const routes: { i: number | 'final'; decision: RouteDecision }[] = [];
   const steps: NetworkStep[] = [];
-  for (const key of keys) {
-    const suffix = key.slice(prefix.length);
-    const rec = await journal.get<{ v: any }>(key);
-    if (rec === undefined) continue;
-    if (suffix.startsWith('route:')) {
-      const raw = suffix.slice('route:'.length);
-      routes.push({ i: raw === 'final' ? 'final' : Number(raw), decision: rec.v });
-    } else if (suffix.startsWith('step:')) {
-      steps.push({ i: Number(suffix.slice('step:'.length)), ...rec.v });
-    }
+  for (let i = 0; ; i++) {
+    const route = await read({ kind: 'route', iteration: i });
+    if (route === undefined) break;
+    routes.push({ i, decision: route.v as RouteDecision });
+    const step = await read({ kind: 'step', iteration: i });
+    if (step !== undefined) steps.push({ i, ...(step.v as Omit<NetworkStep, 'i'>) });
   }
-  const idx = (x: number | 'final') => (x === 'final' ? Number.MAX_SAFE_INTEGER : x);
-  routes.sort((a, b) => idx(a.i) - idx(b.i));
-  steps.sort((a, b) => a.i - b.i);
+  const final = await read({ kind: 'route', iteration: 'final' });
+  if (final !== undefined) routes.push({ i: 'final', decision: final.v as RouteDecision });
   return { routes, steps };
 }

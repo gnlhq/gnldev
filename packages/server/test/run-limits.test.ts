@@ -36,7 +36,7 @@ describe('@gnldev/server run-limits (TASK W1)', () => {
     const journal = new InMemoryJournal();
     const api = createRestApi(
       { journal, agents: { a: { model: mkModel(15) } } },
-      { limits: { maxTokens: 10 } }, // server ceiling — even a single step (15 tokens) exceeds it
+      { allowOpenAccess: true, limits: { maxTokens: 10 } }, // server ceiling — even a single step (15 tokens) exceeds it
     );
     const res = await run(api, 'r1');
     expect(res.status).toBe(422); // NOT 429 (the SDK auto-retries), NOT 402 (that's specific to org budgets)
@@ -51,7 +51,7 @@ describe('@gnldev/server run-limits (TASK W1)', () => {
     const journal = new InMemoryJournal();
     const api = createRestApi(
       { journal, agents: { a: { model: mkModel(15) } } },
-      { limits: { maxTokens: 10 } }, // server: 10
+      { allowOpenAccess: true, limits: { maxTokens: 10 } }, // server: 10
     );
     // The client wants a MUCH looser limit (1_000_000) — it CANNOT relax the server ceiling.
     const res = await run(api, 'r2', { maxTokens: 1_000_000 });
@@ -65,7 +65,7 @@ describe('@gnldev/server run-limits (TASK W1)', () => {
     const journal = new InMemoryJournal();
     const api = createRestApi(
       { journal, agents: { a: { model: mkModel(15) } } },
-      { limits: { maxTokens: 1000 } }, // server is loose
+      { allowOpenAccess: true, limits: { maxTokens: 1000 } }, // server is loose
     );
     // The client requests a stricter limit (5) — a single step (15 tokens) exceeds this too.
     const res = await run(api, 'r3', { maxTokens: 5 });
@@ -74,7 +74,7 @@ describe('@gnldev/server run-limits (TASK W1)', () => {
 
   it('when limits are given by neither server nor client: existing behavior is preserved (200)', async () => {
     const journal = new InMemoryJournal();
-    const api = createRestApi({ journal, agents: { a: { model: mkModel(15) } } });
+    const api = createRestApi({ journal, agents: { a: { model: mkModel(15) } } }, { allowOpenAccess: true });
     const res = await run(api, 'r4');
     expect(res.status).toBe(200);
   });

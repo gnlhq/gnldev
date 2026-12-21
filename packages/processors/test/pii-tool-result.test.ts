@@ -9,7 +9,7 @@
 // timestamp, a numeric id, a coordinate like 41.0082376) became `[REDACTED_PHONE]` inside the JSON,
 // the parse failed, and the ORIGINAL object — email and all — was returned and journaled in plaintext.
 import { describe, it, expect, vi } from 'vitest';
-import { InMemoryJournal, runDurable, createProcessorCtx, readProcessorReports, mintCallId } from '@gnldev/durable';
+import { InMemoryJournal, InMemoryStorage, BasicMemory, toJournal, runDurable, createProcessorCtx, readProcessorReports, mintCallId } from '@gnldev/durable';
 import { toolCallingModel } from '@gnldev/durable/mock';
 import { piiRedactor } from '../src/pii.js';
 import { PII_PATTERNS, compileRedactions } from '../src/redact.js';
@@ -19,11 +19,15 @@ const ctx = () => createProcessorCtx(new InMemoryJournal(), 'r');
 const run = async (output: unknown, opts: Parameters<typeof piiRedactor>[0] = { redactToolResults: true }, toolName = 't') =>
   (await piiRedactor(opts).processToolResult!({ toolName, toolCallId: 'c', input: {}, output }, ctx())).output;
 
-async function journalText(journal: InMemoryJournal): Promise<string> {
-  const out: Record<string, unknown> = {};
-  for (const k of (journal as any).keys()) out[k] = await journal.get(k);
+// A run's records and its thread's messages live on the store: read as the store hands them out (`readRun`, the memory's
+// messages), not as journal keys.
+const storeJournal = (): any => toJournal(new InMemoryStorage().runs);
+async function journalText(journal: any, runId: string, threadId?: string): Promise<string> {
+  const out: Record<string, unknown> = { run: await journal.readRun(runId) };
+  if (threadId) out.thread = await new BasicMemory(journal).getMessages(threadId);
   return JSON.stringify(out);
 }
+const entryOf = async (journal: any, runId: string, key: string): Promise<any> => (await journal.readRun(runId)).find((e: any) => e.key === key)?.value;
 
 describe('piiRedactor redactToolResults — structured output never fails open', () => {
   it('an object holding an email AND an epoch-ms number: the email is masked, the number stays a number', async () => {
@@ -36,14 +40,14 @@ describe('piiRedactor redactToolResults — structured output never fails open',
   });
 
   it('end-to-end in runDurable: the journal never holds the plaintext email', async () => {
-    const journal = new InMemoryJournal();
+    const journal = storeJournal();
     await runDurable({
       runId: 'c1-e2e', journal, prompt: 'look up u1',
       model: toolCallingModel({ toolName: 'lookupUser', input: { id: 'u1' }, doneText: 'done' }),
       tools: { lookupUser: { execute: async () => ({ email: EMAIL, createdAt: 1727712000000 }) } },
       processors: [piiRedactor({ redactToolResults: true })],
     } as any);
-    const dump = await journalText(journal);
+    const dump = await journalText(journal, 'c1-e2e');
     expect(dump).toContain('lookupUser');
     expect(dump).toContain('[REDACTED_EMAIL]');
     expect(dump).toContain('1727712000000');
@@ -206,20 +210,20 @@ describe('piiRedactor redactToolResults — what the journal would store is what
 // `<run>:tool:<id>` {"status":"failed","error":…}; no processor was ever consulted about it.
 describe('piiRedactor redactToolResults — the tool error path', () => {
   const e2e = async (execute: () => Promise<unknown>, opts: Parameters<typeof piiRedactor>[0] = { redactToolResults: true }) => {
-    const journal = new InMemoryJournal();
+    const journal = storeJournal();
     await runDurable({
       runId: 'err', journal, prompt: 'look up u1',
       model: toolCallingModel({ toolName: 'lookupUser', input: { id: 'u1' }, doneText: 'done' }),
-      tools: { lookupUser: { execute } },
+      tools: { lookupUser: { sideEffect: false, execute } },
       processors: [piiRedactor(opts)],
     } as any).catch(() => undefined);
-    return { journal, dump: await journalText(journal) };
+    return { journal, dump: await journalText(journal, 'err') };
   };
 
   it('a thrown error\'s message is journaled masked, and the failure is still recorded as failed', async () => {
     const { journal, dump } = await e2e(async () => { throw new Error(`no account for ${EMAIL}`); });
     expect(dump).not.toContain(EMAIL);
-    const rec = await journal.get<any>(`err:tool:${mintCallId('call-1', 'err', 0, 0)}`);
+    const rec = await entryOf(journal, 'err', `err:tool:${mintCallId('call-1', 'err', 0, 0)}`);
     expect(rec).toMatchObject({ status: 'failed', error: 'Error: no account for [REDACTED_EMAIL]' });
     const reports = await readProcessorReports(journal, 'err');
     expect(reports).toEqual([expect.objectContaining({ phase: 'tool', findings: expect.objectContaining({ redactedCount: 1, types: ['email'] }) })]);
@@ -232,7 +236,7 @@ describe('piiRedactor redactToolResults — the tool error path', () => {
 
   it('skipTools journals that tool\'s error as thrown, as it does its output', async () => {
     const { journal } = await e2e(async () => { throw new Error(`no account for ${EMAIL}`); }, { redactToolResults: { skipTools: ['lookupUser'] } });
-    expect(await journal.get<any>(`err:tool:${mintCallId('call-1', 'err', 0, 0)}`)).toMatchObject({ error: `Error: no account for ${EMAIL}` });
+    expect(await entryOf(journal, 'err', `err:tool:${mintCallId('call-1', 'err', 0, 0)}`)).toMatchObject({ error: `Error: no account for ${EMAIL}` });
   });
 });
 
@@ -273,17 +277,17 @@ describe('compileRedactions — the shortcut the walker relies on', () => {
 // behind it — durable-tool journals a fixed "withheld" text instead.
 describe('processToolError — a hook that throws fails closed', () => {
   it('the journal holds a fixed text, not the thrown error\'s message', async () => {
-    const journal = new InMemoryJournal();
+    const journal = storeJournal();
     await runDurable({
       runId: 'hook-throws', journal, prompt: 'look up u1',
       model: toolCallingModel({ toolName: 'lookupUser', input: { id: 'u1' }, doneText: 'done' }),
-      tools: { lookupUser: { execute: async () => { throw new Error(`no account for ${EMAIL}`); } } },
+      tools: { lookupUser: { sideEffect: false, execute: async () => { throw new Error(`no account for ${EMAIL}`); } } },
       processors: [{ name: 'broken', processToolError: () => { throw new Error('redactor bug'); } }],
     } as any).catch(() => undefined);
-    const rec = await journal.get<any>(`hook-throws:tool:${mintCallId('call-1', 'hook-throws', 0, 0)}`);
+    const rec = await entryOf(journal, 'hook-throws', `hook-throws:tool:${mintCallId('call-1', 'hook-throws', 0, 0)}`);
     expect(rec.status).toBe('failed');
     expect(rec.error).toMatch(/^\[tool error withheld: a processToolError hook threw/);
-    expect(await journalText(journal)).not.toContain(EMAIL);
+    expect(await journalText(journal, 'hook-throws')).not.toContain(EMAIL);
   });
 });
 
@@ -293,21 +297,22 @@ describe('processToolError — a hook that throws fails closed', () => {
 // same journal) carried the raw address.
 describe('processToolError — the text the model and the thread see is the redacted one', () => {
   it('BasicMemory in the same journal: no key holds the thrown address, and neither does the next prompt', async () => {
-    const { BasicMemory } = await import('@gnldev/durable');
-    const journal = new InMemoryJournal();
+    const journal = storeJournal();
     const prompts: string[] = [];
     const model = toolCallingModel({ toolName: 'lookupUser', input: { id: 'u1' }, doneText: 'done' });
     const generate = model.doGenerate.bind(model);
     model.doGenerate = async (o: any) => { prompts.push(JSON.stringify(o.prompt)); return generate(o); };
     await runDurable({
       runId: 'basic-mem', journal, prompt: 'look up u1', threadId: 't1', memory: new BasicMemory(journal),
-      model, tools: { lookupUser: { execute: async () => { throw new Error(`no account for ${EMAIL}`); } } },
+      model, tools: { lookupUser: { sideEffect: false, execute: async () => { throw new Error(`no account for ${EMAIL}`); } } },
       processors: [piiRedactor({ redactToolResults: true })],
     } as any);
     expect(prompts.length).toBeGreaterThan(1);
     expect(prompts.join('\n')).toContain('no account for [REDACTED_EMAIL]');
     expect(prompts.join('\n')).not.toContain(EMAIL);
-    expect(await journalText(journal)).not.toContain(EMAIL);
+    const held = await journalText(journal, 'basic-mem', 't1');
+    expect(held).toContain('look up u1'); // the thread's messages are in what was searched
+    expect(held).not.toContain(EMAIL);
   });
 
   it('skipTools: the tool\'s error reaches the model as thrown (nothing was changed, nothing is re-made)', async () => {
@@ -318,7 +323,7 @@ describe('processToolError — the text the model and the thread see is the reda
     model.doGenerate = async (o: any) => { prompts.push(JSON.stringify(o.prompt)); return generate(o); };
     await runDurable({
       runId: 'skip', journal, prompt: 'look up u1', model,
-      tools: { lookupUser: { execute: async () => { throw new Error(`no account for ${EMAIL}`); } } },
+      tools: { lookupUser: { sideEffect: false, execute: async () => { throw new Error(`no account for ${EMAIL}`); } } },
       processors: [piiRedactor({ redactToolResults: { skipTools: ['lookupUser'] } })],
     } as any);
     expect(prompts.join('\n')).toContain(EMAIL);

@@ -1,83 +1,27 @@
-// The notes a package leaves when it meets data its upgrade step has not moved (@gnldev/durable
-// `markUpgradeDue`), and that the step clears as its last act (`clearUpgradeDue`). Without them a
-// `storage.upgrade()` on a store where nobody registered the step finds nothing to do and says the store
-// is up to date, while this version's worker refuses it.
-//
-//   · queue — a worker on v1 data (0.16's one log) notes `queue/lanes`; on v2 (moved, old log still there)
-//     `queue/lanes-cleanup`. Each step clears its own.
-//   (The scheduler's note: packages/scheduler/test/upgrade-due-notes.test.ts.)
-//
-// The 0.16 store is the committed fixture (packages/upgrade-tests/fixtures/0.16.0/queue.db).
-import { describe, it, expect, afterAll } from 'vitest';
-import { mkdtempSync, rmSync, copyFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { registerUpgradeSteps, toJournal, InMemoryStorage, UpgradeFailedError, type Storage } from '@gnldev/durable';
-import { SqliteStorage } from '@gnldev/durable/sqlite';
-import { createWorker, queueUpgrade } from '../src/index.js';
+// The notes a package leaves when it meets data its upgrade step has not moved (@gnldev/durable `markUpgradeDue`).
+// What remains for the queue: a worker on a store this version wrote leaves no note. (The queue's own notes, for 0.16's
+// one log, went with the steps `queue/lanes` and `queue/lanes-cleanup`; the generic "a step nobody registered is
+// reported, the step clears its note" is asserted over a stand-in package by durable's upgrade-registry.test.ts and
+// the CLI's upgrade-package-steps.test.ts. The scheduler's notes: packages/scheduler/test/upgrade-due-notes.test.ts.)
+import { describe, it, expect } from 'vitest';
+import { markUpgradeDue, InMemoryStorage, type Storage } from '@gnldev/durable';
+import { createWorker, enqueue } from '../src/index.js';
+import { upgradeNotesOf } from './fixtures/queue-store-view.js';
 
-const here = dirname(fileURLToPath(import.meta.url));
-const FIXTURE = join(here, '..', '..', 'upgrade-tests', 'fixtures', '0.16.0', 'queue.db');
-const dirs: string[] = [];
-afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
-
-function copyOf016(): string {
-  const d = mkdtempSync(join(tmpdir(), 'gnl-due-'));
-  dirs.push(d);
-  const file = join(d, 'q.db');
-  copyFileSync(FIXTURE, file);
-  return file;
-}
-const notes = async (s: Storage) => (await toJournal(s.runs).listKeys('__upgrade_due__:')).sort();
-const rowOf = (r: { steps: Array<{ name: string; detail?: Record<string, unknown> }> }, name: string) => r.steps.find((x) => x.name === name);
 async function runOnceOf(s: Storage): Promise<unknown> {
   const w = createWorker(s, { t: async () => undefined }, { ttlMs: 10_000, heartbeat: false });
   try { return await w.runOnce(); } catch (e) { return e; } finally { await w.close(); }
 }
 
-describe('queue: a worker notes the step its data waits for, the step clears it', () => {
-  it('v1: the refused worker leaves a note for queue/lanes, and an upgrade() nobody registered the step on fails with the line to add', async () => {
-    const file = copyOf016();
-    const s = new SqliteStorage(file);
-    expect(await notes(s)).toEqual([]);
-    const refused = await runOnceOf(s);
-    expect(String(refused)).toMatch(/job data is at v1/);
-    expect(await notes(s)).toEqual(['__upgrade_due__:queue/lanes']);
-    const dry = await s.upgrade!({ dryRun: true });
-    expect(rowOf(dry, 'queue/lanes')?.detail).toMatchObject({ notRegistered: true, register: 'registerUpgradeSteps(storage, [queueUpgrade])', dataVersion: 1 });
-    const err = await s.upgrade!().then(() => undefined, (e: unknown) => e);
-    expect(err).toBeInstanceOf(UpgradeFailedError);
-    expect(String((err as Error).message)).toMatch(/registerUpgradeSteps\(storage, \[queueUpgrade\]\)/);
-    await s.close?.();
-  });
+describe('queue: a worker on a store this version wrote leaves no upgrade note', () => {
+  it('a store this version wrote gets no note — and the reader does see a note that is left', async () => {
+    const left = new InMemoryStorage();
+    await markUpgradeDue(left, 'fakeA/step1', { by: '@gnldev/queue', register: 'registerUpgradeSteps(storage, [queueUpgrade])' });
+    expect(await upgradeNotesOf(left), 'the reader sees a note that exists').toEqual(['fakeA/step1']);
 
-  it('queue/lanes clears its note; a worker on v2 then notes queue/lanes-cleanup, which that step clears', async () => {
-    const file = copyOf016();
-    const s = registerUpgradeSteps(new SqliteStorage(file), [queueUpgrade]);
-    await runOnceOf(s); // v1: refused, noted
-    expect(await notes(s)).toEqual(['__upgrade_due__:queue/lanes']);
-    await s.upgrade!();
-    expect(await notes(s)).toEqual([]);
-    expect(await runOnceOf(s)).not.toBeInstanceOf(Error); // v2: the worker starts
-    expect(await notes(s)).toEqual(['__upgrade_due__:queue/lanes-cleanup']);
-    // Registered, the note is answered by its step: a plain upgrade() leaves the cleanup waiting and does not fail.
-    const plain = await s.upgrade!();
-    expect(rowOf(plain, 'queue/lanes-cleanup')?.detail).toHaveProperty('waits');
-    // The same file opened with nothing registered: the cleanup is a debt nobody answers.
-    const bare = new SqliteStorage(file);
-    expect(rowOf(await bare.upgrade!({ dryRun: true }), 'queue/lanes-cleanup')?.detail).toMatchObject({ notRegistered: true, dataVersion: 2 });
-    await bare.close?.();
-    await s.upgrade!({ only: ['queue/lanes-cleanup'] });
-    expect(await notes(s)).toEqual([]);
-    expect(await runOnceOf(s)).not.toBeInstanceOf(Error); // v3: nothing to note
-    expect(await notes(s)).toEqual([]);
-    await s.close?.();
-  });
-
-  it('a store this version wrote gets no note', async () => {
     const s = new InMemoryStorage();
-    await runOnceOf(s);
-    expect(await notes(s)).toEqual([]);
+    await enqueue(s.work, 't', {}, { id: 'j' });
+    expect(await runOnceOf(s)).toBe(true); // the worker ran the job: it met the store's own data
+    expect(await upgradeNotesOf(s)).toEqual([]);
   });
 });

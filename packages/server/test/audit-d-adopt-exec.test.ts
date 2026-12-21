@@ -9,7 +9,7 @@ import { describe, it, expect } from 'vitest';
 import { tool } from 'ai';
 import { z } from 'zod';
 import { InMemoryStorage } from '@gnldev/durable';
-import { SqliteStorage } from '../../durable/src/sqlite-storage.js';
+import { SqliteStorage } from '@gnldev/durable/sqlite'; // the same copy of durable the server reads the store through
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
 
@@ -26,7 +26,7 @@ const json = { 'content-type': 'application/json' };
 describe.each([['InMemory', () => new InMemoryStorage()], ['Sqlite', () => new SqliteStorage(':memory:')]] as const)('adopting a deployment with a run waiting on approval (%s)', (_n, mk) => {
   it('the adoption is not refused as "still executing", and the run is answered in the organization', async () => {
     const storage: any = (mk as any)(); await storage.init?.();
-    const before = createRestApi({ storage, memory: false, agents } as never, { protectionsBanner: false } as never);
+    const before = createRestApi({ storage, memory: false, agents } as never, { allowOpenAccess: true, protectionsBanner: false } as never);
     const r = await call(before, '/agents/stall/run', { method: 'POST', headers: json, body: JSON.stringify({ runId: 'p1', prompt: 'hi' }) });
     expect(r.status).toBe(200);
     expect((await r.json()).interrupts?.length).toBe(1);
@@ -36,7 +36,7 @@ describe.each([['InMemory', () => new InMemoryStorage()], ['Sqlite', () => new S
     expect(refusal, 'a run waiting on a person was called "still executing"').toBeUndefined();
 
     await storage.adoptIntoOrg('acme', { allowUnregistered: true, allowInFlight: true });
-    const after = createRestApi({ storage, memory: false, agents } as never, { org: {}, protectionsBanner: false } as never);
+    const after = createRestApi({ storage, memory: false, agents } as never, { allowOpenAccess: true, org: {}, protectionsBanner: false } as never);
     const res = await call(after, '/agents/stall/run', { method: 'POST', headers: { ...json, 'x-gnl-org': 'acme' }, body: JSON.stringify({ runId: 'p1', prompt: 'hi', approvals: { 'call-1': true } }) });
     const body = await res.json();
     expect({ status: res.status, text: body.text }).toEqual({ status: 200, text: 'APPROVED-DONE' });

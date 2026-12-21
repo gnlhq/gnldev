@@ -295,10 +295,10 @@ export function describeProtections(config: CreateGnlConfig, ctx: ProtectionCont
   rows.push({
     id: 'tombstonePolicy',
     label: 'tombstonePolicy',
-    mark: critical ? 'on' : 'off',
-    value: critical ? "reject — a swept runId's late retry is refused" : 'ignore — a swept runId re-runs',
-    from: critical ? 'preset' : 'default',
-    note: 'config-time value; a per-call RunOptions.tombstonePolicy still wins',
+    mark: 'on',
+    value: "reject — a swept runId's repeat is refused",
+    from: 'default',
+    note: "on for every profile; a per-call RunOptions.tombstonePolicy: 'ignore' runs a raw id once more",
   });
 
   rows.push({

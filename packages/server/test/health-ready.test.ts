@@ -13,59 +13,55 @@
 // kill and restart a perfectly good process — which reconnects nobody's database and drops whatever
 // in-flight work the process still had.
 import { describe, it, expect, vi } from 'vitest';
+
+// ONE copy of durable: the storage made here and the door under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 import { createRestApi } from '../src/index.js';
-import { InMemoryStorage } from '@gnldev/durable';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createRequire } from 'node:module';
+import { InMemoryStorage, toJournal, readBudget } from '@gnldev/durable';
+import { SqliteStorage } from '../../durable/src/sqlite-storage.js';
+import { PostgresStorage } from '../../durable/src/postgres-storage.js';
 import { roleAuth } from '@gnldev/auth';
 
 const hit = (api: any, path: string, headers?: Record<string, string>) =>
   api.fetch(new Request(`http://x${path}`, headers ? { headers } : undefined));
 
-/** A journal whose reads never resolve — the shape of an unreachable database, which hangs. */
-function hangingJournal() {
-  const inner = new InMemoryStorage().runs as any;
-  return new Proxy(inner, {
-    get(t, p, r) {
-      if (p === 'get') return () => new Promise(() => { /* never settles */ });
-      const v = Reflect.get(t, p, r);
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  });
-}
-
-function throwingJournal() {
-  const inner = new InMemoryStorage().runs as any;
-  return new Proxy(inner, {
-    get(t, p, r) {
+/**
+ * A Postgres pool that cannot reach its server: every connection and every query fails with `error`, or never answers
+ * (`hang`). The store behind it is the real one — the probe meets the failure where a deployment meets it, on opening and
+ * pinging the store — so the door reaches it through the same link it uses in a deployment.
+ */
+function deadPool(how: 'fail' | 'hang') {
+  const answer = (): Promise<never> =>
+    how === 'hang'
+      ? new Promise(() => { /* never settles */ })
       // The message deliberately looks like a real pg failure, credentials and all.
-      if (p === 'get') return async () => { throw new Error('connect ECONNREFUSED 10.0.0.7:5432 user=gnl_prod password=hunter2'); };
-      const v = Reflect.get(t, p, r);
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  });
+      : Promise.reject(new Error('connect ECONNREFUSED 10.0.0.7:5432 user=gnl_prod password=hunter2'));
+  return { query: answer, connect: answer, end: async () => {}, on: () => undefined, listenerCount: () => 1, options: {} } as never;
 }
+const hangingStorage = () => new PostgresStorage({ pool: deadPool('hang') });
+const throwingStorage = () => new PostgresStorage({ pool: deadPool('fail') });
 
 /**
- * A working journal that COUNTS the reads /ready makes. `delayMs` keeps a read open long enough that a
- * burst is genuinely concurrent — without it the first read settles before the twentieth request arrives
- * and the cache, not the coalescing, would be what the burst test measures.
+ * A working storage (a real SQLite file, opened before the test starts) and a counter of the readiness probes it
+ * answers: the store's `ping` is the one statement `SELECT 1 AS ok`, counted on this storage's own database.
  */
-function countingJournal(delayMs = 0) {
-  const inner = new InMemoryStorage().runs as any;
-  const counter = { gets: 0 };
-  const journal = new Proxy(inner, {
-    get(t, p, r) {
-      if (p === 'get') {
-        return async (k: string) => {
-          counter.gets++;
-          if (delayMs) await new Promise((res) => setTimeout(res, delayMs));
-          return inner.get(k);
-        };
-      }
-      const v = Reflect.get(t, p, r);
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  });
-  return { journal, counter };
+const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+const pings = new Map<string, number>();
+const realPrepare = DatabaseSync.prototype.prepare;
+vi.spyOn(DatabaseSync.prototype, 'prepare').mockImplementation(function (this: DatabaseSync, sql: string, ...rest: unknown[]) {
+  if (sql === 'SELECT 1 AS ok') { const at = String(this.location()); pings.set(at, (pings.get(at) ?? 0) + 1); }
+  return (realPrepare as (...a: unknown[]) => never).call(this, sql, ...rest);
+} as never);
+async function countingStorage() {
+  const path = join(mkdtempSync(join(tmpdir(), 'health-ready-')), 'gnl.db');
+  const storage = new SqliteStorage(path);
+  await readBudget(toJournal(storage)); // opens the store now, in real time
+  const counter = { get gets() { return pings.get(path) ?? 0; } };
+  return { storage, counter };
 }
 
 describe('liveness and readiness', () => {
@@ -83,13 +79,13 @@ describe('liveness and readiness', () => {
   });
 
   it('reports ready when storage answers', async () => {
-    const api = createRestApi({ journal: new InMemoryStorage().runs, agents: {} } as any);
+    const api = createRestApi({ journal: new InMemoryStorage().runs, agents: {} } as any, { allowOpenAccess: true });
     const body = await (await hit(api, '/ready')).json() as any;
     expect(body.status).toBe('ready');
   });
 
   it('reports 503 when storage is unreachable — and leaks nothing about it', async () => {
-    const api = createRestApi({ journal: throwingJournal(), agents: {} } as any);
+    const api = createRestApi({ storage: throwingStorage(), agents: {} } as any, { allowOpenAccess: true });
     const res = await hit(api, '/ready');
     const text = await res.text();
 
@@ -102,7 +98,7 @@ describe('liveness and readiness', () => {
   });
 
   it('answers 503 rather than hanging when storage hangs', async () => {
-    const api = createRestApi({ journal: hangingJournal(), agents: {} } as any);
+    const api = createRestApi({ storage: hangingStorage(), agents: {} } as any, { allowOpenAccess: true });
     const started = Date.now();
     const res = await hit(api, '/ready');
     // An unreachable database usually hangs rather than refusing. A probe that never answers is read
@@ -112,7 +108,7 @@ describe('liveness and readiness', () => {
   }, 20_000);
 
   it('stays alive when storage is dead — liveness must not depend on it', async () => {
-    const api = createRestApi({ journal: throwingJournal(), agents: {} } as any);
+    const api = createRestApi({ storage: throwingStorage(), agents: {} } as any, { allowOpenAccess: true });
     const res = await hit(api, '/health');
     // Restarting this process would not reconnect the database; it would only discard its in-flight work.
     expect(res.status).toBe(200);
@@ -131,11 +127,12 @@ describe('liveness and readiness', () => {
     // Measured, so nobody reads this as a fix for a failure that was seen: the 20ms form did not
     // flake — twelve runs under 64 busy processes at load ~55 were green. This widens a margin; it
     // does not close a reproduced gap.
-    const { journal, counter } = countingJournal(200);
-    const api = createRestApi({ journal, agents: {} } as any);
+    const { storage, counter } = await countingStorage();
+    const api = createRestApi({ storage, agents: {} } as any, { allowOpenAccess: true });
 
     const responses = await Promise.all(Array.from({ length: 20 }, () => hit(api, '/ready')));
 
+    expect(counter.gets, 'the probe never reached the store, so the count proves nothing').toBeGreaterThanOrEqual(1);
     expect(counter.gets).toBeLessThanOrEqual(2);
     // Cheaper must not mean vaguer: all 20 callers get the full, correct answer.
     expect(responses).toHaveLength(20);
@@ -149,8 +146,8 @@ describe('liveness and readiness', () => {
     // The window is read off Date.now, so fake timers can move it without the test waiting in real life.
     vi.useFakeTimers();
     try {
-      const { journal, counter } = countingJournal();
-      const api = createRestApi({ journal, agents: {} } as any);
+      const { storage, counter } = await countingStorage();
+      const api = createRestApi({ storage, agents: {} } as any, { allowOpenAccess: true });
 
       expect((await hit(api, '/ready')).status).toBe(200);
       expect((await hit(api, '/ready')).status).toBe(200);
@@ -168,7 +165,7 @@ describe('liveness and readiness', () => {
   it('warns once for an outage, not once per probe', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
-      const api = createRestApi({ journal: throwingJournal(), agents: {} } as any);
+      const api = createRestApi({ storage: throwingStorage(), agents: {} } as any, { allowOpenAccess: true });
       for (let i = 0; i < 25; i++) expect((await hit(api, '/ready')).status).toBe(503);
 
       const readiness = warn.mock.calls.filter((c) => String(c[0]).includes('readiness probe failed'));
@@ -183,10 +180,10 @@ describe('liveness and readiness', () => {
 
   it('keeps readiness state per API instance — two apps must not answer for each other', async () => {
     // Module-level state would make the second app's answer depend on the first app's journal.
-    const a = countingJournal();
-    const b = countingJournal();
-    const apiA = createRestApi({ journal: a.journal, agents: {} } as any);
-    const apiB = createRestApi({ journal: b.journal, agents: {} } as any);
+    const a = await countingStorage();
+    const b = await countingStorage();
+    const apiA = createRestApi({ storage: a.storage, agents: {} } as any, { allowOpenAccess: true });
+    const apiB = createRestApi({ storage: b.storage, agents: {} } as any, { allowOpenAccess: true });
 
     expect((await hit(apiA, '/ready')).status).toBe(200);
     expect((await hit(apiA, '/ready')).status).toBe(200);
@@ -202,7 +199,7 @@ describe('liveness and readiness', () => {
     const api = createRestApi({
       journal: new InMemoryStorage().runs,
       agents: { 'billing-reconciler': { model: {} as any } },
-    } as any);
+    } as any, { allowOpenAccess: true });
     for (const path of ['/health', '/ready']) {
       const text = await (await hit(api, path)).text();
       expect(text, `${path} named an agent`).not.toContain('billing-reconciler');

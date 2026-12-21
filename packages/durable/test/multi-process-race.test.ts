@@ -15,8 +15,13 @@ import { z } from 'zod';
 import { runDurable } from '../src/run.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { BasicMemory } from '../src/memory.js';
+import { user, runOwnerOf } from '../src/run-identity.js';
+import { acquireRunLock } from '../src/run-lock.js';
+import { scopeOf } from '../src/store-scope.js';
+import { anotherProcess } from './own-journal.js';
 import { mintCallId } from '../src/call-identity.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
+import { readToolEntry } from './store-seed.js';
 import { spawnFixtureEnv } from './fixtures/watchdog.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -76,7 +81,7 @@ async function assertCleanReplay(dir: string): Promise<void> {
     countToolResults(prompt) === 0 ? toolCallResult('chargeCard', 'call-charge', { amount: 20 }) : finalTextResult('Charged.'));
   const s = new SqliteStorage(join(dir, 'runs.db'));
   const res = await runDurable({ runId: 'race-charge', journal: s.runs, model, tools: { chargeCard }, prompt: 'charge', stopWhen: stepCountIs(6) });
-  const rec = await s.runs.get<any>(`race-charge:tool:${mintCallId('call-charge', 'race-charge', 0, 0)}`);
+  const rec = await readToolEntry(s.runs, 'race-charge', `race-charge:tool:${mintCallId('call-charge', 'race-charge', 0, 0)}`);
   await s.close();
   expect(res.text).toContain('Charged');
   expect(rec).toMatchObject({ status: 'succeeded' });
@@ -147,7 +152,7 @@ describe('REAL multi-process races (same SQLite journal, two OS processes)', () 
     });
   });
 
-  it('putIfAbsent grid: both processes sweep the SAME 120 keys → every key has EXACTLY ONE winner and the winners partition the grid', { timeout: 60_000 }, async () => {
+  it('first-wins grid: both processes try to birth the SAME 120 runs → every run has EXACTLY ONE winner and the winners partition the grid', { timeout: 60_000 }, async () => {
     await withDir(async (dir) => {
       const { a, b } = await runPair('grid', dir);
       const winsA = new Set<number>(a.wins);
@@ -155,11 +160,12 @@ describe('REAL multi-process races (same SQLite journal, two OS processes)', () 
       // Partition proof: disjoint + complete — no key double-claimed, no key unclaimed.
       for (const i of winsA) expect(winsB.has(i)).toBe(false);
       expect(winsA.size + winsB.size).toBe(120);
-      // The stored value agrees with the reported winner (the boolean wasn't lying).
+      // The store agrees with the reported winner (the outcome wasn't lying): the run's recorded owner is the winner's.
       const s = new SqliteStorage(join(dir, 'runs.db'));
       for (const i of [0, 33, 77, 119]) {
-        const v = await s.runs.get<{ w: string }>(`race:grid:k${i}`);
-        expect(v?.w).toBe(winsA.has(i) ? 'A' : 'B');
+        const owner = (await runOwnerOf(s.runs, `race-grid-${i}`)).owner;
+        expect(owner, `race-grid-${i} has an owner`).toBeDefined();
+        expect(owner).toEqual(user(winsA.has(i) ? 'A' : 'B'));
       }
       await s.close();
     });
@@ -198,19 +204,22 @@ describe('REAL multi-process races (same SQLite journal, two OS processes)', () 
     });
   });
 
-  it('putIfMatch takeover race: both processes read the SAME stale record → the engine-side CAS admits EXACTLY ONE', { timeout: 60_000 }, async () => {
+  it('lock takeover race: both processes meet the SAME expired run lock → the store\'s conditional take admits EXACTLY ONE', { timeout: 60_000 }, async () => {
     await withDir(async (dir) => {
-      // Seed the stale record the two workers will fight over.
+      // Seed the expired lock the two workers will fight over: held by a holder that names no process (judged by its age),
+      // 50 ms of life, long gone by the time the workers leave the barrier.
       const seedStorage = new SqliteStorage(join(dir, 'runs.db'));
-      await seedStorage.runs.put('race:lockrec', { holder: 'stale' });
+      expect(await acquireRunLock(anotherProcess(seedStorage.runs), 'race-lockrec', 'stale', 50), 'the stale lock was taken').not.toBeNull();
+      await sleep(300);
       await seedStorage.close();
 
       const { a, b } = await runPair('lock', dir);
       expect([a.won, b.won].filter(Boolean)).toHaveLength(1); // exactly one takeover
       const s = new SqliteStorage(join(dir, 'runs.db'));
-      const rec = await s.runs.get<{ holder: string }>('race:lockrec');
+      const sc = await scopeOf(s.runs, 'race-test');
+      const hold = await sc.store.admission.readHold({ ...sc.at, runId: 'race-lockrec', kind: 'lock' } as never);
       await s.close();
-      expect(rec?.holder).toBe(a.won ? 'A' : 'B'); // and the record belongs to that winner
+      expect((hold as { owner?: string } | undefined)?.owner).toBe(a.won ? 'A' : 'B'); // and the lock belongs to that winner
     });
   });
 });

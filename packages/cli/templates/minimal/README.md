@@ -9,6 +9,10 @@ pnpm dev      # REST API + Studio Playground → open http://localhost:3000/stud
               # (bare http://localhost:3000 answers 404 — the REST API has no index route)
 ```
 
+The project starts **closed**: `create-gnl` wrote a random `GNL_ADMIN_TOKEN` into `.env` (git-ignored), and
+every request must carry it (`-H "authorization: Bearer $TOKEN"` below; Studio asks for it too). Deploy with your own value of `GNL_ADMIN_TOKEN`; without it the server refuses to start,
+in every environment. Nothing here serves anyone who sends no credential.
+
 ## See the point in two minutes
 
 This project ships the thing the framework exists for, already wired: a **side-effecting tool** that
@@ -21,7 +25,8 @@ pnpm test     # 3 duplicate tool-calls in one turn → charged once. Crash + ret
 Then watch it happen. With `pnpm dev` running, in another terminal:
 
 ```bash
-curl -si localhost:3000/agents/charge-demo/run \
+TOKEN=$(grep ^GNL_ADMIN_TOKEN .env | cut -d= -f2)
+curl -si localhost:3000/agents/charge-demo/run -H "authorization: Bearer $TOKEN" \
   -H 'content-type: application/json' \
   -d '{"workKey":"order-42","resourceId":"me","prompt":"charge order 42"}' | grep -i x-gnl
 ```

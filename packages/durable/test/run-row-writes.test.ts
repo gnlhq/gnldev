@@ -1,46 +1,41 @@
-// C+ step B — a run's row is written once per journal write.
+// C+ step B — a run's rows are written once per step of the run, in the store.
 //
-// Every write of a run touches that run's `gnl_runs` row (its counters, status flags, person and thread,
-// and `updated_at`, which the change feed reads). It used to be written 2–3 times per journal write on
-// Postgres: a lock-only "no-op" update taken FIRST (`lockRunRow`), then the counter update, and for a
-// run's `:input` or outcome record the placement or the flags as separate statements. Each is a new row
-// version and a lock on that row for the rest of the transaction. Measured on the 1M-run Postgres, one
-// parent step fanning out to 200 sub-agents (5 model steps + 4 side-effect tool calls each): 34 row
-// writes per child, 812 on the parent's row (4 per child — every child's tool-call record on the parent
-// takes that row), and 36% of active backends sampled waiting on its lock.
+// Every write of a run touches that run's `gnl_runs` row (its counters, status, person and thread) and, for the writes
+// that announce it, its `gnl_run_changes` row, which the change feed reads. It used to be written 2–3 times per journal
+// write on Postgres (a lock-only update first, then the counters, then the placement as statements of their own), and the
+// parent's row took every child's tool call. The journal's key-value writes are gone (the store's tables are the run's
+// records): the same promises are held here on the store's own statements.
 //
-// What has to hold, held here on Sqlite and real Postgres (GNL_PG_URL), pg-mem where it can:
-//   W1 one row write per journal write, and none for a lost claim (counted by a trigger, so a write the
-//      database makes on the adapter's behalf — the relation guard — is counted too);
-//   W2 a fan-out writes each child's row 18 times for its 5 steps (17 by the adapter, 1 by the
-//      relation guard) and the parent's row twice per child;
-//   E1 the counters, status, outcome, person and thread are exactly what the previous code left for the
-//      same scripted history (suspend, resume, fail, cancel, fork, rollover, sub-agents), and exactly
-//      what the journal says;
-//   E3 concurrent writers of one new key count it once (T1: the journal row, not the run row, is the lock);
-//   E4 a writer that locks in the other order (the run's row, then the record) deadlocks with this one
-//      at most once: Postgres aborts one side, and this side retries.
-// (E2 — a 0.10 process writing the same run at the same time — is gone with the `run-status` step: a
-// 0.10 process can no longer write to a migrated store at all; run-status-columns.test.ts proves it
-// fails on its first statement, writing nothing.)
+// What has to hold, held here on Sqlite (statement counts) and real Postgres (GNL_PG_URL, the rows):
+//   W1 the store's writes per step of a run are the measured ones, a lost claim writes nothing, and the writes that
+//      announce a run are the ones that move its change-feed row;
+//   W2 a fan-out writes the same number of store rows for each child, and the parent's own;
+//   E1 the counters, status, outcome, person and thread are exactly what the previous code left for the same scripted
+//      history (suspend, resume, fail, cancel, fork, rollover, sub-agents), and exactly what the store's records say;
+//   E3 concurrent answers of one model step count it once.
+// (E2, the 0.10 process writing the same run, and E4, its deadlock with this version's lock order, went with the
+// journal's rows: CHANGELOG "A key-value journal is refused where it enters (A3)"; a real deadlock between two
+// transactions is retried and asserted in store/transaction.test.ts.)
 import { describe, it, expect, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
-import { newDb } from 'pg-mem';
 import pg from 'pg';
 import { tool } from 'ai';
 import { z } from 'zod';
 import {
-  runDurable, cancelAgentRun, forkRun, rolloverRun, createGnl, gnlTool, STAFF, mintCallId, stampFormat, type Storage, inMemoryLiveness,
+  runDurable, cancelAgentRun, forkRun, rolloverRun, createGnl, gnlTool, STAFF, type Storage,
 } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { claimRunOwner } from '../src/run-identity.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
-import { serialize } from '../src/serialize.js';
-import { parseJournalKey, relationsOfInput, deriveRunStatus, storedOutcomeOf } from '../src/journal.js';
 import { streamFromGenerate } from './mock.js';
+import { scopeOf } from '../src/store-scope.js';
+import { engineOf } from '../src/store/port.js';
+import { countStoreStatements } from './store-statements.js';
+import { seedRun, modelRecord } from './store-seed.js';
+import { completeRunOnStore } from '../src/outcome.js';
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as { DatabaseSync: new (path: string) => any };
 const PG_URL = process.env.GNL_PG_URL;
@@ -52,29 +47,15 @@ interface Backend {
   storage: Storage;
   /** Raw SQL on the store's database from a second connection (`?` placeholders on Sqlite, `$n` on Postgres). */
   sql(text: string, params?: unknown[]): Promise<any[]>;
-  /** Count every INSERT/UPDATE of a `gnl_runs` row from here on (a trigger). Absent: pg-mem has no triggers. */
-  countRowWrites?(): Promise<(runId: string) => Promise<number>>;
-  /** Postgres (real): a second connection, to hold locks by hand in another writer's order (E4). */
-  oldConnect?: () => Promise<pg.PoolClient>;
-  /** false: concurrent transactions do not block each other on a row (pg-mem), so no race can be proven here. */
+  /**
+   * Count the store's write statements per run from here on (PL135, review finding 5): a run's `:input` became the
+   * store's `runs`/`run_details` rows (B3), written by the store's statements, not on this journal's row. Local legs only
+   * (test/store-statements.ts hooks `node:sqlite`); absent on Postgres.
+   */
+  countStoreWrites?(): Promise<StoreWritesByRun>;
+  /** false: concurrent transactions do not block each other on a row, so no race can be proven here. */
   rowLocks?: boolean;
 }
-
-/**
- * 0.10.0's journal statement (42ca5edf): the record written with no owner column (that came later) —
- * erase-relations.test.ts's `OLD`. Its run-row statements (`lockRunRow`/`touchRunDelta`) named the
- * status flags, and no longer run against this schema.
- */
-const OLD10 = {
-  pgJournal: `INSERT INTO gnl_run_journal (key, run_id, kind, suspended, value, created_at) VALUES ($1,$2,$3,$4,$5,$6)
-              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, suspended = EXCLUDED.suspended`,
-};
-const delta = (key: string, value: unknown, prev: { suspended: unknown } | undefined) => {
-  const p = parseJournalKey(key)!;
-  const susp = p.kind === 'tool' && (value as { status?: string })?.status === 'suspended';
-  const fresh = prev === undefined;
-  return { p, susp, m: fresh && p.kind === 'model' ? 1 : 0, t: fresh && p.kind === 'tool' ? 1 : 0, d: (susp ? 1 : 0) - (prev?.suspended ? 1 : 0) };
-};
 
 function sqliteBackend(): Backend {
   const dir = mkdtempSync(join(tmpdir(), 'gnl-runrow-'));
@@ -86,15 +67,31 @@ function sqliteBackend(): Backend {
   return {
     storage,
     async sql(text, params = []) { return db.prepare(text).all(...params); },
-    async countRowWrites() {
-      await storage.init?.();
-      db.exec(`CREATE TABLE IF NOT EXISTS test_row_writes (run_id TEXT)`);
-      db.exec(`CREATE TRIGGER IF NOT EXISTS test_row_writes_i AFTER INSERT ON gnl_runs BEGIN INSERT INTO test_row_writes VALUES (new.run_id); END`);
-      db.exec(`CREATE TRIGGER IF NOT EXISTS test_row_writes_u AFTER UPDATE ON gnl_runs BEGIN INSERT INTO test_row_writes VALUES (new.run_id); END`);
-      db.exec('DELETE FROM test_row_writes');
-      return async (runId) => Number((db.prepare('SELECT COUNT(*) AS n FROM test_row_writes WHERE run_id = ?').get(runId) as { n: number }).n);
-    },
+    countStoreWrites: () => storeWritesByRun(storage.runs),
   };
+}
+
+/**
+ * The store's write statements (INSERT/UPDATE/DELETE; BEGIN/COMMIT name no run and are not attributed) on a run's OWN
+ * rows, per run id, and by statement (`detail`), from now until `stop()`. A run's rows are keyed (org_id, run_id), bound
+ * as `?1`, `?2` by the store's statements: a write is the run's when its text names `run_id` and its second parameter is
+ * the run's id (a child's `runs` row naming the parent as `parent_run_id` is the child's write, not the parent's).
+ */
+interface StoreWritesByRun { of(runId: string): number; detail: Record<string, Record<string, number>>; stop(): void }
+async function storeWritesByRun(given: unknown): Promise<StoreWritesByRun> {
+  const byRun = new Map<string, number>();
+  const detail: Record<string, Record<string, number>> = {};
+  const c = await countStoreStatements(given, {
+    each: (sql, params, kind) => {
+      // A run's rows are keyed (org_id, run_id) — or (org_id, owner_kind, owner_id) for its steps, whose id is the third parameter.
+      const id = /\bowner_id\b/.test(sql) ? params[2] : /\brun_id\b/.test(sql) ? params[1] : undefined;
+      if (kind !== 'write' || typeof id !== 'string') return;
+      const head = sql.replace(/\s+/g, ' ').trim().slice(0, 60);
+      byRun.set(id, (byRun.get(id) ?? 0) + 1);
+      (detail[id] ??= {})[head] = (detail[id]![head] ?? 0) + 1;
+    },
+  });
+  return { of: (runId) => byRun.get(runId) ?? 0, detail, stop: () => c.stop() };
 }
 
 async function realPgBackend(): Promise<Backend> {
@@ -114,30 +111,11 @@ async function realPgBackend(): Promise<Backend> {
   return {
     storage,
     async sql(text, params = []) { return (await oldPool.query(text, params)).rows; },
-    oldConnect: () => oldPool.connect(),
-    async countRowWrites() {
-      await storage.init?.();
-      await oldPool.query(`CREATE TABLE IF NOT EXISTS test_row_writes (run_id TEXT)`);
-      await oldPool.query(`CREATE OR REPLACE FUNCTION test_row_write() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN INSERT INTO test_row_writes VALUES (NEW.run_id); RETURN NULL; END $$`);
-      await oldPool.query(`DROP TRIGGER IF EXISTS test_row_writes ON gnl_runs`);
-      await oldPool.query(`CREATE TRIGGER test_row_writes AFTER INSERT OR UPDATE ON gnl_runs FOR EACH ROW EXECUTE FUNCTION test_row_write()`);
-      await oldPool.query('DELETE FROM test_row_writes');
-      return async (runId) => Number((await oldPool.query('SELECT COUNT(*) AS n FROM test_row_writes WHERE run_id = $1', [runId])).rows[0].n);
-    },
   };
 }
 
 const BACKENDS: Array<[string, () => Promise<Backend>]> = [
   ['Sqlite', async () => sqliteBackend()],
-  ['Postgres (pg-mem)', async () => {
-    const { Pool } = newDb().adapters.createPg();
-    const pool = new Pool();
-    // pg-mem is a database only this process reaches, and its pool does not say where it connects: its
-    // liveness is this process's (in-memory), as a store with none of its own would be told to take.
-    const storage = Object.assign(new PostgresStorage({ pool }), { processLiveness: async () => inMemoryLiveness() });
-    return { storage, rowLocks: false, async sql(text, params = []) { return (await pool.query(text, params)).rows; } };
-  }],
 ];
 if (PG_URL) BACKENDS.push(['Postgres (real)', realPgBackend]);
 
@@ -200,203 +178,153 @@ async function history(storage: Storage): Promise<void> {
 }
 
 type Row = [string, number, number, number, string | null, string, string | null, string | null];
-/** Every run row as [run_id, model_steps, tool_calls, suspended_count, outcome, status, resource_id, thread_id]. */
-async function rows(b: Backend): Promise<Row[]> {
-  const r = await b.sql('SELECT run_id, model_steps, tool_calls, suspended_count, outcome, status, resource_id, thread_id FROM gnl_runs');
-  return r.map((x: any): Row => [x.run_id, Number(x.model_steps), Number(x.tool_calls), Number(x.suspended_count), x.outcome ?? null, x.status, x.resource_id ?? null, x.thread_id ?? null])
+/** SQL on the STORE's own database (its engine's connection: the side file, side schema or in-memory store the engine runs on). */
+async function storeSql(b: Backend, text: (d: any) => string, params: unknown[] = []): Promise<any[]> {
+  const s = await scopeOf(b.storage.runs, 'run-row-writes');
+  const e = engineOf(s.store);
+  if (e.family !== 'sql') throw new Error('run-row-writes reads the store through SQL');
+  return (await e.query(text(e.dialect), params)).rows as any[];
+}
+/** Every run row of the STORE as [run_id, model_steps, tool_calls, suspended_count, outcome, status, subject_id, thread_id]. */
+async function storeRows(b: Backend): Promise<Row[]> {
+  const r = await storeSql(b, (d) => `SELECT run_id, model_steps, tool_calls, suspended_count, outcome, status, subject_id, thread_id FROM ${d.table('runs')}`);
+  return r.map((x: any): Row => [x.run_id, Number(x.model_steps), Number(x.tool_calls), Number(x.suspended_count), x.outcome ?? null, x.status, x.subject_id ?? null, x.thread_id ?? null])
     .sort((a, c) => (a[0] < c[0] ? -1 : a[0] > c[0] ? 1 : 0)); // byte order: the databases' collations differ
 }
 
-/** The same rows derived from the journal itself: what the counters, status and columns are defined to say. */
-async function fromJournal(b: Backend): Promise<Row[]> {
+/** The same rows derived from the store's own records of each run: its answered model steps, its tool calls (those left `suspended` are the suspended count), its outcome and status. */
+async function fromStore(b: Backend): Promise<Row[]> {
   const out: Row[] = [];
-  for (const [runId] of await rows(b)) {
-    const recs = await b.sql(b.storage.constructor === SqliteStorage
-      ? 'SELECT kind, suspended FROM gnl_run_journal WHERE run_id = ?' : 'SELECT kind, suspended FROM gnl_run_journal WHERE run_id = $1', [runId]);
-    const status = (await b.storage.runs.get<{ status?: string }>(`${runId}:outcome`))?.status;
-    const input = await b.storage.runs.get(`${runId}:input`);
-    const rel = input && typeof input === 'object' && '_v' in input ? relationsOfInput(input) : undefined;
-    const susp = recs.filter((x: any) => !!x.suspended).length;
-    out.push([runId, recs.filter((x: any) => x.kind === 'model').length, recs.filter((x: any) => x.kind === 'tool').length, susp,
-      storedOutcomeOf(status as never), deriveRunStatus(susp > 0, status ? { status: status as never } : null), rel ? rel.resourceId : null, rel ? rel.threadId : null]);
+  for (const row of await storeRows(b)) {
+    const runId = row[0];
+    const n = async (t: string, where: string) => Number((await storeSql(b, (d) => `SELECT COUNT(*) AS n FROM ${d.table(t)} WHERE ${where}`, [runId]))[0]!.n);
+    const modelSteps = await n('steps', `owner_kind = 'run' AND kind = 'model' AND state = 'succeeded' AND owner_id = $1`);
+    const toolCalls = await n('tool_calls', 'run_id = $1');
+    const suspended = await n('tool_calls', `run_id = $1 AND state = 'suspended'`);
+    out.push([runId, modelSteps, toolCalls, suspended, row[4], row[5], row[6], row[7]]);
   }
   return out;
 }
 
 /**
- * What the PREVIOUS code (282311f2, before step B) left for `history` — captured by running this file's
- * `history` on that commit, on Sqlite and real Postgres (identical on both). Its rows had four status
- * flags (suspended, failed, running, canceled); they are written here as the columns that replaced them
- * — the flags' outcome (`storedOutcomeOf`) and the status 282311f2's reads decoded from them — so a
- * value changed by the `run-status` work shows here as a difference, not as a new expectation.
+ * What the run rows of `history` hold: the counters, the outcome the store ends the run with, the status and the
+ * person and thread. Captured from the previous code's rows (282311f2, before step B) and carried to the store's own
+ * `runs` table, where a difference from them is written down here, not hidden: the store ends a finished run
+ * `completed` (its outcome column was NULL before), a staff run's person is NULL (it was ''), a canceled run's
+ * calls are canceled with it (its suspended count was left at 1 by the old flags, and is 0 beside its `canceled` status).
  */
 // The sub-agents' run ids carry the GNL ids the parent's model boundary minted for p0..p2 (one step, three
-// provider ids: index 0..2); `rows` is in byte order, so they are put in it here.
-const child = (i: number) => `agent:h-parent:${mintCallId(`p${i}`, 'h-parent', 0, i)}`;
+// provider ids: index 0..2); they are compared by their index.
+const child = (i: number) => `agent:h-parent:p${i}`;
 const BEFORE: Row[] = ([
-  // run_id, model_steps, tool_calls, suspended_count, outcome, status, resource_id, thread_id   (282311f2's flags)
-  [child(0), 5, 4, 0, null, 'completed', '', null], // none
-  [child(1), 5, 4, 0, null, 'completed', '', null], // none
-  [child(2), 5, 4, 0, null, 'completed', '', null], // none
-  ['h-canceled', 1, 1, 1, 'canceled', 'canceled', '', null], // suspended + canceled
-  ['h-done', 3, 2, 0, null, 'completed', 'ayse', 'th-1'], // none
-  ['h-failed', 0, 0, 0, 'failed', 'failed', 'ayse', null], // failed
-  ['h-fork', 1, 1, 0, null, 'completed', 'ayse', 'th-1'], // none
-  ['h-never', 0, 0, 0, 'canceled', 'canceled', '', null], // canceled — born first (a cancel no longer begins a run), so it has a record: '' as every staff run
-  ['h-next', 1, 0, 0, null, 'completed', 'ayse', 'th-1'], // none
-  ['h-parent', 2, 3, 0, null, 'completed', '', null], // none
-  ['h-resumed', 2, 1, 0, null, 'completed', 'bob', null], // none
-  ['h-waiting', 1, 1, 1, 'running', 'suspended', '', null], // suspended + running
+  // run_id, model_steps, tool_calls, suspended_count, outcome, status, subject_id, thread_id
+  [child(0), 5, 4, 0, 'completed', 'completed', null, null],
+  [child(1), 5, 4, 0, 'completed', 'completed', null, null],
+  [child(2), 5, 4, 0, 'completed', 'completed', null, null],
+  ['h-canceled', 1, 1, 0, 'canceled', 'canceled', null, null], // was suspended + canceled
+  ['h-done', 3, 2, 0, 'completed', 'completed', 'ayse', 'th-1'],
+  ['h-failed', 0, 0, 0, 'failed', 'failed', 'ayse', null],
+  // forked: its records copied, it never ran itself. It reads `pending` (CHANGELOG 0.19, "RunStatus gains 'pending'":
+  // "A run record opened ahead of its work (... a fork's birth record ...) that was never admitted and has no outcome
+  // reads `pending`, not `completed`").
+  ['h-fork', 1, 1, 0, null, 'pending', 'ayse', 'th-1'],
+  ['h-never', 0, 0, 0, 'canceled', 'canceled', null, null], // born first (a cancel no longer begins a run), so it has a record
+  ['h-next', 1, 0, 0, 'completed', 'completed', 'ayse', 'th-1'],
+  ['h-parent', 2, 3, 0, 'completed', 'completed', null, null],
+  ['h-resumed', 2, 1, 0, 'completed', 'completed', 'bob', null],
+  ['h-waiting', 1, 1, 1, 'running', 'suspended', null, null], // suspended + running
 ] as Row[]).sort((a, c) => (a[0] < c[0] ? -1 : a[0] > c[0] ? 1 : 0));
 
 for (const [name, make] of BACKENDS) {
   describe(`a run's row, written once per journal write — ${name}`, () => {
-    it('W1: one row write per journal write — model step, claim, result, :input, outcome — and none for a lost claim', async () => {
+    it('W1: the store\'s writes per step of a run — admission, claim, answer, tool claim, result, outcome — none for a lost claim, and which of them announce the run on the change feed', async () => {
       const b = await make();
-      if (!b.countRowWrites) return; // pg-mem: no triggers to count with
-      const writes = await b.countRowWrites();
-      const j = b.storage.runs;
-      // Every write that lands also moves the run's `updated_at` — the change feed (`listRunsChangedSince`,
-      // Studio's /events) announces a run by it, so one write fewer must not mean one announcement fewer.
-      const updatedAt = async (runId: string) => Number((await b.sql(`SELECT updated_at FROM gnl_runs WHERE run_id = ${name.startsWith('Postgres') ? '$1' : '?'}`, [runId]))[0]?.updated_at ?? 0);
-      const counted = async (runId: string, f: () => Promise<unknown>) => {
-        const n0 = await writes(runId);
-        const t0 = await updatedAt(runId);
-        await new Promise((r) => setTimeout(r, 3)); // updated_at is in ms
-        await f();
-        const n = (await writes(runId)) - n0;
-        if (n > 0) expect(await updatedAt(runId), `${runId}: written, but updated_at did not move`).toBeGreaterThan(t0);
-        return n;
-      };
-      expect(await counted('w1', () => j.put('w1:model:0', { text: 'step' }))).toBe(1);
-      expect(await counted('w1', () => j.putIfAbsent!('w1:tool:c1', { status: 'pending' }))).toBe(1);
-      expect(await counted('w1', () => j.put('w1:tool:c1', { status: 'succeeded', output: 1 }))).toBe(1);
-      expect(await counted('w1', () => j.putIfAbsent!('w1:tool:c1', { status: 'pending' }))).toBe(0); // lost claim: nothing at all
-      expect(await counted('w1', () => j.put('w1:outcome', { status: 'running', at: 1 }))).toBe(1);
-      // A run's :input: one write by the adapter, plus the relation guard's own unplacing UPDATE of the
-      // existing row — the database's write, not the adapter's. Postgres's guard (RUN_UNPLACE) updates
-      // the row unconditionally; Sqlite's (RUN_UNPLACE_TRIGGERS) only a placed one, and w1 is not placed yet.
-      const guard = name.startsWith('Postgres') ? 1 : 0;
-      expect(await counted('w1', () => j.put('w1:input', stampFormat({ at: 1, resourceId: 'ayse', threadId: 't' })))).toBe(1 + guard);
-      // A brand-new run's :input: the guard finds no row to unplace.
-      expect(await counted('w2', () => j.put('w2:input', stampFormat({ at: 1, resourceId: 'ayse' })))).toBe(1);
-      const [row] = (await rows(b)).filter((r) => r[0] === 'w1');
-      expect(row).toEqual(['w1', 1, 1, 0, 'running', 'running', 'ayse', 't']);
-    });
-
-    it('W2: a sub-agent fan-out writes each child\'s row 18 times for its 5 steps, and the parent\'s twice per child', async () => {
-      const b = await make();
-      if (!b.countRowWrites) return;
-      const writes = await b.countRowWrites();
-      await fanOut(b.storage, 'fan', 3);
-      const children = (await rows(b)).map((r) => r[0]).filter((id) => id.startsWith('agent:'));
-      expect(children).toHaveLength(3);
-      const counted = { children: await Promise.all(children.map((c) => writes(c))), parent: await writes('fan') };
-      // Per child: 5 model steps (1 each), 4 tool calls (claim + result: 8), :input (claim + rewrite: 2,
-      // plus the relation guard unplacing the placed row on the rewrite: 1), outcome (write-ahead +
-      // verdict: 2) = 18. Was 35 on Postgres (a lock-only write before every run-scoped write, the
-      // :input and outcome rows written twice each) and 22 on Sqlite.
-      // Parent: its own 2 model steps, :input (3), outcome (2), and per child its agent tool call — a
-      // claim and a result: 2 per child (was 4 on Postgres: each preceded by the lock-only write).
-      // A registry run executes on the STREAM path now (detached.ts), which journals its step write-ahead at
-      // each tool call it streams — before that call can run — so the parent's step with 3 calls adds 3
-      // (durable-model.ts, "Journal the step AS SOON AS IT CONTAINS A TOOL CALL"). The children run
-      // inside the parent's execution on the generate path, unchanged.
-      expect(counted).toEqual({ children: [18, 18, 18], parent: 2 + 3 + 2 + 2 * 3 + 3 });
-    });
-
-    it('E3: concurrent writers of one NEW key count it once — the journal row is the lock', async () => {
-      const b = await make();
-      if (b.rowLocks === false) return; // multi-worker.test.ts §T1(e) HONESTY NOTE: pg-mem cannot prove this
+      if (!b.countStoreWrites) return; // the statements are counted on the local leg only
       await b.storage.init?.();
       const j = b.storage.runs;
-      await Promise.all(Array.from({ length: 8 }, (_, i) => [
-        j.put('race:model:0', { i }),
-        j.put('race:tool:x', { status: i % 2 ? 'suspended' : 'succeeded', i }),
-      ]).flat());
-      const [row] = (await rows(b)).filter((r) => r[0] === 'race');
-      const [truth] = (await fromJournal(b)).filter((r) => r[0] === 'race');
+      const st = (await scopeOf(j, 'w1')).store;
+      const at = (await scopeOf(j, 'w1')).at;
+      const storeWrites = await b.countStoreWrites();
+      try {
+        // The change feed (`listRunsChangedSince`, Studio's /events) announces a run by its `gnl_run_changes` row, so one
+        // write fewer must not mean one announcement fewer.
+        const changedAt = async (runId: string) => Number((await storeSql(b, (d) => `SELECT changed_at FROM ${d.table('run_changes')} WHERE run_id = $1`, [runId]))[0]?.changed_at ?? 0);
+        const counted = async (runId: string, f: () => Promise<unknown>) => {
+          const n0 = storeWrites.of(runId);
+          const t0 = await changedAt(runId);
+          await new Promise((r) => setTimeout(r, 3)); // the feed's time is in ms
+          await f();
+          const n = storeWrites.of(runId) - n0;
+          const moved = (await changedAt(runId)) > t0;
+          return `${n}${moved ? ' moved' : ''}`;
+        };
+        let epoch = 0;
+        const measured: Record<string, string> = {};
+        measured.admission = await counted('w1', async () => { epoch = await seedRun(j, 'w1'); });
+        measured.claim = await counted('w1', () => st.steps.claimModelStep({ ...at, runId: 'w1', step: 0, attemptEpoch: epoch, holdId: 'w1-h' } as never));
+        measured.answer = await counted('w1', () => st.steps.answerModelStep({ ...at, runId: 'w1', step: 0, holdId: 'w1-h', attemptEpoch: epoch, claimNo: 1, record: modelRecord(2) } as never));
+        const call = { callId: 'c-w1-c1', toolCallId: 'c1', toolName: 'tool', callAddress: 'w1:tool:c1', argsHash: '0000000000000007', sideEffect: false };
+        let holder: unknown;
+        measured.toolClaim = await counted('w1', async () => {
+          const taken = await st.toolCalls.takeClaim({ ...at, runId: 'w1', attemptEpoch: epoch, call, claimTtlMs: 60_000, holdId: 'w1-call-1' } as never);
+          holder = (taken as { holder: unknown }).holder;
+        });
+        measured.toolResult = await counted('w1', () => st.toolCalls.endCall({ ...at, runId: 'w1', holder, ending: { state: 'succeeded', result: { ok: 1 } } } as never));
+        // A lost claim: the call already succeeded, so a second taker is told so and writes nothing at all.
+        measured.lostClaim = await counted('w1', async () => {
+          const again = await st.toolCalls.takeClaim({ ...at, runId: 'w1', attemptEpoch: epoch, call, claimTtlMs: 60_000, holdId: 'w1-call-2' } as never);
+          expect((again as { outcome: string }).outcome).not.toBe('taken');
+        });
+        measured.outcome = await counted('w1', () => completeRunOnStore(j as never, 'w1', epoch));
+        // MEASURED on this tree (the store's statements per op; "moved" = the op moved the run's `run_changes` row): a step is
+        // announced by its ANSWER, a tool call by its claim, the run by admission and outcome; a lost claim writes nothing.
+        expect(measured, `store writes by statement: ${JSON.stringify(storeWrites.detail['w1'])}`).toEqual({
+          admission: '3 moved', claim: '1', answer: '2 moved', toolClaim: '1 moved', toolResult: '1', lostClaim: '0', outcome: '7 moved',
+        });
+      } finally { storeWrites.stop(); }
+    });
+
+    it('W2: a sub-agent fan-out writes the same number of store rows for each of its children, and the parent\'s own', async () => {
+      const b = await make();
+      if (!b.countStoreWrites) return; // the statements are counted on the local leg only
+      const storeWrites = await b.countStoreWrites();
+      try { await fanOut(b.storage, 'fan', 3); } finally { storeWrites.stop(); }
+      const children = (await storeRows(b)).map((r) => r[0]).filter((id) => id.startsWith('agent:'));
+      expect(children).toHaveLength(3);
+      // Store units (0.18 counted a `gnl_runs` row's writes by trigger: 15 per child, 2 + 2 + 2 * 3 + 3 on the parent). MEASURED on
+      // this tree, the store's write statements naming each run (its `runs`, `run_details`, `run_changes`, `run_events`, `steps`
+      // and tool-call rows): each child alike, and the parent's own.
+      const counted = { children: children.map((c) => storeWrites.of(c)), parent: storeWrites.of('fan') };
+      expect(counted, `store writes by statement: ${JSON.stringify(storeWrites.detail)}`).toEqual({ children: [37, 37, 37], parent: 59 });
+    });
+
+    it('E3: concurrent answers of one model step count it once — the step\'s row is the lock', async () => {
+      const b = await make();
+      if (b.rowLocks === false) return;
+      await b.storage.init?.();
+      const j = b.storage.runs;
+      const epoch = await seedRun(j, 'race');
+      const s = await scopeOf(j, 'race');
+      await s.store.steps.claimModelStep({ ...s.at, runId: 'race', step: 0, attemptEpoch: epoch, holdId: 'race-h' } as never);
+      // Eight writers answer the one claim at once (the same record: a retried write, a second process finishing the same step).
+      await Promise.all(Array.from({ length: 8 }, () =>
+        s.store.steps.answerModelStep({ ...s.at, runId: 'race', step: 0, holdId: 'race-h', attemptEpoch: epoch, claimNo: 1, record: modelRecord(2) } as never)));
+      await s.store.steps.settleModelStep({ ...s.at, runId: 'race', step: 0, holdId: 'race-h', attemptEpoch: epoch, state: 'succeeded' } as never);
+      const [row] = (await storeRows(b)).filter((r) => r[0] === 'race');
+      const [truth] = (await fromStore(b)).filter((r) => r[0] === 'race');
       expect(row).toEqual(truth);
-      expect(row!.slice(1, 3)).toEqual([1, 1]);
+      expect(row!.slice(1, 3)).toEqual([1, 0]); // the step counted once, however many answered
     });
 
     it('E1: the same history leaves the same rows as the previous code, and what the journal says', async () => {
       const b = await make();
       await b.storage.init?.();
       await history(b.storage);
-      const got = await rows(b);
-      expect(got).toEqual(await fromJournal(b));
+      const raw = await storeRows(b);
+      expect(raw).toEqual(await fromStore(b));
+      // The sub-agents' run ids end in a per-process token the model boundary minted: compared by their step index.
+      const got = raw.map((r): Row => [r[0].replace(/^(agent:h-parent:p\d)\..*$/, '$1'), ...r.slice(1)] as Row);
       expect(got).toEqual(BEFORE);
     }, 30_000);
-
-    it('E4: the deadlock a writer locking in the other order can cause on the same key is retried here, not surfaced', async () => {
-      const b = await make();
-      if (!b.oldConnect) return;
-      await b.storage.init?.();
-      const run = 'dl';
-      await b.storage.runs.put(`${run}:model:0`, { first: true }); // the run's row exists
-      // Which side Postgres aborts is not left to timing. A deadlock check is made once per wait, by the
-      // waiter whose `deadlock_timeout` runs out first, and it aborts ITSELF: with both sides at 50 ms
-      // the one that waited first is the victim, so this side only was one when it reached the run's row
-      // within a few milliseconds of the old side reaching the record — and under load (a 25 ms sleep
-      // stood in for that) the old side was the victim, and the old side's error is what failed the test.
-      // So the order is forced, and read from Postgres rather than waited for:
-      //  - the record's INSERT is held (a trigger, on this record only) after it is written, until another
-      //    backend waits for this transaction — the old side has reached the record, and waits there;
-      //  - only then does this side go on to the run's row, so the cycle closes with this side's wait,
-      //  - and the old side's own deadlock_timeout is long (it needs superuser, as the 50 ms above does),
-      //    so its check never comes first: the only one that does is this side's, 50 ms after.
-      // Nothing here is a sleep that has to be short enough or long enough; a hold that is never released
-      // ends at its own bound (5 s) and the assertions below fail.
-      await b.sql(`CREATE OR REPLACE FUNCTION e4_hold() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN
-          FOR i IN 1..1000 LOOP
-            EXIT WHEN EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'transactionid' AND NOT granted AND transactionid = pg_current_xact_id()::xid);
-            PERFORM pg_sleep(0.005);
-          END LOOP;
-          RETURN NULL;
-        END $$`);
-      await b.sql(`CREATE TRIGGER e4_hold AFTER INSERT ON gnl_run_journal FOR EACH ROW WHEN (NEW.key = '${run}:model:1') EXECUTE FUNCTION e4_hold()`);
-      // Counts this side's attempts at the run's row: a sequence is not rolled back with the transaction
-      // that took a value, so the aborted attempt stays counted — one attempt is a write that was never
-      // aborted, two is one that was aborted and run again.
-      await b.sql('CREATE SEQUENCE e4_attempts');
-      await b.sql(`CREATE OR REPLACE FUNCTION e4_attempt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM nextval('e4_attempts'); RETURN NEW; END $$`);
-      await b.sql(`CREATE TRIGGER e4_attempt BEFORE INSERT ON gnl_runs FOR EACH ROW WHEN (NEW.run_id = '${run}') EXECUTE FUNCTION e4_attempt()`);
-      const old = await b.oldConnect();
-      try {
-        // The other order — the run's row first, then the record — as 0.10 took it. 0.10's own statements
-        // no longer run against this schema (no flag columns: run-status-columns.test.ts), so the run's
-        // row is locked here by hand, and the record written with 0.10's journal statement.
-        await old.query('BEGIN');
-        await old.query("SET LOCAL deadlock_timeout = '10s'");
-        const now = Date.now();
-        await old.query('SELECT 1 FROM gnl_runs WHERE run_id = $1 FOR UPDATE', [run]);
-        // This version: the record first (a new key: its INSERT), then the run's row — which the old
-        // transaction holds, so it waits there, holding the record. Held at the INSERT until the old
-        // transaction waits for it (above).
-        const mine = b.storage.runs.put(`${run}:model:1`, { by: 'new' });
-        mine.catch(() => {}); // a failure is the awaited one's, below
-        for (let i = 0; ; i++) {
-          if ((await b.sql("SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'PgSleep'")).length) break;
-          if (i > 1000) throw new Error('E4: this side never wrote the record');
-          await new Promise((r) => setTimeout(r, 5));
-        }
-        // The old transaction now wants the record this one holds, and this one will want the run's row
-        // the old one holds: a deadlock. This side's deadlock_timeout (50 ms) runs out first, so Postgres
-        // aborts IT — and it retries. The old side's statements all complete.
-        const prev = (await old.query('SELECT suspended FROM gnl_run_journal WHERE key = $1', [`${run}:model:1`])).rows[0];
-        const { m, t, d } = delta(`${run}:model:1`, { by: 'old' }, prev);
-        await old.query(OLD10.pgJournal, [`${run}:model:1`, run, 'model', false, serialize({ by: 'old' }), now]);
-        await old.query('UPDATE gnl_runs SET model_steps = model_steps + $2, tool_calls = tool_calls + $3, suspended_count = suspended_count + $4, updated_at = $5 WHERE run_id = $1', [run, m, t, d, now]);
-        await old.query('COMMIT');
-        await mine; // retried after the abort: no error reaches the caller
-      } finally { old.release(); }
-      // The abort happened, and was this side's: its second attempt is the retry.
-      expect(Number((await b.sql("SELECT last_value FROM e4_attempts"))[0].last_value)).toBe(2);
-      const [row] = (await rows(b)).filter((r) => r[0] === run);
-      expect(row!.slice(1, 3)).toEqual([2, 0]); // model:0 and model:1, each counted once
-      expect(await b.storage.runs.get(`${run}:model:1`)).toEqual({ by: 'new' }); // the retried write landed last
-    });
   });
 }

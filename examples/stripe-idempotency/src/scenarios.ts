@@ -21,6 +21,12 @@ export interface Outcome {
   result?: unknown;
   /** The error the crashing first attempt threw, for the demo to print. */
   firstAttemptError?: string;
+  /** The idempotency key each execution of the body received, in order (scenario B). */
+  keys?: string[];
+  /** The approvals the run's context carried (scenario B: none). */
+  approvals?: Record<string, boolean>;
+  /** How many times the scenario's own code called the tool's `execute` (scenario B: once — the retry is the engine's). */
+  callsFromExample?: number;
 }
 
 /**
@@ -45,38 +51,43 @@ export async function scenarioUnprotected(): Promise<Outcome> {
 }
 
 /**
- * B) With GNL, approved retry, NO recover() hook.
+ * B) With GNL, the tool declared `idempotent: true`, NO recover() hook, NO approval.
  *
- * The approval was granted, so GNL genuinely lets `execute` run a second time — the framework's own
- * gate is open. The charge still happens once because the injected key is deterministic
- * (`${runId}:${toolCallId}`) and the PROVIDER collapses the second request onto the first. That is
- * the point of the scenario: the guarantee survives even when the retry gate lets a call through.
+ * A side-effecting tool that throws is an unknown outcome: gnl does not run it again on its own — unless the
+ * tool says a repeat is harmless. This one does (`idempotent: true`): it hands gnl's key to a provider that
+ * dedups by it. So when the body throws, the ENGINE attempts it again inside the same call, at once, with the
+ * SAME key, within `maxRetries`, and nobody is asked. The example calls `execute` once; the body genuinely runs
+ * a second time; the provider collapses it onto the first charge — the key is deterministic
+ * (`${runId}:${toolCallId}`).
  */
-export async function scenarioApprovedRetry(): Promise<Outcome> {
+export async function scenarioIdempotentRetry(): Promise<Outcome> {
   const stripe = new MockStripe();
   let executeCalls = 0;
+  const keys: string[] = [];
   const chargeCard = {
-    sideEffect: true, // explicit — a payment IS a side effect (also the default per H7)
+    // A payment IS a side effect; `idempotent: true` says repeating it with the same key is harmless.
+    sideEffect: true,
+    idempotent: true,
     execute: async (input: { amount: number }, options: any) => {
       executeCalls++;
+      keys.push(options.idempotencyKey);
       // Real Stripe SDK: stripe.charges.create({ amount, currency: 'usd' }, { idempotencyKey: options.idempotencyKey });
       const charge = await stripe.chargesCreate({ amount: input.amount, currency: 'usd' }, { idempotencyKey: options.idempotencyKey });
       if (executeCalls === 1) throw new Error('CRASH: Stripe committed the charge but the connection dropped BEFORE the response reached the process');
       return charge;
     },
   };
-  // Who the charge runs for: the checkout service itself (staff), said out loud.
-  const ctx: DurableCtx = { journal: new InMemoryJournal(), runId: 'order-77', identity: runIdentity(STAFF, 'order-77'), approvals: { 'call-charge': true } };
+  // Who the charge runs for: the checkout service itself (staff), said out loud. No approvals.
+  const approvals: Record<string, boolean> = {};
+  const ctx: DurableCtx = { journal: new InMemoryJournal(), runId: 'order-77', identity: runIdentity(STAFF, 'order-77'), approvals };
   const dt = durableTool(chargeCard as any, ctx, 'chargeCard');
 
-  let firstAttemptError: string | undefined;
-  try {
-    await dt.execute!({ amount: 2000 }, { toolCallId: 'call-charge' } as any); // attempt 1: crashes AFTER Stripe commits
-  } catch (e: any) {
-    firstAttemptError = e.message;
-  }
-  const result = await dt.execute!({ amount: 2000 }, { toolCallId: 'call-charge' } as any); // approved retry — execute RUNS AGAIN
-  return { executeCalls, charges: stripe.chargeCount, result, firstAttemptError };
+  // The example's own calls of the tool, counted: ONE. Attempt 1 throws AFTER Stripe commits; the engine
+  // attempts it again inside that call, with the same key.
+  let callsFromExample = 0;
+  const call = (args: { amount: number }) => { callsFromExample++; return dt.execute!(args, { toolCallId: 'call-charge' } as any); };
+  const result = await call({ amount: 2000 });
+  return { executeCalls, charges: stripe.chargeCount, result, keys, approvals, callsFromExample };
 }
 
 /**

@@ -4,7 +4,10 @@
 // told `from: 0`, and its follow from 0 ends at an EARLIER execution's ending: a retry of a failed run is
 // reported to it as failed while the run completes.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, DetachedRuns, streamDurable, inMemoryLiveness } from '../src/index.js';
+import { InMemoryStorage, DetachedRuns, streamDurable, inMemoryLiveness, type Journal } from '../src/index.js';
+import { execRunIds } from './fixtures/exec-store.js';
+import { hookCalls } from './fixtures/hook-writes.js';
+import { scopeOf } from '../src/store-scope.js';
 import { followedRun } from '../src/followed-run.js';
 
 const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 1, text: 1, reasoning: undefined } };
@@ -12,16 +15,14 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe('a caller attached to a run executing here reads this execution', () => {
   it('the second caller of a retried run is told the same place as the first', async () => {
-    const journal = new InMemoryJournal();
-    // A store whose newest-first read takes a round trip (what Postgres or a busy Sqlite does).
+    const journal = new InMemoryStorage().runs as unknown as Journal;
+    // A store whose newest-first read takes a round trip (what Postgres or a busy Sqlite does): hooked in place, so it keeps its port.
     let slow = false;
-    const store: any = new Proxy(journal, {
-      get(t, p) {
-        const v = Reflect.get(t, p, t);
-        if (p === 'readRange') return async (prefix: string, o: any) => { if (slow && o?.desc) await sleep(40); return (v as any).call(t, prefix, o); };
-        return typeof v === 'function' ? v.bind(t) : v;
-      },
-    });
+    await hookCalls(journal, async (call, next) => {
+      if (slow && call.source === 'store' && (call.op === 'lastRunEvent' || (call.op === 'readRunEvents' && call.input?.before !== undefined))) await sleep(40);
+      return next();
+    }, { scopeOf: async (g, w) => scopeOf(g, w) });
+    const store: any = journal;
     const runs = new DetachedRuns({ journal: store, liveness: inMemoryLiveness(), resume: () => { throw new Error('no'); }, sweepMs: 0, coalesceMs: 5 });
     let calls = 0;
     const model: any = {
@@ -40,7 +41,7 @@ describe('a caller attached to a run executing here reads this execution', () =>
     expect((await followedRun(runs, { runId: 'r', journal: store, after: first.from, state: first.state }).ended)?.state).toBe('failed');
     // The first execution is gone (its record and its local state), then: the retry, and the same request
     // retried by its client a moment later.
-    while ((runs as any).local.size || (await journal.listKeys('__exec__:')).length) await sleep(10);
+    while ((runs as any).local.size || (await execRunIds(journal)).length) await sleep(10);
     slow = true;
     const retry = await runs.start({ runId: 'r', launch });
     const again = await runs.start({ runId: 'r', launch });
