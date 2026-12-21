@@ -3,8 +3,17 @@
 // (measured with each rule off: waits forever, waits after the cancel, two effects under a limit of 1).
 import { it, expect } from 'vitest';
 import { z } from 'zod';
-import { InMemoryStorage, createGnl, gnlTool, STAFF, runKeys } from '../src/index.js';
+import { InMemoryStorage, createGnl, gnlTool, STAFF } from '../src/index.js';
+import { scopeOf } from '../src/store-scope.js';
+import { seedRun } from './store-seed.js';
 import { createMockModel, toolCallResult, finalTextResult } from './mock.js';
+/** Another call's slot on request `r`'s cap, taken through the store: `claimTtlMs` is how long its holder's lease runs. */
+async function seedSlot(storage: InMemoryStorage, ttlMs: number): Promise<void> {
+  const epoch = await seedRun(storage.runs, 'r', { caller: STAFF });
+  const sc = await scopeOf(storage.runs, 'slots');
+  const took = await sc.store.toolCalls.takeSlot({ ...sc.at, runId: 'r', attemptEpoch: epoch, callId: 'other-call', requestRootId: 'r', maxConcurrency: 1, claimTtlMs: ttlMs } as never);
+  if (took.outcome !== 'taken') throw new Error(`setup: the slot was not taken: ${JSON.stringify(took)}`);
+}
 const twoStep = (calls: { name: string; args: object }[]) => createMockModel(async ({ prompt }: any) => { const n = prompt.filter((m: any) => m.role === 'tool').length; const c = calls[n]; return c ? toolCallResult(c.name, `c${n}`, c.args) : finalTextResult('done'); });
 it('concurrency slots and seats', async () => {
   const out: string[] = [];
@@ -12,7 +21,8 @@ it('concurrency slots and seats', async () => {
   {
     let ran = 0;
     const storage = new InMemoryStorage();
-    await (storage.runs as any).put(runKeys.proc('r', 'limits-slots'), { 'dead#x': Date.now() - 3_600_000 });
+    await seedSlot(storage, 1); // a holder whose lease ran out (the dead process's slot)
+    await new Promise((r) => setTimeout(r, 30));
     const t = gnlTool({ description: 't', inputSchema: z.object({}).passthrough(), execute: async () => { ran++; return { ok: true }; } }, { sideEffect: false } as any);
     const p = createGnl({ storage, agents: { a: { model: twoStep([{ name: 't', args: {} }]), tools: { t } } } } as any).run('a', { runId: 'r', prompt: 'go', caller: STAFF, limits: { maxConcurrency: 1 } } as any);
     const res = await Promise.race([p.then(() => 'finished'), new Promise((r) => setTimeout(() => r('still waiting after 3s'), 3000))]);
@@ -21,7 +31,7 @@ it('concurrency slots and seats', async () => {
   // R2 waiting for a slot held by a live call; the request is cancelled meanwhile.
   {
     const storage = new InMemoryStorage();
-    await (storage.runs as any).put(runKeys.proc('r', 'limits-slots'), { 'live#x': Date.now() + 3_600_000 });
+    await seedSlot(storage, 3_600_000); // a live holder
     const ctrl = new AbortController();
     const t = gnlTool({ description: 't', inputSchema: z.object({}).passthrough(), execute: async () => ({ ok: true }) }, { sideEffect: false } as any);
     setTimeout(() => ctrl.abort(), 200);

@@ -106,8 +106,9 @@ describe.each(kinds)('S4 on %s', (kind) => {
     await waitFor(() => effectCount(s) === 1, 10_000, 'effect landed on A');
     a.kill('SIGKILL');
     await a.exited;
-    const evs = await readEvents(await fetch(b.url('/events?runId=r-4cu')), (e) => e.kind === 'status' && e.data.state === 'waiting-approval');
-    // Polled: the waiting-approval event is appended just before the record is written 'parked' (detached.ts),
+    // The outcome question (did the effect happen?): the run waits on it, and an approval does not answer it.
+    const evs = await readEvents(await fetch(b.url('/events?runId=r-4cu')), (e) => e.kind === 'status' && e.data.state === 'waiting-outcome');
+    // Polled: the waiting-outcome event is appended just before the record is written 'parked' (detached.ts),
     // so for a moment the list still says running (CI, Postgres C).
     let pending: any[] = [];
     for (let i = 0; i < 100 && !pending.some((p: any) => p.runId === 'r-4cu' && p.status === 'parked'); i++) {
@@ -116,7 +117,7 @@ describe.each(kinds)('S4 on %s', (kind) => {
     }
     dump('S4cu', s, evs);
     console.log(`[S4c-undecidable ${kind}] last=${finalState(evs)} pending=${JSON.stringify(pending)} effects=${effectCount(s)}`);
-    expect(finalState(evs)).toBe('waiting-approval');
+    expect(finalState(evs)).toBe('waiting-outcome');
     expect(pending.some((p: any) => p.runId === 'r-4cu' && p.status === 'parked')).toBe(true);
     expect(effectCount(s)).toBe(1);
   });

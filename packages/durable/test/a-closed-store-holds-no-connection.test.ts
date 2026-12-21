@@ -22,7 +22,8 @@ async function withDatabase<T>(fn: (url: string, connections: () => Promise<stri
   await admin.query(`CREATE DATABASE ${db}`);
   const url = new URL(PG_URL!); url.pathname = `/${db}`;
   // What is still connected, by its last statement: names the holder when the count is not 0.
-  const connections = async () => (await admin.query('SELECT query FROM pg_stat_activity WHERE datname = $1', [db])).rows.map((r: { query: string }) => r.query);
+  // Client backends only: the server's own autovacuum worker on a fresh database is not a connection of this process.
+  const connections = async () => (await admin.query("SELECT query FROM pg_stat_activity WHERE datname = $1 AND backend_type = 'client backend'", [db])).rows.map((r: { query: string }) => r.query);
   try {
     return await fn(url.toString(), connections);
   } finally {

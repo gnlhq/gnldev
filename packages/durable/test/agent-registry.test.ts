@@ -76,7 +76,7 @@ describe('agent-registry — approval gate', () => {
     expect(fingerprintAgent('x', mkCfg({ model: () => 'openai/gpt-4o' }))).toBe(fingerprintAgent('x', mkCfg({ model: () => 'anything' })));
   });
 
-  it('listAgentRegistry enumerates records (newest first); throws without listKeys', async () => {
+  it('listAgentRegistry enumerates records (newest first); a key-value journal is refused', async () => {
     const j = new InMemoryJournal();
     await recordAgent(j, 'a1', fingerprintAgent('a1', mkCfg()));
     await recordAgent(j, 'a2', fingerprintAgent('a2', mkCfg()));
@@ -84,6 +84,7 @@ describe('agent-registry — approval gate', () => {
     expect(list.map((r) => r.name).sort()).toEqual(['a1', 'a2']);
 
     const noList = { get: async () => undefined, put: async () => {} } as any;
-    await expect(listAgentRegistry(noList)).rejects.toThrow(/listKeys/);
+    // A journal that is only `get`/`put` is refused where it enters: the store's guarantees are what the registry's reads stand on.
+    await expect(listAgentRegistry(noList)).rejects.toThrow(/was handed a store without/);
   });
 });

@@ -11,7 +11,7 @@ import { cancelAgentRun } from '../src/cancel.js';
 import { compensateRun } from '../src/compensation.js';
 import { runDurable } from '../src/run.js';
 import { purgeRun } from '../src/retention.js';
-import { runFenceKey } from '../src/erasure-fence.js';
+import { storeRunErased, eraseRunOnStore } from '../src/store-run-view.js';
 import { runOwnerOf, runIdentity, user } from '../src/run-identity.js';
 import { RunNotFoundError } from '../src/errors.js';
 import { createMockModel, finalTextResult } from './mock.js';
@@ -21,6 +21,9 @@ const ownerOf = async (j: InMemoryJournal | any, id: string) => {
   const o = await runOwnerOf(j, id);
   return o.state === 'owned' ? (o.owner.kind === 'user' ? `user:${o.owner.id}` : o.owner.kind) : o.state;
 };
+/** What a run leaves in the store: its owner read and its entries (the store's `readRun`). Nothing left = `{ owner: 'missing', keys: [] }`. */
+const leftOf = async (j: any, id: string) => ({ owner: (await runOwnerOf(j, id)).state, keys: (await j.readRun(id)).map((e: { key: string }) => e.key) });
+const NONE = { owner: 'missing', keys: [] as string[] };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe('V1 — two births racing for one new id, different owners (ownership)', () => {
@@ -88,7 +91,8 @@ describe('V3 — org scope vs root: one id, two places (org isolation)', () => {
     const org = withOrg(j, 'acme') as any;
     await org.beginRun('x-2', { identity: user('ayse') });
     await expect(cancelAgentRun(j, 'x-2')).rejects.toBeInstanceOf(RunNotFoundError);
-    expect(await j.listKeys('x-2')).toEqual([]);
+    expect(await ownerOf(org, 'x-2'), 'the organization\'s run exists').toBe('user:ayse');
+    expect(await leftOf(j, 'x-2')).toEqual(NONE);
   });
 });
 
@@ -96,36 +100,39 @@ describe('V4 — erasure, then the same id again (erasure completeness, truthful
   it('cancel / compensate on an erased run: not found, nothing written', async () => {
     const j = new InMemoryJournal();
     await runDurable({ runId: 'r-er', journal: j, model: text(), prompt: 'p', caller: user('ayse') } as any);
+    expect(await ownerOf(j, 'r-er'), 'the run existed').toBe('user:ayse');
+    expect((await leftOf(j, 'r-er')).keys.length, 'the run had rows').toBeGreaterThan(0);
     await purgeRun(j as any, 'r-er');
     await expect(cancelAgentRun(j, 'r-er')).rejects.toBeInstanceOf(RunNotFoundError);
     await expect(compensateRun('r-er', { journal: j as any })).rejects.toBeInstanceOf(RunNotFoundError);
-    expect(await j.listKeys('r-er')).toEqual([]);
+    expect(await leftOf(j, 'r-er')).toEqual(NONE);
   });
 
   it('a fenced (deleted-under-a-worker) id is refused at birth and leaves no owner record behind', async () => {
     const j = new InMemoryJournal();
     await runDurable({ runId: 'r-fz', journal: j, model: text(), prompt: 'p', caller: user('ayse') } as any);
+    expect(await ownerOf(j, 'r-fz'), 'the run existed').toBe('user:ayse');
     await purgeRun(j as any, 'r-fz');
     // Whether this deletion fenced the id (a deletion under a live worker does) — state it, then attack.
-    if ((await j.get(runFenceKey('r-fz'))) === undefined) await j.put(runFenceKey('r-fz'), { erased: true, at: Date.now() });
+    if (!(await storeRunErased(j, 'r-fz'))) await eraseRunOnStore(j, 'r-fz');
     const r = await runDurable({ runId: 'r-fz', journal: j, model: text(), prompt: 'p', caller: user('bora') } as any).then(() => 'ran', (e) => e?.name);
-    expect({ r, left: await j.listKeys('r-fz') }).toEqual({ r: 'RunErasedError', left: [] });
+    expect({ r, left: await leftOf(j, 'r-fz') }).toEqual({ r: 'RunErasedError', left: NONE });
   });
 
   it('SIBLING — a workflow on a fenced id: refused, nothing written', async () => {
     const j = new InMemoryJournal();
-    await j.put(runFenceKey('w-fz'), { erased: true, at: Date.now() });
+    await eraseRunOnStore(j, 'w-fz');
     const wf = workflow<any>().then(step('s', async () => 1));
     const r = await wf.run({}, { runId: 'w-fz', journal: j, identity: { kind: 'user', id: 'bora', runId: 'w-fz' } }).then(() => 'ran', (e) => e?.name);
-    expect({ r, left: await j.listKeys('w-fz') }).toEqual({ r: 'RunErasedError', left: [] });
+    expect({ r, left: await leftOf(j, 'w-fz') }).toEqual({ r: 'RunErasedError', left: NONE });
   });
 
   it('SIBLING — a primitive on a fenced id: refused, nothing written', async () => {
     const j = new InMemoryJournal();
-    await j.put(runFenceKey('t-fz'), { erased: true, at: Date.now() });
+    await eraseRunOnStore(j, 't-fz');
     const t = durableTool(tool({ description: 'd', inputSchema: z.object({ x: z.string() }), execute: async (i) => i.x }) as any, { journal: j, runId: 't-fz', identity: runIdentity(user('bora'), 't-fz') } as any, 'echo');
     const r = await t.execute!({ x: 'a' } as any, { toolCallId: 'c1' } as any).then(() => 'ran', (e) => e?.name);
-    expect({ r, left: await j.listKeys('t-fz') }).toEqual({ r: 'RunErasedError', left: [] });
+    expect({ r, left: await leftOf(j, 't-fz') }).toEqual({ r: 'RunErasedError', left: NONE });
   });
 });
 
@@ -160,11 +167,12 @@ describe('V5 — controls and siblings for V1/V2/V4', () => {
       .then(step('b', async () => { await gate; return 'b-out-with-ayse-data'; }));
     const running = wf.run({}, { runId: 'w-live', journal: j, identity: { kind: 'user', id: 'ayse', runId: 'w-live' } }).then(() => 'completed', (e) => e?.name);
     await sleep(10);
+    expect(await ownerOf(j, 'w-live'), 'the workflow run is live').toBe('user:ayse');
     await purgeRun(j as any, 'w-live');
-    const fenced = (await j.get(runFenceKey('w-live'))) !== undefined;
+    const fenced = await storeRunErased(j, 'w-live');
     release();
     const r = await running;
-    expect({ fenced, r, left: await j.listKeys('w-live') }).toEqual({ fenced, r: 'RunErasedError', left: [] });
+    expect({ fenced, r, left: await leftOf(j, 'w-live') }).toEqual({ fenced, r: 'RunErasedError', left: NONE });
   });
 });
 
@@ -182,10 +190,11 @@ describe('V6 — the registry door, same erasure-under-live-worker scenario', ()
     const gnl = createGnl({ storage, workflows: { w: wf } } as any);
     const running = gnl.runWorkflow!('w', {}, { runId: 'w-reg-live', caller: user('ayse') } as any).then(() => 'completed', (e: any) => e?.name);
     await sleep(15);
+    expect(await ownerOf(j, 'w-reg-live'), 'the workflow run is live before the erasure').toBe('user:ayse');
     const report = await eraseSubject(storage as any, 'ayse').then((r: any) => r, (e: any) => ({ error: e?.name }));
     release();
     const r = await running;
-    const left = (await j.listKeys('w-reg-live')).concat((await j.listKeys('wfrun:w-reg-live')));
-    expect({ r, left, erased: (report as any)?.error ?? 'ok' }).toEqual({ r: 'RunErasedError', left: [], erased: 'ok' });
+    const left = await leftOf(j, 'w-reg-live');
+    expect({ r, left, erased: (report as any)?.error ?? 'ok' }).toEqual({ r: 'RunErasedError', left: NONE, erased: 'ok' });
   });
 });

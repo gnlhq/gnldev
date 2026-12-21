@@ -12,6 +12,11 @@ import { z } from 'zod';
 import { DetachedRuns, streamDurable, installProcessLiveness, runKeys, claimRunOwner, user, readRunEvents, type Storage, type ProcessLiveness, type Journal } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
+import { scopeOf } from '../src/store-scope.js';
+import { execRowOf } from './fixtures/exec-store.js';
+import { unbindLiveness } from '../src/process-liveness.js';
+import { readRunOutcome } from '../src/outcome.js';
+import { hookCalls } from './fixtures/hook-writes.js';
 import { textOf } from './detached/models.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
@@ -83,30 +88,28 @@ const liveness = (id: string): ProcessLiveness => {
 };
 
 /**
- * The journal as process P sees it: once `diesAfter` says so nothing more of P's event log or execution
- * record lands — P is gone — while the writes it made before are kept. Its run's own records (steps,
- * the tool's result, the outcome) went in before; here they go in too, as if just before it died.
+ * Process P dies: once `diesAfter` says so, nothing more of P's event log or executor record lands (the store's event
+ * append, the executor's settle/release and the ending's finish, which writes the last status event, are swallowed) while the writes it made before are kept. Its run's own records
+ * (steps, the tool's result, the outcome) go in too, as if just before it died. Hooked in place on the journal and its store
+ * (a wrapper is not a made object); `over()` ends P's death so the process that takes the run over writes normally.
  */
-function dyingView(journal: Journal, diesAfter: (key: string, value: any) => boolean): Journal {
+async function dyingProcess(journal: Journal, diesAfter: (op: string, input: any) => boolean): Promise<{ over: () => void }> {
   let gone = false;
-  const blocked = (key: unknown) => gone && typeof key === 'string' && (key.includes(':ev:') || key.startsWith('__exec__'));
-  const view = new Proxy(journal as any, {
-    get(target, prop, receiver) {
-      const v = Reflect.get(target, prop, receiver);
-      if (typeof v !== 'function') return v;
-      if (prop === 'put' || prop === 'delete' || prop === 'deletePrefix') return (k: unknown, ...a: unknown[]) => (blocked(k) ? Promise.resolve() : v.call(target, k, ...a));
-      if (prop === 'putIfAbsent' || prop === 'putIfMatch') {
-        return async (k: unknown, ...a: unknown[]) => {
-          if (blocked(k)) return true;
-          const ok = await v.call(target, k, ...a);
-          if (typeof k === 'string' && diesAfter(k, a[a.length - 1])) gone = true;
-          return ok;
-        };
-      }
-      return v.bind(target);
-    },
-  });
-  return view as Journal;
+  let active = true;
+  await hookCalls(journal, async (c, next) => {
+    if (!active || c.source !== 'store') return next();
+    if (gone) {
+      if (c.name === 'toolCalls.appendRunEvent') return 'appended';
+      if (c.name === 'steps.settleExecution') return 'settled';
+      if (c.name === 'steps.releaseExecution') return 'released';
+      if (c.name === 'endings.finishEnding') return 'cleared';
+      return next();
+    }
+    const out = await next();
+    if (diesAfter(c.name, c.input)) gone = true;
+    return out;
+  }, { scopeOf });
+  return { over: () => { active = false; } };
 }
 
 describe.each(STORES)('a process that records a run\'s result and dies before its last events — %s', (_name, make) => {
@@ -122,14 +125,20 @@ describe.each(STORES)('a process that records a run\'s result and dies before it
 
     // P executes the run; it dies right after its log has the tool call.
     const p = liveness(`P-${unique()}`);
-    const view = dyingView(journal, (k, v) => k.includes(':ev:') && v?.kind === 'tool-call');
-    const runsP = new DetachedRuns({ journal: view, liveness: p, resume: () => launch(view), sweepMs: 0 });
+    const dying = await dyingProcess(journal, (op, input) => op === 'toolCalls.appendRunEvent' && input?.event?.kind === 'tool-call');
+    const runsP = new DetachedRuns({ journal, liveness: p, resume: () => launch(journal), sweepMs: 0 });
     perTest.push(() => runsP.close());
     const events = () => readRunEvents(journal, runId, 0);
-    await runsP.start({ runId, launch: launch(view) });
-    await until('P wrote the run\'s outcome', async () => (await journal.get<any>(runKeys.outcome(runId)))?.status === 'completed');
+    await runsP.start({ runId, launch: launch(journal) });
+    await until('P wrote the run\'s outcome', async () => (await readRunOutcome(journal, runId))?.status === 'completed');
     await sleep(100);
+    // P held the run's ending itself (the run's outcome lands in the same write as the ending starts); P died before its
+    // finish, which clears the ending and writes the last status event, so the record still says P is ending the run.
+    expect((await execRowOf(journal, runId))?.execStatus, 'setup: the record says P is ending it').toBe('ending');
     await p.close();
+    dying.over();
+    // P is gone: the store's liveness is D's from here (P and D share this test's one store object).
+    unbindLiveness(journal);
     const before = await events();
     expect(before.some((e) => e.kind === 'tool-result'), "P's log stops before the tool's result").toBe(false);
     expect(before.some((e) => e.kind === 'status' && (e.data as any).state === 'completed')).toBe(false);

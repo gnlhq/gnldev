@@ -71,6 +71,7 @@ export const REQUIRED_DURABLE_EXPORTS = [
   'getRunCost',
   'summarizeRun',
   'sweepRuns',
+  'previewSweepRuns',
   'purgeRun',
   'resumeRun',
   'createGnl',
@@ -218,7 +219,7 @@ export async function loadMemory(projectDir: string): Promise<typeof Memory> {
   return (await resolveFromProject('@gnldev/memory', projectDir)) as typeof Memory;
 }
 
-/** The project's @gnldev/auth — roleAuth (opt-in role-based REST + Studio auth). */
+/** The project's @gnldev/auth — roleAuth (role-based REST + Studio auth). */
 export async function loadAuth(projectDir: string): Promise<typeof Auth> {
   return (await resolveFromProject('@gnldev/auth', projectDir)) as typeof Auth;
 }

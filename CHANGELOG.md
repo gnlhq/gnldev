@@ -9,6 +9,2236 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+**A run's limits belong to the run.** The limits a call gave a run, its `toolPolicy`, `exclusiveModelStep`,
+`replayDisclosure` and the agent's `maxSteps` are written with the run's birth, in the same write as its owner record,
+and every way of executing the run again reads them from there. Measured on 0.18.0 with `maxToolCalls: 2`: the full
+sweep over every crash point found 56 points where the run went past its limit, each with 8 side effects (the agent's
+step bound) instead of 2, and the same after a graceful SIGTERM hand-over; a REST `resume` that carried
+no `limits` continued under the server's bound (5) instead of the request's (2); a run whose `cfg:limits` row was
+deleted continued unbounded; an agent of 8 steps did 12 after an embedded `resumeRun`; a sub-agent born after a
+takeover ran without its parent run's limits (8 side effects where the run alone does 2). See
+[Limits belong to the run](./packages/durable/README.md#limits-belong-to-the-run).
+
+**An approval answers "may this call run?", never "did it already run?".** A side-effecting call whose
+process died, or whose body threw, is never run again on the strength of an earlier approval: gnl cannot tell
+"died before the effect" from "died after it", so it asks the tool's `recover()`, then honours `idempotent: true`, then asks a
+person. Measured on 0.18.0: a client re-sending its approvals to a healthy process ran a payment twice — on all
+five kinds of question and through `runDurable`, `resumeRun`, `createGnl().run`, REST and Studio. What is promised,
+under which conditions, and the known limit: [Guarantees and limits](./packages/durable/README.md#guarantees-and-limits).
+
+The known limit, as measured. The base case: the holder is cut off from the store for longer than the claim TTL, the
+store has no process liveness, and a person gives a WRONG "it did not run": the work runs twice. Three wider cases give
+the same wrong answer. (1) The holder's liveness session is gone, or comes and goes, while the person answers.
+(2) The store has no process liveness and the holder is frozen (a GC pause, SIGSTOP, a paused VM): it is not told from a
+dead one. (3) The operator's tool has no liveness (a transaction-mode pooler URL, or a session that could not be opened)
+and answers like a store without one: give it a direct database URL. In a terminal the confirmation sentence was shown
+before the answer; with `--not-done <key> --yes` there is no terminal and `--yes` is the confirmation, no sentence is
+shown. `gnl pending` says so, once, on stderr (never in `--json` on stdout), before the list or the answer, when it could
+not establish process liveness for a store that offers it; it refuses nothing.
+
+An approval looks at every twin, not only the first. A question that named twin A no longer hides a twin C that appeared
+since: the approval does not run the call, and it is asked again naming C (the client, REST `/resume`, `gnl resume` and the
+direct call). The semantic gate's judge-arm question names its twin and is read again on approval like the others. The
+README now states that the semantic gate is best-effort against simultaneous arrival (two paraphrase twins within tens of
+milliseconds can both run under `suspend`, up to about 21% of forced-simultaneous rounds on MySQL, 1% to 9% on SQLite and Postgres) and points to `workKey`,
+`idempotencyKey` and `critical` for work that must never run twice.
+
+An approval with several twins terminates. The question carries every twin it has shown (`twinCalls`, each with the state it had when named); an approval asks again only for a twin it has not shown or one that has worsened since (in flight, now completed, or its holder now known alive), so the call runs once the person has seen them all. A question from before the list is read as a list of one.
+
+What the person has seen is read from that list everywhere. An approval stands over an unfinished twin the person was told about even when the last question named another twin, so under `block` it no longer ends in a refusal while the question stays open. Every question written for a call already in a re-ask chain, the duplicate questions included, is a new question: a new identity (an old approval never answers it) and the cumulative list plus the twin it names. A question that would only re-name a twin already seen is not written.
+
+An approval never runs beside a twin the person has not seen: the duplicate claim now always runs, on an approval too; a claim lost to a twin the approval's question named leaves the approval standing, and one lost to any other twin, running or stopped mid-flight, is refused under `block` and asked about under `suspend`. A duplicate question asked outside a re-ask chain now lists the twin it names, and one written before this change is asked once more, naming its twin.
+
+An approval reads its twin again for every question shape: the approval of a duplicate question asked outside a re-ask chain (the default `suspend`, a tool without `confirm`) no longer runs beside the same work still running, or over it completed since without saying so; it is asked again. A question names its twins in one shape (`twinCalls`, every entry with the same fields, `key` included when the twin has a record; `twinCall` is no longer written).
+
+An approval that stands for a twin the person has seen takes that twin's duplicate marker and cross-channel id over before the call runs, so a later call whose question named only that twin no longer runs beside it: it is refused under `block` and asked about, naming the approved call, under `suspend` (measured before: two approved calls in their bodies at once, under `block` with `confirm` too; and an approval in one channel ran beside, or over, the same work approved in another channel without naming it). If the approved call does not run, the marker and the id go back to the twin they were taken from. A twin's `key` is never taken from a record of other work that reused its run id. A duplicate question written by 0.18 under `scope: 'run'` reads the run's marker on approval, so a twin that completed since is named as completed. A re-asked duplicate question's first sentence now states the twin's state as it is now, matching the warning under it.
+
+A success no longer erases the duplicate marker of another call that is running right now. When a person answers "it ran" for a call in doubt, or that call's late success arrives, while an approved call holds the marker and its holder is known alive, the success is recorded on the marker beside it (`completedBy`) instead of replacing it: the next call is told both, that the approved call is running and that the earlier one completed, and it does not run beside the running one (measured before: under `block` with `confirm` too, for a tool without `semanticIdentity`). If the running call ends without succeeding, the marker becomes the recorded success for readers of this release, so nothing re-runs without a question. A holder that is dead, or whose liveness nobody can answer, is still replaced by the success. Under `block`, an approval whose question named a twin that is running right now is refused, and never takes that twin's marker over. A "running right now" question names where the twin runs (this conversation, another conversation, another channel). An approved call whose marker keeps moving under it past 16 re-reads now stops before its body with `DuplicateMarkerContendedError` (code `duplicate_marker_contended`; a door answers 503 with `Retry-After`) instead of a bare `Error`.
+
+Two "it ran" answers for the same call that race no longer lose its completion: the answer that lost gives back only the value it wrote on the duplicate marker, never another answer's completion of the same call (measured before: the next call was told only that the running call "may have run", and ran over the completed work once approved). A twin with the same business identity in this conversation is now described as "in this conversation" in the first question and in every question asked again (it said "in another conversation").
+
+A give-back never frees the duplicate marker of a call whose record says it succeeded. When two "it ran" answers for the same call race and the one that wrote the marker first loses the record to the other, which adopted that marker, the loser reads the record again before giving the marker back and leaves it as the success (or keeps the completion recorded beside a running call) (measured before: with no marker before the call, the next identical call ran on its first turn with no question; beside a running call, the next caller was told only that the running call "may have run").
+
+The same holds for the cross-channel id and the semantic record: a give-back leaves them as the success when the call's record says it succeeded, and a success beside a call that is running right now with the same business identity is now recorded on that call's cross-channel id as well, so the next call with the same identity and other arguments is told both that the running call may have run and that the work completed, and once the running call ends the work reads as completed (measured before: the id became a free slot, or the semantic record was removed, and the next call ran on its first turn with no question; beside a running call it was told only "may have run" and ran over the completed work once approved).
+
+One rule now decides how a success lands on the duplicate marker, the cross-channel id and the semantic record alike. Over another call's claim whose holder is dead or unknown, the success becomes the record (every version reads the work as completed) and the displaced call is kept beside it as `priorHolder`; a later "it did not run" answer for that call removes only `priorHolder`, never the success. Breaking: the cross-channel id over such a holder is no longer left in flight, and a semantic record over another call's provisional record keeps that call as `priorHolder` (measured before: once the displaced call was answered "it did not run", the id was a free slot and the next call with the same business identity and other arguments ran on its first turn with no question).
+
+`gnl pending` in a terminal offers "it did not run" for every call in doubt, one whose body threw included. The
+confirmation sentence is shown in full at every width when the terminal is tall enough to show the question; a terminal
+too short for it shows the first rows of the question and cuts the rest from below, the choices included. Both the first
+question and the confirmation start on the answer that writes nothing ("Leave it", "No"): Enter pressed without moving
+writes nothing, whether or not the choices are on the screen. `--not-done=<key>` is `--not-done <key>`; a flag `gnl pending`
+does not know (`--done` included) is refused with a sentence naming the nearest one, and nothing is read or written;
+arguments after `--` are not read as flags. `--help` and `-h` print the help of every command.
+
+**Only the worker's own store decides that an upgrade refusal is "released".** A queue job, a scheduler fire or an events delivery that ends with `UpgradeRequiredError` is released (no attempt spent) only when the store the worker runs on refuses too (since the store's format check: a `StoreFormatError`, see "A store of an earlier format" below; `attemptEndOf` no longer answers `'released'` for that name). When the worker's own store serves, the refusal came from another, un-upgraded store the handler wrote to: an ordinary failed attempt that backs off and reaches the dead letter / `failed` at its ceiling. A refusal is known to be the worker's own when it carries that store's token (a hidden, opaque property of `UpgradeRequiredError`, never serialized or printed, holding nothing that reaches a connection); the worker then asks nobody, so an upgrade that finishes right after the refusal does not spend the attempt. Otherwise (no token, or another one: a bare-named error, one rebuilt from a record, or another `Storage` instance on the same database) the worker asks its own store, so a second `Storage` instance on the same database is the same store, because a worker that cannot tell from the error asks its own store; when that question cannot be answered no attempt is spent. The limit (a detached launch whose run goes through a second `Storage` instance of the same database): if `gnl upgrade` finishes between that refusal and the launch's question, the record is not released but removed or parked like any other failed launch (the queue and the scheduler ask their own store when a run is born, before the handler, so their own refusal always carries their own token). The other rules come first: the queue and the scheduler decide erased, waits and deferred first, a detached launch decides erased and canceled first. **An events consumer asks its own store before every poll pass and delivers nothing on a store that is not upgraded:** no handler is entered, no attempt is spent, nothing is quarantined, and after `gnl upgrade` every waiting event is delivered as usual, in order (the consumer's contract is at-least-once), with no `retryDeadEvent`; the first delivery can lag by up to the consumer's idle poll interval (an idle consumer's interval doubles from `pollMs`, 200 ms by default, up to `maxPollMs`, `pollMs*32` = 6.4 s by default, unless `backoff: false`). It says so once in the log (topic, consumer and `gnl upgrade`), not at every poll. When the store cannot be asked, nothing is delivered in that pass either; the log names the cause (the first line of the error, with topic and consumer) and repeats at most once a minute while the question keeps failing. Behaviour change: a handler that starts no run also waits for the upgrade (before, it was delivered on an un-upgraded store), and a handler's side effects before a refused run are no longer repeated at every retry. A work store that belongs to no bundled storage has no gate and delivers as before. A detached launch is marked released only when its own store refuses (a launch of a run that is erased or canceled is deleted first); a refusal from another store is decided like any other failure of a launch (deleted when the run has no past, parked when it has one), and the operator line of the sweep names the launch's own error and says what this process had done to the record by the time the line was printed: `it waits for \`gnl upgrade\``, `removed`, `parked; see \`gnl pending\``, `released; a later sweep continues it` (given back by the launch's cleanup without a decision), or `its record was not changed here` (two narrow cases can leave that wording although a write of this process lands: a give-back retried in the background, and a `start()` of the same run that takes the released record before the line is printed). Inside an agent run, a tool whose error is `UpgradeRequiredError` from another store is now reported to the model as a failed tool; before, the execution was released. A consumer or worker given a work store that belongs to no bundled storage has no own run store, so such a refusal is an ordinary failed attempt.
+
+**A scheduler fire refused by its own store counts as missed; a drained fire is continued.** Behaviour change. Before the scheduler freezes a new occurrence for a fire, it asks its own store's upgrade gate; when the store is not upgraded (or cannot be asked), nothing is written to the trigger: no frozen occurrence, no attempt. After `gnl upgrade` the trigger reads exactly as if the process had been down for those slots, and its misfire policy decides what runs (measured before: a minutely trigger refused over 5 slots ran 2 bodies after the upgrade, the frozen first slot and the latest; plain downtime runs 1). An occurrence that is already frozen is never given back: a fire released by a drain (`RunDrainedError`) was born and is in flight, so it keeps its slot and its run id and is continued (2 bodies after a drain is correct: the drained run, then the misfire policy's slot); a fire whose run was born and whose continuation is refused, or whose occurrence an earlier version froze, keeps both too. A refusal by another store's gate is an ordinary failed fire; a refusal by its own store spends no attempt. A fire of an already frozen occurrence whose birth fails with an ordinary error asks its own store's gate before the attempt is spent: a store that serves spends it as before, a store that refuses releases it, and a store that cannot be asked spends nothing (below).
+
+**A refused trigger and a refused detached launch back off, and say it once.** While the scheduler's own store refuses a trigger's fire, that trigger is asked again after a gap that doubles from the poll interval (`pollMs`) to 32 x it; while a detached launch's own store refuses it, the sweep launches that run again after a gap that doubles from `sweepMs` to 32 x it, counted from the start of one launch attempt to the start of the next, so the attempt's own store reads and failure path do not lengthen it (measured before: 59 warning lines a minute for each, about 1250 statements a minute on Postgres). The backoff is kept in the process's memory, not in the stored record, and covers only the refused trigger or run: other triggers, other runs and empty polls keep their pacing. After `gnl upgrade` the unit runs within one capped interval. The warning is printed once per refusal period (a later fire or launch that starts ends the period). When the own store cannot even be asked (its mark cannot be read), for a trigger or a detached launch, nothing is spent and the line names the first line of the error that made that question fail, does not say `gnl upgrade`, and is repeated at most once a minute while the question keeps failing; before, the detached line said the run waits for `gnl upgrade`, and a trigger spent an attempt. For a trigger this holds for a new occurrence and for one already frozen alike: it stays `pending` (never `failed`, whatever `maxAttempts`), is asked again with the same backoff, and fires by itself, once, when the mark reads again. A frozen occurrence whose birth fails because the gate's own mark read failed once is that same case (nothing spent), even when the next read succeeds; before, the scheduler asked again, got "served" and spent an attempt. Why a trigger waits is in the scheduler's log for this release (the lines above): the scheduler keeps no per-trigger record of it, and `listTriggers` shows `lastError` / `lastErrorAt` only on a failed trigger, as before. Studio shows the cause with the new tables. `TriggerInfo.noticeKind`, added while this release was in progress, is removed; it was never released. The once-a-minute line is kept per trigger, also when another process fires the trigger meanwhile. Known limit of this key-value phase: an erasure (of a person or an organization) that lands while a scheduler is between freezing a fire and starting its run does not stop that run: the run is born and its body runs on the erased owner's input; and the `sched:fail:` and `sched:budget-skip:` records of a fire, and its fire-lock key (`…:fire:lock`), can be written again after such an erasure. The new tables in this release close all of it: a birth and every record a worker writes become writes of the job/trigger row, which an erasure deletes first. Other store errors are an ordinary attempt, as before. With `createScheduler({ backoff: true })` the loop's idle backoff does not add up with a refused trigger's gap: while a trigger is refused the loop polls at `pollMs`, so after the upgrade it fires within 32 x `pollMs`. The maxCatchup line ("missed occurrence(s) were not run") is said once, when the occurrence is frozen after the upgrade, not at every refused attempt. A refusal period ends when its trigger is removed, paused, failed or done, or when another process fires it (its stored fire count or next time moved on): with `backoff: true` that process's loop then slows down as one never refused. The queue and the events consumer are unchanged.
+
+**The semantic duplicate gate sees an attempt whose outcome is open.** With `sideEffectDuplicates.semantic` on, the
+call's semantic record is written when its attempt starts, before its body can have any effect, and is provisional while
+the outcome is open. A later call that asks for the same work in other words, while the earlier one is in its body, died
+there, or threw unanswered, is stopped and asked, in words that say the earlier one has not finished and may have run
+(measured on 0.18.0 and the previous tip: the second call's body ran, one order paid twice). The record becomes the final
+one on success (a body's, `recover()` "done", a late report, a person's "it happened"; `ttlMs` then counts from the success,
+while provisional from the attempt's start) and is removed when the call is settled as not run (a plain failure, a
+`ToolDidNotRunError`, `recover()` "not done", a person's "it did not run"); nothing else removes it. The judge arm and the
+`confirm` decoration treat it as a candidate like a final one. A call whose earlier attempt was settled as not run meets
+the gate as a first call again. Two calls of one step that start together: the one that starts later is asked. A "yes" to
+the question writes today's "different work" record for the pair, and neither call of that pair is asked about the other
+afterwards. Cost, semantic layer on: one conditional write at each attempt's start and one candidate scan after it
+(`listKeys` over the thread's semantic records); semantic layer off: none, and nothing changes.
+
+**An approval answers the question as it was asked.** A `confirm` question that names the same work as unfinished
+("has not finished — it may have run") or names nothing is no longer the question when that work has completed since: the
+approval does not run the call; it is asked again, with the duplicate warning, under a NEW identity
+(`<toolCallId>~q2`) — the old approval is spent and can never let the call run. An unfinished twin that is still
+unfinished when the approval arrives and whose holder is dead or unknown (a store without process liveness), or one settled
+as "did not run" since, leaves the approval standing: the call runs once (it used to be asked the same question again, with the
+same id, without end). A twin still unfinished whose holder is known alive (an attempt of the same process included) is
+running right now: no answer is taken while it runs — the call is asked again, under a new identity, saying so. The interrupt carries `twin`
+(`none`, `in-flight`, `completed`). `gnl resume --approve` and `resumeRun` are the approval surface; `gnl pending` does not
+approve.
+
+**An approval answers only the question it was asked.** When any approval of a side-effecting call arrives — a `confirm`
+question, the semantic gate's own, one that named its twin; through `runDurable`, `resumeRun`, `gnl resume` or REST — the
+duplicate gate (exact and semantic) runs again, and the call is claimed before the twin is read: a twin that appeared since
+the question, one that completed, or one whose holder is known alive means the call does not run on that approval and is asked
+again, naming the twin, under a new identity (`<toolCallId>~q<n>`). An approval binds to the question's identity: one given
+for an earlier question (the old identity, or the provider's bare id after a re-ask) never answers a later one. The first
+question still answers to the provider's id. `gnl resume` runs with the deployment's own `limits`, so the semantic layer's
+embedder is live on resume. A `ttlMs`-expired record no longer blocks the provisional record of a new attempt of the same
+arguments. Two paraphrase twins that start together: the one whose check finds the other's record is asked; an attempt that has
+passed its check says so on its record, and a later one is asked whatever its date.
+
+**A reused run id with new input now says so.** Starting a run with an id that already exists and a different
+prompt, messages or input has always returned the old answer without calling the model, and printed nothing; a
+caller that reused one id for new content got old answers with no hint why. The behaviour is unchanged. Now, the
+first time a process sees it for an id, it prints one `console.warn` that says what happened, why (a run id is the
+identity of one request, so a repeat means "retry that request"), and how to fix it, with an example
+(`runId: 'order-42-v2'`). It is said only for a request that CARRIES content (a prompt or messages) for a run
+started earlier, where `strictInput` refuses, with the same exceptions (a system-text-only change, the run's own
+recorded content, an answer to a question the run asked and has not answered yet); never for a first start, and never for a request that
+brings no content of its own (below). It never contains the input, and it is said only for a request the engine admits: a
+request refused for its owner or identity is refused first, warns nothing and does not use up the warning. The sentence is true for the run's state: a
+finished run "returns its recorded answer"; a run not finished (waiting for an answer, failed) "continues with the
+input it began with" (one read of the run's outcome, made only the first time an id is warned about). Where the
+caller did not choose the id, it names what that caller can change: the A2A door (`a2a:<messageId>`) names the
+`messageId`, the chat route (`<conversation>:<message id>`) the message id, never a `runId` they never sent. Printing
+it is best effort: a `console.warn` that throws does not fail the call. To silence it, send new content under a new
+run id, or opt into refusing with `strictInput: true` (which keeps its `409 run_input_mismatch` and prints no extra
+warning). The same warning covers a workflow run (`gnl.runWorkflow` with a raw id, and a standalone `wf.run` over a
+durable journal): the input is fingerprinted once per start, in the form a store keeps it (its JSON form, keys in
+any order: a `Date` and its ISO text are the same input), into the run's birth record, which that write already
+makes (no extra read or write). Measured, in-memory, one start: about 12 ms for a 1 MB input and 110 ms for 11 MB
+(before: under 1 ms; the fingerprint alone is 7 ms and 85 ms). An input with no JSON form (a cycle, a top-level
+function) has no fingerprint: it starts as before and is never compared. A workflow used as a step of another
+(`asStep`) runs inside its parent's run and is not a start. A resume that brings input is compared too, on every
+path — a raw run id, a `workKey`, and the `critical` profile — with a warning only: what those paths refuse today they
+keep refusing. After the call is admitted, on all three: a request refused first (a run that is busy on the `critical` profile, an identity or owner
+refusal, `maxSteps` on a workflow that cannot step through) says nothing and does not use up the warning; once the body has
+started the warning is given however it ends. What is compared: on a raw id, the fingerprint of the input's JSON form, kept
+in the run's birth record. On the `critical` profile and a `workKey`, a start takes no extra digest for plain input — the
+one `run_input_mismatch` has always used is kept on the birth record and the resume's own is compared with it; "plain"
+means the digest of the input and its JSON form say the same thing, so two plain inputs with the same digest have the same
+content: an input is NOT plain if it holds, anywhere, a function value or a `toJSON` method (a `Date` included), a boxed primitive (`new String`, `new Number`,
+`new Boolean`, also one from another realm), a `Map`, `Set`, `RegExp`, `URL`, a `__proto__` key, `NaN`/`Infinity`, or text
+carrying the engine's internal type tag (text that spells the escaped tag, a backslash followed by `u0000gnl:`, counts too: it is not told apart from the tag in the serialised text). "Plain" is an allow-list by type, not a list of bad shapes: only `null`, a boolean, a finite number, a string, a plain object and a plain array are plain; every function (a class, a bound function, a function `Proxy`, a `Function` subclass) and every symbol is not, decided by `typeof`, running nothing; `undefined` is not plain only as the whole input (no input at all), while as an object field or an array element it is plain, since both forms drop the field or write `null` for the element. An object is plain only if it is not
+a `Proxy`, its prototype is `Object.prototype` or `null`, and it has no own accessor, no own `toJSON` of any kind (enumerable or not) and no own
+`__proto__` key; an array is plain only if it is not a `Proxy`, its prototype is `Array.prototype` and it has no own `map`,
+`constructor` or `toJSON` (the only things the digest and `JSON.stringify` read besides `length` and the indices). So a class
+instance, a `Proxy` (of an object or an array), an array subclass, and an object or array from another realm (`vm`, a test
+runner that isolates realms) are NOT plain — the cross-realm case by design. The array test is O(1); an own symbol key, an own
+non-index key and holes do not change the digest and stay plain. Known residue, stated honestly: an own getter on an array INDEX
+(reachable only through `Object.defineProperty`, never from JSON) stays plain, because the base runs the same getter and finding
+it means scanning every index; and a process-wide monkeypatch (a patched `Array.prototype.map`, `Array[Symbol.species]`) is out
+of scope, as it changes every array in the process, not one input. Large plain inputs cost 17% to 30% more peak memory during the digest (a list of the objects the walk entered, alive for the call). An input that is not plain because it holds a function value, a symbol or an own `toJSON` method keeps none; one that holds a `Date`, a class instance or a `Proxy` keeps the list for the call as well (measured: +13% to +18% peak memory on rows with dates). Residue: input that changes itself while it is being digested (for example a getter that deletes itself) may be judged plain; the only effect is an extra warning. A `Proxy` is walked once by the content fingerprint. An input that is not plain takes a second digest, of its JSON form, and is
+compared in that form. A resume that brings input takes the base's own digest of it first, as the base does, so an input the
+base refuses (a `toJSON` that returns itself, nesting deeper than the digest goes) is refused with the same error, no step
+runs and nothing is warned; only the resume of a run STARTED with a non-plain input takes the JSON fingerprint as well (one digest
+more than before, on that call only). Measured, a fresh `critical` / `workKey` start with a non-plain input costs a median
+about 0.25 ms more at 10 KB (+47%) and 27 ms more at 1 MB (+57% to +69%) of CPU than before. Plain input costs CPU too, because the allow-list looks at every object and array: measured in one process, the trees taking turns, median of 15 rounds, on a shared machine, against the code before K-7b, `argsHash` on a 0.9 MB object-heavy input (4000 records, about 14 keys each, three nested objects) is +17% to +24% (about +4 to +6 ms) and a fresh `critical` start +16% to +24%; on a 1 MB array-heavy input (5600 rows of arrays) `argsHash` is +7% to +23% (about +3 to +4.5 ms) and a fresh `critical` start +4% to +16%. Most of the object-heavy cost is one descriptor read per key, which is how an own accessor is found without running it. Small inputs are within noise: in processes run in turn (a 100 B, 10 KB and 1 MB input; 400 starts per process at 100 B and 10 KB, 40 at 1 MB), `critical` +1 µs, +77 µs and -0.1 ms, `workKey` +19 µs, +12 µs and +3.8 ms, measured before the allow-list was widened to every object and array, on a busy machine where the same cell moves by about as much between runs. The accepted silences, where the engine cannot be sure and a false warning is worse than a missing one: text that
+differs only by Unicode canonical equivalence (`critical` / `workKey`); two keys of one object that differ only by Unicode canonical equivalence (one written composed, one decomposed), which the digest folds into one key (the later wins), so content that differs in them is not told apart (as in the digest this change started from); a plain recorded input resumed with a non-plain one
+(a `Date` where the start held its ISO text, text carrying the tag, an object or array `Proxy`, an array subclass, a class instance, an object with an own accessor or own `toJSON`, a function value, or a cross-realm array or object
+where the start held plain data); a run started before this change; a `Map`, `Set`,
+`RegExp` or `URLSearchParams`, which keep no content in JSON form; an input with no JSON form (a `BigInt`, a cycle). An
+input that cannot be digested (a cycle, a top-level function or symbol) fails as before, after the owner record is written,
+with the same error types. The workflow warning says only what is certain from what the engine reads anyway: a run whose cancel
+flag was already set says "the run was canceled; no step runs for the new input"; any other run of the engine's own
+workflow "continues from its recorded steps: steps already recorded keep their results, and steps that had not
+completed may run with the new input" ("To start fresh with new input, use a new runId"); a workflow whose step
+records the engine does not own receives the new input and decides itself what to do with it. The sentence is chosen
+once, from the object registered under the name: an adapter that hands its context to an engine workflow inside gets
+the second sentence, whatever runs in it. No step-level account
+is kept, so a healthy call costs what it did. An adapter that hands a derived input to an engine workflow is compared
+once, at its own run id. A run started before this
+change has no fingerprint, so it never warns. Two more places now say it. A queue job: a second `enqueue` (or an
+entry of `enqueueMany`, or `ctx.enqueue`) with the same job id the caller chose and a different type or payload
+warns with the job id and says which of the two differs; the first job still wins and runs once with its own
+payload. A job with a caller-chosen id now carries a fingerprint of its payload (its JSON form), written in the same
+write that creates it (no extra read or write); the type is compared as it is. Its CPU time, measured per payload
+(in-memory, median of 7): 0.04 ms for 1 KB, 0.7 ms for 100 KB, 6 ms for 1 MB, 91 ms for 10 MB. A job whose id the
+queue generates is never compared, and takes no fingerprint. An id the queue generated itself pays nothing more, and so does a
+caller-chosen id that is new: the write that creates the job now reports whether the id was already there (see the
+store port below), and the stored job is read, to compare, only when it was (one read on a repeated id;
+`enqueueMany` reads only the ids its write reported as existing); a job stored before this change has no
+fingerprint and never warns. What an exact repeat of a 5000-job `enqueueMany` import (same ids, same payloads)
+costs, measured on one machine, base → now: Postgres 5021 → 10021 statements, 1.4–1.5 s → 1.8 s; MySQL 1.2–1.3 s →
+4.2–4.6 s; MariaDB 1.1–1.3 s → 4.1–4.3 s (the MySQL/MariaDB store writes that batch row by row once it meets an id
+already stored, to tell which existed). A channel's approval button (`@gnldev/channels`: Deny, then Approve, on one
+question) is an answer, not a new request: its decision job is never compared, and the first decision still stands.
+An MCP call: the same idempotency key with different arguments warns with the key the client sent, instead of the
+general `divergence` line it used to print (the first call's answer is still returned); that line is unchanged for
+an agent's own tool calls. The four places share one memory of the identities already warned about: at most 1000,
+the oldest forgotten first (a forgotten one may be told again), nothing persisted.
+
+**A request that brings no content is never refused for its input.** Fixed: `strictInput` (and the `critical`
+preset, and an id derived from a `workKey`, which always compare) refused with `409 run_input_mismatch` a call that
+sent no prompt and no messages, saying its input was "DIFFERENT", and so did a few answer turns. Such a call only
+continues the run with its recorded input, so it is no longer compared (`null` for `prompt`,
+`messages` or `system` counts as leaving it out, at every door — for deciding whether a call carries content
+only; the fingerprint stays the earlier formula on exactly what the call holds, and what reaches the model and the
+record is unchanged, so a run started before the upgrade and sent again as it was is not a mismatch): REST `POST /agents/:name/resume { runId }`
+without approvals (a finished or a waiting run), `client.resume`, `gnl.run(name, { runId })` and `runDurable` with no
+prompt or messages, an approval-only turn (an A2A reply on a task, a REST `/resume` with `approvals`), a
+sub-agent's question answered under a parent that made more than 500 tool calls (the answer was looked for among
+the first 500 tool records only), and an approval given with the provider's raw call id (`approvals: { call_0: true
+}`, the documented alias) with a grown body, which is now recognised as the answer it is. Such a call also pays no
+read for a comparison: answering a sub-agent's question no longer reads the parent's tool records to decide it. An
+approval counts as an answer only when it names a question the run asked and has not answered yet: a call that
+brings new content with an approval naming a call that asked nothing (by the provider's id or the engine's own,
+which used to be accepted under `strictInput`), or a question already answered, is compared like any other —
+warned, and refused under `strictInput`. An
+exact resend of the request that carried an answer (the same approvals and the same content: an at-least-once
+retry after a lost response) is not new content: it replays, with no warning and no refusal. It is recognised by the
+input fingerprint of the request that answered, now kept on the answer's own record, in the write that records it
+(no extra write). The same approval with other content is content. An answer recorded before this change has no such
+fingerprint, so a resend of it cannot be told from changed content: it is not compared (accepted, as before).
+Affects: hosts that relied on that 409 for a content-less call (nothing to change); a client that sends an answered
+approval again with other content (now warned, or refused under `strictInput`).
+
+**The work store port reports whether a created id already existed.** `WorkStore.appendReady` now resolves to
+`{ id, existed }` (it resolved to the id) and `appendMany` to one `boolean` per record, in the call's order (it
+resolved to nothing); `existed` is `true` when the record was there before that write, and of several creates of
+one new id at once exactly one says `false`. Every bundled store (in-memory, SQLite, Postgres, MySQL/MariaDB,
+MongoDB) answers from what its own write already knows (a conflict that inserted nothing, a returned row, a
+duplicate-key refusal, the existence check the write makes anyway), with no statement added on the path where
+every id is new; on MySQL/MariaDB an `appendMany` that repeats an id retries that part row by row, to tell the rows
+apart. Affects: code that calls `appendReady` or `appendMany` on a store directly and used the returned id as a
+string; and an author of a custom store, who MAY add the report (the type is `string | CreatedRecord` and
+`void | readonly boolean[]`, so a store that keeps returning the id, or nothing, still compiles and works).
+`@gnldev/durable` exports `oneExisted` and `manyExisted`, which read either answer. What a custom store pays
+if it does not add the report: it is read as "may have existed", so the queue reads the stored job for every
+caller-chosen id (one read per such enqueue, and one per such id of an `enqueueMany`) to compare its fingerprint;
+nothing else changes. The store conformance kit (`@gnldev/durable/testing`) has three scenarios for the report;
+a store that does not report is not failed, it prints one information line.
+
+**A run id that retention swept is not silently run again.** Retention deleted a run's records, and with them
+the memory that made a repeat of the same id a replay: a late retry, a queue redelivery, a trigger whose state
+was repaired or a client's second `POST` read as brand-new work and repeated its side effects. Every swept run
+now leaves a tombstone, written in the same atomic write as the deletion, and the id is refused where a run is
+admitted.
+
+### Breaking — upgrading from 0.18
+
+**The upgrade order:** stop every 0.18 process, run `gnl upgrade`, then start the new version; running 0.18 and the new
+version side by side on one store is not supported.
+
+- **The durable log is the store's.** `appendLog`, `listLog`, `countLog` and `consumeOnce` keep their names and
+  results; a line is an `ext_records` row of the namespace its `ns` names (`__alert__` → `studio:alert`, `__lab__` →
+  `lab:scenario`/`lab:exp` by the id's `scenario:`/`exp:` prefix, any other → `log:<ns>`). `appendLog` and `listLog` over
+  `__audit__` (the audit table, `appendAuditLine`) or a namespace of a typed table (`mem`, `sched`, `qjob`, …) are
+  refused with a `TypeError`; an id under `__lab__` without its prefix is refused. A `consumeOnce` marker is
+  `<ns>:<id>`, the record of that namespace; a marker with no `:` is refused. `sweepLog` sweeps every namespace on the
+  store, and a `markerFor` marker is deleted by its exact key (`deletedMarkers` counts 1 per marker found, no longer
+  every key the marker prefixes). A journal with no store port is refused (`StorePortMissingError`).
+- **A dataset case's score memo is the store's `evals:memo` record** (keyed `<scope>:proc:case:<id>` as before), not a
+  journal key.
+- **`purgeResource` on a journal with no store port is refused** (`StorePortMissingError`) instead of erasing that
+  journal's own person-keyed keys.
+- **`gnl upgrade` upgrades from 0.18 only.** A store written by an earlier release is refused with "upgrade to 0.18
+  first": run 0.18's `gnl upgrade`, then this release's.
+- **`RunStatus` gains `'pending'`; a run that never started says so, and a waiting workflow reads `suspended`.**
+  - **What reads `pending`.** A run record opened ahead of its work (a queued job's run, a schedule fire, a batch
+    item, a fork's birth record, a primitive's first write under an id nobody began) that was never admitted and has
+    no outcome reads `pending`, not `completed` (before, it read `completed` while it waited and after its job ended
+    without starting it). Code that switches on a run's status, or treats every status but `completed` as one it
+    knows, must handle it; the status filters (`listRunsPaged`, REST and Studio `?status=`, `gnl runs --status`)
+    accept it, and the open-run set (`OPEN_RUN_STATUSES`) includes it. `@gnldev/a2a` maps it to the task state
+    `submitted` (`A2ATaskState` gains it); `@gnldev/lab`'s `TurnClass` gains it.
+  - **A run is admitted when it starts**, so it never reads `pending` once it ran: an agent run at its entry, a
+    stand-alone workflow at its `beginRun` (a fire's and a fork's record included), a network run at its start
+    (`runNetwork`, `gnl.runNetwork`; a queued job's or a fire's record included), a batch item's run when the item
+    starts.
+  - **A run that never started takes its job's ending.** A job dead-lettered (`fail`) or reclaimed in doubt reads
+    `failed` with the job's error text; a cancelled job (or a holder that finds its job cancelled) reads `canceled`; a
+    fire that exhausts its retries reads `failed` with its last error; a plain job that ends `done` without starting a
+    run (its handler never called `ctx.run`) reads `completed`, its run being the job's work; a lease reclaimed after
+    its job finished gives the record that job's ending, and `canceled` with the cancel reason
+    `{ kind: 'job_removed' }` when the job's row is gone; a job moved without starting its run ends its old record
+    `canceled` with the cancel reason `{ kind: 'job_moved', to: <the copy's run id> }`, in the move's transaction, and
+    the copy's record is `pending` and takes the copy's ending. Each is counted as that ending (`org_run_counts`,
+    `org_usage`).
+  - **A batch item's run ends with the item:** an item done, replayed, skipped or denied reads `completed`, a failed
+    one `failed` with its error text (a later run of the batch that succeeds reads `completed`), one canceled while it
+    runs `canceled`; a suspended item stays `running` until it is answered. A batch run refused on another caller's
+    item ends no record. The batch's own item report is unchanged.
+  - **A network run writes its ending** (`runNetwork`, `gnl.runNetwork`; before, it read `running` after it ended):
+    `completed` when the router answers, `failed` with the error when it fails (its setup included), `canceled` when
+    canceled; a run whose member waits reads `suspended` (below). Counted as that ending, as an agent run's.
+  - **A stand-alone workflow run writes its ending** (`runResumable` and `run` on a store; before, it read `running`
+    after it ended): `completed` in the transaction that writes its workflow status `completed`, `failed` with the
+    error when a step's error ends it, `canceled` when canceled. Counted as that ending, as an agent run's. A workflow
+    nested as a step (`asStep`) is a step of its parent run, not an ending.
+  - **A workflow waiting for input reads `suspended`.** Its wait is counted in the run's suspended count while it
+    waits (added and taken off in the transactions that write and leave the wait), so every reader of `suspended`
+    shows it: the run lists and their status filters, the per-organization counters, `gnl runs`, Studio; a workflow
+    past its wait does not. The retention sweep treats a waiting workflow like a suspended agent run: kept under
+    `keepSuspended` (the default) and swept only past `suspendedTtlMs`.
+  - **A parent reads `suspended` while a child down its chain is suspended (waiting for a person or for its time).**
+    A network whose member, an agent whose sub-agent, or a run whose workflow-tool run reads `suspended` (a
+    question, an approval, a workflow's wait for input or for its time), at any depth, reads `suspended`, and leaves
+    it when the child leaves it: answered, canceled, timed out, erased or swept, or the child ends (before, a network
+    read `running` while its member waited). The child's status change moves its parent's suspended count by one in
+    the same transaction (the new `runs.waiting_children` column holds the children's part), so the run lists and
+    their status filters, the per-organization counters, `gnl runs`, Studio and the retention sweep (a parent kept
+    like a suspended run; its preview models the drop when it deletes a waiting child) all read it. Only a parent
+    in the child's own organization is moved.
+  - **The upgrade.** Every run `gnl upgrade` carries is admitted and keeps the status 0.18 showed (a run with no
+    `:input` record and no outcome, which 0.18 listed `completed`, reads `completed`), except the birth record of a
+    queued job with no finishing marker or of a schedule fire its live trigger has not started yet: those are still to
+    start and read `pending`. A workflow run carried while waiting for input reads `suspended`, and a resume through
+    today's API completes it. A carried parent whose carried delegated child waits reads `suspended`, whichever of the
+    two is carried first.
+    A carried run is entered with an attempt of this version when it is resumed, so it ends as a fresh run does. A
+    carried network left mid-step (its last record routes to a member whose step has no record) reads `running`, as
+    an interrupted network of this version does; 0.18 showed it `completed` only because it never wrote an outcome.
+- **An upgraded call names the side records it holds.** 0.18's tool records planned no side records, so an upgraded
+  call's row named none of the duplicate marker, cross-channel id or semantic record it held; a 0.18 marker left
+  standing over a call that failed (a kill between the failure and its release) still said "already succeeded" after
+  that call was answered "it did not run", and a later duplicate was refused for work that never ran. The upgrade now
+  gives the holding call's row the part of its plan that names each such record (`tool_calls.side_records`), so every
+  answer reaches them.
+- **The upgrade's steps are new; 0.18's step names are refused.** `UPGRADE_STEPS` and `FORMAT_STEPS` list the new
+  upgrade's steps: `legacy-rename`, `legacy-debt-notes`, `legacy-counters`, `legacy-tombstones`, `legacy-runs`,
+  `legacy-windows`, `legacy-sides`, `legacy-executions`, `legacy-questions`, `legacy-request-totals`, `legacy-threads`,
+  `legacy-vectors`, `legacy-working-memory`, `legacy-cache`, `legacy-jobs`, `legacy-triggers`, `legacy-events`,
+  `legacy-metrics`, `legacy-organizations`, `legacy-budget`, `legacy-pricing`, `legacy-policy`, `legacy-agents`,
+  `legacy-mcp-pins`, `legacy-idem-ledger`, `legacy-suggestions`, `legacy-staff`, `legacy-journal-delete`, `legacy-drop`;
+  no 0.18 step name remains. `storage.upgrade({ only: [...] })` and `gnl upgrade --only` with a 0.18 step name
+  (`run-status`, `schema`, `thread-records`, `run-tombstones`, `relations`, `verify-relations`) are refused, naming the
+  steps the store has. `queueUpgrade` returns the queue's step (`legacy-jobs`) and `schedulerUpgrade` the scheduler's
+  (`legacy-triggers`, replacing `scheduler/misfire-default`); `registerUpgradeSteps(storage, [queueUpgrade])` keeps
+  working. The scheduler's step is no longer `afterOlderGone`: the whole upgrade from 0.18 already requires every 0.18
+  process stopped (the upgrade order above), so no step of it can wait for them on its own, and a 0.16 poller can no
+  longer misread a rewritten record — the triggers move into the store's tables, which no earlier version reads. `upgradeTriggers(journal, { dryRun })` keeps its name, option and result: it runs the upgrade's
+  `legacy-triggers` step, and `migrated` lists the triggers 0.16 stored as `misfire: 'skip'`, carried as "none named".
+- **`gnl doctor` no longer reports "ghost runs"** (a run derived from a key that no run wrote): no such run can exist on
+  the new tables. `gnl upgrade` reports the old keys it could not place.
+- **A step named in `only` needs the steps before it.** `storage.upgrade({ only })`, `gnl upgrade --only` and
+  `upgradeTriggers` refuse a step whose earlier steps (in `UPGRADE_STEPS` order) are neither done nor named in the same
+  `only`, naming the missing steps; nothing is written. Run `gnl upgrade` first, or name those steps too.
+- **`gnl upgrade` runs the store's own steps, then reads the work in hand.** As in 0.18: the store's format steps
+  (`FORMAT_STEPS`, every step of the upgrade from 0.18) run first, since they carry and decide nothing — a call in doubt
+  becomes this version's call in doubt, a run under way stays under way — and `gnl pending` reads them right after. A
+  call in doubt or a run under way then holds every remaining step but an online package step (exit 2, "Not upgraded
+  further"). A 0.18 store is upgraded with or without work in hand, and loses none of it (it used to be refused
+  whatever it held, even with nothing in hand). `--only` that leaves some of the store's own steps out holds the rest.
+- **`gnl doctor` prints the held runs**: per owner (`queue`, `scheduler`), the runs it holds (`held_by_owner`), in total
+  and per organization, with `gnl runs release-held --owner <owner>` when that package is not installed.
+- **A tool call's exactly-once records are read and written only through the store.** The semantic layer's pair
+  rulings — a person's "different work" tomb and the judge's cached verdict — are `semantic_pairs` rows (the tomb is
+  read with the new `toolCalls.hasSemanticTomb`, in either order of the pair; the verdict through
+  `readJudgeVerdict`/`recordJudgeVerdict`, the winner's verdict returned to every worker), and the judge's per-run budget
+  is `judge_slots` (`claimJudgeSlot`). A call's record, its late reports, its duplicate marker, cross-channel id and
+  semantic record are read from the store's rows only: a 0.18 journal record of a call (`<run>:tool:<id>`,
+  `<run>:proc:dup-…`, `xid:res:…`, `xthr:<t>:sem-…`, `…:semtomb-…`, `…:semjudge-…`, late reports) is no longer read or
+  answered (`gnl pending`), and is converted by `gnl upgrade`. Removed exports: `semTombKey`, `semJudgeKey`,
+  `SemJudgeRecord`, `writeXid`, `readXid`. A journal without a store port is refused by the batch preflight's
+  cross-channel read (StorePortMissingError) instead of read as a journal.
+
+- **The lab's saved scenarios, the evals' datasets, the optimizer's kept replays and the Studio lab's kept experiments are
+  the store's records** (`lab:scenario`, `evals:dataset`, `evals:experiment`, `optimizer:exp`, `lab:exp`). A scenario of a
+  person is a `person_records` row under that person (`purgeResource` and `eraseSubject` delete it); one that names no
+  person is an organization record. `scenarioKey()` now returns the record key `<agent>:<id>` inside the namespace, no
+  longer a journal key (`kept:res:…`, `__lab__:scenario:…`). `deleteScenario` no longer throws "this journal cannot
+  delete": it always deletes through the store. The lab reads a thread's owner from the store without writing it. The 0.18
+  records are carried by `gnl upgrade`, in its step `legacy-suggestions`: a person's scenario (`kept:res:…:lab:scenario:…`)
+  into that person's records, the others (`__lab__:scenario:`, `ds:def:`, `ds:exp:`, `__optimizer__:exp:`, `__lab__:exp:`)
+  into the organization's records, and an experiment on a run (`<run>:derived:lab:exp:…`) labelled with the run's id, its
+  family and its person as its run's row holds them, so the run's purge and the person's erasure delete it. The step's
+  report lists a record of an organization the store could not hold (it stays in the journal) and drops one about a person.
+  The same step carries Studio's managed workflows (`__studio_wf__<name>` → `studio:workflow`), agent versions
+  (`__studio_agent__:<name>` → `studio:agent`) and alert markers (`__alert__:<id>` → `studio:alert`, `{ id, payload, at }`),
+  each in its own scope; a workflow 0.18 deleted (a `null` value) carries nothing.
+- **Studio's managed workflows, managed agent versions and alert markers are the store's records (`@gnldev/studio`)**
+  (`studio:workflow`, `studio:agent`, `studio:alert`), in the caller's organization; the `__studio_wf__`,
+  `__studio_agent__:` and `__alert__:` journal keys are no longer read or written. Deleting a managed agent deletes
+  exactly its record. An alert marker is inserted first-wins, and only the request that inserted it posts the webhook.
+  Studio can write when the host gave it a store (the reader carries the store's port), no longer when the reader has
+  `get`/`put`: a reader without a port is read-only (the purge, retention, orphan, scheduler and workflow-run routes
+  answer 501 "requires a store"). Whether a run is visible to the caller is always read on the store; there is no
+  "read-only, so visible" answer any more.
+- **`scoreRun` memoizes whenever the reader is the store's** (`@gnldev/evals`), decided by the store's port, no longer by
+  `get`/`put`. `saveExperiment` and `listExperiments` (`@gnldev/optimizer`) take any store-made journal; one without a
+  port is refused (`StorePortMissingError`) instead of answering `undefined` / `[]`. `ScenarioJournal`
+  (`@gnldev/lab`) is a `JournalReader`. The server's `/ready` asks the store's `ping` only: a journal without a store
+  port is not ready (503). The scheduler's unused two-key trigger writer is removed.
+- **The queue's jobs are the store's rows (`@gnldev/queue`).** A job, its lane, its lease, its kind's slot and the
+  worker presence are rows of the store's queue tables; `enqueue`, `enqueueMany`, `retryJob`, `cancelJob` and `moveJob`
+  still take `storage.work` (an organization's `ctx.storage.work` is still refused by `enqueue`). The 0.18 jobs are
+  carried by `gnl upgrade`. What changes for a reader: `JobStatus.status` also reads `running` (a worker holds the job)
+  and `moved` (`moveJob` gave the system job to an owner); a job's due time and its retry delay are judged on the store's
+  clock, not the worker's; `maxDepth` counts the organization's LIVE jobs (waiting, pending, running), no longer every
+  job it ever had; a handler that finished after its worker lost the job makes it `done` at once (a fact), whoever holds
+  it; `retryJob` on a dead letter whose run was swept or erased is refused at the call (`RunSweptError` /
+  `RunErasedError`) instead of at the redelivered attempt; `listAllJobs` orders the organizations by their id. Removed:
+  `moveLegacyJob` and the steps `queue/lanes` and `queue/lanes-cleanup` (a 0.16 log still holding jobs is refused by
+  `gnl upgrade`, naming 0.18's `gnl upgrade --only queue/lanes`); `queueUpgrade` stays registrable and returns the upgrade's `legacy-jobs` step.
+- **Batches are the store's rows.** A batch's plan, its items and its report are rows of `batches` and `batch_items`;
+  the `batch:<id>:plan` and `batch:<id>:report` journal keys are no longer written. `purgeBatch` writes the batch's
+  tombstone first, so a run of a purged batch id is refused (`BatchPurgedError`) and an item of a batch purged while
+  it runs is not born; a purge cut short is finished by calling it again.
+- **The upgrade notes are the store's rows.** `markUpgradeDue` writes a debt note (a `blocked` step in
+  `schema_migrations`); `clearUpgradeDue` moves it to `done`; the `__upgrade_due__:<step>` journal keys are no longer
+  written or read.
+- **The audit trail is the store's `audit_log` rows (`@gnldev/studio`, `@gnldev/server`).** Studio's and the server's
+  audited actions write a line of the store's audit table, no longer an `__audit__:<id>` journal record (`listLog` and
+  `countLog` of `__audit__` find nothing new). A line has its own columns (`reason`, `acting_as`, the target and its
+  kind) and an id that is a random hex id; lines are ordered by their time, never by the id. A line is filed under the
+  organization it is about (the root when none): an organization's `GET /audit` counts and scans that organization's
+  lines, not the platform's, so it shows more of its own lines when others are busy; the operator's view merges every
+  organization's lines and the root's. The journal given to Studio or the server must be a store's (a hand-made journal
+  has no port; its audit lines are not written, best-effort as before). The audit trail's age sweep (`sweepLog` of
+  `__audit__`, Studio's retention sweep with `auditOlderThanMs`) measures age on the store's clock when no `now` is
+  given; through an organization's view it deletes nothing, as today. Every other `appendLog` namespace is swept as
+  before.
+- **An erasure ends in the store's erasure of the person, whole, with a receipt (`eraseSubject`).** After her threads and
+  runs, the store erases the rest of her rows (her triggers, jobs, batches, events, person records, side rows, the
+  personal columns of her answers, her suggestions), runs the erasers handed in (`jobEraser`, `triggerEraser`,
+  `eventEraser`, a developer's), anonymises her audit lines, and writes a receipt naming who asked with a keyed digest
+  of her id (the organization in the input; the key is `GNL_HMAC_KEY`, or one generated at the store's first start and
+  kept in the store with a warning, so the docs call these digests pseudonymous). An erasure of a person the store never
+  saw leaves only the receipt. The package erasers run inside it, after the store's own steps: on a bundled store the
+  person's jobs, events and triggers are erased by the store's own step and counted in `workRecords`, and `byEraser`
+  counts only what a package's eraser still found (so `byEraser.jobs`, `byEraser.events` and `byEraser.triggers` are
+  usually 0). A killed erasure is finished by calling it again.
+- **`jobEraser` accepts an organization's storage.** `jobEraser(withOrgStorage(storage, o))` was refused with the
+  remedy to pass the root storage; its work handle is now the store's, bound to the organization, so the erasure runs and
+  stays in that organization (it cannot reach the root's or another organization's jobs). `eraseSubject` and
+  `eventEraser` still take the root storage with `{ orgId }`.
+- **An owner holding a lone surrogate is refused.** A job's or a trigger's owner (`resourceId`, `orgId`) with an
+  unpaired UTF-16 surrogate (`enqueue(work, kind, p, { resourceId: 'u\uD800' })`) is refused with `StoreValueError`
+  (`ownerKey … holds a lone surrogate`), nothing written: it has no UTF-8 form, so no backend can store it the same.
+  Before, it was stored.
+- **`eraseSubject`'s report counts the store's rows.** `journalRows` counts table rows, not journal records: one record
+  of 0.18 may be several rows (a run's row and its details, a step and its late report), and a thread's messages held
+  by a separate memory store are added. `workRecords` counts the person's jobs and events only (0.18 also counted the
+  depth-index records). `memoryThreads` also counts the built-in basic memory's threads (0.18 counted them inside
+  `journalRows`). The report gains `erasureId`, the receipt's id.
+- **An erasure anonymises the person's audit lines.** A line about a person's account (`user.*`), run (a cancel, purge,
+  fork, approval or denial) or thread (rename, truncate, delete) carries the person it is about, read from the store's
+  row of the run or thread, never from the request (for a run's purge, a thread's deletion and a user's deletion, read
+  by Studio before the action removes the row); her erasure rewrites those lines to the keyed digest of her
+  id (0.18 left them in clear). Studio files a `user.*` line under the person's organization when the operator has none.
+  The line Studio writes after a user's deletion names the receipt (`target` the erasure id, kind `erasure`) and holds
+  counts only, never her id or her thread ids. An organization's purge anonymises its lines too.
+- **`purgeOrganization` runs the erasers inside the store's purge of the organization.** Each eraser's
+  `eraseOrganization` runs after the store has deleted the organization's runs, triggers, jobs and events, so with a
+  bundled store their `byEraser` counts are 0. The organization's budget settings and registration go with the store's
+  purge (its rows by `org_id`, `purged` last); a purge cut off part-way is finished by calling it again.
+- **`purgeOrganization` of an id with no organization row is refused** with `OrganizationNotFoundError`, before anything
+  is written (0.18 deleted what it found under the id and wrote the purge mark, which created the row). An
+  organization is registered, or has its row from its first run; a mistyped id is told so instead of reported done.
+- **A run read through an organization's view names the run by its own id.** `GET /runs/:id` and `readRun` through an
+  organization's view gave each entry the organization's physical id: `runId: 'org:acme:r-real'`, keys
+  `org:acme:r-real:model:0`. That was 0.18's storage showing through (an organization's records were keys under
+  `org:<id>:`). An organization's run is now its row in the organization's partition, so the entries carry the id the
+  caller named and started the run with (`runId: 'r-real'`, `r-real:model:0`), the same id every other read and door of
+  that organization uses. A reader that parsed the `org:<id>:` prefix off these fields reads the id directly.
+- **`adoptIntoOrg` (`gnl adopt-org`) moves the store's rows, in one transaction of the store.** The root's persons, its
+  threads with their messages, batches, observations, working memory and vectors, every run's rows, person records,
+  suggestions with their evidence, the cache, the extension records of the organization's namespaces and the counters
+  become the organization's rows; no id changes (0.18 renamed every key under `org:<id>:`). A row the organization
+  already holds refuses the whole adoption with `AdoptionConflictError`, nothing moved, naming `<table>:<key>` (0.18
+  named the journal key); a person both scopes hold keeps the organization's row, a cache entry stays the
+  organization's, a counter is summed into the organization's. A root run whose id the organization tombstoned refuses
+  as a twin. The organization is marked as having adopted the root, so an id erased or swept at the root stays refused
+  in it: a keyed tombstone and every erasure receipt stay at the root and are read from the organization (0.18 moved
+  every swept tombstone); a plain sha256 tombstone from 0.18 moves. An audit line about a person moves with the person
+  (0.18 left every line at the root); a line already anonymised, or about no person, stays. An organization being
+  purged, or purged, is refused, also under `allowUnregistered`. A root cache entry whose key begins `org:<id>:` is a
+  root entry and moves as one (0.18 read it as that organization's). Not yet moved by the store: jobs, batches,
+  triggers and their fires, and events stay at the root. The adoption is refused with the new `AdoptionBlockedError`
+  (code `adoption_blocked`), naming the first blocking row and writing nothing, also in the dry run, while the root
+  has a person being erased, a live deletion intent, or a thread being deleted or built (an erasure or a deletion must
+  reach every row it started on; `allowUnregistered` and `allowInFlight` do not skip it), or an unfinished job, a batch
+  item that has not ended, or a job's lease or slot (it would stay at the root while its run moves, and a later take
+  would run the run's calls again): finish that work, then adopt again. A root run still executing (status `running`,
+  or not completed with a model step, a call or the window row its call points at claimed `running`; the rule a thread's
+  deletion reads) refuses it the same way (`AdoptionBlockedError`, table `runs`, naming the run), as 0.18's "still
+  executing" refusal did; a run waiting on a person moves, and `allowInFlight: true` skips this check only. A moved run
+  keeps its execution state (`exec_*` columns: parked, released): it is the run's own row now, so a parked run is
+  answered in the organization (0.18 deleted the root's execution records, which were keyed by the scope).
+- **`purgeResource` and `eraseSubject` read no journal record of 0.18's person and thread families.** The ownership traces
+  `resthr:<person>:<thread>`, the thread owner records `thread:<t>:owner`, the working memory `mem:<thread>:working`, and
+  the person-keyed families `xid:res:` and `kept:res:` are neither read nor deleted on a store: they are its rows
+  (`threads`, `working_memory`, side rows, `person_records`), and `gnl upgrade` carries 0.18's. A root thread under an
+  `org:` id in a memory store kept outside the store is erased by the root only when no organization's view could have
+  written it; anything else is listed in `unreachedThreads`, never guessed (0.18 also took one whose root owner record the
+  root wrote).
+- **A person's erasure is never refused by a run a job, a trigger's fire or a batch item holds.** On a store,
+  `purgeResource` and `eraseSubject` (her threads included) erase such a run as an erasure does, instead of refusing
+  with `RunHeldByOwnerError` or `ThreadRunsHeldError` after part of her data was gone: the run goes with its `erased`
+  tombstone, so the fire or the batch item cannot start it again, and every unfinished job on it, hers included, is
+  ended `failed` as erased in the same transaction (a running job's holder writes nothing more). An operator's
+  `purgeRun` or `purgeThread` of a held run still refuses.
+- **`GET /retention/orphans` (`@gnldev/studio`) answers on a store.** It read through a bridge with no store port and
+  answered 500 on every store; it now reads the store-made view of the request's scope, as the other store routes do.
+- **Studio's `GET /scheduler/triggers` answers an organization only its own triggers.** On a store the route read
+  every organization's triggers, so an organization-bound request listed another organization's triggers, and with
+  `payloads:read` their `input` and `lastError`. An organization now sees the triggers set with its `orgId` (or
+  `caller: user(id, orgId)`); the root sees them all.
+- **`enqueue` and `enqueueMany` (`@gnldev/queue`) work again for an organization after its purge has finished.** On a
+  store they refused it for good with `RunOwnerDeletedError` labelled `purging`, though the purge was over. A finished
+  purge is a new tenancy, as for a run's start: the enqueue opens the organization again in its own transaction, its
+  purge mark kept, so a worker from before the purge still stops on it. Only a purge in progress refuses (`purging`).
+- **The cache is the store's `cache` rows (`@gnldev/cache`).** Every bundled store's `storage.cache` (and an organization
+  storage's) keeps its `get`/`set`/`delete`/`deletePrefix` and reads and writes the store's cache table; `createCache`
+  takes the handle as before, and a cache entry of `withOrgStorage(storage, o)` is the organization's own row. A cache
+  entry's expiry is read from the database's clock; an expired entry is no longer returned, and is no longer deleted by
+  the read that finds it; the retention sweeper's pass (`createRetentionSweeper`) deletes expired rows and finishes
+  unfinished batch purges, and its summary gains `expiredCache` and `finishedBatchPurges`. `adoptIntoOrg` no longer
+  moves cache entries until the store's adoption carries them.
+- **The MCP pin stores the full sha256 (`@gnldev/mcp`).** `mcpFirewall`'s description pin is a row of the store's
+  `mcp_pins` table holding the full sha256, not 16 hex characters (the reason still prints the first 16); pins are kept
+  per organization. A pin the upgrade cannot parse, or a server or tool name the table cannot hold, is kept and fails
+  closed (`require-approval`) until re-pinned. A hand-made journal given to `mcpFirewall` is refused
+  (`StorePortMissingError`).
+- **The scheduler's triggers are the store's rows (`@gnldev/scheduler`).** A trigger is one row of `triggers` and each fire
+  one row of `trigger_fires`; `scheduleWorkflow`, `pollScheduler`, `createScheduler`, `listTriggers`, `pauseTrigger`,
+  `resumeTrigger`, `unscheduleWorkflow`, `triggerEraser` and `scheduledForOf` keep their calls. The `sched:def:`,
+  `sched:state:`, `sched:fail:`, `<run>:fire` and `<run>:fire:at` journal keys are no longer written or read. A fire is
+  held on its row (a token, renewed while the workflow runs); a holder whose process is gone, or whose hold expired naming
+  no process, is freed by the reclaim pass at the start of a poll; a LIVE process that stopped renewing keeps its hold
+  until it exits (`gnl triggers release <id>`).
+  - A trigger is due by the store's clock, and the misfire calendar is read on it; `pollScheduler`'s/`poll`'s `now` is only
+    the time handed to `budgetGuard`. A trigger's error, deferral and retry times are the store's clock (D14).
+  - `sched:budget-skip:<id>` and `sched:busy-skip:<id>` are no longer written; read `TriggerInfo.deferrals` and
+    `lastDeferralAt` (a budget skip is logged) (D13).
+  - A fire refused at its run's birth counts as missed and does not keep its frozen slot (D2). Each entry of a fire is
+    counted; after `maxAttempts` entries the fire gives up and the trigger keeps its calendar (D3). A canceled fire ends
+    and the calendar goes on (D4). A fire whose run was deleted, erased or swept ends `run_deleted` (D5). Removing or
+    replacing a trigger cancels its running fire's run (D6, B12). A one-shot older than the `done` horizon is written
+    `done` (D7). A second runner of a fire's run is fenced on every preset (D9). `at` past 9999 and ids over 191
+    characters are refused (A31, A8).
+  - `moveTrigger` and `TriggerInfo.movedTo` are removed: `unscheduleWorkflow`, then `scheduleWorkflow` with the owner (D8).
+  - `TriggerInfo.input` of a trigger registered without one reads `null`.
+- **New command `gnl runs release-held --owner queue|scheduler`** (B23). **New command `gnl triggers release <id>`** (D11).
+  **New command `gnl triggers done-horizon-floor <ms>`** (D12).
+- **`pendingWork` (`gnl pending`, `gnl upgrade`) reads the store's own listing, per organization.** Each scope's calls in
+  doubt, running work and approvals are the store's listing of that organization (`reads.pendingWork`), plus what every
+  live process holds. Every organization the store holds is listed under its own `scope`, registered or not: an
+  organization nobody registered no longer appears at the root with `org:<id>:`-prefixed run ids. A claim the engine
+  concluded dead is listed in doubt, never as running, whatever its holder's process answers.
+- **A swept run's tombstone is the store's alone.** `sweepRuns` is the store's sweep: it picks runs by their own times
+  on the store and writes each swept run's tombstone in the run's own transaction; the journal sweep that ran after it
+  (over runs the store did not hold) is gone, and the sweep writes no `__run_swept__:<sha256>` journal key any more,
+  nor one when an old erasure fence ages out. `readRunTombstone` (the REST `POST /agents/:name/resume` route's `409
+  run_swept`, the scheduler's look past a swept fire id) reads the store's tombstone, the one the engine's own refusal
+  already read, so a run the store swept is answered as swept there too instead of `404`. A journal with no store port
+  is refused by both (`StorePortMissingError`) instead of being swept or read from its own keys. A 0.18 store's journal
+  tombstones (`__run_swept__:*`, `__run_erased__:*` and plain `<runId>:swept`) are carried onto the store by
+  `gnl upgrade` (its `legacy-tombstones` step), so an id swept before the upgrade stays refused; nothing reads the
+  journal keys afterwards.
+- **`gnl sweep`'s dry-run lists exactly what the sweep deletes.** The preview (without `--yes`) is the store's own read of
+  the sweep's selection (`previewSweepRuns`), where it used to rebuild the rule from each run's journal entries by their
+  timestamps, so it could disagree with the real sweep (which dates a run by the store's `ended_at`, last activity or
+  birth time). It now also lists a swept run's delegated sub-runs, which the sweep takes with it, and leaves out what
+  an owner holds and ghost rows, as the sweep does; `lastActivity` is the run's last activity on the store's clock and
+  `keptNoTs` is always 0. The JSON keeps its fields and adds `skippedGhosts` when there are any.
+- **A run's deletion is the store's alone, and so is the erasure fence.** `purgeRun`, `sweepRuns`, a thread's and a
+  person's deletion delete a run by the store's own deletion: its rows, the window rows it executed and its tombstone
+  in one transaction per run. The fence that stops a worker still running a deleted run is now the store's `erased`
+  tombstone of the run, written in that same transaction (before, a separate `__run_erased__:<sha256>` journal key
+  written before the deletion); every check a worker makes (at its entry, before each model step and side effect,
+  before its turn's messages, after its last write) reads the store, and a journal with no store port is refused
+  there (`StorePortMissingError`) instead of reading as "not deleted". A run deleted through its parent (a sub-agent
+  born while its parent was being deleted) is erased by its own settle with its own tombstone in one transaction, so
+  it is refused by its own id afterwards. `sweepRuns` turns an `erased` tombstone older than `olderThanMs` into a
+  `swept` one (the id stays refused) instead of deleting a journal fence. A deletion no longer writes or deletes the
+  journal's request-window records (`xreq:…`), per-run metrics keys, execution record (`__exec__:…`) or ownership
+  trace (`resthr:…`): nothing writes them any more. A 0.18 store's records of the first three are carried onto the
+  store by the upgrade from 0.18; its ownership traces are not (the `threads` row replaces them). What the journal
+  still holds of a run is deleted with it, as before: everything under its own id (`<runId>:…`: limit counters, judge
+  slots, duplicate markers, a scoring step's memo, a workflow's step records) and a workflow's registry record
+  (`wfrun:<runId>`). A 0.18 store's journal fences
+  are carried onto the store's `erased` rows by `gnl upgrade` (`legacy-tombstones`), so a run deleted before the
+  upgrade stays refused.
+- **An answer that arrives while its run executes in the same process is applied, not dropped.** A `createGnl` call
+  (or a door) carrying approvals or other answers for a run that this process was already executing (its retention
+  sweep had just continued it after another answer, say) was attached to that execution, which did not have the answer:
+  the question was asked again and the answer was lost. The call still returns at once, attached; its answer is applied
+  when that execution is done (the run is started again with it, one execution at a time), and its reader does not stop
+  at the pause in between. A sweep in a process no longer takes over a run that a start in the same process is admitting.
+  An answer that reaches a process while ANOTHER process executes the run is not covered yet.
+- **`purgeRun`'s `ownershipTrace` option is removed.** Passing it is refused by name. Whose thread a run was is the
+  store's `threads` row, which outlives the run.
+- **A journal with no store port is refused where it used to read as "nothing".** `hasRunningClaim` (and so
+  `runsInFlight` and the adoption's `assertNoRunsInFlight`) and a run's replay snapshot at its start now throw
+  `StorePortMissingError` for a hand-made journal instead of answering "nothing is running" / "no snapshot". A run's
+  running steps are read from the store's `steps` rows (`steps.readRunningSteps`), no longer from `proc:`/`tool:`
+  journal keys; a fork's free number is asked of the store (`reads.isRunRecorded`), no longer of the journal's keys.
+- **The upgrade carries a rolled-over run's handoff marker.** 0.18's `<run>:rollover` (`{ to, at }`) becomes the run
+  row's `rolled_over_to`, so `rolloverRun` asked again of the upgraded run hands over to the same run; its journal row is
+  deleted with the other moved rows. Before, it was counted under `deferred` and kept `legacy-drop` from running. A
+  marker with no run id is not carried and the run is listed in `marksUnreadable`.
+
+- **`gnl upgrade` is one-way: it removes the 0.18 journal rows it moved; back up the database first.** Each 0.18
+  journal row the upgrade copies into the new tables is deleted once every step of the upgrade is done (step
+  `legacy-journal-delete`, before `legacy-drop`), so a person's data is held in one place and erasing them reaches
+  all of it. A row the upgrade does not move (a record it lists as unreadable or not carried, a family it does not
+  carry) stays where it was. The deletion is resumable: an interrupted `gnl upgrade` finishes it on its next run.
+  Three thread records the upgrade does not carry are deleted the same way, because they hold a person's text or id
+  and nothing after the upgrade reads the old journal (so no erasure could reach them): the observer's and
+  reflector's memos `om:<thread>:proc:observe:<n>` / `…:proc:reflect:<n>` (their text is the carried observation), a
+  journal-kept working memory `mem:<thread>:working` whose thread already has a `gnl_working_memory` row (that row is
+  carried; the thread is listed in `journalWorkingNotCarried`), and the root's owner record and seen mark
+  `thread:org:<o>:<t>:owner|seen` of a thread placed in organization `<o>` (listed in `droppedRootRecords`; the
+  organization's own record decides the owner). The `legacy-threads` report counts the memos in `droppedBuilderMemos`.
+- **A store whose upgrade has not finished is not served.** A `gnl upgrade` stopped or killed after its first step
+  (`legacy-rename`) left a store that accepted new runs while 0.18's records were still in the renamed tables: an id
+  0.18 refused (its tombstone not carried yet) ran its side effect again. Until the upgrade has finished
+  (`legacy-drop` done, or `legacy-journal-delete` done when `legacy-runs` deferred records and `legacy-drop` keeps the
+  renamed tables for them), every bundled store refuses the database with `StoreUpgradeRequiredError`, before anything
+  is created, naming the renamed tables and the way through: run `gnl upgrade` again, which resumes.
+- **The upgrade's deletion reaches the 0.18 work store too.** The queue's jobs and the events carried into the new
+  tables stayed in `gnl_work_log`, `gnl_work_ready` and `gnl_work_kv` (and 0.9.0's job lease locks
+  `job:<id>:lease:lock` in the journal), where no erasure reaches: an erased person's job and event ids stayed. Step
+  `legacy-journal-delete` now also deletes the work-store rows the steps moved — the queue's lanes, ready set, depth logs
+  and markers, the events' logs, depth logs and markers, a developer's records, ready entries and `ackOnce` marks — and
+  `legacy-jobs` drops a carried job's lease lock with it. A row the upgrade did not carry stays: a lane record that is no
+  job record, a ready entry whose record is gone, a `work.put` key-value record. The tables keep their names. A job's
+  lease lock no longer counts as a deferred record of its run (it kept `legacy-drop` from running).
+- **The upgrade keeps a journal-kept thread's age.** A `BasicMemory`/`SemanticMemory` log 0.9.0 wrote (a bare array,
+  no append times) was carried with the upgrade's time on every message and on the thread, so the retention sweep
+  (`sweepThreads`) never deleted it. Each message now carries its own `ts` when its append recorded no time.
+- **A thread deleted before the upgrade stays deleted.** A `gnl_threads` row with `deleted_at` (a thread `deleteThread`
+  or an erasure removed, back to 0.10.0) was carried as a live thread owned by its old person, so the next caller on
+  that id was refused. Its rows are no longer carried (they go with the renamed tables); a run or a journal-kept memory
+  that still names the id places it as any thread only those name.
+- **A workflow run 0.9.0 left suspended is a workflow run after the upgrade.** 0.9.0's status record (`wfrun:<id>`)
+  names no workflow, and such a run with no `:input` record was filed `other`: `getWorkflowRunStatus` returned nothing
+  and `listWorkflowRuns` left it out, though its suspension and wait were carried. A status record the upgrade carries
+  now makes the run a workflow run whether or not it names its workflow.
+- **The upgrade never fires a trigger's run id a second time.** 0.9.0 fired a one-shot (`at`) trigger under
+  `sched:<id>:0` without moving its fire counter (its fire lock `sched:<id>:0:fire:lock` was the record of it), so a
+  trigger registered again after the upgrade (`ifExists: 'replace'`) fired `sched:<id>:0` again and was answered with the
+  old run instead of running. Step `legacy-triggers` now carries a fire counter past every fire number the journal holds
+  a record of (the fire's run records, its `fire:at`, a fire lock), for a trigger it carries and for one it lists `unplaced`.
+- **An organization's journal-kept memory is carried even when its thread id collides with a root thread.** When
+  organization `<o>`'s `BasicMemory`/`SemanticMemory` thread `<t>` (`org:<o>:mem:<t>:messages|working`,
+  `org:<o>:sem:<t>:log`) shares its 0.18 id `org:<o>:<t>` with a root thread the upgrade keeps as
+  `legacy-org:<o>:<t>`, step `legacy-threads` now carries it as the organization's own thread `<t>`: its messages,
+  working memory and semantic log, its owner read from the organization's own records only, and its journal rows
+  deleted with the other moved rows. Nothing is merged: the root's thread stays the separate `legacy-org:<o>:<t>`
+  (with no owner evidence it stays staff's and closed, as before). Before, this memory was listed in `journalNotCarried` and
+  left in the old journal table, where erasing the person could neither reach nor name it. Removed from the
+  `legacy-threads` report: `journalNotCarried` (nothing else fed it).
+- **A windowed tool call's record is the store's window row.** A tool with `idempotency: 'args'`, `idempotencyKey` or
+  an `idempotencyWindow` keeps its shared record (request, thread or cross-run window) as one row of the store, with
+  its owner, its holder and its late reports, and its run's copy as the call's own row; `withIdempotency` writes the
+  window row only. The journal keys `xreq:<root>:args-…`, `xthr:<thread>:args-…`, `xrun:args-…`, `xrun:owner-…`,
+  their `…:late-…` reports, the `<run>:tool:<id>` mirror with `mirrorOf` and the `__gnl_window_claim` pointer are no
+  longer written or read; `gnl upgrade` moves a 0.18 store's window records once. `releaseFailedClaim` releases the
+  window row. `maxToolCalls` counts every call of a request on the store, so a request that mixes call-mode and
+  windowed tools never passes its limit.
+- **`purgeOrganization` deletes the organization's rows on the store too.** Runs, calls, claims and window rows (the
+  cross-run window included), side rows, questions and memory rows of the organization go with its journal partition;
+  the erasers still run once. A deletion cut off part-way is finished by calling it again; while it runs, every new
+  write under the id is refused. After it, as before, the id starts empty: a new run, thread, job or event under it is
+  a new tenancy (registered again or not), and a worker that started before the purge stops on the purge mark. Studio's
+  `POST /organizations` answers `409` while a deletion of the id is still running.
+- **`acquireLease`/`releaseLease`/`readLease` no longer take `now`; expiry is the store's clock.** A named lease is the
+  store's `run_holds` row of kind `named` (new kind), keyed by its name in the journal's organization: dated
+  `STORE_NOW() + ttl` and taken over once it has expired on the store's clock, as the run lock is. The rest is as
+  before: a live lease is not handed to another owner, its owner renews it, one of two contenders takes an expired
+  one, and only its owner releases it. `Lease.expiresAt` is epoch ms of the store's clock. A lease is no longer a
+  journal key, so a value written under the same key is not read as one, a run of the same id never deletes or takes
+  it, and the queue's job leases never see it. A 0.18 lease record is not moved: the first `acquireLease` after the
+  upgrade takes the lease anew.
+- **An organization's registration is the store's `organizations` row, and only that.** Studio's
+  `POST /organizations` registers the id on the store and no longer writes the journal key `__org__:<id>`; its answer's
+  `createdAt` is the registration's time on the store's clock, and an id already registered answers `409` from the
+  store. Every reader reads the row: `GET /organizations` (list and label), member assignment's organization check,
+  `@gnldev/server`'s `org.requireRegistration`, `adoptIntoOrg`'s refusal of an unregistered id (`gnl adopt-org`),
+  the root's retention sweep of registered organizations, and `pendingWork`. A deleted organization's registration is
+  cleared by its purge (no `null` record is left). `ORG_RECORD_PRE` is removed; `registeredOrganizations(journal)` and
+  the new `isOrganizationRegistered(journal, orgId)` read the store, and `assertOrgRegistered` takes the journal (or a
+  storage's run journal) instead of a `{ get }` reader. `gnl upgrade` moves a 0.18 store's `__org__` records (step
+  `legacy-organizations`), as before. A deployment that wrote `__org__:<id>` itself registers through
+  `registerOrganizationOnStore` instead.
+  Studio's member assignment (`POST /users` with an `orgId`) accepts an organization that is registered, or one with a
+  run on the store; `org:<id>:` journal keys alone no longer make an organization exist.
+- **Cross-run claims are deleted with `purgeCrossRunClaims`.** The documented cleanup `journal.deletePrefix('xrun:')`
+  can no longer reach a cross-run claim (it is a window row, not a journal record); `deletePrefix` and `applyBatch`
+  are no longer members of any journal or handle (K34), so no call is left that could silently miss them. Call
+  `purgeCrossRunClaims(storage)` for the root's window, or `purgeCrossRunClaims(storage, { orgId })` for one
+  organization's (a journal is taken too, in its own scope; `batchSize` sets rows per transaction, default 500). It
+  deletes every claim of that window with its late reports and returns `{ deleted, batches }`; when to run it stays
+  the application's choice.
+- **Limits are the run's, not the call's.** A takeover, an approval, a REST resume, a background task and its
+  continuation continue under the limits the run was born with. A later call can only tighten them (the tightening is
+  recorded); the process defaults and the preset of a process that takes a run over no longer apply to it. If you
+  relied on a resume with looser limits through `createGnl().run` or REST, it no longer loosens; raise a limit with
+  `resumeRun(runId, { limits })` (or `runDurable`/`streamDurable`), where the host names the limits and they are recorded. A run whose recorded limits cannot be read
+  is refused with the new `RunLimitsUnreadableError`. The copy under `<runId>:cfg:limits` is no longer the truth and
+  is written once, at birth (and when a limit is tightened). The agent's `maxSteps` is recorded and holds on every
+  resume. A sub-agent is held to its parent RUN's recorded limits and protections (tightened by its own options),
+  never to the options of the call that happens to execute the parent in this process. A new period made by
+  `rolloverRun` carries the run's limit values (its usage starts again).
+  A network run records its limits at birth and its members are held to that record, not to the process that runs
+  the step after a crash (measured: 8 side effects where the run alone does 2).
+- **A limit that is not a limit is refused where it enters.** A number limit must be a finite number above 0; a count
+  (`maxToolCalls`, an agent's `maxSteps`, `loopDetection.maxRepeats`) a whole number above 0. A string (even `"9"`),
+  an object, `NaN`, `Infinity`, zero, a negative number, a fraction of a count, or (for the other fields of `RunLimits`) a
+  value outside the field's type, such as an unknown `sideEffectDuplicates` action or a non-boolean `strict`, throws the new `InvalidLimitsError`
+  (`code: 'invalid_limits'`) from `createGnl`, `run`/`stream`, `runDurable`/`streamDurable` and `resumeRun`, and is
+  answered `400` with `code: "invalid_limits"` over REST, before anything is written: no run is born and a run that
+  exists keeps its record. Measured on 0.18.0: a REST `resume` with `"maxTokens": "x"` ran 8 side effects where the
+  recorded limit allows 3 and wrote `null` into the record.
+- A limits object must be a plain object (`{}`, `JSON.parse`, `Object.create(null)`; no class instance, no inherited or accessor property): its properties must be ordinary enumerable own data properties; the same holds one level down, for `sideEffectDuplicates`, its `byClass`, each spec in it and its `default`. A REST `limits` that is not an
+  object, or that carries an own `__proto__` or `constructor` key, is `400 invalid_limits`; `createAgentTool` validates `maxSteps` like every other entry. The network tightening
+  is written compare-and-set and retried, so two processes re-entering a network run at once keep the stricter of both. When the record keeps changing for 65 attempts the call is refused with the new
+  `LimitsRecordContendedError` (`limits_record_contended`, `503`, retryable) instead of a bare `Error`.
+- **Known limit, runs born before this release.** Old code wrote a `<runId>:cfg:limits` row only for a run that had
+  limits, so on a run born before the upgrade a missing row cannot be told from "born without limits": it reads as no
+  limits and the run is not refused (a network run born before the upgrade has no record of limits at all: its members take the
+  limits of the process that runs the step). When the old row exists, the first touch copies it into the run's record. On a run
+  born after the upgrade the record is the truth and a missing row changes nothing.
+- **A streamed step cut off by a crash is no longer counted as free, and it can still pass a token or cost limit by
+  several steps.** After a takeover its unknown usage is charged as much as the largest step the run recorded before it
+  (tokens and cost each; a first step: a char/4 estimate) against `maxTokens` and `maxCostUsd`. That charge can be far
+  below what the step cost, so a run can pass `maxTokens`/`maxCostUsd` by SEVERAL steps, whether the cut step is the
+  first or a later one; only `maxSteps` bounds it. Measured, side effects over what the run alone does: falling usage
+  +4, a spike +5, a large first step +7, a process crashing again and again on a cost limit +6.
+
+- **A call whose process died mid-body is asked about, not re-run on an approval.** The run waits
+  (`outcome_unknown`, `409`; `waiting-outcome` on the executor) instead of running the call again, and
+  `gnl pending` lists it. Answer there: "it happened" (`declareInDoubtDone`) or, new, "it did not"
+  (`declareInDoubtNotDone(journal, call, { by })`, the call then runs as a new attempt). `approvals[id]=true`
+  no longer answers it, and a call left `running` is no longer an open approval question. Tools with
+  `recover()` or `idempotent: true` are not asked; a run that never crashes asks nothing more.
+- **A side-effecting tool whose body throws is no longer retried by the framework.** The old default (run
+  again up to `maxRetries`, 3 executions, approved or not) is gone. Unless the tool is `idempotent: true`, a
+  throw (any thrown value, a tool time limit `timeouts.toolMs` too) is an unknown outcome: `recover()` is
+  asked, otherwise the run waits on the outcome question in `gnl pending`. To say a call did not run, throw
+  `ToolDidNotRunError`; that failure goes to the model as before, and it keeps what `failed` meant in 0.18: a
+  continuation of a run that has not ended (a resume, a job's retry) that meets the same call again runs it as a new attempt within
+  `maxRetries`, asking `recover()` first — but only while the call's own model step is still the open one. Once a
+  later model step of the run is recorded (the model received the error and went on), the failure is history:
+  every continuation answers the call with the same recorded error and its body never runs again. The same holds
+  when `recover()` answered "did not happen" for a body that threw, for a failed call of a tool with no side
+  effect (its error goes to the model as before; it is attempted again only while its step is open), for an
+  `idempotent: true` tool whose attempts in its step all failed, and for a person's answer given after the later
+  step was recorded: "it did not run" runs nothing, and after "it happened" the later steps are still told the
+  recorded error (the answer stays on the record). A journal without `readRun` cannot tell whether the step is
+  still open: there a failed call is never attempted again and its recorded error answers. A tool with no side
+  effect (`sideEffect: false`) is not asked about: its error goes to the model. A tool that declares nothing (no `sideEffect`, no `idempotent`) is
+  treated as side-effecting on the throw path exactly as on the crash path — an MCP client tool included (the
+  MCP client does not read the protocol's tool annotations): declare `sideEffect: false` on a read tool whose
+  errors should simply reach the model. A later release makes the declaration mandatory.
+- **An `idempotent: true` tool that throws is retried inside its step, not on a later continuation.** The engine
+  attempts it again at once, with the same idempotency key, up to `maxRetries` attempts in total (default 3),
+  before anything reaches the model — a `ToolDidNotRunError` too; before every attempt after the first its
+  `recover()`, if any, is asked ("happened" ends the call with that result). 0.18 handed the first error to the
+  model and ran the tool again only when the run was continued later. Every attempt is visible: one `tool-attempt`
+  event per recorded attempt (`{ toolCallId, toolName, attempt, error?, interrupted? }`) on the executor's event log,
+  numbered 1..N — after a kill too: the continuation writes the event of an attempt whose record landed and whose
+  event did not, and an attempt the kill cut off in its body as `interrupted: true` — and `attempts` (the bodies that
+  started) on the call's final record, whatever settled it (the body, `recover()`, a person, a late report). In the
+  step in which the model receives a success after more than one attempt, a note beside the result says how many
+  attempts the call took (not that the last body succeeded: `recover()` or a person may have settled it); only the
+  attempts this run's own call made — a call another run's record answered gets none. After the last failure the
+  error the model receives says how many attempts were made; a call that reached its ceiling is a failed call, not a
+  failed run: whenever its step is executed again before a later step consumed the failure (a sibling's approval or
+  outcome answer, a kill, a takeover) it is answered with that recorded error and the run goes on (a direct caller of
+  the tool calling again is refused with `RetryLimitExceededError`, the recorded error as its `cause`). The retry
+  applies to a body that SETTLED by throwing: an attempt whose time limit ran out while its body may still be running
+  ends the attempts — the error says it timed out and how many attempts were made — so within one step the attempts
+  of a call never overlap. A later continuation of the run that executes the step again may start an attempt of an
+  `idempotent` tool not declared `sideEffect` while a timed-out body is still alive (a repeat was declared harmless);
+  with `sideEffect: true` the claim the live body holds refuses it. Between two attempts the engine gives the event
+  loop one turn (no wait, no backoff), so an abort or a timer is seen while a call is attempted again and again, and an
+  abort stops the attempts; `maxRetries` has no upper bound. A process that dies between attempts is continued after takeover within the same
+  `maxRetries` — the attempt the kill interrupted counts — on a journal with `readRun`; on one without it the
+  continuation cannot tell the step is still open, so the attempts end and the recorded error answers (above). Once
+  the model has the result, a failure is history (above).
+- **`maxRetries` must be a finite integer >= 1.** Any other value (`Infinity`, `NaN`, a string, `0`, a negative, a
+  fraction) is refused where the tool is defined — `gnlTool`, a plain tool object handed to `runDurable`, an agent's
+  tools in `createGnl`, the tools given to `createMcpServer` (a tool set built per caller is checked when it is
+  called) — with an error naming `maxRetries`. `Infinity` made the in-step retry loop without a bound.
+- **Such a run is no longer recorded `failed`.** It keeps its `running` status while it waits, so
+  `pendingWork()` / `gnl pending` still show it — also when the run is suspended on another call's approval
+  at the same time (both are listed, and `blocking` is true). The same holds for a call that reached
+  `maxRetries` with its outcome unknown (`OutcomeUnknownError`) through `runDurable`.
+- **Resuming a COMPLETED run does not run a failed side-effecting call again.** A manual `resumeRun` of a run
+  that had completed answers with what was recorded: the call's recorded error, nothing asked, nothing executed
+  (0.18 ran such a call again, up to `maxRetries`). A failed call of a tool with no side effect is tried again,
+  as before. A run that had FAILED is not re-opened by `runDurable`, `resumeRun`, `gnl resume` or a job's
+  `retryJob` when it meets such a call: the attempt ends in `SideEffectRetryBlockedError` and the run stays
+  `failed`, as on 0.18; REST resume re-opens it as 0.18 does, and from then on `gnl pending` lists the call.
+- **A rolling upgrade from 0.18: the engine marks only a claim this version wrote.** A claim says whether its holder
+  removes the engine's "concluded dead" mark when it renews (`removesDeadMark`, written by this version). Over a claim
+  without it — written by 0.18, or by any other writer — the engine writes no mark and every reader judges it by its
+  TTL or its holder's process liveness only, as 0.18 does (a mark another writer left on it is not read). So "a call
+  the engine refuses as outcome-unknown is listed at that moment" (Fixed, below) holds for calls claimed by this
+  version only: while older processes still run, a call one of them claimed is listed once its claim is stale by its
+  TTL or its holder is known dead. Otherwise such a call is treated like any other: the engine refuses it as
+  outcome-unknown, the run waits, `gnl pending` lists it, and it is answered there — an older holder that truly died
+  is listed, and a correct "it did not run" runs the work once (on 0.18 that call stayed undone and was not listed).
+  Before, an older holder cut off from the store past its TTL could not renew over the mark, the call stayed listed
+  while its body ran, and a wrong "it did not run" ran it twice (measured on Postgres, 0.18 holder: 2 effects; all on
+  0.18: 1). Measured now (real processes on Postgres; holders on 0.18 and on earlier development builds, the engine
+  and the person on this version and the reverse; a store partition past the TTL, liveness off and on; SIGKILL of
+  each participant): wherever the person's answer is true, or no answer is given, no cell does worse than 0.18. Where
+  the store itself judges a holder dead while its body still runs (liveness on, its session never back), a WRONG "it
+  did not run" runs the work twice, for older and new holders alike — the known limit (Fixed, below), which 0.18
+  did not have only because it took no such answer. Its guard is the confirmation `gnl pending` asks before that
+  answer and [Guarantees and limits](./packages/durable/README.md#guarantees-and-limits).
+- **A tool call on a run that has ended is refused, not run.** A call that reaches its claim after its run was
+  canceled or reached its final ending throws `run '<runId>' has ended; '<tool>' was NOT executed`, and its seat and
+  slot are given back. This includes parallel calls still in flight when a cancel lands. 0.18 ran such a call.
+- **A "no" to an earlier question of a call now holds the call.** When a call was asked again and a person
+  answers "no" to the earlier question, the call is refused, as long as it has not run. 0.18 ignored that answer.
+- **`limits.approvalScope` is removed** and refused by name. It chose how far an approval reached after a
+  crash; no approval reaches a crashed call now. Remove the option. A run that recorded it at birth on 0.18
+  still resumes: the recorded name is dropped.
+- **`createGnl({ limits })` now applies.** It was accepted and ignored. It is the default limits of every
+  run the instance begins — `run`, `stream`, networks, sub-agents, REST/chat/AG-UI/A2A and Studio's playground,
+  a scheduler-fired `gnl.run`, a queue job handler that calls `gnl.run`, an executor's takeover, and
+  `gnl resume` — and a per-call `limits` wins field by field. It does not apply to the queue's low-level
+  `ctx.run` (bare `runDurable`), which takes its limits from the handler. Through REST it counts as the
+  server's bound: a request may only tighten it. A project file's `limits` is that same option.
+- **A run waiting on the outcome question is treated like a run suspended on an approval.** A queue job whose
+  handler's `ctx.run` meets it ends its delivery: `ctx.run` returns a result instead of throwing, no attempt
+  fails and no retry is spent; re-drive the job's run after the answer. The wait is in `interrupts` — one entry
+  for the waiting call with `outcome: { key }` and no `needs` (no approval answers it), so a handler that treats
+  an empty `interrupts` as "finished" does not take the run for finished — and in an `outcomeUnknown` field
+  (typed on `DurableResult`, set only then). A scheduler trigger keeps its schedule and attempts. A parent agent suspends with the
+  child's question on its interrupts — at every depth, with `outcome: { key }` and `delegatedTo`, without `needs`
+  (no approval answers it); `gnl pending` lists the question once, at the run that owns the call, and no ancestor as
+  awaiting an approval; the chat adapter shows it as `pending: 'outcome'` instead of `'approval'`. After
+  the answer the caller's next `run` of the parent continues the child. A workflow step whose agent run waits
+  suspends the workflow; after the answer `runResumable` continues it. Runs executed by the `createGnl`
+  executor are woken by the answer itself — or by the call's own late result, when a body finishes after its
+  time limit — and are not polled while they wait.
+
+- **A swept run id is refused by default (`RunSweptError`, `409 run_swept`), on every profile, through every
+  door.** Before, it ran again as new work unless you had opened `sweepRuns({ tombstones: true })` and
+  `tombstonePolicy: 'reject'`. It affects a raw `runId`, an id derived from a `workKey`, a queue redelivery and
+  `retryJob`, a trigger's fire, `/run`, `/stream` and a workflow run. To run a raw id once more on purpose, pass
+  `tombstonePolicy: 'ignore'` on that call: one new execution, the tombstone removed in the write that gives the
+  new run its birth, a normal run afterwards. An id derived from a `workKey` has no such choice — a new `workKey`
+  is new work (the refusal says so); the workflow door has none for a raw id either, so use a new `runId`.
+- **`sweepRuns({ tombstones })` is gone** (an unknown option now, naming the one it is closest to), and so is
+  Studio's `retention.tombstones` / the `tombstones` field of `POST /retention`. Tombstones are always written.
+  `tombstoneTtlMs` (also Studio's) is the explicit horizon: tombstones written more than that long before the sweep
+  are removed, and an id older than that can run again. Without it they are kept **indefinitely**; the ordinary
+  `olderThanMs` never removes one. Cost, measured on Postgres: about 270 bytes per tombstone, index included (1 000 000
+  are about 257 MB); the check at a run's birth is one primary-key read.
+- **A swept run's tombstone is a row of the store, no longer the key `<runId>:swept`**: the store's `run_tombstones`
+  row, in the run's organization, keyed by a digest of the id, holding no run id, work key, resource id or input text (a
+  run id can name its owner, and the tombstone outlives the person's data). A store 0.18 wrote is carried by `gnl
+  upgrade` (see "The upgrade order" and "`gnl upgrade` is one-way" above): its step `legacy-tombstones` (before
+  `legacy-runs`, whose births read the rows) copies every tombstone 0.18's gate refuses — a `__run_swept__:<sha256>` or
+  `__run_erased__:<sha256>` key, and a `<runId>:swept` key 0.18's own step had not rewritten (the id is the key without
+  the suffix) — in the root and every organization, onto a row each; then `legacy-journal-delete` deletes those journal
+  keys with every other row the upgrade moved. A kill at any point is finished by the next `gnl upgrade`: each step
+  resumes, first wins, and a step already done is not run again (a second complete upgrade runs no step). Until the
+  upgrade has finished the store is not served (`StoreUpgradeRequiredError`), so no id 0.18 refused can run in between. 0.18's
+  step names (`run-tombstones` among them) are refused by `--only`, and no `run_tombstones_current` marker is written. A
+  store this version creates needs nothing. At a run's birth an id that has a tombstone is refused with `RunSweptError`
+  before the question of who owns it, which is asked as before. **No downgrade:** 0.18 does not read the tombstone rows
+  and its journal keys are gone after the upgrade; a 0.18 process on an upgraded store fails before it writes.
+- **A swept id's tombstone is read once at a birth, in the admission's own transaction.** A swept id is still refused
+  with `RunSweptError` before anything is written (and its `run_swept` conflict-ledger line is written once), but an
+  agent run whose swept id also meets a thread-owner refusal or input that cannot be fingerprinted now reports that
+  refusal instead of `RunSweptError`: those gates answer before the admission.
+- **A custom `Journal` must apply `JournalBatch.deletePrefixes` in `applyBatch`**, in the same atomic unit as the
+  rest of the batch. The conformance kit has a new scenario for it (`K6d`); a store that
+  ignores the field makes the sweep throw by name instead of reporting a purge that did not happen.
+- **A trigger whose fire id was swept no longer runs it again, and does not fail:** its counter moves to the next
+  fire id that has neither a record nor a tombstone (nothing is spent, a warning says so). Behaviour change: that
+  free id is born and fired in the same poll (the skip is one statement of the fire's birth); 0.18 moved the counter
+  in one poll and fired on the next, a poll interval later for no reason. No swept id is born either way.
+- **A scheduled fire whose run was swept is never fired again.** Where 0.18 could fire it a second time, a fire that
+  crashed before it ran and was then swept is skipped.
+- **A run that 0.18 swept and you then deliberately re-run (`tombstonePolicy: 'ignore'`), and that is still live,
+  keeps going after the upgrade,** where 0.18 with `reject` refused it; no effect runs twice.
+- **The refusal is the run's birth's, not a door's:** `claimRunOwner` — where the erasure fence is already asked —
+  refuses a swept id for every way of giving a run birth (an MCP `callTool`, a standalone workflow, the queue's and
+  the scheduler's runs, a door of tomorrow) and for a tool used on its own with a NEW context. A tool wrapper/context
+  object that the caller keeps alive across a sweep and calls again is not re-checked: the birth is asked once per
+  context. `resumeRun` and `POST /agents/:name/resume`
+  on a swept id answer `RunSweptError` / `409 run_swept`, not "no recorded input" / `404`. The refusal tells a
+  workflow user to use a new run id.
+- **A store of an earlier format is not served at all, by the store's format check:** a store whose `schema_version`
+  is not this version's refuses to open, and every birth of a run on it is refused with `StoreFormatError` naming
+  `gnl upgrade` (0.18's per-birth `run-tombstones` marker gate, the meta row `run_tombstones_current` and
+  `assertStoreServes` are removed; a new store writes no marker). A queue job, a scheduled fire, an events delivery or a
+  detached launch that ends with a store's upgrade refusal (`StoreFormatError` or `StoreUpgradeRequiredError`, read by
+  name, one `cause` deep) is released only when the worker's own store refuses too, asked through its format check: it
+  spends no attempt and runs once after `gnl upgrade`. When the own store serves, the refusal came from another store
+  the handler wrote to, and it is an ordinary failed attempt. An events consumer's pass and a scheduler's poll meet the
+  own store's refusal at their first store read and write nothing. Removed: `ownStoreServes`, `ownStoreRefusal`,
+  `ownStoreRefusesUpgrade` (the bundled store's format check answers the question now) and
+  `ownStoreQuestionFailure`; `UpgradeRequiredError` is no longer thrown by the engine. A tool call's row carries no
+  format stamp of its own (a model step still does): its format is the store's, and a store written by a later version
+  refuses to open, so a later version's call is never replayed. A process keeps the format it
+  opened with: a
+store upgraded or replaced under a running process is read by its next process. A hand-built journal that is not a
+  bundled store has no format and is served.
+- **`tombstoneTtlMs` must be a finite number of milliseconds greater than 0** (library, Studio option and
+  `POST /retention/sweep`); anything else is refused by name. Studio's sweep refuses any body name it does not take,
+  `tombstones` included. A sweep without `now` measures ages on the store's own clock.
+- **`purgeOrganization` removes an organization's tombstones with the rest of its partition** (as it does its erasure
+  fences): an organization created again under the same id starts with no history.
+- **`attemptEndOf` answers `'swept'` for a unit's own swept run.** Code that switches over its result handles the new
+  value; the queue treats it as the attempt it is.
+- **Every door starts closed when nothing says who the caller is, in every environment.** `createRestApi`,
+  `createStudioApp` / `createStudioApi`, `createChatRoute`, `createAguiRoute` and `createA2AServer` throw
+  `OpenAccessNotChosenError` (from `@gnldev/auth`) where they are built when they have no provider (`auth`, or
+  `identify` on the standalone doors) and no `allowOpenAccess: true`. The message names both ways out.
+  `createMcpServer` still builds with no `identify` (stdio and in-process use are unchanged: the client spawned
+  the process), but `serveMcp` serves only a transport it positively knows is local (the SDK's stdio and in-memory
+  transports) and throws the same error for every other transport, including a wrapper or a hand-written one;
+  a message that arrives in an HTTP request is refused the same way. One function (`closed-door.ts`) decides this for all of them; `makeGate` and
+  `doorGate` no longer carry their own copies.
+- **`NODE_ENV` no longer matters.** The old rule refused only under the exact string `production`, so
+  `staging`, `prod`, an unset or an empty `NODE_ENV` started a door that served anyone, and the A2A and MCP doors
+  never asked. Under `production` the messages changed too (`auth is required in production` is gone).
+- **Serving signed-out visitors needs the opt-in.** A door with a provider now answers a request that carries no
+  identity with 401 on REST, Studio, chat, AG-UI and A2A (an MCP server hides its tools from such a caller — "no such tool" — rather than
+  answering 401); chat, AG-UI, A2A and MCP over HTTP used to serve such a visitor as anonymous. Sites that do so on purpose (a public chat widget) add `allowOpenAccess: true` next to `identify`:
+  those visitors are then served under the same host rule and cross-site check as before, and the door warns once
+  at startup. `allowOpenAccess` is a new option on `createChatRoute`, `createAguiRoute`, `createA2AServer` and
+  `createMcpServer`; only the literal `true` counts. Outside production, a REST API or Studio built with no `auth`
+  used to start with a warning on the first request; it now refuses (add `allowOpenAccess: true`).
+- **`gnl dev` runs with no auth only when you say so:** `gnl dev --allow-open-access` (or `--allow-open-network`,
+  which already declared the network trusted). `gnl studio` is unchanged: loopback with no auth serves open and
+  warns, a non-loopback bind is refused unless `--allow-open-network`.
+- **The project scaffold is closed by default.** `gnl init` / `npm create gnl` (the own-host start command loads `.env` with `--env-file-if-exists`, and a refusal to start prints one line and exits non-zero) write a random development
+  `GNL_ADMIN_TOKEN` into the project's git-ignored `.env`; `gnl dev` and the generated `src/app.ts` ask for it
+  as `Authorization: Bearer <token>`, and a deployment without the variable refuses to start. Nothing writes
+  `allowOpenAccess: true`. The `auth` recipe (`gnl add auth`) reads `GNL_ADMIN_TOKEN` with no in-source default
+  (it used to fall back to a per-project value in `src/auth.ts` outside `NODE_ENV=production`) and writes the
+  token to `.env` if there is none.
+- An MCP server given `identify` and `allowOpenAccess: true` serves a caller `identify` named nobody for, as a
+  server with no `identify` does (a client-chosen idempotency key, no owner), instead of hiding its tools.
+- **Budget limits live in the store.** The limits Studio's `PUT /organizations/:id/budget` sets (an organization's own,
+  and the platform default) are `org_settings` columns and a store fact, no longer the journal keys `__budget__:<org>`
+  and `__budget__:default`; `gnl upgrade` carries the old ones. `readBudget`, `checkBudget` and `assertBudget`, given a
+  journal you built by hand (or a wrapper of one), now throw `StorePortMissingError` instead of reading
+  `journal.get('__budget__:…')`: pass the store, `storage.runs`, `toJournal(storage)` or a view made from them. A
+  limit is kept as the store keeps it (a token limit as a whole number of tokens, a dollar limit to nine decimals,
+  both rounded down), and `PUT` answers with what was kept. Deleting an organization clears its limits.
+- **A run's birth, its frozen input, its limits and its thread's owner live in the store.** A run is its `runs` row
+  (admitted in one transaction with its limits and its thread's owner), no longer the journal record `<runId>:input`;
+  the frozen input, its fingerprint and the memory context are `run_details` columns, no longer `<runId>:input` and
+  `<runId>:memctx`; the limits are no longer copied to `<runId>:cfg:limits`; a thread's owner is its `threads` row, no
+  longer `thread:<id>:owner`, `thread:<id>:seen` or `thread:records:v1`. `gnl upgrade` carries the old ones.
+  `runOwnerOf` answers `missing` for an id with rows but no run (0.18 read it as staff's). `admitThreadRun` asks
+  the thread's owner rule and writes nothing: the run's admission claims the thread. `assignThreadOwner` refuses a
+  thread that already names a person. The run and thread functions given a journal you built by hand (or a wrapper
+  of one) throw `StorePortMissingError`: pass the store, `storage.runs`, `toJournal(storage)` or a view made from them.
+- **The pricing document lives in the store, and a cost is priced through a reader the store made.** The document
+  `gnl pricing` and Studio's Pricing page edit is a row of the store (`registry:pricing`), no longer the journal key
+  `__pricing__`; `readPricing`/`effectivePricingTable` read it through the store's port (the scope's own document,
+  else the root's; a port bound to an end user reads the same, so an end user's own organization's prices), and a
+  `withRootScope` view now carries the root's port (it reads the root's document, never an organization's).
+  `getRunCost(reader, runId)`, `@gnldev/otel`'s export, `@gnldev/optimizer`, `@gnldev/experiment`'s replay and the
+  lab, given a reader you built by hand (or a wrapper of one, or a `withSubjectJournal` view) and no `pricing`
+  option, now throw `StorePortMissingError` instead of reading `reader.get('__pricing__')`. Pass `pricing: { ... }`,
+  or a reader the store made: the store, `storage.runs`, `toJournal(storage)`, or a `withOrg`/`withRootScope` view
+  of them. `runSuite` without `pricing` prices with `DEFAULT_PRICING` (it has no journal; as before).
+- **A policy kept under your own `policyGuard({ key })` is not carried by `gnl upgrade`** (it carries only the
+  default `__policy__` document of each scope; it cannot know your key). Until it is saved again `policyGuard` finds
+  no document and applies its `fallback` (`allow` unless you set one). Save it once after the upgrade, in each scope that had one:
+  `await writePolicy(journal, doc, '<your key>')`.
+- **An organization's purge mark lives in the store.** When `purgeOrganization` last ran for an id is the store's
+  `organizations.purged_at` of that id, no longer the journal key `__org_purged__:<id>`; `gnl upgrade` carries the
+  old one. What it does is unchanged: a worker of the organization that is running when a purge starts stops at its
+  next check (`RunErasedError`), a run started after a purge runs (the id is a new tenancy), two purges in a row are
+  two different marks (each is strictly later than the last), and Studio's organization-scoped `/audit` shows only
+  what was logged after it. `orgPurgedKey` is removed from `@gnldev/durable` (there is no key to name); read the
+  mark with `orgPurgedAt(journal, orgId)` (epoch ms, `undefined` when never purged). `purgeOrganization`'s `now`
+  option is removed: the mark is the store's clock. `purgeOrganization`, a worker's erasure check inside an
+  organization and Studio's organization-scoped `/audit`, given a journal you built by hand (or a wrapper of one),
+  throw `StorePortMissingError`. The mark is the store's clock while the audit lines are still stamped by the
+  process that logs them, so the `/audit` boundary is as exact as the two clocks agree.
+- **A run's lock lives in the store.** `runDurable({ lock })`, `streamDurable({ lock })`, the `critical` preset's
+  workflow lock and `acquireRunLock(journal, runId, owner, ttlMs)` take the store's `run_holds` row of the run (kind
+  `lock`), no longer the journal record `<runId>:lock`. Who wins, the fencing token, `renew`, a takeover after the
+  lock's life (on the store's clock) and a dead holder's lock taken over at once are unchanged. A released lock's row
+  is deleted (it was kept with `expires: 0`), so `journal.get('<runId>:lock')` finds nothing either way: read a lock
+  through the store. `acquireRunLock` given a journal you built by hand (or a wrapper of one) throws
+  `StorePortMissingError`; a lock's life that is not a finite number of ms above 0 throws `StoreValueError` (a
+  fraction is rounded up); an owner over 191 characters, or holding U+0000, is refused. A lock taken with
+  `acquireRunLock` on a NAME that is not a run (a lock of your own) is a `run_holds` row of that name now; the
+  journal-keyed form (`<name>:lock`, `acquireKeyLock`) is removed (the queue's and the scheduler's locks and holds are
+  the store's). `takeReadyHeld`, `letGoReady` and `reclaimReady` keep their names and call shapes and take the work
+  handle as before; the hold they write is the store's (`work_ready_set`), since `takeReady` and `heldReady` are no
+  longer members of `storage.work` (K34). `takeReadyHeld`'s options object now refuses a name it does not know
+  (a misspelled option threw nothing before; it now throws, naming the option).
+- **A run's model choice lives in the store.** The fallback chain's winner (`withModelFallback`, an agent's `model`
+  array) is the run's `run_details.model_config`, first wins, no longer the journal record `<runId>:cfg:model`;
+  `runKeys.cfgModel` is removed. It is recorded only for a run that was admitted (`runDurable`, `streamDurable`, the
+  registry): a run that only a primitive's first write began (a host's own loop around `withDurableModel`) records
+  none, so each new wrapper of it tries the candidates in order again (one wrapper keeps its winner in memory, as
+  before). `withModelFallback` given a journal you built by hand throws `StorePortMissingError`.
+- **A background continuation's turn on its thread lives in the store.** Which continuation holds a thread's turn is
+  the thread's own row (`threads.turn_run_id`, `turn_parent_run_id`, `turn_at`, deleted with the thread), no longer
+  the journal record `xthr:<thread>:turn`; `runKeys.threadTurn` is removed. Unchanged: one continuation at a time
+  on a thread, born only while no other run of the thread executes (a user's turn, the parent still answering); its
+  holder keeps the turn until its run is over or waits on a human, also when its process dies; an erased holder
+  frees it. The turn's time is the store's clock (it was the writing process's). A 0.18 store's record is not
+  carried: the first continuation after the upgrade takes the turn. A continuation whose thread is being deleted,
+  being built (a copy not finished) or gone is refused at its first look, with `ThreadNotLiveError`, nothing
+  written; it ends the task (the task's next execution is refused on that thread and parked, `gnl pending`). A
+  wake refused because its thread is being deleted or gone parks the task's ending at once, said once; it is not tried again.
+  In 0.18 the turn was taken and the continuation's own start was refused. "The thread's other runs" are the
+  store's runs of that thread (they were the journal's run list).
+- **`admitRunId` asks the store whether the run exists.** An engine-composed id (`task:`, `cont:`, `agent:`, ...)
+  without its composer's mark is admitted when the run exists, and that is now its `runs` row in the journal's
+  store (it was the `<runId>:input` record); through a person's view, another person's run does not exist. Given a
+  journal you built by hand, it throws `StorePortMissingError` for such an id.
+- **A run's taint lives in the store.** The run's mark and its "untrusted content entered directly" mark are its
+  `run_taints` rows (slots `first`, `direct`), THE THREAD'S TAINT MARK and its content provenance are the thread's
+  row (`threads.taint_*`, `taint_prov`, `taint_prov_overflow`, deleted with the thread), no longer the journal
+  records `<runId>:proc:__gnl_taint`, `__gnl_taint_direct`, `thread:<t>:taint`, `thread:<t>:taintProv`; the key
+  builders `threadTaintKey` and `threadTaintProvenanceKey` are removed. Unchanged: first wins, the thread keeps its
+  earliest source, an inherited mark writes no direct slot, a sub-agent inherits its parent's taint before its first
+  tool and raises its own to its parent, the provenance is a union of at most 512 hashes, a failed write is retried
+  and said loudly, never thrown. Changed: a taint is recorded only for a run the store holds: `markRunTainted` on a
+  run that does not exist records nothing and says so on stderr (a primitive's run not yet born is born first, as its
+  first record would); the thread's marks are written only while the thread is live; a taint's `source` must be
+  `tool`, `processor` or `inherited` (anything else is refused, it was stored as given); a sub-agent's inherited
+  mark is written by the sub-agent's own entry right after its admission (it was written by the delegating tool
+  before the sub-agent was born); its time is the store's clock. `gnl upgrade` carries a 0.18 run's two marks; a
+  mark with another `source` is not carried and the run is listed (`marksUnreadable`).
+- **A run's loop chain lives in the store.** The loop detector's chain (last tool, its argument digest, the repeat
+  count, the nudge given) is the run's row (`runs.loop_*`, a compare-and-set at every outcome, as before), no longer
+  the loop fields of `<runId>:proc:__gnl_limits_state`. The tool gate reads it without writing. Changed: the chain is not rebuilt from the run's history when a run
+  first meets its limits: a run that ran calls with no limits and is resumed with `loopDetection` counts repeats from
+  the resume on. `recordToolOutcome` takes the argument digest as the engine computes it (16 lower-case hex,
+  `argsHash`); another text is refused. `gnl upgrade` carries a 0.18 run's chain (a digest that is not one is not
+  carried, the run listed under `marksUnreadable`).
+- **A key-value journal is refused where it enters (A3).** `createGnl({ journal })`, `createGnl({ storage })` whose
+  `runs` the store did not make, and `runDurable({ journal })` refuse a hand-made `{ get, put }` journal (or a wrapper or
+  copy of a store's) at once with `StorePortMissingError`, naming the way out: pass a bundled store (`storage: new
+  SqliteStorage('gnl.db')`), or implement the store port with `storageConformance` as its kit. It used to be refused
+  only at its first store operation.
+- **Removed: `composite()`, its `CompositeConfig` type, `journalOf` and `frozenGet`.** All data of a part lives in one
+  database; a second database is a new, complete part with the same tables, so per-port overrides go (A1). `journalOf`
+  (K22): pass the store, or what `toJournal`/`withOrg` returns; `@gnldev/scheduler` takes the storage or its journal as
+  before. `frozenGet` wrote a decided record by key on the journal; a decided record is the store's (its own operation).
+- **One organization over several databases: each database is a whole part, and nothing crosses parts.** Which person
+  goes to which part is your routing; each part runs its own queue, workers and scheduler. "Done once" holds inside a
+  part: the same tool call asked by a person in one part and a person in another part runs once in each. The budget
+  limit is per part; an organization-wide total (usage, billing, Studio) is the sum you read from each part.
+- **`withOrgStorage` is the store bound to the organization; a hand-made storage is refused.** `withOrgStorage(storage,
+  o)` keeps its name and call shape (K24); each handle is the store's own, reading and writing the organization's rows.
+  A storage the store layer did not make (a hand-made object, a `Proxy`, or one whose handles belong to another store)
+  is refused with a `TypeError` naming the bundled stores, instead of being wrapped by an `org:<id>:` key prefix.
+- **An external vector store is attached to the storage once, and every erasure reaches it.** A `@gnldev/rag` store
+  (Qdrant, Chroma, Weaviate, a search index, pgvector) can no longer be a storage's `vectors`, which 0.18's
+  `eraseSubject` and `purgeOrganization` reached it as. Attach it at setup: `attachVectorStore(storage, qdrant, { name:
+  'qdrant' })`. From then on every `eraseSubject(storage, id, { orgId? })` deletes the person's documents there by
+  owner (in her organization's namespace when `orgId` is named, else outside every organization) and her threads'
+  observation vectors, and `purgeOrganization(storage, id)` the organization's `org:<id>` namespace; Studio's
+  erasure routes too. A store that fails during an erasure stops it with `VectorStoreErasureError` naming the store
+  (`store`): what went before stays erased, no receipt is written, and calling the erasure again finishes it.
+  Attaching is refused (`TypeError`) for an organization's view (attach to the root storage), a storage the store
+  layer did not make, the storage's own `vectors`, a store that cannot `delete` or does not declare
+  `rootOutsideOrganizations`, and a second store under a name already taken. The store's own tables stay
+  authoritative for everything else: attaching changes no read or write. Without it, a person's documents in that
+  store stay. An organization writes and reads its documents there through its view, as through 0.18's
+  `withOrgStorage(storage, o).vectors`: `attachedVectorStore(withOrgStorage(storage, 'acme'), 'qdrant')` puts every
+  write in `org:acme` under acme's own ids and reads only acme's, so `purgeOrganization` and an erasure with
+  `{ orgId }` reach it (on the root storage the same call returns the store itself).
+  Attaching is in-process, so the store also records the attached store's name (`attachVectorStore` returns a
+  promise: await it at setup). An erasure in a process where a recorded store is not attached fails before deleting
+  anything with `VectorStoreErasureError` (`notAttached: true`) naming it, and says the one line to add:
+  `attachVectorStore(storage, <store>, { name: '<name>' })` at setup in that process. A store given up on purpose is
+  detached with `detachVectorStore(storage, name)`, which removes the record (its documents stay where they are).
+- **Removed: the key-prefix helpers `orgSpaceSql`, `memoryPartitionOf` and `inMemoryPartition`.** They built or
+  tested the `org:<id>:` prefix of 0.18's key-value tables, which no store reads any more; an organization's rows carry
+  their organization (`withOrgStorage`, `withOrg`).
+- **Removed: `runMigrationCheck`, `tablesFromDDL` and their types `MigratableStorage`, `MigrationCheckResult`,
+  `MissingColumn`, `SchemaCheckResult`, `SchemaMigrationResult`.** They read the old classes' own tables
+  (`checkSchema`/`exportSchema`), which the classes no longer have; the store's schema is created and checked by the
+  store itself, and `gnl upgrade --list` says whether a database needs upgrading.
+- **`gnl upgrade` refuses a store that is not a complete 0.18 store.** Before anything is written it reads the raw
+  schema: every 0.18 table the upgrade reads, with every column it reads (MongoDB: every collection), must be there. A
+  0.17 (or partial) database is refused with "upgrade to 0.18 first" (A13): run `gnl upgrade` with 0.18, then this one.
+- **A refused Postgres or MySQL connection names the connection budget again.** The store's pool reads
+  `max_connections` when it opens and warns once when (pool size x 4) leaves little headroom; a "too many connections"
+  refusal (Postgres 53300, MySQL 1040) carries the processes x pool size arithmetic, the driver's error kept as
+  `cause` -- on Postgres also when the store's very first connection (its `init()`) is the one refused. The store's pool is the size of the pool the class was given (`pool.options.max`, `connectionLimit`).
+- **The store lives in the configured database; the classes create none of 0.18's tables.** `SqliteStorage` (and
+  `LibsqlStorage`, on the libSQL driver in the same file), `PostgresStorage`, `MysqlStorage` and `MongoStorage` open the
+  store in the database they are given, with no side database (`<file>.gnl-store`, schema `gnl_store`,
+  `<db>_gnl_store` are gone); a fresh database is created at the new schema and `gnl upgrade --list` reads it up to
+  date; a database holding 0.18's tables is refused (`StoreUpgradeRequiredError`) until `gnl upgrade` carries it in
+  place. `storage.runs` keeps the reads, `incrBy`/`getCounters`, `now` and (Postgres, MySQL, MongoDB)
+  `durabilityReport()`; its key methods are gone (K34), as are `listStaleRuns`, `exportSchema` and `checkSchema`.
+  `adoptIntoOrg` is the store's adoption alone (one transaction). `missingGuarantees` of a store-made journal is `[]`.
+- **A pool you hand is the pool the store uses; no second pool.** `new PostgresStorage({ pool })` and `new
+  MysqlStorage({ pool })` open the store ON that pool, whether or not it says where it connects: its per-connection
+  setup (a `connect` handler setting `search_path`, ssl and other options, `application_name`), its error listeners
+  and its size are the store's, and the process holds one pool (a schema per tenant set by the pool's `search_path`
+  stays that tenant's). Never a store in this process's memory in its place (before, a pool naming no address had its
+  store live in memory and lose every run at exit, with nothing said). A connection string alone opens the store's own pool, as before. The process liveness still opens its own session
+  from the pool's address. Neither a connection string nor a usable pool (one with `query` and `connect`) is refused at construction,
+  naming both ways. A pg-mem pool is refused when the store opens, by name: pg-mem implements none of the schema's
+  generated columns, its `pg_tables` catalog or advisory locks (use `InMemoryStorage` in a test, or a real server).
+- **A Postgres server without advisory locks is refused when the store opens.** The store's schema, its run holds and
+  its process liveness take advisory locks; a Postgres-speaking server that does not provide
+  `pg_try_advisory_xact_lock` is refused at `init()` with a message naming it (0.18 checked instead that the pool could
+  hold a transaction; the store's own pool always can).
+- **Every deletion is the store's; a journal with no store port is refused.** `purgeRun`, `purgeThread`,
+  `purgeThreadState`, `purgeResource`, `purgeBatch`, `sweepThreads` and `listOrphanThreadState` given a journal the
+  store did not make throw `StorePortMissingError` before anything is deleted (0.18 planned such a journal's deletion
+  from its own keys). On `SqliteStorage`, `PostgresStorage`, `MysqlStorage`, `MongoStorage` and `LibsqlStorage` they
+  no longer throw `TypeError` at their start (they asked for the journal's `deletePrefix`, which those handles no
+  longer have). What each deletes is unchanged: a run's tree, a thread with its runs and rows, a person's runs,
+  threads and documents, an organization's rows (its cache, meta and work rows included) and nothing of anyone
+  else's. `purgeOrganization` no longer deletes the ROOT's cache and meta keys that start with `org:<id>:` (they are
+  the root's own keys now, not the organization's), and `purgeBatch` reads no `batch:<id>:` key.
+  `listOrphanThreadState().unrecognisedKeys` is always empty (the store keeps no `xthr:` key to leave unread).
+- **No handle, journal or view can be read or written by key (K34).** Removed members, by name: on `storage.runs`
+  (`RunJournal`) `get`, `put`, `putIfAbsent`, `listKeys`, `putIfMatch`, `deletePrefix`, `applyBatch`; on
+  `storage.work` (`WorkStore`) `get`, `getMany`, `put`, `putIfMatch`, `deletePrefix`, `takeReady`, `heldReady` (use
+  `takeReadyHeld` / `reclaimReady`, which take the handle); on `Journal` (what `toJournal(storage)` returns, what
+  `withOrg(journal, o)` returns, and `InMemoryJournal`) `get`, `put`, `putIfAbsent`, `listKeys`, `deletePrefix`,
+  `putIfMatch`, `readRange`, `listOwnerRecords`, `applyBatch`, `getMany`, `listStaleRuns`. Kept on each: the reads
+  (`readRun`, `listRuns`, `listRunsPaged`, `readRunStats`, `countRuns`, `countRunsByStatus`, `listRunsChangedSince`),
+  `incrBy`, `getCounters`, `now` and `durabilityReport()`; `storage.cache` and `storage.meta` keep their key methods.
+  `RawJournal` (the journal type the operator functions take) loses the same members as `Journal`.
+  `InMemoryJournal` keeps its name and is the in-memory value of the `journal` option: its reads, counters and clock
+  are an in-memory store's (it no longer keeps a key map, so `keys`, `drop`, `rekey`, `recordCollisions` and
+  `sumCounters` are gone too). `InMemoryStorage.runs` is the store's run handle, as every bundled store's, and
+  `InMemoryStorage` no longer has `journal` (the key journal behind its runs). Keep your own records in `storage.meta` (`ext_records`, namespace `meta`). `createGnl({ journal })`
+  no longer asks the journal for `get`/`put`: a journal the store did not make is refused with
+  `StorePortMissingError`, as before. Studio no longer forwards `get`, `put` or `getMany` on its reader.
+- **Removed: the member `seats` of `DurableCtx`** (internal: the `maxToolCalls` seats a run held by key). A run's seats are the
+  store's (`limits` reads its spend from the store only).
+- **`JOURNAL_GUARANTEES` names the new contract's guarantees (A23, A24).** It is now `atomicClaim`, `compareAndSet`,
+  `atomicBatch`, `exactCounters`, `storeClock` (`JournalGuarantee` is their type); no removed key method is named.
+  `missingGuarantees` answers `[]` for every bundled store, its handles, `toJournal`, `withOrg` and `InMemoryJournal`,
+  and every guarantee for an object the store did not make; `assertJournalGuarantees` throws on those, naming the way
+  out (a bundled store, or the store port with `storageConformance`).
+- **`toJournal` keeps its name and call shape (K21).** It takes a storage or its `runs` handle and returns the store's
+  run handle: what the `journal` option and the `reader` options of Studio, lab and optimizer accept. What it returns
+  can no longer be read or written by key (K34).
+- **`withOrg` and `scopeConfigToOrg` are the store bound to the organization (K23, K25).** Same names and call shapes
+  (`withOrgStorage`: K24 above). `withOrg(journal, o)` is the store's journal bound to organization `o`, with no
+  `org:<o>:` key prefix, and the configuration `scopeConfigToOrg(config, o)` returns holds the store bound to `o`.
+  Neither can be read or written by key.
+- **A developer's own key-value calls on a store are removed (K33).** `get`, `put`, `putIfAbsent`, `putIfMatch`,
+  `listKeys`, `deletePrefix` and the other key members (K34) on `InMemoryStorage`, `SqliteStorage`, `PostgresStorage`,
+  `MysqlStorage`, `MongoStorage`, `LibsqlStorage`, `InMemoryJournal` and what `toJournal` returns have no replacement
+  on the run tables: keep your own records in `storage.meta` (`ext_records`, namespace `meta`). The developer's
+  counters (`incrBy`, `getCounters`), the reads and `now` stay; `storage.cache` and `storage.meta` keep their key
+  methods.
+- **`@gnldev/durable/contract` publishes the store's contract (K1).** Beside the names it already exported, it exports
+  the store's contract types: `Store`, `StoreKind`, `OpenStoreOptions`, `Engine`, `SqlEngine`, `SqlDialect`,
+  `SqlDialectName`, `SqlTx`, `SqlQuery`, `QueryResult`, `Row`, `MongoEngine`, `MongoTx`, `TxOptions`, `RetryReason`,
+  `LockMode`, `LockEntry`, `TransactionLocks`, `ExactTime`, `TimeFamily`, `Money`, `KeyRing`, `SchemaOps`,
+  `StorePackage`, `Fact`, `FactValue`, `BoundPort`, `Restriction`, `Layer`, `StoreGuarantee`, and the kept
+  `JournalReader`, `RunChange` and `RunListQuery`. They are types only (importing the subpath loads none of the store
+  layer) and are exported from this subpath alone, not from the root entry. `Journal` keeps its name with the members
+  that stay (`now`, `incrBy`, `getCounters`, the reads); its key methods are gone (K34). `JournalEntry`,
+  `JournalEntryKind`, `RunOrder`, `RunStatus` and `RunSummary` are kept (K2–K6); `RunJournal`, `WorkStore`,
+  `MemoryStore`, `CacheStore`, `MetaStore` and `Storage` keep their names as the handles' and the store's types
+  (K7–K12).
+- **Removed: `journalConformance` and its types `ConformanceJournal`, `ConformanceSubject` and
+  `JournalConformanceOptions` (`@gnldev/durable/testing`; K26–K29).** They were the kit of the key-value journal
+  port, which is gone; `storageConformance` holds a store to the store's contract instead.
+- **`storageConformance` is the conformance kit of the store's contract (K30).** Same name and call:
+  `storageConformance(name, make, { describe, it })`, one call, `make` returning a fresh storage. It holds the store
+  to the contract's guarantees (C1–C6: the store is the store layer's and gives `atomicClaim`, `compareAndSet`,
+  `atomicBatch`, `exactCounters`, `storeClock`; a cross-run call raced by eight runs runs once; a run's birth killed at
+  any statement leaves nothing), to the deletions (D1–D7: a thread, a run, a person, the organization boundary, a run
+  in flight, exactly-once outliving a deletion, and a thread's deletion killed at every statement, which keeps the
+  thread gated and is finished by the next attempt), then to each port it offers (work, vectors, memory, liveness,
+  upgrade). The world a deletion scenario deletes from is written by real runs on the store, never by raw keys; a
+  process dying mid-operation is the store layer's own fault injection in the store's connection. The work scenarios
+  of removed members are gone: W3 (`putIfMatch` on the work handle) and W17 (`getMany`); W7 no longer erases a
+  namespace by `deletePrefix`; the ready set is taken through the store's operations (`takeReadyHeld`'s).
+- **`StorageConformanceOptions` no longer extends `JournalConformanceOptions` (K31).** It is `describe`, `it`,
+  `timeout`, `ports` and `reopen`. `exactClaim`, `pageWalk`, `clock`, `workCas` and `serialisesAppends` are removed and
+  refused by name with the reason: they excused a test double (pg-mem) the store refuses, the clock is always the
+  store's, and the work handle has no `putIfMatch`. The way out, per option: `clock` and `workCas` — delete the
+  option, nothing replaces it (the store's clock is checked, and the store fences a job's owner token);
+  `exactClaim: false`, `pageWalk: false` and `serialisesAppends: false` — delete the option and run the kit on the
+  real database (a store that needs one of them is not a store the engine accepts: build it on
+  `@gnldev/durable/contract`). `StoragePort` (K32) keeps its name and members (`work`, `vectors`,
+  `memory`, `liveness`, `upgrade`): the parts of a store the kit holds beside its runs, which it holds for every store.
+- **Removed: `CrossRunPrefixDeleteError`.** It was thrown by a journal's `deletePrefix` (and an `applyBatch`'s
+  `deletePrefixes`) naming the cross-run window; both members are gone (K34), so nothing throws it any more. Cross-run
+  claims are deleted with `purgeCrossRunClaims(storage)` (an organization's: `purgeCrossRunClaims(storage, { orgId })`).
+- **Removed: `parseJournalKey`.** It parsed a journal key into a run id and an entry kind; no store holds such a key,
+  and a run's entries come from `readRun` with their `runId` and `kind` already set.
+- **A bundled store's `storage.work` is the store's work tables.** `append`, `list`, `read`, `appendReady`,
+  `appendMany`, `deferReady`, `dropReady`, `ackOnce`, `deleteIdPrefix` and `listNamespaces` keep their meaning over the
+  new tables `work_records`, `work_record_seq`, `work_ready_set` and `work_acks` (package `queue`), in the handle's organization;
+  `get`, `getMany`, `put`, `putIfMatch`, `deletePrefix`, `takeReady` and `heldReady` are gone from the handle (K34,
+  PL74a). A record is numbered in its namespace when it is appended (0.18 numbered it on the first `list` after). An
+  organization's records are its rows (`withOrgStorage(storage, o).work`), not `org:<o>:`-prefixed namespaces of the
+  root's. `eraseSubject` deletes the person's owned records (`ownedPrefix`) from the work log (counted in
+  `workRecords`); `purgeOrganization` deletes the organization's rows; `adoptIntoOrg` moves the root's rows (a record or
+  ready entry the organization also holds refuses; a namespace's number is summed). `portOf(x, 'work')` accepts a value
+  with `append` and `ackOnce`. Entries of one rank are taken in the set's append order (`work_ready_set.entry_seq`, as
+  0.18's `(rnk, seq)`), not by id; a taker that loses an entry to another taker reads the next one until none is left.
+  `gnl upgrade` carries 0.18's `gnl_work_log` records, `gnl_work_ready` entries and `ackOnce` marks of the
+  developer's own namespaces into them (with the step `legacy-events`, after the queue's and the events' own records),
+  each into the organization its `org:<o>:` prefix named; a key-value record (`work.put`) is counted, not carried.
+- **A bundled store's `storage.vectors` is the store's `vectors` rows.** `VectorStore` keeps its shape (`upsert`,
+  `query`, `delete`, `rootOutsideOrganizations`); a bundled store's handle reads and writes the store's rows of its
+  organization (THE NAMESPACE RULE): an organization's documents are its rows (`org_id`), stored with their bare ids and
+  no namespace, where 0.18 wrote `org:<id>:<docId>` under the namespace `org:<id>` in one table. A root call that holds
+  an organization's grant (`[VECTOR_PARTITION]`) reaches that organization's rows and gets `org:<id>:`-prefixed ids and
+  `namespace: 'org:<id>'` back, as before. An upsert batch is one transaction (refused whole); a delete by owner, namespace
+  or metadata filter is one transaction. A person's erasure and an organization's purge delete the rows on the store.
+- **A bundled store's kept handles are the store's rows.** `storage.memory` (all sixteen members), `storage.meta`
+  (`get`, `set`, `deletePrefix`) and the developer's counters (`runs.incrBy`, `runs.getCounters`, and the same members
+  of `toJournal`, `withOrg` and `withOrgStorage`) read and write the store's `threads`/`messages`/`working_memory`/
+  `observations` rows, `ext_records` namespace `meta` and `counters`, in the handle's organization (`org_id`), where they
+  wrote 0.18's `gnl_threads`, `gnl_messages`, …, `gnl_meta` and `gnl_counters`. So an erasure or a purge of the store
+  reaches what a developer wrote through a handle. On an organization's handle a thread id, a meta key and a counter
+  key are the bare ones: the root's handle no longer reaches an organization's rows by `org:<id>:<key>`.
+  `memory.appendMessages`/`appendMessagesOnce` number a thread's messages from 1 (0.18's in-memory store began at 0)
+  when a row names no `seq`; a row that names its `seq` is written at that position, and the same position with the
+  same message again writes nothing (0.18's idempotent replay), while another message there is refused naming the
+  position (nothing of the call is written); a position is a whole number from 1 (0.18's in-memory store took 0); a row's `threadId` and `ts` are not kept; the root's `upsertThread` with a
+  `resourceId` makes that person the thread's owner; `memory.upsertThread` keeps no `createdAt`/`updatedAt` of the record
+  (a thread's times are the store's clock, so `listThreads`' newest first is the order the store wrote them; to date a
+  thread yourself, keep the time in its `metadata`); `memory.upsertThread` on an existing thread with another `resourceId` is refused (a thread's owner is
+  fixed when it is created); `memory.deleteThread` is the store's thread purge (its runs too; a run in flight on it
+  refuses unless `deleteThread(id, { allowInFlight: true })`, which `purgeThread(…, { allowInFlight: true, memory })`
+  now hands on; the store's refusal is checked before anything of the thread is deleted, so it leaves the thread whole,
+  and the memory step — which takes the thread's record and its owner — runs after the vectors and the runs); `memory.deletePartition('org:<id>:', { allowInFlight? })` purges each of the organization's threads as
+  `deleteThread` does (the thread, its rows and its runs) and returns the rows it deleted; every thread is checked
+  first, and a run held, or in flight without `allowInFlight`, on any of them refuses the call
+  (`ThreadRunsInFlightError`, `ThreadRunsHeldError`) with nothing deleted. A working-memory key
+  that is not `thread:<id>` or `resource:<id>` is refused. `withOrg(journal, o)` and `withOrgStorage(storage, o).runs`
+  now answer `countRunsByStatus`, counted by the store in the organization only.
+  `eraseSubject` counts a thread in `memoryThreads` only where its messages or working memory are (the owner row a
+  run's admission writes is the store's, and goes with the person's rows). `unreachedThreads` lists only the threads
+  the erasure could not delete: a thread whose rows it deleted (its `threads` row on the store's memory among them) is
+  reached, even when its messages were kept in another storage not named as `memory`, which the erasure cannot see.
+- **The engine's clock is the store's.** `store.system.now()` reads STORE_NOW() (epoch milliseconds) on every engine;
+  a lock's, a claim's and a hold's age (`journalNow`) and the bundled stores' `runs.now()` (and every view's `now`)
+  read it, where SQLite and `InMemoryStorage` read this process's `Date.now()`. A hand-built journal with no store
+  keeps its own `now`.
+- **A run's limits count only what the store counted.** `maxTokens` and `maxCostUsd` read the request's total on the
+  store (`request_totals`: the parent's model steps and every sub-agent's and network member's, each once, in the
+  step's own transaction); the journal keys `<runId>:proc:__gnl_limits_counters` and `__gnl_limits_state`, the
+  first-encounter scan of the run's history and the walk of registered sub-runs are gone, and nothing is written there.
+  The `@internal` helpers `registerSubRun`, `seedLimits`, `takeToolSeat`, `releaseToolSeat`, `takeConcurrencySlot`,
+  `releaseConcurrencySlot` and `recordToolOutcome` are removed (a call's seat and slot are its row's and the store's).
+  A request started by 0.18 is counted from the total `gnl upgrade` carries onto the store.
+- **A run's incidents live in the store.** Each guard incident is a `steps` row of kind `incident`, one per call,
+  source and action, overwritten as before, no longer the journal record `<runId>:incident:<call>:<source>:<action>`;
+  `readIncidents` (Studio's `/runs/:id/incidents` and `/semantic-guard`, `gnl doctor`) reads them oldest first, as
+  before. An incident of a run the store does not hold is not kept (never thrown, as before for a failed write).
+  `recordIncident`/`readIncidents` given a journal you built by hand: `recordIncident` keeps nothing, `readIncidents`
+  throws `StorePortMissingError`. `gnl upgrade` carries a 0.18 run's incidents.
+- **A model step's claim, its answer and a streamed step's write-ahead copy live in the store.** They are the
+  store's `steps` row, no longer the journal records `<runId>:model:<n>` and `<runId>:proc:__gnl_model_claim:<n>`;
+  replay, `readRun`, `forkRun`, `rolloverRun`, limits and costs read the store only (`gnl upgrade` moves a 0.18 run's
+  steps). `withDurableModel` given a journal you built by hand throws `StorePortMissingError`.
+- **The model spend of an attempt that lost its step now counts toward limits.** Two attempts can call the model for
+  one step (a twin without `exclusiveStep`, a stale holder after a takeover); the step keeps the first answer, and the
+  loser's tokens and cost are counted once, through a late report, toward the run's and the request's `maxTokens` and
+  `maxCostUsd`. 0.18 counted only the recorded answer, so a run could spend past its limit by the losers' calls.
+- **A completed or canceled run starts no new model step.** A model step on a run whose ending is final is refused
+  (`has ended; model step <n> was NOT called`; a canceled run still throws `RunCanceledError`). 0.18 let a completed
+  run's id call the model again.
+- **`rolloverKey` is removed.** The handoff to the next period is recorded on the source run's row in the store, not
+  under `<runId>:rollover`; `rolloverRun` returns the decided next period as before. 0.18 exported `rolloverKey` to
+  read that journal record.
+- **A run's frozen limits live on its own row; a run whose limits were emptied by hand runs unbounded.** The limits
+  a run was born with are columns of the run's row in the store, not a separate `<runId>:cfg:limits` record, so
+  purging another id (for example `<runId>:cfg`) can no longer take them away. 0.18 promised that a run born with
+  limits whose limits record was gone would not continue unbounded; that state now arises only from a manual edit of
+  the database, and the promise no longer covers it: a run whose limit columns are cleared by hand continues without
+  limits.
+- **A condemned run starts no new task and takes no new claim.** Once `compensateRun` condemns a run, a background
+  tool's task is no longer born under it: its admission is refused with `CompensatedRunError`, and its body never runs.
+  Every new tool-call claim of a condemned run is refused the same way, inside the store's claim (call mode and every
+  `idempotencyWindow`), including read-only tools and a background tool's launcher; a task whose call was condemned
+  never runs its body, whether it was condemned before its birth or while its call was about to start. `compensateRun`
+  now condemns the run before it lists its calls. 0.18 checked only before a side-effecting body, so a task launched
+  from a condemned run was born and ran, and a condemnation landing between that check and the claim let the body run.
+- **Compensation and background task specs live on the store.** A run's condemnation is its row's `compensated_at`, a
+  call's compensation its call row's compensation columns (claimed and settled by the store: of two operators
+  unwinding at once, one runs the hook and the other is told `busy`), and a background call's spec and its task's
+  condemnation the launcher's call row. The journal keys `<run>:proc:__gnl_compensated`, `<run>:comp:<suffix>` and
+  `<run>:task-spec:<toolCallId>` are no longer written or read. The refund's idempotency key is unchanged.
+  `gnl upgrade` moves a 0.18 store's compensation records, condemnation marks and task specs (with a task's own
+  condemnation, born or not) once.
+- **A run's ending, output, event log and counters live on the store.** A run's outcome is written by the store's
+  "complete" and "fail" in the run's ending transaction, fenced by the attempt's epoch (an attempt another entry has
+  fenced out writes nothing). A recorded `completed` or `canceled` is final: an entry of the finished run keeps it
+  (no write-ahead `running` over it, so its replay is not judged by the input gates again) and the store's "fail"
+  yields to it, on every backend. The run's returned output and the ending's counts (organization usage, daily stats)
+  are written in the same transaction: once per run. The admission writes `running`; `runStarted`, `runCanceled` and
+  `recordRunOutcome` are removed (use `completeRunOnStore`, `failRunOnStore`, `currentAttemptEpoch`). **Behaviour
+  change:** a store that refuses the ending's write now fails the call (`runDurable`, `createGnl().run`, a stream's
+  finish) with the store's error; 0.18 swallowed it and returned success with no ending recorded. `readRunOutcome`,
+  `readMetricsSummary` and a run's score count (`recordRunScores`, once per run) read and write the store, and so do
+  `isRunRecorded`, `@gnldev/otel`'s `exportRun` and `@gnldev/lab`'s thread diagnosis when they read a run's outcome;
+  `runScoreSample` and a followed run's text read the stored output (`reads.readRunOutput`). `cancelAgentRun` is the
+  store's "cancel" (flag, outcome, ending, cascade) and `agentRunCanceled` reads it. The event log is the store's
+  `run_events` (`appendRunEvent`, `readRunEvents`, `lastRunEvent`). The journal keys `<run>:outcome`, `<run>:output`,
+  `<run>:ev:<seq>`, `<run>:ev-delivered`, `<run>:proc:__gnl_canceled`, `__usage__` and `__metrics__` counters are no
+  longer written by a run's ending; `gnl upgrade` moves a 0.18 store's `:output`, `:ev:<seq>`, `:ev-delivered` and
+  cancel flag onto the run's rows once. The metrics move whole: `recordRunMetrics` is removed (every run's ending
+  counts itself); `readCounter` reads the store's counter rows, `backfillMetrics(journal)` and `rebuildMetrics(journal)`
+  are the store's repairs (no `reader` argument), and `listRunMetrics(journal)` lists every run's metrics row from its
+  own row (`MetricsRunRow` now carries the live `status`, `workKey` and a `durationMs` that is null while the run is
+  open). Studio's `GET /metrics/runs` reads those rows in one store read instead of a `__metrics__run:` journal row
+  per run (nothing wrote them, so every request fell to the per-run scan), and `GET /metrics` answers
+  `source: 'materialized'` from the store's counters whenever the journal has a store, an empty one included.
+  The per-run `source: 'scan'` fallback of both routes is removed: a reader with no store behind it (a wrapper, a copy,
+  a hand-made journal) is refused with 500 `{ code: 'store_port_missing' }` and the reason, instead of a scan that
+  read the store through each run and failed anyway.
+- **A run's own records refuse a journal with no store port.** `readRunInput`, `readRunMemoryContext`,
+  `isRunRecorded` and `isRealRun` throw `StorePortMissingError` for a journal the store did not make (a wrapper, a
+  copy, a hand-made journal) instead of answering "no such run" (`undefined` / `false`). Best-effort readers that
+  swallowed every failure let this refusal through: Studio's `/approvals` (it silently dropped `ownerActor`),
+  `/runs/:id/state`, `/diff`, `/memory-context`, `/processors` and `/network` answer 500
+  `{ code: 'store_port_missing' }` with the reason; the run-visibility check and purge's tombstone and ownership trace
+  throw it. Other read failures keep their fallbacks.
+  Studio's `GET /events` change stream (with or without an SSE ticket), which used to end with no event at all, now
+  sends one `error` event with data `{ error, code: 'store_port_missing' }` and ends the stream.
+- **Every answer on a call wakes the run parked on it**, in the answer's own transaction: "it did not run", "it ran" and
+  `recoverInDoubt`'s "it did not happen" (before, only a late or written result did, and a parked task waited for a safety look).
+  A windowed call (`idempotency: 'args'`) included: a person's answer is written on the window's row, and the same
+  transaction wakes the run parked on the call; the executor's safety look reads that row too. Before, the run stayed
+  parked after "it ran" or "it did not run" on a windowed call.
+- **The root view's run counts and change feed hold the root's runs only.** `withRootScope`'s `countRunsByStatus`,
+  `countRuns` and `listRunsChangedSince` read the store's root scope (`org_id = ''`) through the view's own port. Before,
+  `countRunsByStatus` probed the journal for an `org:` key, which store-only runs never write, and answered the store's
+  count over every organization (Studio's root `GET /metrics` totalled every organization's runs). A root view over a
+  source with no store port is refused there (`StorePortMissingError`).
+- **A platform admin's Studio purge reaches an organization's run by its physical id again.** `DELETE /runs/:id` with
+  `org:<org>:<runId>` at the root checks and purges the run through that organization's store-made view with the bare
+  run id. Before, the check went through the root view, which hides organizations' runs, and answered
+  409 `run_not_a_run`. An org-bound caller is still refused (403), as before. Purge (with retention) is the only
+  root management over an organization's run: Studio's root `cancel`, `fork`, `compensate` and `otel-export` with a
+  physical `org:<org>:<runId>` answer 404, as every root read does. In 0.18 they reached the run through the raw
+  journal; act on an organization's run from that organization's scope.
+- **The executor's record lives on the run's row.** `DetachedRuns` starts, takes over, parks, releases and ends a
+  run through the store (`exec_status` and the holder's process and hold on the run's `runs` row): a start takes a row
+  with no record (`steps.takeOver` `{ none: true }`; a start with no `admit` on an unborn id is guarded by a `lease`
+  hold until its launch's admission bears the row), a parked run is taken with `{ parked: true }`, a failed launch
+  settles its record (`steps.settleExecution`: released, cleared or parked with its reason), a park is
+  `steps.suspendStep` with its park, and an ending is the store's: the engine's complete / fail turns the record
+  `ending`, and the holder runs the end hook, delivers the notice (at least once; a delivered notice is the row's
+  `completion_delivered_at`) and clears it, or gives it back (`endings.giveBackEnding`); another process takes only an
+  ending whose holder is gone (`endings.takeOverEnding`) and closes it without executing the run again.
+  `reads.readExecutions` lists the records for the sweep and `pending()`. The journal's `__exec__:<scope>/<run>#`
+  records are no longer written or read (`gnl upgrade` carries them, as before), and `wakeParkedRun` is removed: the
+  store's answer wakes a parked run in its own transaction. **Behaviour changes:** a person's outcome question answered
+  while its run parks is re-read under the park's row lock, so the wake is not lost (0.18 could leave the run parked
+  until the five-minute safety look); the executor publishes a run's `completed` (or `canceled`) only after the ending is in the store and has settled
+  (its hook, notice and record clear done), so a `start()` right after a follower read it answers `finished`; a `start()`
+  that meets an execution in this process whose ending ends the run waits for that ending to settle and answers from
+  the settled run instead of attaching to it, and a `start()` of a failed run whose ending is under way in another
+  process waits for it to settle (`RunBusyError` past 5 s) and starts the retry, never reading the earlier failure,
+  and a run whose ending is closed by another process's sweep (its holder's event write failed after the engine
+  recorded the ending) has the missing tail of its event log written from its recorded steps (text, calls and their
+  recorded results, finish) before `completed` is published — nothing of the run is executed again, and a follower
+  never reads a completed run whose events lack its output,
+  and a store that refuses the ending's write fails the run's followers (`createGnl().run` included) with
+  `run_ending_not_recorded` and records the run failed (a retry continues it); a failed run whose ending is still owed
+  is not resumed (`resumeFailedRun` answers `busy`, the executor `RunBusyError`), as before; an event appended to a run
+  that no longer has a row (erased) is refused; an event write the store fails stops the run's body at once and gives
+  the run back (`released`), so it is not recorded completed with a gap in its log and the next execution writes the
+  steps again. `getOrgUsage` reads the store's `org_usage` (written by every run's
+  ending, completed, failed or canceled; an open run is priced live); `recordRunUsage` and the `__usage__` counter
+  backfill are removed; on the raw root journal it sums every organization's `org_usage` with the root's, as its run
+  list spans them (the root scope, `withRootScope`, and an organization read their own). The run list (`listRuns`,
+  `listRunsPaged`) reads only the store, its status included, and so do `countRuns`, `countRunsByStatus` and
+  `listRunsChangedSince` (the change cursor is still `c1:`). A status filter finds a run canceled before its admission,
+  as the list shows it (`runs_open`'s predicate is the status alone). A run's write-ahead `running` carries its time and
+  attempt start, so `readRunOutcome` of a running run reads `{ status: 'running', at, attempt }` as in 0.18. **A run
+  canceled while finishing stays canceled; its late completion is refused.** An ending whose record clear the store
+  refuses is tried again, then given back (`endings.giveBackEnding` takes `delivered`, so a delivered notice is not
+  delivered twice) for another process's sweep to close. `reads.readExecutions` rows carry `eventsFromSeq`, where the
+  execution's events start.
+  `sweepRuns({ tombstoneTtlMs })` removes the store's `swept` tombstones older than the horizon, dated by the sweep's
+  `now` as in 0.18 (they were left in place).
+  A stream's last chunk waits for the run's ending to be recorded; a failed ending write errors the stream and its
+  result promises (`streamDurable`'s `fullStream`, `textStream` and the other streams, `text` and the other results,
+  and the response helpers `toUIMessageStream`, `toUIMessageStreamResponse`, `toTextStreamResponse`, `consumeStream`;
+  `pipeUIMessageStreamToResponse` and `pipeTextStreamToResponse` abort the response instead of ending it).
+  The `finish` part (and the last step's `finish-step`) is held until the ending is recorded: a run whose ending write
+  failed never shows `finish` to a chat client; its stream carries an `error` part instead (in a UI message stream
+  its text is the helper's `onError`, masked by default) and then ends with the error, a response body without
+  `data: [DONE]`.
+- **A run's processor steps and reports, network records and score memos live on the store.** `durableProcessorStep`
+  (and a processor's `ctx.step`), `recordProcessorReport`, `readProcessorReports`, `runNetwork`'s route, veto and step
+  records, `getNetworkTrace`, and a run's score memo (`scoreRunMemoized`, `memoizeScoring` with an `eval:<scorer>` step)
+  are the run's `steps` rows. The journal keys `<run>:proc:<name>`, `<run>:procreport:<name>:<phase>`,
+  `<run>:net:route|step|veto:<i>` and `<run>:proc:eval:<scorer>` are no longer written or read; `netKeys.route`,
+  `netKeys.step` and `netKeys.veto` name only those 0.18 keys. A journal with no store port is refused with
+  `StorePortMissingError` (a processor report stays best-effort and swallows it). `durableProcessorStep` called for an
+  id nobody began births the run first, as a processor's ctx does. `backfillMetrics` restores score counters from the
+  store's score memos. `gnl upgrade` moves a 0.18 store's records of these families once. A dataset case memo
+  (`memoizeScoring` under `evalds:<scope>`) stays in the journal.
+- **The work a process holds is the store's `host` hold.** A run a host executes, a job its worker holds and a fire in
+  flight are written as the store's `run_holds` row of kind `host` (the organization, the run it names, the process;
+  what it is doing), taken before the work starts and released when it settles, instead of the journal key
+  `__hand__:<scope>/<name>#<process>#`. `gnl pending` still lists the units held by every process, of every
+  organization, judged by each process's liveness; a dead process's rows are released by the first process that holds
+  work in that store afterwards. A held unit's `since` is the store's clock. `HAND_PREFIX` and `handNamePrefix` are
+  removed; `releaseHostHolds(journal, scope, runIdPrefix)` releases the rows an eraser must remove (a person's jobs).
+  New store read `store.admission.listHostHolds`. Nothing to move: a 0.18 shadow names a process that is gone after
+  the upgrade.
+- **Deleting a run no longer gives its spend back to the budget.** `purgeRun`, `sweepRuns`, `eraseSubject` and a
+  thread's purge leave the organization's usage (`getOrgUsage`, the store's `org_usage`) as it was: what was spent
+  stays spent, so shortening retention or erasing a person never widens a budget. In 0.18 every run deletion
+  subtracted the run's cost. An organization's purge still deletes its usage with its other records. The names of the
+  0.18 journal records behind usage and per-run metrics are removed from the root entry: `USAGE_KEY`,
+  `usageCountedKey`, `BUDGET_PRE`, `metricsRunKey`, `metricsDoneKey`, `metricsScoresDoneKey`, `METRICS_RUN_PRE`,
+  `METRICS_DONE_PRE`, `METRICS_SCORES_DONE_PRE` (nothing writes those records; `METRICS_ALL_KEY`,
+  `METRICS_COUNTERS_PRE`, `metricsDayKey` and `metricsAgentDayKey` stay, as names `readCounter` reads).
+- **`BasicMemory` and `SemanticMemory` (`@gnldev/rag`) keep their messages in the store.** A thread's messages are the
+  store's `messages` rows of the journal's store (0.18: one journal value per thread, `mem:<thread>:messages` and
+  `sem:<thread>:log`; `gnl upgrade` moves them, in log order). A run on the same store appends such a memory's turn
+  itself: the user's message by the write-ahead before the model, the answer in the run's completion transaction, each
+  half named by its batch (`mem-user-appended:<run>`, `mem-appended:<run>`) and written once — a retry, or a crash
+  between the append and its mark, no longer writes the turn twice. An attempt fenced out (another attempt, a deleted
+  run) writes nothing; a completion racing the thread's deletion is refused whole. A memory built over a journal that
+  is not the store's (a wrapper, a hand-made object) is refused by name (`StorePortMissingError`).
+  `append(threadId, messages, batchKey)` outside a run: the same `batchKey` again writes nothing (0.18 appended it a
+  second time); `retract(threadId, batchKey)` takes back exactly that batch. An append to a thread with no row creates
+  it, owned by staff (as 0.18's owner verdict for a memory that names no owner); a thread being deleted or built
+  refuses (`ThreadMissingError`). `BasicMemory.listAllThreads` lists the store scope's live threads (0.18: the threads
+  with a message log), each with its row's start. `sweepThreads` dates a thread by its newest message (its own
+  timestamp, else when it was appended) and now also scans the store's threads; a thread with no message is kept
+  (`keptNoTs`). Removed from the root entry (nothing writes a journal log): `appendToJournalLog`,
+  `retractFromJournalLog`, `readJournalLog`, `JournalLogContentionError`, `JOURNAL_LOG_MAX_ATTEMPTS`,
+  `semanticLogKey`, `SEMANTIC_LOG_PREFIX`, `SEMANTIC_LOG_SUFFIX`. New: `keptMessages` and `STORE_KEPT` (internal, for a
+  store-kept memory); store operations `store.messages.append` and `store.messages.retractBatch`.
+- **A developer's own memory's append marks live on the run's row.** The two-phase guard of a memory with neither
+  `appendOnce` nor a store-kept side (`runs.user_append_state`, `produced_append_state`: `none`, `pending`, `done`, a
+  `pending` claim older than 60 s taken over by one taker) replaces the journal keys `mem-user-appended:<run>` and
+  `mem-appended:<run>`; `gnl upgrade` carries a 0.18 marker that reads `true` as `done` (a `pending` one is not
+  carried: its process is gone, and the half is appended again, as a stale claim's take-over did). The residual is
+  stated: such a memory whose process dies between its `append` and the mark appends the half again on the take-over.
+- **A store-kept memory's user message, the frozen input, the thread's title and its taint provenance are one
+  transaction.** For `BasicMemory` and `SemanticMemory` on the run's store, the write-ahead of the user's message
+  commits with the run's input freeze (`run_details.input`, its memory layout), so a crash leaves both or neither. The
+  same transaction gives a thread with no title the first user text as the input processors return it (white space
+  runs made one space, cut to 80 characters), never the raw message: with `piiRedactor` the title is masked like the
+  message, and when a processor cannot answer the dry run that computes it the thread stays untitled. Such threads
+  now have titles (0.18: none). A content-window taint's hashes of the appended messages
+  (the write-ahead's and the completion's) are merged into the thread's provenance under the thread's lock in the
+  transaction that appends them, instead of a separate write after it. Store inputs `writeAhead.taintProv` and
+  `completeRun.thread.taintProv` (an overwrite) are replaced by `taintHashes` (a merge).
+- **Removed names of 0.18's memory records** (nothing writes them): `runKeys.memAppended`, `runKeys.memUserAppended`;
+  `MEM_LEAVES` is `['working']` (`memKey(threadId, 'messages')` no longer type-checks); the thread purge no longer
+  deletes `sem:<thread>:log` keys. The conformance world (`@gnldev/durable/testing`) no longer seeds those records.
+- **An observation's embedding is the thread's step on the store.** `AgentMemory` with `omVectors` memoized the
+  embedding under a pseudo-run `om:<thread>`, which the run-id grammar refuses, so indexing any observation threw. It is
+  now the thread-owned step `proc:vec:<level>:<seq>` (the row `gnl upgrade` already carries 0.18's memos into), through
+  the new `observationEmbedding(journal, threadId, level, seq, compute)`; a thread that is not live is refused
+  (`ThreadMissingError`) before the embedding is computed (no paid embed call), and nothing is stored.
+- **`withSubjectJournal` reads the store as the person's view.** The end user's view carried no store port, so every
+  store read through it (a run's record, whether it is recorded, its owner) threw `StorePortMissingError`: `GET
+  /runs/:id` answered 500, not 404, when a new person asked for an erased person's run. The view now carries the
+  store's person-bound port (only that person's runs); another person's run reads as absent.
+- **`gnl rm` decides a run exists by its row on the store.** A run that died before its first model step (listed, no
+  steps) was refused as "run not found"; it is deleted now. A key that only looks like a run record is still refused.
+- **`listOrphanThreadState` knows the threads `sweepThreads` knows**: the store's thread rows. A thread with a store
+  row and state beside it was reported orphaned by the listing and not by the sweep. A `mem:` journal key no longer
+  makes a thread known, and an unreadable `mem:` key is no longer reported in `unrecognisedKeys` (the store holds no
+  such key; its `xthr:` listing is unchanged).
+- **`AgentMemory` (`@gnldev/memory`) keeps its threads, messages and working memory in the store.** Its thread's record
+  is the store's `threads` row only: a run's admission writes the owner and the run's write-ahead writes the title, in
+  the transaction fenced by the run (as for `BasicMemory`). 0.18 wrote a second record into the memory store's thread
+  table from `loadContext`, after admission: a person erased between the two got her thread back — her id as its owner,
+  her prompt as its title — and nothing asked for a second erasure. Nothing in a run writes a thread record now, and
+  `AgentMemory` no longer writes the memory store's thread, message or working-memory tables (`storage.memory`); its
+  `deleteThread` still clears a thread's rows there that were written before the upgrade.
+  `createThread` (a thread outside a run) goes through the store's thread record: `resourceId` names the owner, `''`
+  nobody; on an existing thread it keeps the owner and writes the title and metadata given. `listThreads`,
+  `listAllThreads`, `getThreadById`, `updateThread`, `getThreadResource` read and write that record (Studio's thread
+  list too). `cloneThread` is the store's resumable copy: a thread that names a person is copied only to that person
+  (0.18 copied it to any `resourceId`); a thread that names nobody, cloned with no `resourceId`, is copied owned by
+  nobody (`resourceId: ''`; 0.18 gave the clone the made-up owner `'default'`). `loadContext` writes nothing: called
+  outside a run on a thread with no record, it no longer creates one (a run's admission, `createThread` or `append` do); `generateTitle`'s title replaces the cut
+  title only on a live thread. Messages are the store's `messages` (positions start at 1; 0.18's memory stores started
+  at 0, `gnl upgrade` moves them up by one), and a run on the same store appends the turn in its own transactions; an
+  `append` to a thread with no record creates it, owned by staff (so a later run with no caller is refused on it, as on
+  `BasicMemory`). Working memory is the store's: an update is a merge retried on a lost race, so two processes no longer
+  lose one (0.18 serialized only inside a process); a thread-scoped update on a thread with no record is refused
+  (`ThreadMissingError`). `truncateMessagesAfter` never answers `null` (the store always truncates).
+  New internal: `conversationStoreOf` in `@gnldev/durable`. `eraseSubject` finds the person's threads by the store's
+  record too, and erases each as a thread is — with its observation vectors in the developer's vector store, one indexed
+  while the thread was still anonymous included — counting them in `memoryThreads` and her working memory in
+  `workingMemory`, as 0.18 counted them in the memory store.
+- **Observational memory's observer and reflector are the thread's steps, and their spend is counted.** 0.18 ran the
+  calls under a made-up run id `om:<thread>` (which the run-id grammar now refuses). Each call is now the thread's step on the store (`observe:<n>`, `reflect:<m>`, the counters
+  `threads.om_observed_seq`, `om_observe_seq`, `om_reflect_seq`; 0.18's journal records `om:<thread>:observedSeq`,
+  `observeSeq`, `reflectSeq` and `om:<thread>:proc:*` are carried by `gnl upgrade`). A call already answered is not made
+  again (as before) and its stored block is used; an observation is committed with both counters only while they still
+  hold what the builder read, so two builders no longer write a second `obs-<n>`, lose a row, or move the observed
+  position past messages the summary never covered. Truncation brings the observations, the counters and the stale
+  steps back in line in the store's own transaction. THE SPEND (0.18: counted nowhere): the tokens and cost of an
+  observer or reflector call count on the run whose memory load triggered the pass and on its request's totals (never
+  as one of its model steps); an ended run's also on the organization's usage and the day's stats; a call whose answer
+  was not stored is counted once. Before each NEW call (a step whose answer is stored uses it and checks nothing) the
+  triggering run's limits are checked: past `maxTokens` or `maxCostUsd`, canceled, or deleted, no call is made, the
+  positions stay, and the turn goes on (its own next model
+  step meets the same limit as before). `loadContext` takes `runId` and `requestRootId` (the engine passes them);
+  `onCompact(threadId, trigger)` hands the triggering run to the worker, and `compact(threadId, { runId,
+  requestRootId })` takes it; `compact(threadId)` alone checks no limit and counts on no run. Removed from the root
+  entry: `OM_LEAVES`, `OmLeaf`. New internal: `builderStep` in `@gnldev/durable`; `observeCall` and `reflectCall` in
+  `@gnldev/memory` (`observe` and `reflect` are unchanged).
+- **Removed: `migrateReservedRootThreads` (`@gnldev/memory`) and `findReservedRootThreads` (`@gnldev/durable`, with its
+  `ReservedRootThread` type).** They found and moved the threads 0.9 let the root create under an `org:` id in the
+  memory store's thread table (`storage.memory`), which `AgentMemory` no longer reads or writes. `gnl upgrade` places
+  each such thread when it carries 0.18's memory (step `legacy-threads`): an organization's owner record makes it that
+  organization's thread; otherwise it stays the root's as `legacy-<id>`, the undecided ones listed in the upgrade's
+  report. A `legacy-<id>` already taken stops the upgrade before it writes anything; rename that thread with 0.18's
+  `migrateReservedRootThreads` first. In the store an organization reads only its own rows (`org_id`), so a root thread
+  whose id looks like an organization's (`org:acme:support`) is never read by that organization; the root scope still
+  cannot name such an id (`ReservedThreadIdError`). The root `eraseSubject` still lists, in `unreachedThreads`, a
+  person's undecided `org:` threads in a memory store kept outside the store; a root row of the store's own under such
+  an id is the root's, so it is erased and counted with her other threads, and not listed.
+- **Removed: `migrateWorkingMemoryKeys` (`@gnldev/memory`, with `MigrateWorkingMemoryOptions` and
+  `MigrateWorkingMemoryReport`).** It moved the working memory 0.6 wrote (`res:<id>`, a thread's bare id) to 0.7's keys
+  in the memory store (`storage.memory`), which `AgentMemory` no longer reads. `gnl upgrade` does the same move when it
+  carries 0.18's working memory into the store (step `legacy-working-memory`), and carries what the move leaves (a 0.6
+  key whose scope already has a value, or one it does not recognise) labelled with its person or thread, so her erasure
+  still reaches it.
+- **Suggestions and lessons live in the store.** `gnl.suggestions` (`createSuggestions`) reads and writes the store's
+  rows: a suggestion is a `suggestions` row with its `suggestion_evidence` rows, a person's lesson a `person_records`
+  row (namespace `lesson`), an organization's lesson an `ext_records` row, a run's frozen lesson block
+  `run_details.lessons`, and the learning pass's memo the run row's `sugg_state`, `sugg_id`, `sugg_merged` (0.18:
+  `sugg:<id>`, `sugg:<id>:decision`, `lesson:res:<res>:<id>`, `lesson:org:<id>`, `<run>:cfg:lessons`,
+  `<run>:sugg:gen`). `gnl upgrade` moves them (new step `legacy-suggestions`, after `legacy-runs`) with their times,
+  decider, vector and taint; a 0.18 suggestion still `pending` whose decision was claimed is carried as decided; a
+  record the store cannot hold is not carried and is deleted with the moved keys (listed under `dropped`), so no rule
+  text or lesson stays in the old journal table. What stays the same: the first decision wins (one conditional update,
+  the lesson born in the same transaction), the freeze is first-writer-wins (empty included) and only its winner counts
+  injections, a run learns at most once (the memo's claim precedes the model call), and `lessons()` keeps its keys
+  (`lesson:res:<res>:<id>`, `lesson:org:<id>`) and order. What changes: a suggestion's and an evidence entry's `at` are
+  the store's clock when written (0.18: the journal's `now()`; an organization promotion's evidence carried the
+  supporting lesson's time); `list()` orders by creation time, then id; a merge into a suggestion erased since the
+  scan gives birth to a new suggestion instead of pointing the memo at the erased one; an organization promotion that
+  already exists and is still pending takes the citations it is missing (0.18 left it as first claimed); a journal with
+  no store port is refused by `createSuggestions` and `validateSuggestionsConfig` (`StorePortMissingError`; 0.18
+  refused a journal without `listKeys`). `purgeResource` erases the person's suggestions, her evidence on others', and
+  her lessons with their injection counters (the `counters` rows of namespace `suggstats` labelled with her, in one
+  transaction with her lessons: new store operation `store.system.eraseLessonsOf`), as `eraseSubject` does.
+  `PERSON_FAMILIES` no longer lists `lesson:res:` and `suggstats:lesson:res:`. Removed from the root entry:
+  `suggKey`, `lessonProvenanceKey`. `personalLessonKey` and `orgLessonKey` stay (the keys `lessons()` returns). New
+  store read `store.system.readFrozenLessons`.
+- **An earlier version writing after the upgrade is not supported.** The upgrade requires every 0.18 process stopped;
+  the records such a process would still write (`thread:<id>:owner`, `<runId>:input`) are not read by this version,
+  whose thread and run owners are the store's rows. 0.18 tolerated a 0.10 process writing beside it. An older process
+  run after the upgrade fails, and may first leave empty tables of its own (0.9.0: `gnl_meta`, `gnl_run_journal` and its
+  index `gnl_run_journal_run`); drop them.
+- **`upsertThread` on another person's thread throws.** An organization's `memory.upsertThread` naming a person for a
+  thread that already names another now throws `ThreadOwnerMismatchError`; 0.18 ignored it silently. The thread does
+  not move either way.
+- **A run whose recorded limits are gone is refused.** A run whose input is frozen but whose limit columns say nothing
+  (`run_details.limits_source` NULL: its limits were recorded with its admission and have been removed since) is
+  refused at every entry (a resume, a takeover, a host naming limits) with `RunLimitsUnreadableError`, before
+  anything is written, as a run whose recorded limits cannot be read; it no longer continues on the process's
+  defaults. A 0.18 run born before limits were recorded (`legacy_absent`) still runs on the process's values.
+- **Orphan data with no owner row stays staff-only.** `gnl upgrade` gives a 0.18 run with rows and no owner record
+  (including a workflow run only its `wfrun:` registry record names) a `runs` row owned by staff (`recorded: false`,
+  listed under `recordless`), and a 0.18 thread with history (journal-kept messages or a semantic log) and no owner
+  evidence a `threads` row owned by staff, as 0.18 read them: no other caller (an end user, or a call that names
+  nobody) is admitted, the first caller never claims them, and their content is never replayed to anyone else.
+  Working memory alone is not history: such a thread is the first named caller's, as in 0.18. Staff can operate
+  such a run; there is no operation that gives it to a user. A thread opens to its user with `assignThreadOwner`.
+  Erasing a person still takes her runs and the threads her runs alone name. A store whose only memory is
+  journal-kept no longer fails the upgrade with "no such table".
+- **The working memory of `BasicMemory` and `SemanticMemory` (`@gnldev/rag`) is the store's `working_memory` row of
+  the thread** (`thread:<id>`, the row `AgentMemory` keeps), no longer the journal value `mem:<thread>:working`; `gnl
+  upgrade` moves 0.18's. A write to a thread the store does not hold is refused with `ThreadMissingError` and nothing
+  is written: open the thread first (a run on it, or `createThread`). A value that is not a string reads back
+  JSON-stringified. The thread id is still checked (`'model'` and the other reserved ids are refused).
+- **`purgeThread` and `purgeThreadState` on a store read and delete no journal record of the thread.** The thread is
+  the store's: `purgeThread` deletes its runs' journal remainder, what the ports you hand in hold (observation vectors,
+  a memory store's half), then the store's thread purge (its runs, every row of the thread, its `threads` row last);
+  `purgeThreadState` is the store's thread step alone. 0.18's journal thread state (`mem:`, `xthr:`, `om:`, `sem:`,
+  the `resthr:` traces, `thread:<id>:owner|seen`) is no longer looked for: `gnl upgrade` carries or drops it. A
+  journal with no store port keeps the journal's own plan.
+- **An erasure decides whether a thread is the person's from the store's thread row only.** A thread with an owner is
+  its owner's; one that exists with no single owner is nobody's to erase; one that no longer exists is taken with the
+  person's runs on it. The `resthr:` ownership traces of 0.18 are not read.
+- **`sweepThreads` is the store's thread retention: a thread's age is its last activity, and an empty thread is
+  swept.** A thread whose `last_activity_at` (its last turn, append or change) is older than `olderThanMs` goes with
+  its runs and every row, a thread with no message included; a message's own `ts`/`at`/`createdAt` no longer dates
+  it. No tombstone is written for the runs it removes (0.18's path wrote an `erased` one). A thread with a run in
+  flight or held by an owner (a job, a trigger's fire, a batch item) is kept and named in `keptInFlight` (0.18 threw
+  for a held one). A thread with a run waiting on a person — a parked (suspended) run, an outcome question open, or a
+  call awaiting an answer — is kept and named the same way, as the run sweep keeps such a run (0.18 swept the thread,
+  and the question and its run went with it). `purgeThread` is not changed by this: an explicit purge still takes such
+  a thread. The result keeps its shape: `keptNoTs` is 0, `unrecognisedXthrKeys` is empty, and `orphanThreadState`
+  lists the thread scopes holding state with no thread row.
+- **`@gnldev/workflow` runs on the store, through the object it is handed.** A step's output, a side-effect step's
+  claim, a retry's counter and fallback marker, a resume payload, a suspend, a cancel and a fork are the store's rows
+  of the run (its `steps` rows of kind `workflow`, its waits, its status columns), no longer journal keys under
+  `<runId>:wf:` and `wfrun:<runId>`; `gnl upgrade` moves 0.18's. The package still imports nothing from
+  `@gnldev/durable`: `JournalLike` (and `StepCtx.journal`) is now `object`, an object that carries the store's link
+  (the store, `storage.runs`, `toJournal(storage)`, or a view made from them). The call is unchanged
+  (`wf.run(1, { runId, journal: storage.runs })`, `ctx.journal` handed on to `runDurable`). An object without the link
+  — a hand-made `{ get, put }`, a forwarding Proxy, a spread copy, `Object.create(...)` of a store object, or a 0.18
+  store — still compiles and is refused at run time with `StorePortMissingError`, the message naming the 0.18 store;
+  nothing is read or written. `cancelWorkflowRun`, `getWorkflowRunStatus`, `listWorkflowRuns` and `forkWorkflowRun` take
+  the same object and resolve the store the same way. `@gnldev/durable`'s `WorkflowLike` and `@gnldev/scheduler`'s
+  `WorkflowWakerOptions.journal` follow (`object`).
+- **A workflow's suspend is one write on the store, and its failure is thrown.** The status, the suspended step and
+  the wait are written together; 0.18 wrote the `_suspend` mark and a best-effort registry record, and a failed
+  registry write was swallowed. `completed` stays best-effort (the returned result is the source of truth).
+- **A workflow's cancel is the run's cancel.** `cancelWorkflowRun`, the boundary's in-process signal and Studio's
+  cancel set the run's cancel flag, cancel the runs it delegated to and end the run (its ending, as every run's);
+  `runResumable` reads the run's cancel flag at every step boundary, so a cancel through any door (`gnl.cancel`,
+  REST, Studio) stops it. A run that does not exist, or is not a workflow run, is refused with `RunNotFoundError`.
+- **`listWorkflowRuns` lists in the runs' birth order, newest first** (0.18: by the last status change).
+  `WorkflowRunStatus.status` gains `'forked'` and the optional `forkedFrom` (a fork's status, which 0.18 wrote with a
+  different shape); `updatedAt` is the run's last activity on the store's clock.
+- **`forkWorkflowRun` refuses a source that is not a workflow run, and copies a kept step's rows on the store.** The
+  fork is born to the source's owner, then each kept top-level step's rows travel (its nested, parallel, branch, loop
+  and foreach rows with it; no retry counter, no claim), and its status `forked` is written last. Refused, nothing
+  written: a fork step not in the workflow (as before), a destination that holds workflow state, a source of another
+  kind (both doors: `forkWorkflowRun` and Studio's fork).
+- **`StepRetryBlockedError.detail` gains `runId`, `stepId` and `stepKey`** beside `key` (the step's idempotency key,
+  unchanged): `stepKey` is the step's stored key, `wf:<keyPrefix><stepId>`, with any nested, parallel or branch part.
+  The way out of an `unresolved` step is `resolveWorkflowStep` (below); writing `journal.put(detail.key, …)` no longer
+  reaches the step.
+- **`createWorkflowWaker` wakes from the store's waits.** Each tick asks the store for the due waits of every
+  suspended run's CURRENT suspend point (a `time` wait at or after its `untilMs`; an `event` or `resume` wait only with
+  `wakeEvented`), holds the run's waker hold for the length of one `resume()`, and marks that wait woken after a
+  `resume()` that returned. `tick(now)` decides the due time with `now` when given and with the store's clock when
+  not (0.18: the process clock). `skipped` now counts only due waits whose run had moved on by the time it was held
+  (runs not due are not picked at all). The waker hold names its process, as a run's lock does: a waker whose
+  process died inside `resume()` loses the run as soon as that process is judged dead (as 0.18's waker lock did), and
+  a live waker's slow `resume()` keeps it whatever its age; only with no process liveness for the store does the
+  hold's life (60 s) on the store's clock decide. The journal must be the root's (an organization's journal is refused, as
+  before).
+- **A trigger's fire whose workflow throws reads `failed`, as a direct `runWorkflow` does.** The workflow door enters
+  a run that exists through the admission on every call (an attempt of its own, which its ending is fenced by), so a
+  fire's run (born by the scheduler, never entered) is ended; 0.18 left it with no ending and it was listed
+  `completed`.
+- **No `wfrun:` key is written, read or deleted.** A workflow run's status is its run row, deleted with the run (a
+  thread's purge or sweep included), so no workflow residue survives its run; `hasTrace` and the run's deletion plan
+  no longer look for one, and a person's view no longer reads a `wfrun:` key as its run's.
+- **A workflow start's input fingerprint is the run's `wf_input_hash`, decided inside its admission.** No
+  `<runId>:wf:_input` key is written or read: the first start's fingerprint is kept, a later start with another one
+  (a same-instant twin included) is refused with `RunInputMismatchError` and its ledger line, and the refused call's
+  whole entry is rolled back (0.18 recorded its owner entry before refusing). A resume is not compared, as before.
+- **Studio's run stream, run view and per-workflow run list read the run's recorded steps from the store**
+  (`readRunSteps`: every step row with an output, nested, parallel, branch, loop and foreach keys included, in the
+  order they were written). The run view's `suspend` is the run's current suspend (0.18 kept the last `_suspend` mark
+  after the run went on); the per-workflow list shows runs that have a workflow status. The server's prior-work
+  probe reads the same rows.
+- **Studio's workflow-run list, cancel and fork are the store's**: the list is the scope's workflow runs by their
+  status, in birth order, newest first (a `limit` page is the store's page); the cancel door's visibility is a status
+  or a wait not ahead of the run; the fork door copies on the store. `runWorkflow`'s `steps` read each top-level
+  step's output and fallback marker from its row.
+
+### Added
+
+- **`readWorkflowStepOutput(journal, runId, stepKey)`** (`@gnldev/workflow`): a step's recorded output, read from
+  its row on the store. `stepKey` is the step's stored key exactly (`wf:<keyPrefix><stepId>`, the value
+  `StepRetryBlockedError`'s `detail.stepKey` carries). Answers `undefined` when no output is recorded (no such step,
+  or a step not yet run), and `{ output }` when one is — `output` is `undefined` for a step that completed with
+  `undefined`. It replaces reading `${runId}:wf:${stepId}` with `decodeStepRecord`.
+- **`resolveWorkflowStep(journal, detail, verdict)`** (`@gnldev/workflow`): the hand exit of a side-effect step
+  blocked `unresolved`. With the error's `detail` and the verdict — `{ kind: 'landed', output }` (the effect landed:
+  its output is recorded and the resume replays it) or `{ kind: 'never-fired' }` (the claim is released: the resume
+  adopts it and runs the step again) — it answers `true` when it wrote, and `false`, writing nothing, when the step is
+  not unresolved. Exported with its `StepVerdict` type.
+
+- **`gnl erasures find <id> [--org <org>]` and `findErasures(storage, id, { orgId })`.** "Was this person erased?": the
+  receipts of the id's erasures in the organization (`--org ''` or none: a person with no organization), found by the
+  keyed digest of the id under every key the process knows; each prints the erasure id, when it was asked and finished,
+  who asked, and the counts. In an organization that adopted the root's rows, the root's receipts of the id too.
+- **`EraseOptions.deleteCrossRunCalls` (default `false`) and `EraseReport.keptCrossRunCalls`.** With the option on, a
+  person's erasure also deletes the cross-run (args-mode) tool-call records she owns, with their late reports, and blanks
+  their copies in other runs, except those still running or in doubt, which are kept and counted in
+  `keptCrossRunCalls`. With it off, nothing changes from 0.18.
+
+- **Two optional `Memory` members: `getMessagesPage?` and `truncateMessagesAfterSeq?`.**
+  `getMessagesPage(threadId, { before?, limit? })` reads a thread's messages newest first, a page at a time
+  (`{ items: [{ seq, role, message, ts }], nextBefore? }`, `limit` default 50, `nextBefore` absent on the last page,
+  no total; a thread that does not exist answers no items). `truncateMessagesAfterSeq(threadId, afterSeq)` keeps the
+  message numbered `afterSeq` and deletes every later one (`0` clears the thread; not a whole number from 0: a
+  `TypeError`). Both are optional: a `Memory` of your own without them compiles and works as before, and each is used
+  alone when only one is present. `AgentMemory` (`@gnldev/memory`) implements both; `withSubjectMemory` gives an end
+  user's view the paged reader for that user's threads only (another person's thread reads as no items).
+
+- **`previewSweepRuns(journal, { olderThanMs, keepSuspended?, suspendedTtlMs?, now? })`**: what `sweepRuns` with the
+  same options would delete (`wouldPurge`: run id, status, last activity), read with nothing written, from the same
+  selection the sweep runs. `gnl sweep` without `--yes` shows it.
+- **`gnl calls recover <runId> <toolCallId>`** (with `recoverEndedRunCall`): a call that was executing or in doubt when
+  its run reached its final ending, whose holder is gone, is settled from the outside. The tool's `recover()` is asked;
+  for a tool without one, give your own verdict with `--ran [--note <text>]` or `--not-run --yes`. "It did not run" is
+  refused while the call's holder process is alive; a windowed call, and a run that has not ended (answer it with
+  `gnl pending`), are refused. Nothing is written without a verdict. The verdict carries the call's duplicate side
+  records, exactly as an answer in a live run does: "it ran" writes the duplicate marker, cross-channel id and
+  semantic record the call's attempt planned (a later identical call meets a success), or marks them due for a call
+  0.18 recorded without a plan; "it did not run" gives them back (a later identical call runs). A run parked on the
+  call is woken in the same write.
+- **`gnl calls recover --claim <dup|xid|sem> <scopeKind> <scopeId> <toolName> <keyHash>`** (with
+  `recoverErasedClaim`): a claim kept "erased" because its run was deleted while the call was in flight has no call
+  left to name; it is recovered by its key as the store holds it (the plain digest is never stored, so the claim is
+  named by its `key_hash`). `gnl pending` lists every such claim under "erased claims in doubt — do not block", with the
+  exact `gnl calls recover --claim …` line to run (also in `--json`, as `erasedClaims[].recover`; `pendingWork()`
+  returns them as `erasedClaims`). `--ran` settles it (later callers read "succeeded, output erased"); `--not-run
+  --yes` removes it so the next caller runs the work, and is refused while the holder the claim kept is alive, or when
+  the claim already holds a success. Only the operator's verdict is taken: the tool's `recover()` is not asked, since
+  the call's input and idempotency key went with its erased run. New store operations
+  `store.endings.recoverErasedClaim` and `store.endings.listErasedClaims`.
+- **"It did not run" is confirmed before it is taken.** It runs the work again, so `gnl pending` first shows one
+  sentence and asks to confirm — "Are you sure? If this work did happen, it will be done a second time. If you do not
+  know, do not answer — the work waits and is not lost." Declining writes nothing; the call stays listed. Without a
+  terminal: `gnl pending --not-done <call key> --yes`; without `--yes` it is refused with the same sentence and
+  nothing is written. The sentence is exported as `DID_NOT_RUN_CONFIRMATION` from `@gnldev/durable`, for any other
+  place that takes the answer.
+- `ToolDidNotRunError` (from `@gnldev/durable`): a tool body throws it to say "I did not run". The failure is
+  plain: the model gets the error and nobody is asked.
+- `isOutcomeQuestion(interrupt)` (from `@gnldev/durable`): whether an interrupt is an outcome question (it names
+  its call's record in `outcome` and has no `needs`) rather than an approval.
+- The run event `tool-attempt` and `attempts` on a call's success record (see the idempotent retry above).
+- **`@gnldev/durable/contract`**: a subpath of the core package that exports only the shared contract (ports, caller and run-identity shapes, owner naming, capabilities, liveness types and their errors). Every name it exports is a name the root entry exports, and the same binding (the subpath is a subset of the root); importing it loads no third-party package and none of the engine's modules. `@gnldev/queue`, `@gnldev/scheduler` and `@gnldev/events` now take their contract names from it. It does not make a door installable without the core package's dependencies. The root entry's exports are unchanged.
+
+### Fixed
+
+- **A retention horizon takes what is exactly as old as the horizon.** `sweepRuns` (`olderThanMs`,
+  `suspendedTtlMs`), `sweepLog` and `sweepThreads` kept an entry whose age was exactly the threshold, so a threshold of
+  0 left whatever had ended in the same millisecond as the sweep. Every age cutoff of the store now reads one way: a row
+  is old enough when its age is at least the horizon. The same holds for the queue's, the scheduler's and the events'
+  sweep horizons, the erasure-fence horizon, and the idle and unfinished-copy thread picks.
+
+- **A Sqlite process's liveness lock is held for the life of the process.** The lock that tells other processes
+  "this one is alive" was held only while its liveness object stayed reachable. A caller that kept just the id let
+  the garbage collector close it, and the lock dropped under a process that was still running; other processes then
+  read its live work as abandoned and could take it over. Measured: a stopped holder read dead 4 times in 4 after
+  12 s. The lock now ends only at `close()` or when the process exits. `SqliteStorage` kept the object, so stores
+  opened through it were not affected.
+- **A claim whose age equals its TTL is no longer live, in the engine as in every store.** The engine judged a
+  claim live at an age equal to its `claimTtlMs`; the stores judged it not live. One boundary now: a claim is live
+  while it is younger than its TTL. No double run was possible either way (the engine was the stricter side).
+- **A project made by `gnl init` works as generated in every preset and identity (`@gnldev/cli`).** Preset critical
+  refused every `charge-demo` run (`toolPolicy 'strict-critical'`): `chargeOrder` now declares `sideEffect: true`, and
+  its `idempotencyKey` is its crash-window answer. The job worker (`src/jobs/index.ts`) started its run without the
+  job's owner, so under `subjects: 'end-users'` every job failed and was dead-lettered: it now passes `caller: ctx.caller`.
+  The generated workflow file shows an HTTP call with a `workKey`, which preset critical needs.
+- **`toUIMessageStream`/`toUIMessageStreamResponse` take ai's `redactToolErrors` (`@gnldev/chat-adapter`).** ai 7.0.171
+  added the option; the adapter's option lists no longer built against it. It is forwarded to ai as ai means it. The
+  adapter always passes an `onError`, so ai's default stays `true` and a tool's error text is redacted as before.
+  `redactToolErrors: false` on an ai before 7.0.171 (which reads no such option and redacts every tool error) is
+  refused with a `TypeError` instead of being ignored.
+- **The attempt a person's "it did not run" starts is no longer stopped by the duplicate marker of the attempt it
+  replaces (`@gnldev/durable`).** The marker of a side-effecting call is held by its attempt and renewed with its claim;
+  once the next attempt has taken the call over, that marker still read live for up to its TTL, and the new attempt was
+  stopped as a duplicate of itself ("started in this run and has not finished") with a question about its own call. The
+  marker of the very attempt whose claim was taken over now goes with the call. A marker held by any other attempt or call
+  is judged as before, so a twin that may have run is still asked about.
+
+- **A run parked on a person's question about a call is not taken over again and again by an old "it did not run"
+  (`@gnldev/durable`).** A person's "it did not run" stays on the call's row as history once the next attempt has claimed
+  the call, and the park read it as an answer to whatever the call waits on now: a run parked on that later attempt's
+  own question was woken at once at every park, and every sweep took it over, replayed it (a new attempt number and
+  about nine events each time) and parked it again, without end. The answer now counts only for the attempt it was
+  given for, as the in-doubt listing already read it.
+
+- **Deleting a thread that has no row no longer takes the marker of a turn appended meanwhile (`@gnldev/durable`).**
+  `deleteThread` (and `purgeThread`) of a thread with no row purged its tables batch by batch with no mark on the
+  thread, so an append that created the thread and wrote a turn between two batches lost its batch marker after its
+  messages' batch had passed — the turn's messages stayed with no marker naming them, and no retract could take them
+  back — and the new thread's row was deleted after them. Such a purge now deletes only while the thread has no row;
+  a thread born meanwhile stops it, and the thread keeps everything (measured on one SQLite file with appending
+  processes: 2 of 3 runs left such rows before, 0 of 6 after). A deletion of a thread that has a row is unchanged.
+
+- **A run streamed by the model whose ending another process closes keeps its output in the event log
+  (`@gnldev/durable`).** The missing tail written from the run's recorded steps read only a step recorded by the
+  generate path; a step recorded by the stream path (the executor's own path) gave an empty step, so a follower read a
+  `completed` run with no tool result and no answer. A streamed step is now read as the content it generated, as a
+  replay reads it. Nothing of the run is executed again.
+
+- **A fresh MySQL or MariaDB store is created with each table's indexes in its CREATE TABLE (`@gnldev/durable`).**
+  Each of the ~110 indexes was a separate CREATE INDEX (an online ALTER of a table just made): a fresh store's first
+  open took 4.4 s on the test server, and `gnl runs` on a fresh database most of 7 s. An index missing from a table
+  that already exists is still added by itself.
+- **Opening a store reads the catalog less (`@gnldev/durable`).** The check that refuses a database holding 0.18's
+  tables asked the catalog two statements per clashing table name (18 on MySQL, MariaDB and Postgres) on every open; it
+  is now one statement. A store found complete keeps the catalog it just read for its tables, instead of reading it
+  again later in the same open (two `information_schema` statements on MySQL/MariaDB). Measured on MySQL, `gnl fork
+  <missing run>` sent 30 statements instead of 43.
+- **An open-status run list across organizations has its own index, `gnl_runs_open_across` (`@gnldev/durable`).**
+  `gnl_runs_open` is `(org_id, status, created_at, run_id)`, which a read across organizations (ordered `created_at,
+  org_id, run_id`) could only scan and sort, so Postgres chose between it and a table scan by its statistics. The new
+  `gnl_runs_open_across` is `(status, created_at, org_id, run_id)` on every engine (partial, `status <> 'completed'`,
+  on Postgres and SQLite, like `gnl_runs_open`): the cross-organization read walks it in order with no sort, and one
+  organization's read still walks its own slice of `gnl_runs_open` (one index for both would make that read walk every
+  organization's open runs). Write cost: one more index entry per open run on Postgres and SQLite (completed runs are
+  in neither), and one more per run on MySQL, MariaDB and MongoDB (no partial index there), rewritten when the run's
+  status changes.
+- **A unit whose store refuses to open is not started (`@gnldev/durable`).** A run (or job, or fire) on a store that
+  waits for `gnl upgrade` opened the store three times before it failed: for its listing (`host` row), for the
+  reclaim of dead processes' listings, then for its own first read. Its listing's open now ends it with that refusal
+  (the same error its own read met), so a refused detached launch costs one open, not three (Postgres: about 400 ms
+  down to about 130 ms, which kept the launch back-off above its 32 x sweep interval cap).
+- **`gnl runs` reads its costs in one store read per page (`@gnldev/cli`, `@gnldev/durable`).** Each row's cost read
+  the store's price table and the run's records again: 400 runs on Postgres took 1 243 statements and 13 s before the
+  first line was printed. The listing's model steps are now read in one statement per page of 500 runs
+  (`getRunCosts`, with the store's new `steps.readModelSteps`), priced from today's table read once; the column shows
+  the same costs, and every run is still listed.
+- **The Postgres store no longer depends on the database's default isolation (`@gnldev/durable`).** On a database
+  (or role) whose `default_transaction_isolation` is REPEATABLE READ or SERIALIZABLE, concurrent writers of one counter
+  row (records appended to one work namespace) were rolled back with 40001 until `StoreContendedError`. Every store
+  transaction now begins `ISOLATION LEVEL READ COMMITTED`, and the store's own connections set it for their session.
+  The store's transactions run READ COMMITTED whatever the database default is; a pool you pass keeps its own session
+  settings (its single statements run at its default). No store result depends on a session's time zone: a Postgres
+  time is read as its UTC text with every microsecond (`to_char(… AT TIME ZONE 'UTC', …)`), so a pool whose `TimeZone`
+  is not UTC reads, compares and pages times as the store's own connections do; the store no longer sets one.
+- **A Postgres connection is no longer handed a statement while it still executes another (`@gnldev/durable`).** The
+  store's own pool sent its session setting (`SET TIME ZONE 'UTC'`) from the pool's `connect` event without waiting,
+  so the first statement of every new connection reached a client still busy (pg's `DeprecationWarning: Calling
+  client.query() when the client is already executing a query`, refused in pg@9). The setting is now answered before
+  the connection's first statement; a transaction's statements, and the process liveness session's (heartbeat,
+  judgments, NOTIFY, LISTEN), are sent one after another on their one connection.
+- **A queue worker's failed reclaim pass is no longer silent (`@gnldev/queue`).** A pass that freed the leases of
+  gone holders and failed was read as "nothing to reclaim", so a job whose holder was gone could stay taken with no
+  trace. The worker now warns (`console.warn`, with the cause) once per run of failing passes.
+- **`storageConformance`'s D4 (a thread deletion killed at every statement) no longer rebuilds the whole world per
+  crash point.** One world is built once; each crash point builds only what the deletion touches (its own thread with a
+  delegating run and a cross-run claim, beside a neighbour whose ids extend them), a few points at a time before the
+  crashes. Every point still asserts the thread stays gated by its owner and that the next attempt finishes the deletion;
+  the rest of the world is checked once, untouched. On a server store it took about 300 s, over the kit's limit.
+- **`storageConformance`'s D4 builds its crash points while the crashes run.** Crash point i waits only for its own
+  point; a deletion whose transaction a build beside it made retry (so its fault met another statement than the i-th)
+  is checked like any point and crash point i is made again on a fresh point (at most five rounds, then it fails
+  saying so). Every crash point and every assertion is kept.
+- **An agent run's start reads its own tombstone and its call rows once each.** The entry no longer reads the run's
+  own `erased` tombstone in front of the admission that reads it in its transaction (an erased run is refused there with
+  the same `RunErasedError`; with a `lock` the entry still reads it, as the lock is written first), and the replay's
+  call snapshot takes the rows the approvals' resolution already read. Two reads less per start, on every store.
+- **A run's start no longer looks for a condemned task under a run that is not a task.** Every start read the launcher
+  calls by `task_run_id` for its own id; only a `task:` id is ever one. One read less per start, on every store.
+- **A question's twin carries a `key` only when it names a record of that call's own work.** A `twinCalls[]` entry whose
+  call has no record, and one whose name holds a record of other work (a run id used again after its records were swept),
+  read the same: no `key`; the twin is named by its run and call id.
+- **A follower in another process always reads a detached run's last status.** A completed or canceled run cleared its
+  executor record first and wrote its last `status` event after it; a follower that read the record gone in between
+  read the log once more, found nothing new, and ended without the run's ending (seen as 30 to 53 of 200 cross-process
+  followers on Postgres ending after `finish`). The last status is now written in the same transaction as the clear of
+  the record (`settleExecution` `cleared` and `finishEnding` take a `finalEvent`), on every store, so a follower that
+  reads the record gone finds it, and a process that dies between the two leaves neither. A completed run's missing
+  tail, written by the sweep that closes its ending, is written before that clear.
+- **`storageConformance` never closes the store it was handed.** Its fault scenarios (C4, D4) open a second store over
+  the same connection and closed it at the end, which closed the shared connection: on Postgres, MySQL and MariaDB the
+  kit's own later close then failed (`Called end on pool more than once`, `connection is in closed state`); SQLite's
+  idempotent close hid it. Closing that second store now leaves the connection to its owner.
+- **A side record over a call given back before its body is stale, never "already succeeded".** A completed duplicate
+  marker, cross-channel id or semantic record naming a call whose claim was given back before its body (`given_back`,
+  or a window given back not started) read that call as having no record, so the side record spoke and another run was
+  told the work "already succeeded" (or skipped) for work never done. The side record's reader now reads such a call
+  as not run: the side record is ignored and given back, and the same work runs. The engine's own take of the call is
+  unchanged (the call is free).
+- **A call 0.18 left `running` stays a call in doubt after `upgrade()`.** Its record (its process gone) was carried as a
+  `running` row with no holder and claim epoch 0, which is the shape of a call seated but never claimed and reads as no
+  record: the call vanished from the run's call records, and a later run of the same work was told it "already
+  succeeded … another run already completed the same work" from the call's completed side records. It is now carried
+  as a claim (epoch 1, no holder), judged by its age as 0.18 judged it: the same work in another run is met as the
+  duplicate of an unfinished call. A window pointer with no record of its call is still carried as no record, as in 0.18.
+- **`upgrade()` carries a 0.18 call record given back before its body.** A run's call record `{ status: 'released' }`
+  (left by `Attempt.giveBack`, a claim given back before its body) failed the `legacy-runs` step on the
+  `tool_calls` state check, so the upgrade of such a database stopped. It is now carried as a call given back
+  (`given_back`, settled at its release time): no record, as 0.18 read it, so the next call of that work runs.
+  Every other 0.18 call status maps to today's state of the same name.
+- **The engine's "concluded dead" mark never lands on a claim its holder renewed after the engine read it.** The mark
+  compared only the claim's state, epoch and hold, none of which a renewal changes: a holder renewing between the
+  engine's read and its mark had its live claim read dead until its next renewal, and a takeover in that gap could run
+  the tool a second time. The mark now also compares the renewal stamp as read (exact), on every store; a renewal that
+  came first leaves the claim unmarked. `toolCalls.concludeDead`'s `seen` now requires `renewedAt` (the stamp read, or
+  `null`).
+- **`gnl doctor` and `gnl upgrade` say both why a package step waits.** A step that is `afterOlderGone` and also
+  `requires` a step still pending was shown with neither fact; it now shows that it waits for every process of the
+  earlier version and that it runs after the steps it requires.
+- **The upgrade carries a recorded void or `null` result as recorded, so a finished step never runs again.** `gnl
+  upgrade` wrote 0.9.0's raw `undefined` output of a sideEffect step (beside its claim) as a succeeded row with no
+  payload, which the store reads as "no output": the step fired again after the upgrade. A recorded output is now
+  carried as the store writes one, `undefined` and `null` included: a workflow step's output and resume payload, a
+  tool call's result and compensation result, a cross-run window's result and late reports. A raw `undefined` with no
+  claim (a plain 0.9.0 step) is still read as no record and runs once, as in 0.18.
+- **A canceled workflow run still names the wait it was suspended on** (`waitId` in `workflowRunStatusOf` and Studio's
+  run listing), as in 0.18. A run canceled while it was running names none.
+- **Studio's `DELETE /organizations/:id` for an organization the store does not hold answers 404
+  `organization_not_found`**, not 500. `OrganizationNotFoundError` is exported from `@gnldev/durable`, so a host
+  calling `purgeOrganization` can catch it by class.
+- **Studio's workflow-run routes on a reader without a store answer 501 "requires a store"**: `GET /workflows/runs` and
+  `POST /workflows/runs/:id/cancel` answered a 500 from the store's refusal, and the fork route named a "writable
+  journal"; every one now answers as `GET /workflows/:name/runs` did.
+- **A streamed answer's event has the same SSE id live and on replay.** A text (or reasoning) delta was id `10.5`
+  (after event 10, holding 5 characters of the next) while the run was live, but `11` when the same run was read back,
+  so a reader's `Last-Event-ID` depended on when it had connected. A delta segment is now placed by its characters on
+  both paths (`10.5` both times); a resume from it reads on at the same point.
+- **Two codes on the wire are enumerable and have pages.** `run_ending_not_recorded` (a detached run whose ending the
+  store refused to record; `@gnldev/durable` `REQUEST_ERROR_CODES`, 500) and Studio's `store_port_missing` (a reader
+  with no store behind it; `STUDIO_ERROR_CODES`, 500) were printed but sat in no code map, so the docs check could not
+  see them. Both are in their maps with a status and a page under `docs/errors/`.
+- **A run started on root storage by a caller with an organization is born in that organization's scope.** A call on a
+  registry over root storage whose caller carries an organization (`user('ayse', 'org-1')`, `staff('org-1')`, or a
+  door's sealed organization) was born at the root: its tools were told `{ kind: 'user', id: 'ayse' }` without the
+  organization, and the organization's purge, erasure, quotas and listings did not include it. `run`, `stream`,
+  `runWorkflow` and `runNetwork` now serve such a call through the registry the config gives that organization (the
+  one every door builds), so the run's `org_id` is the caller's organization: born, resumed and continued there, its
+  tools told the organization. A caller with no organization stays at the root; a registry already bound to an
+  organization is not re-routed, so a caller of organization X never lands in Y. A run born this way is read through
+  the organization's view (`withOrg`, `withOrgStorage`), not the root's.
+
+- **A run id that is a colon-prefix of another run's id is a different run, not its family.** In 0.18 a run was the
+  records under its id as a key prefix, so `team` read `team:1`'s records as its own: a stranger starting `team` while
+  `team:1` was someone else's got 404, the prefix colliding. A run is now its own row, keyed by its exact id, and the
+  run-id grammar refuses only an id whose keys would fall inside another run's record families ("colons are fine;
+  record segments are not"), so `team` is a run of its own: the stranger starts it (200) and `team:1` stays its owner's,
+  listed, readable and cancelable by its owner only.
+
+- **A 0.18 workflow run with no input record is carried as a workflow run.** A run whose `:input` record was gone but
+  whose workflow status record was there was filed as kind `other` by the upgrade: `workflow.readStatus` did not answer
+  for it and `listRuns` left it out, so a waiting workflow run vanished from Studio. It is now filed `workflow`, its
+  status, waits and steps as they were.
+
+- **REST on a store due an upgrade answers 503 `upgrade_required` again.** `POST /agents/:name/run` and `/stream` on a
+  0.18 store not yet upgraded answered 404 `run_not_found` (the run's owner could not be read, and "unreadable" is
+  refused as absent); 0.18 answered 503 with code `upgrade_required` and the `gnl upgrade` hint. That answer is back on
+  every run route, for every run id alike, and `requestRefusal` / `endAnswerOf` give it for the store's own refusals
+  (`StoreUpgradeRequiredError`, a `StoreFormatError` of an older format). A store written by a later version is not
+  answered so.
+
+- **A trigger that cannot fire from what was stored is failed by its record and repaired by registration, as in 0.18.**
+  A 0.18 definition with no state (a too-wide purge, or 0.9.0's refused cron) was not carried, so it vanished from
+  `listTriggers` and Studio; a 0.18 trigger whose stored next time was not a number was carried and fired on every poll
+  (or before its time). Both are now carried `failed` with no finished time and the reason as `lastError` (retention
+  never sweeps them), and fire nothing. `scheduleWorkflow` with the same spec repairs such a trigger (`pending`, its time
+  from the definition, the counter past every earlier fire); `ifExists: 'keep'` repairs it with the STORED schedule; a
+  stored definition that cannot fire is replaced by a different spec whatever `ifExists` says. The poller fails a due
+  trigger whose stored definition cannot fire (a cron today's grid cannot read) with its reason, counted in `failed`,
+  instead of throwing. The upgrade tells a broken cron from a lost state with today's cron grid
+  (`registerUpgradeSteps(storage, [schedulerUpgrade])`); without it, a definition with no state is carried as a lost one.
+  The store adds `failTrigger` and the registration answer `repaired`.
+
+- **A 0.18 trigger the upgrade does not carry keeps its fire counter.** A trigger whose definition the store refuses
+  (0.9.0's `every: 0`, `maxAttempts: 0`, an unknown misfire) or whose status it does not know is listed `unplaced` and
+  not carried, but its counter was dropped with it: registering the id again started at `sched:<id>:0`, a run id that
+  may already have run. The upgrade now keeps the id as a `removed` trigger holding its counter (not listed, never
+  due; for a refused definition the row holds a placeholder that cannot fire), and the next registration of the id
+  revives it from there (`sched:<id>:7` after seven fires), whatever spec it gives.
+
+- **A poll fires every due trigger again, not only the first 100.** The store reads due triggers 100 at a time, and a
+  poll with 200 due fired 100 and left the rest to the next poll (late by a poll interval). A poll now reads again
+  while a page comes back full, as 0.18 fired every due trigger at once; `concurrency` still bounds how many run.
+
+- **Registering a trigger whose row was lost says so again.** When a trigger's row was gone (a too-wide purge or a
+  retention rule) but runs of its earlier fires remained, registering it moved the fire counter past them in silence;
+  0.18 warned `orphaned trigger state repaired`. The warning is back (with the counter it reached), and the store's
+  registration answer carries `repairedFireCount`.
+
+- **A bare scheduler's fire hold names its process.** A scheduler that was the first thing in its process to use a
+  store (no `createGnl`, no worker before it) left `fire_process_id` empty on its fire holds, so a dead holder's fire
+  was freed only when its hold expired instead of at once. The scheduler now binds the store's own liveness first, as
+  every other primitive does.
+
+- **A fire, job, delivery or launch refused by another database that is not upgraded is an ordinary failed attempt;
+  only the worker's own store releases it.** The scheduler, the queue, the events consumer and the detached launcher
+  read a refusal named `StoreFormatError` or `StoreUpgradeRequiredError` (a database that still holds 0.18's tables)
+  and then ask their own store's format check. When the own store refuses too, the unit is released: no attempt is
+  spent, and a released fire also takes back the failure its entry left on its run, so the next poll continues that
+  run once after `gnl upgrade`. When the own store serves, the refusal came from another database the handler wrote
+  to: an ordinary failed attempt that backs off and reaches the dead letter, quarantine or `failed` at its ceiling
+  (a detached launch is removed or parked like any other failed launch). When the own store cannot be asked, no
+  attempt is spent. Before, either name released the unit whatever store had refused, so a handler writing to a
+  second, un-upgraded database retried forever without spending an attempt.
+
+- **`moveJob` moves a finished job into an organization that has no queued work yet.** A finished system job moved to
+  an owner under an organization the queue had never seen was refused with "organization '…' is being purged", though
+  nothing was purging it. The move now opens the organization's lane as an enqueue does, whether the job is live or
+  finished; the purge refusal is given only to an organization that is really being purged.
+
+- **`listAllJobs` and `enqueue` handed an organization's work store say so, and name the root storage.** The work
+  handle of `withOrgStorage(storage, o)` had lost the organization mark 0.18's carried, so the queue's own checks
+  never fired: `listAllJobs` got the store's vaguer "raw store" refusal instead of the message that names the root
+  storage and the one-line way out (`listJobs(work, { orgId })`). The handle is marked again; nothing else changes.
+
+- **A job made `done` by a late report stops the worker that holds it.** When an earlier attempt's handler finished
+  after its worker lost the job, the job became `done` at once, but the worker holding it then kept its right to run:
+  its lease renewal read `done` as renewed, so its handler went on and could commit the job's effect a second time.
+  The renewal now revokes that worker's grant (`ctx.signal` aborts, `lease-lost`), and its own report finds the job
+  done and writes nothing.
+
+- **A thread deletion killed half-way no longer leaves its observation vectors without an owner.**
+  `AgentMemory.deleteThread` (and `purgeThread` with a `memory` port) deleted the thread's record and its owner before
+  the thread's observation vectors, so a crash in between left the person's vector with no owner and anyone could then
+  open the thread id. The owner record now goes last, after the vectors and the runs; the refusal (a held run, a run in
+  flight) is still decided before anything is deleted. Running the deletion again finishes it.
+
+- **Opening an up-to-date SQLite store writes nothing and waits on no writer.** The open took write transactions
+  (the schema session, the format mark, the format check and the key facts), each a `BEGIN IMMEDIATE` on SQLite, so
+  while another connection held the write lock the open waited about 30 seconds and failed ("rolled back 6 times
+  (busy)"). A store that holds its tables, its format mark and its key facts is now opened with plain reads only;
+  a fresh store is still created as before.
+- **`upgrade({ only })` refuses a named step whose prerequisites are not done.** A package step named alone in
+  `only` ran even when a store step it `requires` was still pending. It is now refused before anything is written,
+  naming what it needs and the `only` list (and `gnl upgrade --only …`) that runs them in order.
+- **A work log adopted into an organization is read after the organization's cursor.** `adoptIntoOrg` moved the
+  root's work-log records with their own numbers, so they interleaved with the organization's records and those
+  before a reader's persisted cursor were never read. A moved record is now numbered after the organization's last
+  number of its namespace, in its root order: a reader that persisted a cursor reads every adopted record, once.
+- **An organization's vector view reads its own organization alone.** `withOrgStorage(storage, o).vectors` passed
+  `[VECTOR_ALL_PARTITIONS]: true` read (and deleted) every organization's documents. The grant is the root scope's:
+  an organization's view that passes it is refused (`StoreViewRefusedError`), nothing read or deleted. An
+  organization's view that names a namespace in the `org:` space (`namespace: 'org:globex'`) stays in its own
+  partition, as in 0.18: the view puts its own partition in place of the caller's namespace, so the call writes, reads
+  and deletes the organization's own documents and never the named one's (a refusal of it in this release's earlier
+  builds is gone). An id shaped like another organization's (`org:globex:<id>`) from an organization's view is, as in
+  0.18, a plain id of the view's own organization: written, read and deleted in its own partition, never globex's (a
+  refusal of it in this release's earlier builds is gone). A refusal of the naming rule said through an organization's
+  view (`ReservedVectorNameError`) names the organization's view instead of "the root scope".
+- **`purgeOrganization` reaches an organization that holds only work records.** An organization whose only data was
+  work-store records or `ackOnce` marks had no row in the store, so its purge answered "no record in this store,
+  nothing to purge" and deleted nothing. A work write under an organization now makes the store know it, as a run
+  does, and its purge deletes those records with everything else.
+- **A run's input is taken once, when the call is made.** An agent run fingerprinted the caller's `messages` before
+  its admission and froze the caller's live array after it, so a message the caller pushed meanwhile was stored under
+  the fingerprint of the content before it. The arrays and plain objects of `prompt`, `messages` and `system` are now
+  copied at the call, and the fingerprint, the processors, the memory and the frozen input all read that copy; any
+  other object (a class instance, a `Date`, bytes) is still the caller's own, as the model is given it. A change the
+  caller makes to their own array after the call no longer reaches the run: pass the new content in a new call.
+- **An answer recorded under 0.18 for a call that then ran is carried by `gnl upgrade`.** The upgrade carried a
+  person's "yes" only while its call still waited on the question; once the call had run, the answer was dropped, so
+  the same answer sent again after the upgrade was compared as new content (a warning, or refused under
+  `strictInput`), although an answer recorded before 0.19 is never compared. The "yes" of a call whose record is
+  settled for good (succeeded, denied, reflected, refused) is now carried as that call's answered question, not listed.
+  A "yes" for a call with no record, or one still running or failed, is still not carried.
+- **A resumed run reads its recorded tool calls in one read.** Replaying a run read one tool-call row per recorded
+  call, so a resume's store reads grew with the number of tool calls. The run's settled calls are now read once with
+  its steps; a call that is not settled for good is still read live. Replay answers are unchanged.
+- **A canceled detached run calls `onComplete`.** `DetachedRuns.cancel()` ended the run `canceled`, but when the
+  run's last engine step had already completed before the cancel, its completion hook was never called. Every
+  canceled ending now reaches `onComplete` once, as `canceled`.
+- **A background task whose ending another process takes over wakes its agent.** When the process running a
+  background task died after the task ended (or the wake failed and was given back), the process that took the
+  ending over found no wake to do and closed the task silently: the agent was never told the result. The wake now
+  belongs to the task's launch itself, so every execution that ends the task — the one that ran it or one that only
+  closes it — wakes the agent, once.
+- **A background task whose call could not be recorded no longer locks up.** When the store refused a task's call
+  record (the call never ran), the task ended but its wake looked for the task's ending in its event log, where a
+  completed run's ending is written only after the wake itself — so the wake waited for itself on every sweep and the
+  agent was never told. The wake now reads the run's outcome record, written before it, and the agent hears once that
+  the task failed, with the store's error.
+- **Deleting a thread works in a process that did not create the memory tables.** A process whose store was opened
+  before another process created the memory tables kept its first list of the store's tables: a thread's removal
+  (`deleteThread`, `eraseSubject`, a run's erasure) then skipped every memory table as "not held" and the thread
+  row's delete failed on the messages' foreign key (500 on SQLite; the same skip on every engine). The list is read
+  again after every package check, whoever created the tables.
+- **A call that meets a finished twin takes its result instead of asking whether it ran.** When the same call
+  (one idempotency key) was handed out in parallel — for example a parent agent giving one item to a sub-agent three
+  times at once — a twin could judge the first call's claim on a copy read before the first call finished. That
+  copy then read as an attempt that died, so the twin asked a person whether the work had run and the run stopped
+  suspended, although the work was done. A claim judged not live is now read again first: a recorded result is
+  returned as for any duplicate, a changed record is judged again, and only the same dead claim goes on to the
+  outcome question. The body still runs once. A duplicate met through a side record (a duplicate
+  marker, a cross-channel id, a semantic record) reads its call's claim the same way: read again before it is judged
+  not live, so a finished twin's success is taken, not questioned.
+- **A late "no" no longer replaces the yes an `idempotency: 'args'` call is running on.** An approved
+  `confirm` call under an idempotency window kept its question open while its body ran, so a "no" sent then replaced
+  the recorded yes: the call ran once on the yes, but its recorded answer read "no". The answer is now ignored with the same
+  "approval conflict" warning as for any call that has run, and the yes stays recorded.
+- **A store made by another copy of `@gnldev/durable` is refused with a message that says so.** With two copies in one process (two versions installed), handing one copy's store to the other (e.g. `new AgentMemory({ storage })` where memory resolves its own durable) was refused as "a store without `atomicClaim`, …"; it now names both copies' versions and the way out (install one version, `npm dedupe`). It is still refused.
+- **An answer sent after a cancel is told the run is canceled, through every door.** A run canceled while it waited
+  for an approval read `canceled` (A2A `tasks/get`, the run's outcome), but an approval sent afterwards was told it
+  still waited: A2A answered `input-required`, REST `/run` and `/resume` answered 200 with the same question, the
+  REST stream sent `interrupt` + `done`, and the chat stream the question again. Nothing ran. The run's event log now
+  carries its `canceled` ending (written by the next execution of it, which runs nothing), so the answer reads it:
+  A2A `canceled`, REST `/run` and `/resume` 409 `run_canceled`, the REST and chat streams an `error` with
+  `run_canceled` and nothing after it.
+- **An MCP call whose outcome is unknown can be answered again when the server has no `identify`.** A side-effecting
+  call whose body threw returned `[outcome_unknown]` and was refused on every retry, but its run read `completed`, so
+  `pendingWork()` / `gnl pending` never listed it and nobody could say "it ran" or "it did not run". The call's run is
+  now born `running` on that path too, as with `identify`: the call is listed in doubt, and an answer settles it.
+- **`pendingWork()` given an organization's view lists that organization's work again.** `pendingWork(withOrg(storage,
+  'acme'))` threw (`withRootScope was handed organization 'acme''s journal`). It now lists only that organization's
+  calls, running work and approvals, relative to its view (no `scope`), never the root's or another organization's;
+  `declareInDoubtDone` / `declareInDoubtNotDone` / `recoverInDoubt` given the same view write through it. The root
+  journal lists every scope as before.
+- **Retention no longer sweeps a run with a call in doubt.** A side-effecting call whose body threw, or whose process
+  died, left its run `running` with the outcome question open: `gnl pending` listed the call, and `sweepRuns` deleted
+  the run as idle. The sweep (and `previewSweepRuns`) now keeps an open run by the same rule `pendingWork` lists a call
+  in doubt by, read from the same `tool_calls` facts, on every store. A terminal run is unaffected.
+- **`eraseSubject` no longer reports a person's thread as erased when her memory is kept in another storage.**
+  With `createGnl({ storage, memory: memoryPreset(otherStorage) })`, `eraseSubject(storage, id)` deleted only the run
+  store's owner record and reported `memoryThreads: 1, unreachedThreads: []` while her messages and working memory
+  stayed in `otherStorage`. Such a thread is now listed in `unreachedThreads` and not counted. With
+  `{ memory: otherStorage }` that storage's thread and her working memory there are erased and counted.
+- **A memory kept in another storage opens each thread under its owner.** Its first append opened the thread ownerless,
+  so an organization member's thread there named nobody and her erasure could not find it. `Memory` gains an optional
+  `createThread({ id, resourceId })` (first write wins; `AgentMemory` has it), which the engine calls before the first
+  message of a memory that is not kept on the run's own store.
+- **A root erasure never lists an organization's thread.** A thread written through an organization's view (its port,
+  runs or memory) was undecided, and the root `eraseSubject` of a person with the same user id listed
+  `org:<id>:<thread>` in her `unreachedThreads`. The organization's own `threads` row now decides it is the
+  organization's.
+- A run's score memo is first-recorded-wins: two scorers of one run and scorer, scoring the same sample at the same
+  time, may both compute, but both return the value recorded first, and a replay reuses it. 0.18 read, computed and
+  then overwrote, so the later scorer replaced a score the earlier one had already returned. A memo of another sample
+  is still recomputed and replaced.
+- A failed call whose error a later recorded model step already consumed is no longer run again when the run
+  continues. Measured on 0.18 for a side-effecting tool whose `recover()` answered "did not happen": the model
+  received the error and paid another way in its next (recorded) step; when the run continued (after an approval,
+  or after its process died), the failed call ran again — both payments landed — and the final step was told it
+  had succeeded, contradicting the recorded step. Such a call is now answered with its recorded error on every
+  continuation.
+- A call settled by `recover()`, by a person's "it happened" (`declareInDoubtDone`) or by `recoverInDoubt` writes
+  the same duplicate-check records as one that ran — the duplicate marker, the cross-channel id, the semantic
+  record — when it is settled, so a later repeat from another run is met as a repeat of a success even if the
+  answered run is never read again. The records are planned when the call is claimed and kept on its record. A
+  call answered over a record written by 0.18 (which planned none) gets them when its run is next read.
+- **The call's own record is the truth; a duplicate-check record is an index that names its call.** Every success —
+  the engine's own and every settler's — writes these records first and the call's record last, and a duplicate
+  check that finds one — completed or in flight — reads the record of the call it names: only a success of the same
+  work is met as a success ("already succeeded"); a call whose outcome is still open (a writer killed between the two, or a call
+  answered "it did not run" that its run will attempt again) is met as before the answer, and so is a call whose
+  record is in any other state (a question, a denial); a call that did not run and never will again (answered "it did
+  not run" after a later step consumed its failure, or after its run ended — completed, failed or canceled, whenever
+  it ended) leaves a stale record, which is ignored and given back — the answer gives it back too. A record left in
+  flight over a call whose record is a success (a 0.18 writer killed between the two, a 0.18 call answered "it ran"
+  before its run is read again) is met as after that success and completed by whoever reads it. A call is never met
+  as a duplicate of itself: its own record decides what it does. The record is read for a duplicate-check record only
+  when it is the same work — the same tool and the same arguments digest (the record's key as the call's own plan
+  names it, else the call's `argsHash`); a record of other work under the same name is treated as absent, and the
+  duplicate-check record speaks as it does with no record. Measured before: a run id used again after retention swept
+  its records minted the same call ids, and a stale marker of work that never ran was then told "already completed"
+  by the new run's success of other arguments — under `skip` the work was never done. Measured now: the same world
+  meets the repeat as with no record ("has not finished", as on 0.18). A run id used again for the SAME work still
+  reads the new run's record of that work: when that record is not a success (a question, a skip), a repeat is met
+  as an unfinished attempt — refused or asked, where 0.18 skipped it as done (measured: `skip`, the conversation
+  marker). A person's answer settled from the root
+  store for a call that lives in an organization writes these records in that organization, read from the call's own
+  key, registered or not; measured before: an unregistered organization's records were written at the root, and a
+  root-scope run was then told the organization's work "already completed" — under `skip` its own work never ran. Measured before: a process killed between a success and these records left an identical
+  repeat — from the same conversation, or from another channel with the same `semanticIdentity` — told "has not
+  finished" with nothing listed to answer; two opposite answers racing left a "completed" record over a call
+  answered "it did not run". This closes the conversation's duplicate marker and the cross-channel id. It does not
+  change the semantic layer: a repeat in other words of a call whose outcome is still open (no answer yet, or a
+  writer killed after the semantic record and before the call's record) still runs its body, as on 0.18, and so does
+  a repeat in other words after a success whose semantic record was never written (a 0.18 writer killed between
+  them, measured on 0.18 too); asking about it is a later change. A record whose call is gone (purged) speaks as
+  before.
+- **Nothing says "already succeeded" about a call answered "it did not run".** Whoever gives that answer — a person
+  (`declareInDoubtNotDone`), `recoverInDoubt` whose `recover()` says "not done", or the run's own `recover()` when the
+  run continues — the call's duplicate marker and cross-channel id go back to what its own attempt left: in flight
+  (dated, timed and owned as that attempt's claim was) while its run will attempt it again, a released slot when it
+  never will; its semantic record is removed. Before, after an "it ran" answer cut off between these records and the
+  call's record and then answered the other way, they stayed in their completed form: equal only while the call's
+  record could still be read, and saying "already succeeded" for ever once retention had purged it. The answer is
+  written first and these records after it; a process killed between the two leaves them completed until the next
+  duplicate check reads them through the call's record, which sets them as above. Known limit: when nothing reads
+  them before retention purges the call's record, they stay completed and speak as a success.
+- **A person's answer stays on the call's record.** "It did not run" (`declareInDoubtNotDone`) is kept as history —
+  who, when, over which attempt count — on every record written over the call after it: the next attempt's claim,
+  its success, its failure, a question (`answers`). Before, the next attempt's record erased it.
+- **A call the engine refuses as outcome-unknown is listed at that moment.** The engine writes on the call's claim
+  that it concluded the attempt dead (`concludedDead`), and every reader judges the claim by it: `pendingWork` lists
+  the call as answerable whether or not it can ask the holder's process. Before, a reader without the holder's
+  liveness listed it as running for up to the claim's TTL (measured: about 30 s) while the run was refused. The mark
+  is evidence only until the holder proves it is alive: a holder that renews its claim, nothing else changed (nobody
+  answered, took over, settled or erased it), writes it back without the mark — the call is live again, drops out of
+  the list, and no question stands while its body runs. Without a renewal it stays listed. Where the store knows
+  process liveness, nothing settles the call from outside while the holder's process is known alive — "it ran"
+  (`declareInDoubtDone`), "it did not run" (`declareInDoubtNotDone`) and `recoverInDoubt` all return `false`, and the
+  tool's `recover()` is not called; once the holder is dead they answer as before. They ask the store's liveness
+  themselves, whoever calls them and however the store was opened (a store just opened by a script, whose liveness
+  nobody bound, included), as `runDurable` does when called directly. When nothing in the process had bound it, the
+  settler binds the store's liveness for its question and gives back what it bound before it returns — the binding,
+  and the store's own liveness session (on Postgres, one connection) if it opened it — so a script that never closes
+  its store exits as before; it stays bound when anything else in the process bound or used it meanwhile. A store
+  that cannot offer a liveness (behind a transaction-mode pooler, or with none) is judged as without one, and the
+  settlers do not throw. The engine writes the mark only over a claim this version wrote (`removesDeadMark`; see
+  Breaking, the rolling upgrade). Measured (Postgres, real processes): a holder cut off from the store past its TTL while its body ran, then
+  back — listed at the refusal, not listed after its renewal, one effect; and with liveness, the answer refused while
+  the holder lived, one effect. The refusal says "its process" died only where the store's liveness judged it; with
+  none it says the claim was not renewed within its TTL, and a holder whose renewal lost is told what replaced its
+  claim instead of "taken over". **Known limit:** while a holder is cut off from the store for longer than its claim's
+  TTL and the store has no process liveness, the call is listed, and a wrong "it did not run" given in that window runs
+  the work twice. The window does not close when the store comes back: it lasts until the holder's first successful
+  renewal after that, up to a third of the claim's TTL (measured on Postgres, 3 s TTL, one run per moment: the answer
+  was taken and the work ran twice when given 300 ms before the store came back, as it came back, and 150, 500 and
+  700 ms after; it was refused 300, 900 and 1200 ms after). The same window exists with process liveness when the
+  holder is cut off for longer than its liveness session takes to be re-established (`reconnectGraceMs`, 5 s by
+  default): the store then reads the holder as dead (measured on Postgres with the session really dropped: the work
+  ran twice when the holder's body ignored its abort signal, once when it stopped on it).
+- A cross-run window call (`idempotencyWindow: 'cross-run'`) of an organization nobody registered, refused as
+  outcome-unknown, is listed by `pendingWork` from the root (its key carries the organization prefix,
+  `org:<id>:xrun:…`) and can be answered there. Before, its run pointed at the claim with a key relative to the
+  organization, the root read it at the root, and nothing was listed while the engine refused the call (measured; 0.18
+  listed nothing either and refused it with `SideEffectRetryBlockedError`). Measured limit: while ANOTHER
+  organization is registered, the root listing hides every organization's rows, and an unregistered organization's
+  call in doubt — window or not — is not listed (as on 0.18); registering the organization lists it under its scope.
+- A duplicate that meets an attempt in flight (the earlier attempt died in its body) reads the same call record once
+  per check and reads the store's clock only where no process liveness answers for the holder. Measured on Postgres
+  (the conversation marker, `suspend`): 37 reads and 16 writes (0.18: 35 and 16) — the two more are the read of the
+  earlier call's record behind the marker and the fence read before the duplicate's own question is written. A
+  successful side-effecting call reads the store a little more than on 0.18 and writes the same (measured on
+  Postgres, one call: 61 reads and 28 writes on the conversation marker, 0.18: 58 and 28; 65 and 29 on the semantic
+  layer, 0.18: 61 and 29; 52 and 27 on a cross-run window, 0.18: 51 and 27; the extra reads are all single-key
+  reads).
+- A late `recover()` answer "it happened" to a failure a later recorded step already received settles the call on
+  its record and the model keeps the recorded error, as after a person's answer.
+- A call whose outcome is unknown, reached through `createMcpServer`, keeps its run open, so `gnl pending` lists it
+  and a person can answer it; it was refused on every retry with nothing to answer.
+- A sub-agent waiting in one step on an approval and on an outcome question surfaces both at the parent, the approval
+  as an approval (`needs`), the outcome question with `outcome: { key }`; the approval is listed at the child run.
+- The doors that show a run's interrupts — A2A, Slack, Telegram, `gnl resume`, Studio's `/approvals` and inbox — tell
+  an outcome question from an approval with `isOutcomeQuestion` and offer no approve for it; they point to
+  `gnl pending`. Slack and Telegram tell the person when the run's own call is in doubt, instead of saying nothing.
+- A body's own late result for an attempt a person had answered "it did not run" is the call's record (the
+  truth for that attempt); the answer stays on the record as history (`overruledAnswer`).
+- Retention (`sweepRuns`) keeps exactly the runs `gnl pending` lists for a person to answer: a run whose
+  outcome question is open is kept like a run suspended on an approval (`keepSuspended`, `suspendedTtlMs`); a
+  completed run is purged as 0.18 purges it, whatever its call records hold.
+
+- **A crash at any statement of the retention sweep leaves the run whole or gone with its tombstone** — never a freed
+  id. The deletion and the tombstone are one `applyBatch` on every store (in-memory, SQLite and libSQL, Postgres, MySQL
+  and MariaDB, MongoDB). Measured on a real Postgres with a SIGKILL before and after each of the sweep's mutating
+  statements: before, 8 points ran the swept work again; now none.
+- **A run whose id another run extends (`conv` and `conv:m1`) is swept in ONE write too** — its records go and its
+  tombstone arrives in a single batch, on every store; before, a crash between its deletes left a run that ran its
+  side effect again. A swept `conv` is also no longer taken for an existing run because `conv:m1`'s keys sit under its
+  prefix.
+- **A swept organization run leaves no `__metrics__run:` / `__metrics__done:` row carrying its id**, whichever sweep
+  (root or the organization's) removed it.
+- **An erased run's id does not become free when its erasure fence ages out:** the sweep that removes the fence leaves a
+  tombstone in the same write, so the id stays refused (`RunSweptError`); while the fence exists it still answers
+  `run_erased`.
+
 ---
 
 ## [0.18.0] — 2026-11-08
@@ -121,6 +2351,10 @@ asked for. This is the one release of what was prepared as 0.17.1 and 0.17.2; ne
     answer as its own caller's (staff by default); a batch declared with only `resourceId` is the requester.
 ### Changed (BREAKING)
 
+- **A fork into a run that already exists is refused with one message.** `forkWorkflowRun` into a destination that
+  holds workflow state says `destination run '<id>' already holds workflow state; fork into a fresh runId.` (the store's
+  refusal); 0.18 said `already has a workflow run recorded` or `already has step records`. The refusal itself is
+  unchanged: nothing is written, and a fork never merges into an existing run.
 - **BEHAVIOR CHANGE: a model step now has a default time limit of 120 seconds.** Affects every run made through
   `createGnl`, `@gnldev/server` (`/run`, `/stream`), the chat door and AG-UI. Before, a model connection that went
   quiet (a frozen provider) kept the run `running` for minutes, or forever, unless you had set
@@ -732,7 +2966,8 @@ and `gnl upgrade` finds them.
 ### Changed
 
 - **The queue takes the next fair job in one store call.** Each organization's jobs are a lane; a worker asks
-  the store for the next job of the organization that has waited longest and locks it (Postgres and MySQL
+  the store for the next job and locks it; the lanes are served in turn by their due time, starting from a
+  lane picked at random so that workers do not all begin on the same organization (Postgres and MySQL
   `SKIP LOCKED`, MongoDB `findOneAndUpdate`, SQLite / libSQL one writer). An empty poll is a constant number
   of queries, whatever the number of organizations.
 - **A process that serves no request still continues what a dead process left**: the root registry's

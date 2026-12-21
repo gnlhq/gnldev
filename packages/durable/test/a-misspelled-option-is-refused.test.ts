@@ -13,7 +13,7 @@ import { stepCountIs } from 'ai';
 import {
   InMemoryJournal, InMemoryStorage, createGnl, runDurable, resumeRun, gnlTool, sweepRuns, sweepLog, sweepThreads,
   createRetentionSweeper, purgeResource, eraseSubject, withIdempotency, releaseFailedClaim, createPollLoop, policyGuard,
-  rolloverRun, cancelAgentRun, composite, getRunCost, assertBudget, isBudgetExceeded, createAgentTool, createSuggestions,
+  rolloverRun, cancelAgentRun, getRunCost, assertBudget, isBudgetExceeded, createAgentTool, createSuggestions,
   describeProtections, formatProtections, listLog, readIdemLedger, readMetricsSummary, withSubjectJournal, ProcessorRetry, createBatch,
   validateJudgeConfig,
 } from '../src/index.js';
@@ -99,7 +99,6 @@ describe('every other option bag the package reads', () => {
     ['policyGuard', () => policyGuard(j(), { fallbak: 'deny' } as any), /policyGuard: `fallbak` .* `fallback`/],
     ['rolloverRun', () => rolloverRun(j(), 'r', { newRunID: 'n' } as any), /rolloverRun: `newRunID` .* `newRunId`/],
     ['cancelAgentRun', () => cancelAgentRun(j(), 'r', { reasons: 'x' } as any), /cancelAgentRun: `reasons` .* `reason`/],
-    ['composite', () => composite({ default: s(), override: {} } as any), /composite: `override` .* `overrides`/],
     ['getRunCost', () => getRunCost(j(), 'r', { modelID: 'm' } as any), /getRunCost: `modelID` .* `modelId`/],
     ['assertBudget', () => assertBudget(j(), { fallback: { usdLimt: 1 } } as any), /assertBudget: fallback: `usdLimt` .* `usdLimit`/],
     ['isBudgetExceeded', () => isBudgetExceeded({ usd: 0, tokens: 0, runs: 0 } as any, { tokenLimt: 1 } as any), /isBudgetExceeded: `tokenLimt` .* `tokenLimit`/],
@@ -118,8 +117,6 @@ describe('every other option bag the package reads', () => {
     ['validateJudgeConfig', () => validateJudgeConfig({ complete: async () => '', judgeModelID: 'm' } as any), /validateJudgeConfig: `judgeModelID` .* did you mean `judgeModelId`\?/],
     ['describeProtections config', () => describeProtections({ ...cfg(), presett: 'critical' } as any), /describeProtections: `presett` .* did you mean `preset`\?/],
     ['adoptIntoOrg', () => s().adoptIntoOrg('acme', { dryrun: true } as any), /adoptIntoOrg: `dryrun` .* did you mean `dryRun`\?/],
-    ['listKeys', () => j().listKeys('p', { limt: 1 } as any), /listKeys: `limt` .* did you mean `limit`\?/],
-    ['listStaleRuns', () => j().listStaleRuns(0, { includeSuspend: true } as any), /listStaleRuns: `includeSuspend`/],
     ['ProcessorRetry', () => new ProcessorRetry('f', 'p', { maxRetry: 1 } as any), /ProcessorRetry: `maxRetry` .* `maxRetries`/],
     ['PostgresStorage', () => new PostgresStorage({ connectionstring: 'x' } as any), /PostgresStorage: `connectionstring` .* `connectionString`/],
     ['toolCallingModel', () => toolCallingModel({ toolname: 'x' } as any), /toolCallingModel: `toolname` .* `toolName`/],

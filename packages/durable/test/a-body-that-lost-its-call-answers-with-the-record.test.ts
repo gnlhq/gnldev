@@ -18,6 +18,10 @@ import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { runKeys } from '../src/journal.js';
 import type { DurableCtx, Journal } from '../src/journal.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { anotherProcess } from './own-journal.js';
+import { scopeOf } from '../src/store-scope.js';
+import { readToolEntry } from './store-seed.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => undefined); });
 const ends: Array<() => Promise<unknown>> = [];
@@ -40,25 +44,33 @@ const gate = () => { let open!: () => void; const p = new Promise<void>((r) => {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const settled = <T>(p: Promise<T>) => p.then((v) => v, (e) => e);
 
+const worker = new AsyncLocalStorage<{ down?: ReturnType<typeof gate> }>();
+const wrapped = new WeakSet<object>();
+
 /**
- * The journal as ONE worker sees it (the harness of a-an-attempt-that-lost-its-call-writes-and-starts-nothing):
- * `cut()` pauses every call it makes until `heal()` — that worker is partitioned from the store, and with no
- * liveness of its own its claims are judged by their age.
+ * ONE worker's view of the store (the harness of a-an-attempt-that-lost-its-call-writes-and-starts-nothing): what `run(f)`
+ * does is that worker's (its engine, its heartbeat, its timers); `cut()` makes every store operation it makes wait until
+ * `heal()` — that worker is partitioned from the store, and with no liveness of its own its claims are judged by their age.
  */
-function partitioned(journal: Journal) {
-  let down: ReturnType<typeof gate> | undefined;
-  const j = new Proxy(journal as any, {
-    get(t, p) {
-      if (p === 'processLiveness') return undefined;
-      const v = t[p];
-      if (typeof v !== 'function') return v;
-      return async (...a: unknown[]) => {
-        while (down) await down.p;
-        return v.apply(t, a);
+async function partitioned(journal: Journal) {
+  const state: { down?: ReturnType<typeof gate> } = {};
+  const { store } = await scopeOf(journal, 'partitioned');
+  const ops = store.toolCalls as unknown as Record<string, unknown>;
+  if (!wrapped.has(ops)) {
+    wrapped.add(ops);
+    for (const name of Object.keys(ops)) {
+      const real = ops[name];
+      if (typeof real !== 'function') continue;
+      ops[name] = async (...a: unknown[]) => {
+        const me = worker.getStore();
+        while (me?.down) await me.down.p;
+        return (real as (...x: unknown[]) => unknown).apply(ops, a);
       };
-    },
-  }) as Journal;
-  return { journal: j, cut() { down = gate(); }, heal() { const d = down; down = undefined; d?.open(); } };
+    }
+  }
+  // A store-made journal of its own over the same store, another process's (no liveness of its own).
+  const j = anotherProcess(journal) as unknown as Journal;
+  return { journal: j, run: <T>(f: () => Promise<T>): Promise<T> => worker.run(state, f), cut() { state.down = gate(); }, heal() { const d = state.down; state.down = undefined; d?.open(); } };
 }
 
 const TTL = 150;
@@ -83,8 +95,8 @@ describe.each(STORES)('a body that lost its call answers with the record — %s'
         return { chargeId: `ch_${me}` };
       },
     };
-    const A = partitioned(storage.runs);
-    const a = settled(charge(tool, ctxOf(A.journal, runId)));
+    const A = await partitioned(storage.runs);
+    const a = settled(A.run(() => charge(tool, ctxOf(A.journal, runId))));
     await inBodyA.p;
     A.cut();
     await sleep(TTL * 3);
@@ -94,7 +106,7 @@ describe.each(STORES)('a body that lost its call answers with the record — %s'
     resumeA.open();
     // Both callers hold the one answer the journal holds.
     expect(await a).toEqual({ chargeId: 'ch_2' });
-    expect(await storage.runs.get(runKeys.tool(runId, 'c1'))).toMatchObject({ status: 'succeeded', output: { chargeId: 'ch_2' } });
+    expect(await readToolEntry(storage.runs as never, runId, runKeys.tool(runId, 'c1'))).toMatchObject({ status: 'succeeded', output: { chargeId: 'ch_2' } });
   });
 
   it('sibling: the takeover still holds the call when the late body finishes — its caller is told busy, not given a result', async () => {
@@ -116,8 +128,8 @@ describe.each(STORES)('a body that lost its call answers with the record — %s'
         return { chargeId: `ch_${me}` };
       },
     };
-    const A = partitioned(storage.runs);
-    const a = settled(charge(tool, ctxOf(A.journal, runId)));
+    const A = await partitioned(storage.runs);
+    const a = settled(A.run(() => charge(tool, ctxOf(A.journal, runId))));
     await inBodyA.p;
     A.cut();
     await sleep(TTL * 3);

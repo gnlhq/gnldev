@@ -49,7 +49,7 @@ async function storageOf(kind: string): Promise<any> {
 
 function setup(storage: any, model: any, tools: Record<string, any>) {
   const config: any = { storage, preset: 'assistant', memoryFactory: (st: any) => new AgentMemory({ storage: st }), agents: { a: { model, system: 'assistant', tools } } };
-  return createRestApi(config, { surfaces: [chatSurface()], protectionsBanner: false } as any);
+  return createRestApi(config, { allowOpenAccess: true, surfaces: [chatSurface()], protectionsBanner: false } as any);
 }
 
 /** Sends one turn through a door; returns the questions and the text the client got. */

@@ -19,6 +19,11 @@ import { durableTool } from '../src/durable-tool.js';
 import { InMemoryStorage, RetryLimitExceededError } from '../src/index.js';
 import { InMemoryJournal } from '../src/journal.js';
 import type { DurableCtx, ToolJournalRecord } from '../src/journal.js';
+import { anotherProcess, aroundEach } from './own-journal.js';
+import { readToolEntry, seedRun, seedRunningCall } from './store-seed.js';
+import { openedStore, portIfAny } from '../src/bundled-store.js';
+import { scopeOf } from '../src/store-scope.js';
+import { ageClaim } from './store/tool-calls/fixture.js';
 
 const KEY = 'call-1';
 
@@ -28,20 +33,31 @@ const KEY = 'call-1';
  * a death: in a live process it keeps its claim, and modelled that way the "crash" rounds raced a live
  * attempt.
  */
-function crashOnce(journal: any, runId: string, tool: any, ctx?: Partial<DurableCtx>) {
+async function crashOnce(journal: any, runId: string, tool: any, ctx?: Partial<DurableCtx>) {
+  // The store is open before the round: a fresh store's first open (its side database, measured ~2 s under
+  // load) is not part of the round's 12 ms claim window (C4-reds (D), the same cause as a-session-blip).
+  await openedStore(portIfAny(journal)!.store);
   let dead = false;
-  const deadAfterBody = new Proxy(journal, {
-    get(t, p) {
-      const v = t[p];
-      if (typeof v !== 'function') return v;
-      return (...args: unknown[]) => (dead ? new Promise(() => {}) : v.apply(t, args));
-    },
-  });
+  // The dying process's journal: another process's on the same store (own-journal.ts; a hand-made Proxy has no
+  // port, PL75d). An in-memory store has no process liveness, so nothing is removed that was there.
+  const deadAfterBody = anotherProcess(journal, (real) =>
+    aroundEach(real, (_p, v) => (...args: unknown[]) => (dead ? new Promise(() => {}) : v(...args))));
   const dies = { ...tool, execute: (...a: unknown[]) => { dead = true; return tool.execute(...a); } };
   const c = { journal: deadAfterBody, runId, claimTtlMs: 1, ...ctx } as DurableCtx;
+  const before = JSON.stringify(await readToolEntry(journal, runId, `${runId}:tool:${KEY}`).catch(() => undefined));
   // Bilerek await EDİLMİYOR: çağrı askıda kalır, kayıt 'running' olarak journal'da durur.
   void durableTool(dies, c, 'senkronEt').execute!({ n: 1 }, { toolCallId: KEY }).catch(() => {});
-  return new Promise((r) => setTimeout(r, 12)); // claim yazımı insin + ttl(1ms) geçsin
+  // The round is over when the store shows it: the record's stamp changed (a fixed 12 ms sleep raced the store's first open and
+  // the claim's write under load). A round past the ceiling writes nothing new, so the wait is bounded; then the 1 ms ttl is past.
+  const stamp = async () => JSON.stringify(await readToolEntry(journal, runId, `${runId}:tool:${KEY}`).catch(() => undefined));
+  const until = Date.now() + 400;
+  while (Date.now() < until && (await stamp()) === before) await new Promise((r) => setTimeout(r, 5));
+  await new Promise((r) => setTimeout(r, 15)); // the body has started (the process is dead); no renewal is in flight any more
+  // The dead process's claim is stale at once, by the store's own clock: not left to a 1 ms ttl racing the next round's read.
+  const sc = await scopeOf(journal, 'crashOnce');
+  for (const row of await sc.store.toolCalls.listRunCalls({ ...sc.at, runId })) {
+    if (row.state === 'running') await ageClaim(sc.store, sc.at.orgId ?? '', row.callId, 60_000);
+  }
 }
 
 function hangingTool(extra: Record<string, unknown>) {
@@ -83,7 +99,7 @@ describe('bayat running merdiveninin tavanı', () => {
     const { tool } = hangingTool({ idempotent: true, sideEffect: false });
     await crashOnce(journal, 'cl-3', tool);
     await crashOnce(journal, 'cl-3', tool);
-    const rec = await journal.get<ToolJournalRecord>('cl-3:tool:' + KEY);
+    const rec = await readToolEntry(journal, 'cl-3', 'cl-3:tool:' + KEY) as ToolJournalRecord | undefined;
     expect(rec?.status).toBe('running');
     expect((rec as { attempts?: number }).attempts).toBe(2);
   });
@@ -99,44 +115,34 @@ describe('bayat running merdiveninin tavanı', () => {
     const ctx = { journal, runId: 'cl-4', claimTtlMs: 1 } as DurableCtx;
     await expect(durableTool(boom, ctx, 'senkronEt').execute!({ n: 1 }, { toolCallId: KEY })).rejects.toThrow('patladı');
 
-    const rec = await journal.get<ToolJournalRecord>('cl-4:tool:' + KEY);
+    const rec = await readToolEntry(journal, 'cl-4', 'cl-4:tool:' + KEY) as ToolJournalRecord | undefined;
     expect(rec?.status).toBe('failed');
     expect((rec as { attempts?: number }).attempts, 'çöküş turları unutuldu, sayaç 1’e döndü').toBe(3);
   });
 
-  it('DAR YARIŞ: devralma damgası ile catch AYNI sayıyı görür — sayaç GERİ SARMAZ', async () => {
-    // Merdivenin kararı bir okumaya, devralma damgası BAŞKA (taze) bir okumaya dayanıyor. Aradaki
-    // pencerede ikinci bir işçi devralıp çökerse iki okuma ayrışır: damga taze sayıdan devam eder,
-    // catch ise bayat sayıdan. Ölçülen sonuç sayacın İLERİ değil GERİ gitmesi — yani tavan
-    // dolmuyor ve çöküş döngüsü tam da korkuluğun tutması gereken yerde serbest kalıyor.
-    const journal = new InMemoryJournal();
-    const key = 'm1:tool:' + KEY;
-    const failed = (n: number, why: string) => ({ status: 'failed', error: why, attempts: n, sideEffect: false, toolName: 'senkronEt' });
-    await journal.put(key, failed(1, 'A turu'));
-
-    // B'nin devralıp çökmesi, A'nın İKİ okuması arasına yerleştiriliyor: birinci okuma (merdivenin
-    // kararı) 1 görür, ikinci okuma (CAS'in taze operandı) 2 görür.
-    const realGet = journal.get.bind(journal);
-    let reads = 0;
-    (journal as unknown as { get: typeof realGet }).get = async (k: string) => {
-      if (k !== key) return realGet(k);
-      if (++reads === 2) await journal.put(key, failed(2, 'B çöktü'));
-      return realGet(k);
-    };
-
-    const boom = { idempotent: true, sideEffect: false, execute: async () => { throw new Error('patladı'); } } as any;
-    const ctx = { journal, runId: 'm1', claimTtlMs: 1 } as unknown as DurableCtx;
-    await expect(durableTool(boom, ctx, 'senkronEt').execute!({ n: 1 }, { toolCallId: KEY })).rejects.toThrow('patladı');
-
-    const rec = await realGet<ToolJournalRecord>(key);
-    expect((rec as { attempts?: number }).attempts, 'catch bayat okumadan saydı — devralma 3 damgaladı, hata 2 yazdı').toBe(3);
+  it('NARROW RACE: two workers over one stale claim at once: the count only moves forward (it is the store\'s take that counts, once, under its lock)', async () => {
+    // 0.18 read the count twice (the ladder's decision, then the takeover stamp), so a worker landing between the reads could rewind it.
+    // Today the count is the claim's own: the store's take answers the attempt number under the run's lock (durable-tool.ts `holder.attempt`),
+    // and the catch writes that number. A rewind would show as a final count below the bodies that started.
+    const journal = new InMemoryStorage().runs;
+    await seedRunningCall(journal, 'cl-race', await seedRun(journal, 'cl-race'), KEY, { toolName: 'senkronEt', claimTtlMs: 30_000, ageMs: 120_000 });
+    let started = 0;
+    const boom = { idempotent: true, sideEffect: false, maxRetries: 50, execute: async () => { started++; throw new Error('boom'); } } as any;
+    const ctx = { journal, runId: 'cl-race', claimTtlMs: 1 } as DurableCtx;
+    const run = () => durableTool(boom, ctx, 'senkronEt').execute!({ n: 1 }, { toolCallId: KEY }).then(() => 'ok', (e: Error) => e.message);
+    const out = await Promise.all([run(), run()]);
+    expect(started, 'at least one worker took the stale claim and ran the body').toBeGreaterThan(0);
+    expect(out.some((m) => /boom/.test(String(m))), 'a worker that ran the body saw its error').toBe(true);
+    const rec = await readToolEntry(journal, 'cl-race', 'cl-race:tool:' + KEY) as ToolJournalRecord | undefined;
+    expect(rec?.status).toBe('failed');
+    expect((rec as { attempts?: number }).attempts, 'the seeded attempt plus every body that started: never rewound').toBe(1 + started);
   });
 
   it('TEK çöküş hâlâ devralınıyor — tavan normal kurtarmayı engellemiyor', async () => {
     const journal = new InMemoryStorage().runs;
     let ran = 0;
     const ok = { idempotent: true, sideEffect: false, execute: async () => { ran++; return { ok: true }; } } as any;
-    await journal.put('cl-5:tool:' + KEY, { status: 'running', startedAt: Date.now() - 120_000, toolName: 'senkronEt' });
+    await seedRunningCall(journal, 'cl-5', await seedRun(journal, 'cl-5'), KEY, { toolName: 'senkronEt', claimTtlMs: 30_000, ageMs: 120_000 });
     const ctx = { journal, runId: 'cl-5' } as DurableCtx;
     await durableTool(ok, ctx, 'senkronEt').execute!({ n: 1 }, { toolCallId: KEY });
     expect(ran).toBe(1);

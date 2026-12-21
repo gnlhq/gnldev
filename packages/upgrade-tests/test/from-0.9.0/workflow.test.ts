@@ -1,7 +1,7 @@
 // Upgrade from 0.9.0, @gnldev/workflow: runs 0.9.0 suspended after steps that returned nothing (one
 // plain, one `sideEffect`) and after a nested workflow (`asStep`), resumed by the current code.
 import { describe, expect, it } from 'vitest';
-import { decodeStepRecord, toJournal } from '@gnldev/durable';
+import { toJournal } from '@gnldev/durable';
 import * as w from '@gnldev/workflow';
 import * as S from '../../generate/shapes.mjs';
 import { itMigrates, notes090, openFixture } from '../support.js';
@@ -9,6 +9,13 @@ import { itMigrates, notes090, openFixture } from '../support.js';
 const R = S.WORKFLOW_RUNS;
 // A run 0.9.0 wrote has no owner record, so it is staff's: the operator resumes it as staff (CHANGELOG, Breaking).
 const staffOf = (runId: string) => ({ kind: 'staff' as const, runId });
+/** The step's row as the engine reads it through the store port (the journal's key reads are gone: CHANGELOG, K34), by step id. */
+async function stepRowOf(journal: object, runId: string, stepId: string): Promise<{ output?: { value: unknown } } | undefined> {
+  const link = (journal as Record<symbol, ((g: unknown) => Record<symbol, unknown>) | undefined>)[Symbol.for('@gnldev/durable.storeLink')];
+  const domain = link?.(journal)?.[Symbol.for('@gnldev/durable.storeOps')] as ((d: string) => { readStep(i: { runId: string; stepKey: string }): Promise<any> }) | undefined;
+  if (!domain) throw new Error('stepRowOf: the journal carries no store port');
+  return domain('workflow').readStep({ runId, stepKey: `wf:${stepId}` });
+}
 
 describe('upgrade from 0.9.0 — workflow', () => {
   itMigrates('workflow.db');
@@ -27,10 +34,10 @@ describe('upgrade from 0.9.0 — workflow', () => {
     expect(listed).toEqual(expect.arrayContaining([R.void, R.nested]));
   });
 
-  it('a 0.9.0 step record reads back unchanged through decodeStepRecord', async () => {
+  it('a 0.9.0 step record reads back unchanged (the step output the engine replays)', async () => {
     const { storage } = await openFixture('workflow.db');
     const j = toJournal(storage.runs);
-    expect(decodeStepRecord(await j.get(`${R.nested}:wf:pay:check`))).toEqual({ amount: 20 });
+    expect(await w.readWorkflowStepOutput(j, R.nested, 'wf:pay:check')).toEqual({ output: { amount: 20 } });
   });
 
   it('resuming the 0.9.0 void-step run: the sideEffect void step does not run again; the plain one re-runs once (documented)', async () => {
@@ -41,7 +48,7 @@ describe('upgrade from 0.9.0 — workflow', () => {
     expect(r).toEqual({ status: 'completed', output: { approved: 'yes' } });
     // CHANGELOG [Unreleased]: "a plain void step re-runs once, as on 0.9.0, and is then rewritten in the new shape".
     expect(calls).toEqual(['notify', 'final']);
-    expect(w.isVoidStepRecord(await j.get(`${R.void}:wf:notify`))).toBe(true);
+    expect(w.isVoidStepRecord((await stepRowOf(j, R.void, 'notify'))?.output?.value)).toBe(true);
   });
 
   it('after that resume, running the run again runs nothing', async () => {

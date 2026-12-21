@@ -20,8 +20,9 @@ import { InMemoryStorage, toJournal } from '../src/index.js';
 import { InMemoryJournal } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { sweepThreads, sweepRuns, purgeResource, purgeThread, listOrphanThreadState } from '../src/retention.js';
-import { MEM_LEAVES } from '../src/memory.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
+import { threadStateOnStore, dropThreadRow, threadRowsOnStore, sideRowsSnapshot } from './store-side-rows.js';
+import { BasicMemory } from '../src/memory.js';
 
 const fakeEmbed = async (texts: string[]): Promise<number[][]> =>
   texts.map((t) => {
@@ -41,41 +42,76 @@ const model = (args: unknown) =>
   createMockModel(async ({ prompt }: any) =>
     countToolResults(prompt) === 0 ? toolCallResult('createRecord', 'c1', args) : finalTextResult('ok'));
 
-/** Keys and canonical sentences still held under one thread — the PII surface, counted. */
+/**
+ * What a thread still holds — the PII surface, counted: the store's side rows of the thread's scope (a call-mode call's
+ * dup marker and semantic record) and their canonical sentences. `keys` is the number of rows (the old name of the count).
+ */
 async function threadState(journal: any, threadId: string) {
-  const keys: string[] = await journal.listKeys(`xthr:${threadId}:`);
-  const canonicals: string[] = [];
-  for (const k of keys) {
-    const v = await journal.get<any>(k);
-    if (typeof v?.canonical === 'string') canonicals.push(v.canonical);
-  }
-  return { keys: keys.length, canonicals };
+  const onStore = await threadStateOnStore(journal, threadId);
+  return { keys: onStore.rows, canonicals: onStore.canonicals };
 }
 
+const snapshot = (rows: unknown): string => JSON.stringify(rows, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
 const FAR_FUTURE = () => Date.now() + 10_000_000;
 
 describe('sweepThreads and thread state it cannot discover', () => {
-  it('a thread with no BasicMemory is NOT swept — and is now named instead of silently missing', async () => {
-    const journal = new InMemoryJournal();
+  it('a thread with no message is swept by its last activity (CHANGELOG: an empty thread is swept, `keptNoTs` is 0); the state of a thread no row names is named once, not swept', async () => {
+    // A run with a threadId births the thread's ROW on the store, so the sweep sees the thread; it dates it by its last
+    // activity, so a thread with no message is swept whole. The state of a thread no row names (the row is gone) is what
+    // `orphanThreadState` reports: 'nothing to sweep' and 'could not see it' stay two different reports.
+    const st = new InMemoryStorage();
+    const journal: any = toJournal(st.runs);
     await runDurable({ runId: 'r1', journal, stopWhen: stepCountIs(6), prompt: 'x', threadId: 'th-A',
       limits: limits(), tools, model: model({ sku: 'PATIENT-123' }) } as any);
+    expect(await threadRowsOnStore(journal)).toEqual([':th-A']);
+    expect((await threadState(journal, 'th-A')).keys, 'the dup marker and the semantic record exist before the sweep').toBe(2);
 
+    const seen = await sweepThreads(journal, { olderThanMs: 0, now: FAR_FUTURE() });
+    expect(seen.scanned).toBe(1);
+    expect(seen.keptNoTs).toBe(0);
+    expect(seen.purged).toEqual(['th-A']);
+    expect(seen.orphanThreadState).toEqual([]);
+    expect((await threadState(journal, 'th-A')).keys).toBe(0);
+    expect(await threadRowsOnStore(journal)).toEqual([]);
+
+    // A thread whose ROW is gone: nothing to scan, its state is named and stays (this sweep does not delete what no row names).
+    await runDurable({ runId: 'r1b', journal, stopWhen: stepCountIs(6), prompt: 'x', threadId: 'th-A2',
+      limits: limits(), tools, model: model({ sku: 'PATIENT-124' }) } as any);
+    await dropThreadRow(journal, 'th-A2');
     const res = await sweepThreads(journal, { olderThanMs: 0, now: FAR_FUTURE() });
     expect(res.scanned).toBe(0);
     expect(res.purged).toEqual([]);
-    // The point of the field: 'nothing to sweep' and 'could not see it' used to be the same report.
-    expect(res.orphanThreadState).toEqual(['th-A']);
-    // Still there, ON PURPOSE — this sweep does not delete what it did not age.
-    const after = await threadState(journal, 'th-A');
-    expect(after.keys).toBe(2); // the dup marker and the semantic record
-    expect(after.canonicals).toEqual(['createRecord: patient-123']);
+    expect(res.orphanThreadState).toEqual(['th-A2']);
+    const after = await threadState(journal, 'th-A2');
+    expect(after.keys).toBe(2);
+    expect(after.canonicals).toEqual(['createRecord: patient-124']);
   });
 
-  it('CONTROL: a thread WITH BasicMemory is swept whole, and is not reported as orphaned', async () => {
-    const journal = new InMemoryJournal();
-    await journal.put('mem:th-B:messages', [{ role: 'user', content: 'selam', ts: 1000 }]);
+  it('a thread with a store row and side state but no message is known: listOrphanThreadState does not name it, and the sweep takes it whole', async () => {
+    // The orphan report names state no thread row names. A thread whose ROW stands is known whatever else it holds: it has
+    // no message, and its state is not an orphan (CHANGELOG: `listOrphanThreadState` knows the threads `sweepThreads` knows).
+    const journal: any = toJournal(new InMemoryStorage().runs);
+    await runDurable({ runId: 'r-known', journal, stopWhen: stepCountIs(6), prompt: 'x', threadId: 'th-K',
+      limits: limits(), tools, model: model({ sku: 'KNOWN-1' }) } as any);
+    // The preconditions, so the absence below is not vacuous: a row, side state, no message.
+    expect(await threadRowsOnStore(journal)).toEqual([':th-K']);
+    expect((await threadState(journal, 'th-K')).keys).toBe(2);
+    expect(await new BasicMemory(journal).getMessages('th-K')).toEqual([]);
+
+    expect((await listOrphanThreadState(journal)).threadIds).toEqual([]);
+    const swept = await sweepThreads(journal, { olderThanMs: 0, now: FAR_FUTURE() });
+    expect(swept.orphanThreadState).toEqual([]);
+    expect(swept.keptNoTs).toBe(0);
+    expect(swept.purged).toEqual(['th-K']);
+    expect((await threadState(journal, 'th-K')).keys).toBe(0);
+  });
+
+  it('CONTROL: a thread WITH messages is swept whole, and is not reported as orphaned', async () => {
+    const journal: any = toJournal(new InMemoryStorage().runs);
     await runDurable({ runId: 'r2', journal, stopWhen: stepCountIs(6), prompt: 'x', threadId: 'th-B',
       limits: limits(), tools, model: model({ sku: 'ABC' }) } as any);
+    // The run births the thread's row (staff-owned: the run names no person); its message log is the store's.
+    await new BasicMemory(journal).append('th-B', [{ role: 'user', content: 'selam' }]);
 
     const res = await sweepThreads(journal, { olderThanMs: 0, now: FAR_FUTURE() });
     expect(res.purged).toEqual(['th-B']);
@@ -92,10 +128,11 @@ describe('sweepThreads and thread state it cannot discover', () => {
     expect(after.canonicals).toEqual(['createRecord: secret-9']); // a short ttl is not a retention policy
   });
 
-  it("a threadId containing ':' is recovered from the key, not split on the separator", async () => {
-    const journal = new InMemoryJournal();
+  it("a threadId containing ':' is reported whole, not split on the separator", async () => {
+    const journal: any = toJournal(new InMemoryStorage().runs);
     await runDurable({ runId: 'r6', journal, stopWhen: stepCountIs(6), prompt: 'x', threadId: 'tenant:7:chat',
       limits: limits(), tools, model: model({ sku: 'X' }) } as any);
+    await dropThreadRow(journal, 'tenant:7:chat');
     const res = await sweepThreads(journal, { olderThanMs: 0, now: FAR_FUTURE() });
     expect(res.orphanThreadState).toEqual(['tenant:7:chat']);
   });
@@ -107,8 +144,10 @@ describe('person erasure after run retention', () => {
     await runDurable({ runId: 'r4', journal, stopWhen: stepCountIs(6), prompt: 'x',
       threadId: 'th-D', resourceId: 'person-1', limits: limits(), tools, model: model({ sku: 'IBAN-TR55' }) } as any);
 
-    // Normal operation: age-based retention removes the runs first.
+    // Normal operation: age-based retention removes the runs first; the thread's state stays (not vacuous: it is there).
     await sweepRuns(journal, { olderThanMs: 0, now: FAR_FUTURE() });
+    expect(await threadRowsOnStore(journal), 'her thread row outlives her run').toEqual(['person-1:th-D']);
+    expect((await threadState(journal, 'th-D')).canonicals).toEqual(['createRecord: iban-tr55']);
     // Then the erasure request arrives. purgeResource finds threads THROUGH the person's runs — and
     // those are gone. This used to end here: the measured residue was `keys: 2` carrying
     // 'createRecord: iban-tr55', a person's own argument surviving their erasure request because
@@ -118,26 +157,35 @@ describe('person erasure after run retention', () => {
     const after = await threadState(journal, 'th-D');
     expect(after.keys, 'the thread is reachable through the trace the sweep left').toBe(0);
     expect(after.canonicals).toEqual([]);
-    // The trace names a person, so it must not outlive them either.
-    expect(await journal.listKeys('resthr:person-1:')).toEqual([]);
+    // The thread's row names a person, so it must not outlive them either; and no table keeps her id.
+    expect(await threadRowsOnStore(journal)).toEqual([]);
+    expect(snapshot(await sideRowsSnapshot(journal))).not.toContain('person-1');
     // Nothing orphaned: the sweep has nothing left to report for this thread.
     const res = await sweepThreads(journal, { olderThanMs: 0, now: FAR_FUTURE() });
     expect(res.orphanThreadState).toEqual([]);
   });
 
-  it('a run with NO resourceId still orphans its thread — orphanThreadState is why that is visible', async () => {
-    // The trace can only be written when the run says whose it is. An anonymous run (no resourceId)
-    // leaves thread state that NO erasure request can reach, because no person owns it — there is
-    // nothing to erase it BY. That case is why `orphanThreadState` still earns its place: the field
-    // is not made redundant by the fix above, it covers precisely what the fix cannot.
-    const journal: any = toJournal(new InMemoryStorage().runs);
+  it('a run with NO resourceId leaves a staff-owned thread no erasure request can reach — and orphanThreadState names its state once no row does', async () => {
+    // The thread's owner is its ROW's owner. An anonymous run (no resourceId) births a thread whose row names no
+    // person (`resourceId` ''), so there is nobody to erase it BY; its state survives the run sweep. While the row
+    // stands the sweep sees the thread (kept for want of a message), and when the row is gone the state is exactly
+    // what `orphanThreadState` is for: it covers precisely what ownership cannot.
+    const st = new InMemoryStorage();
+    const journal: any = toJournal(st.runs);
     await runDurable({ runId: 'r6', journal, stopWhen: stepCountIs(6), prompt: 'x',
       threadId: 'th-F', limits: limits(), tools, model: model({ sku: 'ANON-1' }) } as any);
     await sweepRuns(journal, { olderThanMs: 0, now: FAR_FUTURE() });
 
+    expect(await threadRowsOnStore(journal), 'the thread row survives its run and names no person').toEqual([':th-F']);
     expect((await threadState(journal, 'th-F')).keys).toBeGreaterThan(0);
+    // An erasure of any person leaves it alone.
+    await purgeResource(journal, 'someone');
+    expect((await threadState(journal, 'th-F')).keys).toBeGreaterThan(0);
+    expect(await threadRowsOnStore(journal), 'an erasure of someone else left the row').toEqual([':th-F']);
+
+    await dropThreadRow(journal, 'th-F');
     const res = await sweepThreads(journal, { olderThanMs: 0, now: FAR_FUTURE() });
-    expect(res.orphanThreadState, 'an ownerless thread is exactly what this field is for').toEqual(['th-F']);
+    expect(res.orphanThreadState, 'an ownerless, row-less thread is exactly what this field is for').toEqual(['th-F']);
   });
 
   it('CONTROL: purgeResource BEFORE the runs age out clears the thread state completely', async () => {
@@ -145,6 +193,7 @@ describe('person erasure after run retention', () => {
     await runDurable({ runId: 'r5', journal, stopWhen: stepCountIs(6), prompt: 'x',
       threadId: 'th-E', resourceId: 'person-2', limits: limits(), tools, model: model({ sku: 'IBAN-TR66' }) } as any);
 
+    expect((await threadState(journal, 'th-E')).keys, 'the thread holds state before the erasure').toBe(2);
     await purgeResource(journal, 'person-2');
     expect((await threadState(journal, 'th-E')).keys).toBe(0);
   });
@@ -157,257 +206,116 @@ describe('person erasure after run retention', () => {
     await runDurable({ runId: 'r7', journal, stopWhen: stepCountIs(6), prompt: 'x',
       threadId: 'th-G', limits: limits(), tools, model: model({ sku: 'ANON-2' }) } as any);
     await sweepRuns(journal, { olderThanMs: 0, now: FAR_FUTURE() });
+    await dropThreadRow(journal, 'th-G');
 
-    const before = await journal.listKeys('');
+    const before = snapshot(await sideRowsSnapshot(journal));
+    const stateBefore = await threadState(journal, 'th-G');
+    expect(stateBefore.keys, 'there is state to delete').toBeGreaterThan(0);
     const orphans = await listOrphanThreadState(journal);
-    const after = await journal.listKeys('');
+    const after = snapshot(await sideRowsSnapshot(journal));
 
     expect(orphans.threadIds).toEqual(['th-G']);
-    expect(after, 'a read-only listing deleted keys').toEqual(before);
+    expect(after, 'a read-only listing deleted rows').toEqual(before);
+    expect(await threadState(journal, 'th-G'), 'a read-only listing deleted the store rows').toEqual(stateBefore);
     // …and it agrees with the sweep, which is what makes it safe to read instead.
     expect((await sweepThreads(journal, { olderThanMs: 0, now: FAR_FUTURE() })).orphanThreadState)
       .toEqual(orphans.threadIds);
   });
 
-  it('a `mem:` leaf this build cannot read is NAMED, not silently counted as a missing thread', async () => {
-    // The drift this closes: retention recovers a threadId out of `mem:<threadId>:<leaf>` by matching
-    // a known leaf, because a threadId may contain ':' itself. An unmatched leaf therefore does not
-    // fail — the thread just stops existing as far as the scan is concerned, and a thread that does
-    // not exist is reported ORPHANED with its memory sitting right beside its dedup state.
-    //
-    // Measured before the leaf list was shared with memory.ts: `mem:th-new:summary` +
-    // `xthr:th-new:sem-…` reported `threadIds: ['th-new']`, `unrecognisedKeys: []` — a wrong answer
-    // with nothing on the report to suggest a key had been skipped.
-    //
-    // The structural half (one shared MEM_LEAVES) stops a NEW leaf from drifting. This half catches
-    // the other road in: a key built by hand instead of through memKey — which rag's semantic-memory
-    // does today.
-    const journal: any = toJournal(new InMemoryStorage().runs);
-    await journal.put('mem:th-new:summary', { v: 1 });
-    await journal.put('xthr:th-new:sem-pay-abc', { v: 1 });
-
-    const orphans = await listOrphanThreadState(journal);
-    expect(orphans.unrecognisedKeys, 'the skipped key must be named').toContain('mem:th-new:summary');
-
-    // CONTROL: every leaf the memory port can actually write must be recognised, or this gate would
-    // report healthy threads forever. This is the binding — add a leaf to MEM_LEAVES without
-    // teaching retention, and it turns red here rather than in someone's orphan report.
-    for (const leaf of MEM_LEAVES) {
-      const j2: any = toJournal(new InMemoryStorage().runs);
-      await j2.put(`mem:th-ok:${leaf}`, { v: 1 });
-      await j2.put('xthr:th-ok:sem-pay-abc', { v: 1 });
-      const r = await listOrphanThreadState(j2);
-      expect(r.unrecognisedKeys, `leaf '${leaf}' is written by memKey and must be readable here`).toEqual([]);
-      expect(r.threadIds, `leaf '${leaf}' identifies a LIVE thread, not an orphan`).toEqual([]);
-    }
-  });
-
-  it('a purged thread takes its ownership traces with it — a trace outlives the run, not the thread', async () => {
-    // The trace exists so an erasure request can still reach a thread whose runs retention deleted.
-    // Once the THREAD itself is gone it identifies nothing — and it is not inert while it waits:
-    // `resthr:<resourceId>:<threadId>` names a person, so a dead pointer is a personal-data record
-    // kept for no reason. Measured before this was closed: purgeThread left the thread at zero keys
-    // and its trace still on disk, and since sweepThreads deletes through purgeThread, every
-    // age-swept thread left one behind with nothing able to clear them.
-    const journal: any = toJournal(new InMemoryStorage().runs);
+  it('a purged thread takes its owner with it — the owner outlives the run, not the thread', async () => {
+    // The thread's row names its owner, so an erasure request still reaches a thread whose runs retention deleted. Once the
+    // THREAD itself is purged it identifies nothing: its row (and the person it names) goes with it, and the other
+    // person's thread is left standing, owner and state intact.
+    const st = new InMemoryStorage();
+    const journal: any = toJournal(st.runs);
     for (const [person, thread] of [['p-1', 'th-1'], ['p-2', 'th-2']]) {
       await runDurable({ runId: `r-${person}`, journal, stopWhen: stepCountIs(6), prompt: 'x',
         threadId: thread, resourceId: person, limits: limits(), tools, model: model({ sku: `S-${person}` }) } as any);
     }
     await sweepRuns(journal, { olderThanMs: 0, now: FAR_FUTURE() });
-    expect((await journal.listKeys('resthr:')).sort()).toEqual(['resthr:p-1:th-1', 'resthr:p-2:th-2']);
+    const owners = () => threadRowsOnStore(journal);
+    expect(await owners()).toEqual(['p-1:th-1', 'p-2:th-2']);
 
     await purgeThread(journal, 'th-1');
-    expect(await journal.listKeys('resthr:'), "the purged thread's trace stayed behind").toEqual(['resthr:p-2:th-2']);
+    expect(await owners(), "the purged thread's row stayed behind").toEqual(['p-2:th-2']);
+    expect((await threadState(journal, 'th-1')).keys).toBe(0);
 
-    // AND the one still standing is left alone: a trace whose thread still holds state is not dead,
-    // it is the thing that will carry an erasure request there. Clearing it would re-open the gap.
+    // AND the one still standing is left alone: its row is what carries an erasure request there.
     expect((await threadState(journal, 'th-2')).keys).toBeGreaterThan(0);
   });
 
   it('a threadId that is a PREFIX of another keeps its neighbour intact', async () => {
-    // `deleteExactKey`, not a prefix delete: `resthr:p:th-1` is a prefix of `resthr:p:th-10`, so a
-    // plain delete would erase another thread's trace — and that person's erasure request would then
-    // walk past their own data. The same one-character boundary the backend matrix tests, one level up.
-    const journal: any = toJournal(new InMemoryStorage().runs);
+    // One person owns `th-1` and `th-10`; `th-1` is a prefix of `th-10`. Purging the shorter must not take the longer's
+    // row, owner or state with it — that person's erasure request would then walk past their own data. The same
+    // one-character boundary the backend matrix tests, one level up.
+    const st = new InMemoryStorage();
+    const journal: any = toJournal(st.runs);
     for (const [person, thread] of [['p-1', 'th-1'], ['p-1', 'th-10']]) {
       await runDurable({ runId: `rx-${thread}`, journal, stopWhen: stepCountIs(6), prompt: 'x',
         threadId: thread, resourceId: person, limits: limits(), tools, model: model({ sku: `S-${thread}` }) } as any);
     }
     await sweepRuns(journal, { olderThanMs: 0, now: FAR_FUTURE() });
     await purgeThread(journal, 'th-1');
-    expect(await journal.listKeys('resthr:'), 'purging th-1 took th-10 with it').toEqual(['resthr:p-1:th-10']);
-  });
-
-  it('a failed trace scan THROWS rather than reporting a clean erasure', async () => {
-    // The erasure path had `.catch(() => [])` on its trace scan. An empty list and a failed read are
-    // the same value, so a transient listKeys error made purgeResource return a count while a record
-    // built from that person's arguments stayed on disk — measured: it returned normally and
-    // `pay: iban-tr55` was still there. The caller then tells the person their data is gone.
-    //
-    // A throw does not save the data; nothing can, the scan is what finds it. What it saves is the
-    // TRUTH: the request failed and has to be retried, instead of being filed as done.
-    const base: any = toJournal(new InMemoryStorage().runs);
-    await base.put('resthr:p-1:th-1', { at: 1 });
-    await base.put('xthr:th-1:sem-pay-h1', { v: 1, canonical: 'pay: iban-tr55' });
-    const flaky: any = new Proxy(base, {
-      get(t, k) {
-        if (k !== 'listKeys') return Reflect.get(t, k);
-        return async (prefix: string) => {
-          if (prefix.startsWith('resthr:')) throw new Error('connection reset');
-          return t.listKeys(prefix);
-        };
-      },
-    });
-
-    await expect(purgeResource(flaky, 'p-1'), 'a half-finished erasure reported success').rejects.toThrow(/connection reset/);
-    // The data is still there — that is WHY the throw matters. A silent success here is a person
-    // told their record is gone while it is not.
-    expect(await base.listKeys('xthr:th-1:')).toEqual(['xthr:th-1:sem-pay-h1']);
-  });
-
-  it('an xthr: family this build does not know is REPORTED, not dropped', async () => {
-    // XTHR_FAMILIES is a fixed list, so a family added by a newer @gnldev/durable is unparseable
-    // here — and the old behaviour was to skip it in silence. That is the one thing this report
-    // cannot afford: its entire claim is "here is state no sweep can reach", and a key it cannot
-    // classify is the most unreachable state there is. Measured before the fix: two keys on disk,
-    // one named in the report, the other simply absent.
-    //
-    // Reported as RAW KEYS, not as a guessed threadId: the family boundary is precisely what is
-    // unknown, and a threadId may contain ':' — any split here would be a guess wearing the clothes
-    // of a fact.
-    const journal = new InMemoryJournal();
-    await journal.put('xthr:th-known:sem-pay-h1', { v: 1 });
-    await journal.put('xthr:th-future:newfam-pay-h2', { v: 1 });
-
-    const report = await listOrphanThreadState(journal);
-    expect(report.threadIds).toEqual(['th-known']);
-    expect(report.unrecognisedKeys, 'a key from an unknown family vanished').toEqual(['xthr:th-future:newfam-pay-h2']);
-
-    // The sweep carries the same signal, so an operator reading either one sees the whole picture.
-    const swept = await sweepThreads(journal, { olderThanMs: 0, now: FAR_FUTURE() });
-    expect(swept.unrecognisedXthrKeys).toEqual(['xthr:th-future:newfam-pay-h2']);
-
-    // And a repo with only known families reports nothing — a field that is always populated is a
-    // banner, not a signal.
-    const clean = new InMemoryJournal();
-    await clean.put('xthr:th-a:dup-x-h', { v: 1 });
-    expect((await listOrphanThreadState(clean)).unrecognisedKeys).toEqual([]);
+    expect(await threadRowsOnStore(journal), 'purging th-1 took th-10 with it').toEqual(['p-1:th-10']);
+    expect((await threadState(journal, 'th-10')).keys).toBeGreaterThan(0);
   });
 });
 
 describe('a thread id is not a prefix — purging one must not take its descendants', () => {
   // ':' is legal in a thread id on purpose (memory.ts says so, and thread-id-boundary.test.ts pins
-  // it), so 'tenant:7' and 'tenant:7:chat' are two legitimate conversations whose keys nest. The
-  // delete used `deletePrefix('mem:tenant:7:')`, which is not a boundary between them.
-  //
-  // Measured before the fix: purging 'tenant:7' removed six keys — the neighbour's three among them
-  // — and the sweep reported only 'tenant:7'. No poisoned id, no reserved word, and the victim's
-  // data was fresh. purgeResource calls this function, so the same collision sat on the erasure
-  // path: one person's deletion request destroying another person's conversation.
+  // it), so 'tenant:7' and 'tenant:7:chat' are two legitimate conversations whose names nest. The
+  // thread's rows are the store's, matched by the whole thread id: purging 'tenant:7' takes its row, messages and
+  // side state and nothing of the neighbour's. (0.18 deleted by key prefix; the key prefixes are gone with the key port.)
   const seed = async (j: any) => {
-    await j.put('mem:tenant:7:messages', [{ role: 'user', content: 'PARENT' }]);
-    await j.put('mem:tenant:7:working', 'parent wm');
-    await j.put('xthr:tenant:7:sem-pay-a', { v: 1 });
-    await j.put('mem:tenant:7:chat:messages', [{ role: 'user', content: 'CHILD' }]);
-    await j.put('mem:tenant:7:chat:working', 'child wm');
-    await j.put('xthr:tenant:7:chat:sem-pay-b', { v: 1 });
+    for (const [thread, text] of [['tenant:7', 'PARENT'], ['tenant:7:chat', 'CHILD']]) {
+      await runDurable({ runId: `r-${thread}`, journal: j, stopWhen: stepCountIs(6), prompt: 'x', threadId: thread,
+        limits: limits(), tools, model: model({ sku: text }) } as any);
+      await new BasicMemory(j).append(thread, [{ role: 'user', content: text }]);
+    }
+    // The preconditions, so the survivors below are not vacuous: both threads have a row, side state and a message.
+    expect(await threadRowsOnStore(j)).toEqual([':tenant:7', ':tenant:7:chat']);
+    expect((await threadState(j, 'tenant:7')).keys).toBeGreaterThan(0);
+    expect((await threadState(j, 'tenant:7:chat')).keys).toBeGreaterThan(0);
+    expect(JSON.stringify(await new BasicMemory(j).getMessages('tenant:7'))).toContain('PARENT');
   };
 
-  it('purgeThread takes its own keys in both namespaces and leaves the descendant whole', async () => {
+  it('purgeThread takes its own rows and leaves the descendant whole', async () => {
     const journal: any = toJournal(new InMemoryStorage().runs);
     await seed(journal);
 
-    const deleted = await purgeThread(journal, 'tenant:7');
-    expect(deleted, 'exactly its own three keys').toBe(3);
+    await purgeThread(journal, 'tenant:7');
 
-    const left = (await journal.listKeys('')).sort();
-    expect(left).toEqual([
-      'mem:tenant:7:chat:messages',
-      'mem:tenant:7:chat:working',
-      'xthr:tenant:7:chat:sem-pay-b',
-    ]);
-    // The data itself, not just the key: a surviving key with a lost value is the same loss.
-    expect(await journal.get('mem:tenant:7:chat:messages')).toEqual([{ role: 'user', content: 'CHILD' }]);
+    expect(await threadRowsOnStore(journal)).toEqual([':tenant:7:chat']);
+    expect((await threadState(journal, 'tenant:7')).keys, 'its own side state went').toBe(0);
+    expect(await new BasicMemory(journal).getMessages('tenant:7')).toEqual([]);
+    // The data itself, not just the row: a surviving row with a lost value is the same loss.
+    expect((await threadState(journal, 'tenant:7:chat')).keys).toBeGreaterThan(0);
+    expect(JSON.stringify(await new BasicMemory(journal).getMessages('tenant:7:chat'))).toContain('CHILD');
   });
 
   it('the DESCENDANT can still be purged on its own, and the parent survives that', async () => {
-    // A CONTROL, and it is worth saying which kind. Measured with purgeThread reverted to the raw
-    // prefix delete: this test stays GREEN. The hazard is asymmetric — the shorter id is a prefix of
-    // the longer one, never the other way round — so `deletePrefix('mem:tenant:7:chat:')` never
-    // reached `mem:tenant:7:messages` even before the fix.
-    //
-    // So it proves nothing about the boundary; it guards the OTHER direction, that the fix did not
-    // make the descendant unpurgeable. That is a real thing to hold, and it is all this holds.
     const journal: any = toJournal(new InMemoryStorage().runs);
     await seed(journal);
 
-    const deleted = await purgeThread(journal, 'tenant:7:chat');
-    expect(deleted).toBe(3);
-    expect((await journal.listKeys('')).sort()).toEqual([
-      'mem:tenant:7:messages', 'mem:tenant:7:working', 'xthr:tenant:7:sem-pay-a',
-    ]);
+    await purgeThread(journal, 'tenant:7:chat');
+
+    expect(await threadRowsOnStore(journal)).toEqual([':tenant:7']);
+    expect((await threadState(journal, 'tenant:7:chat')).keys).toBe(0);
+    expect((await threadState(journal, 'tenant:7')).keys).toBeGreaterThan(0);
+    expect(JSON.stringify(await new BasicMemory(journal).getMessages('tenant:7'))).toContain('PARENT');
   });
 
-  it("an unreadable leaf under a DESCENDANT is left alone; one under our own id is taken", async () => {
-    // The ambiguous case, and the reason it resolves the way it does. A leaf this build cannot name
-    // ('summary') gives no owner, so the key text is all there is:
-    //   mem:tenant:7:summary        → one segment left → can only be OUR unknown leaf → take it
-    //   mem:tenant:7:chat:summary   → still contains ':' → indistinguishable from a descendant's
-    //                                 key, and guessing there is how a live thread dies → leave it
-    // Erring the other way costs data; erring this way costs a key that `listOrphanThreadState`
-    // already reports by name.
+  it('CONTROL: a thread with no descendant is purged whole and nothing else changes', async () => {
     const journal: any = toJournal(new InMemoryStorage().runs);
-    await journal.put('mem:tenant:7:messages', [{ role: 'user', content: 'PARENT' }]);
-    await journal.put('mem:tenant:7:summary', 'our own unreadable leaf');
-    await journal.put('mem:tenant:7:chat:summary', "the descendant's unreadable leaf");
+    await runDurable({ runId: 'r-solo', journal, stopWhen: stepCountIs(6), prompt: 'x', threadId: 'solo',
+      limits: limits(), tools, model: model({ sku: 'SOLO' }) } as any);
+    await new BasicMemory(journal).append('solo', [{ role: 'user', content: 'x' }]);
+    expect(await threadRowsOnStore(journal)).toEqual([':solo']);
+    expect((await threadState(journal, 'solo')).keys).toBeGreaterThan(0);
 
-    await purgeThread(journal, 'tenant:7');
-    expect((await journal.listKeys('')).sort()).toEqual(['mem:tenant:7:chat:summary']);
-  });
-
-  it('with no descendant it is still ONE deletePrefix per namespace, not a key at a time', async () => {
-    // The fast path is a claim in the comment, so it is pinned here. Without it the common case —
-    // every thread that has no descendant — pays a listing plus a round-trip per key on a nightly
-    // job, and nobody would notice because the RESULT is identical.
-    const inner: any = toJournal(new InMemoryStorage().runs);
-    let prefixDeletes = 0;
-    const counting: any = new Proxy(inner, {
-      get(t, p) {
-        if (p === 'deletePrefix') return (...a: unknown[]) => { prefixDeletes++; return (t as any).deletePrefix(...a); };
-        const v = (t as any)[p];
-        return typeof v === 'function' ? v.bind(t) : v;
-      },
-    });
-    // TWO keys in one namespace on purpose: with one, the per-key path also makes one call and the
-    // counter cannot tell the two paths apart. (It could not, first time round — the mutation that
-    // removes the fast path stayed green until this line had a second key.)
-    await counting.put('mem:solo:messages', [{ role: 'user', content: 'x' }]);
-    await counting.put('mem:solo:working', 'wm');
-    await counting.put('xthr:solo:sem-pay-a', { v: 1 });
-
-    await purgeThread(counting, 'solo');
-    expect(prefixDeletes, 'one per namespace — mem:, xthr:, om: and sem: — not one per key').toBe(4);
-  });
-
-  it("om: (observational memory) keeps the same boundary — 't' goes, 't:2' and 't:proc:x' stay", async () => {
-    const j: any = toJournal(new InMemoryStorage().runs);
-    const mine = ['om:t:observedSeq', 'om:t:observeSeq', 'om:t:reflectSeq', 'om:t:proc:observe:0', 'om:t:proc:vec:0:1'];
-    const theirs = ['om:t:2:observedSeq', 'om:t:2:proc:observe:0', 'om:t:proc:x:observedSeq', 'om:t:proc:x:proc:observe:0'];
-    for (const k of [...mine, ...theirs]) await j.put(k, 'SUMMARY');
-    await purgeThread(j, 't');
-    expect((await j.listKeys('om:')).sort()).toEqual([...theirs].sort());
-  });
-
-  it('CONTROL: with no descendant, nothing changes — including the single-call fast path', async () => {
-    // A guard that makes the common case slower or different is a cost with no buyer. With no
-    // neighbour under the prefix this must stay exactly what it was: one deletePrefix per namespace.
-    const journal: any = toJournal(new InMemoryStorage().runs);
-    await journal.put('mem:solo:messages', [{ role: 'user', content: 'x' }]);
-    await journal.put('mem:solo:working', 'wm');
-    await journal.put('xthr:solo:sem-pay-a', { v: 1 });
-
-    expect(await purgeThread(journal, 'solo')).toBe(3);
-    expect(await journal.listKeys('')).toEqual([]);
+    await purgeThread(journal, 'solo');
+    expect(await threadRowsOnStore(journal)).toEqual([]);
+    expect((await threadState(journal, 'solo')).keys).toBe(0);
+    expect(await new BasicMemory(journal).getMessages('solo')).toEqual([]);
   });
 });

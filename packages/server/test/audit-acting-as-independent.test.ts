@@ -9,11 +9,16 @@
 // the SAME value, so a test that only asserts `actingAs === 'acme'` passes on an implementation that
 // simply copies `org`. The distinguishing case is the BOUND identity: `org` set, `actingAs` ABSENT.
 // Every test here is paired against that case, and `actingAs = org` is mutated to prove it.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, listLog } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryStorage, toJournal, withOrg, readAuditPage } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
 import { PLATFORM_ADMIN_ROLE } from '@gnldev/auth';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the journal this file seeds (and the helper that seeds it) and the code under test that reads it
+// must share one store link, so `@gnldev/durable` is the source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 type AuditRecord = { actor?: string; action?: string; target?: string; org?: string; actingAs?: string; reason?: string };
 
@@ -37,17 +42,15 @@ const AS = {
 };
 
 async function mkApi() {
-  const journal = new InMemoryJournal();
-  // A run in each organization, so a cancel has something real to act on.
+  const journal = toJournal(new InMemoryStorage());
+  // A run in each organization, so a cancel has something real to act on (born, one model step, completed: what the
+  // route checks for existence — without it the route answers 404 and never reaches the audit line, so the whole file
+  // would assert on records that were never written).
   for (const [org, run] of [['acme', 'r-acme'], ['globex', 'r-globex']] as const) {
-    // `:input` is what `POST /runs/:id/cancel` checks for existence — without it the route answers 404
-    // and never reaches the audit line, so the whole file would assert on records that were never written.
-    await journal.put(`org:${org}:${run}:input`, { prompt: 'x', at: 1 });
-    await journal.put(`org:${org}:${run}:model:0`, { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
-    await journal.put(`org:${org}:${run}:outcome`, { status: 'completed', at: 1 });
+    await seedModelStep(withOrg(journal, org), run, { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
   }
   // A run in the SHARED (org-less) scope, for the operator-acting-outside-any-organization case.
-  await journal.put('r-shared:input', { prompt: 'x', at: 1 });
+  await seedModelStep(journal, 'r-shared', { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
   const api = createRestApi(
     { journal, agents: {} } as never,
     { org: {}, auth: authProvider } as never,
@@ -55,16 +58,21 @@ async function mkApi() {
   return { api, journal };
 }
 
+/** Every audit line the store holds (the root's view: every organization's and the root's), by id. */
+const auditLines = async (journal: unknown): Promise<Array<AuditRecord & { id?: string }>> =>
+  (await readAuditPage(journal, { limit: 100 })).items as never;
+
 /** Cancels a run and returns the audit record it wrote. */
 async function cancelAndAudit(
-  api: unknown, journal: InMemoryJournal, runId: string, headers: Record<string, string>,
+  api: unknown, journal: unknown, runId: string, headers: Record<string, string>,
 ): Promise<AuditRecord | undefined> {
-  const before = (await listLog<AuditRecord>(journal, '__audit__')).length;
+  const before = new Set((await auditLines(journal)).map((l: any) => l.id));
   await call(api as never, `/runs/${runId}/cancel`, {
     method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: '{}',
   });
-  const after = await listLog<AuditRecord>(journal, '__audit__');
-  return after.length > before ? (after[after.length - 1] as { payload?: AuditRecord }).payload ?? (after[after.length - 1] as unknown as AuditRecord) : undefined;
+  const fresh = (await auditLines(journal)).filter((l: any) => !before.has(l.id));
+  expect(fresh.length, 'one cancel writes one audit line').toBeLessThanOrEqual(1);
+  return fresh[0];
 }
 
 describe('an unbound operator acting inside an organization', () => {
@@ -141,8 +149,8 @@ describe('an operator acting outside any organization', () => {
     await call(api as never, '/runs/r-shared/cancel', {
       method: 'POST', headers: { 'content-type': 'application/json', ...AS.ops }, body: '{}',
     });
-    const log = await listLog<AuditRecord>(journal, '__audit__');
-    const rec = (log[log.length - 1] as { payload?: AuditRecord })?.payload;
+    const log = await auditLines(journal);
+    const rec = log[0];
 
     expect(rec, 'no audit record was written for an org-less cancel').toBeTruthy();
     expect(rec!.actingAs, 'an operator acting in no organization was recorded as acting as one').toBeUndefined();

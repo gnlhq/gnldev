@@ -15,7 +15,10 @@ import {
 } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { VECTOR_ALL_PARTITIONS } from '@gnldev/durable';
-import { AgentMemory, memoryPreset, migrateWorkingMemoryKeys } from '../src/index.js';
+import { AgentMemory, memoryPreset } from '../src/index.js';
+import { threadIdsOnStore, threadOnStore, subjectWmOnStore, threadWmOnStore, dumpStoreTables, seedObsOnStore, obsOnStore } from './store-rows.js';
+import { write018 } from '../../durable/test/store/upgrade/fixture.js';
+import { legacy018 } from '../../durable/test/legacy-018.js';
 
 (globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
 const usage = { inputTokens: { total: 1, text: 1 }, outputTokens: { total: 1, text: 1, reasoning: undefined }, totalTokens: 2 };
@@ -52,25 +55,28 @@ describe('Ş1: a memory kept in another storage than the one erased', () => {
     await gnl.run('w', { runId: 'ay1', prompt: 'r', threadId: 'ayse-thread', caller: user('u-ayse') });
     await gnl.run('w', { runId: 'bo1', prompt: 'r', threadId: 'bob-thread', caller: user('u-bob') });
   }
-  const threadsOf = async (s: Storage) => (await s.memory!.listThreads({ limit: 100 })).items.map((t) => t.id).sort();
+  const threadsOf = (s: Storage) => threadIdsOnStore(s); // read from the store, where AgentMemory keeps the rows
 
   it('on storage.memory: the thread and working memory go, and the report counts them', async () => {
     const storage = new InMemoryStorage();
     await world(storage, storage);
     const report = await eraseSubject(storage, 'u-ayse');
     expect(await threadsOf(storage)).toEqual(['bob-thread']);
-    expect(await storage.memory!.getWorkingMemory(workingMemoryScope.resource('u-ayse'))).toBeUndefined();
-    expect(await storage.memory!.getWorkingMemory(workingMemoryScope.resource('u-bob'))).toEqual({ iban: 'TR55-AYSE' });
+    expect(await subjectWmOnStore(storage, 'u-ayse')).toBeUndefined();
+    expect(await subjectWmOnStore(storage, 'u-bob')).toEqual({ iban: 'TR55-AYSE' });
     expect({ threads: report.memoryThreads, wm: report.workingMemory, unreached: report.unreachedThreads }).toEqual({ threads: 1, wm: 1, unreached: [] });
   });
 
-  it('elsewhere, not named: nothing is claimed — 0 threads, 0 working memory — and the thread is listed as unreached', async () => {
+  it('elsewhere, not named: nothing is claimed — 0 threads, 0 working memory — and her thread there is left', async () => {
     const storage = new InMemoryStorage();
     const other = new InMemoryStorage();
     await world(other, storage);
     const report = await eraseSubject(storage, 'u-ayse');
-    expect({ threads: report.memoryThreads, wm: report.workingMemory, unreached: report.unreachedThreads }).toEqual({ threads: 0, wm: 0, unreached: ['ayse-thread'] });
-    // Still there — the report says so instead of reading like success.
+    // CHANGELOG: `unreachedThreads` lists only the threads the erasure could not delete — her `threads` row on `storage` (the run's admission
+    // wrote it) is deleted, so the thread is reached even though its messages are kept in `other`, which is not named. The report does not
+    // count it either (`memoryThreads` counts a thread only where its messages or working memory are).
+    expect({ threads: report.memoryThreads, wm: report.workingMemory, unreached: report.unreachedThreads }).toEqual({ threads: 0, wm: 0, unreached: [] });
+    // Her messages and thread are still in `other`, which the erasure was not told about.
     expect(await threadsOf(other)).toEqual(['ayse-thread', 'bob-thread']);
   });
 
@@ -78,12 +84,17 @@ describe('Ş1: a memory kept in another storage than the one erased', () => {
     const storage = new InMemoryStorage();
     const other = new InMemoryStorage();
     await world(other, storage);
-    await toJournal(other.runs).put('om:ayse-thread:observedSeq', 3);
+    // Her observations (the observational journal 0.18 kept in `om:` keys is the store's observation rows now).
+    const obs = (id: string, thread: string) => ({ id, text: `OBS-${thread}`, createdAt: 1, sourceIds: ['1'], level: 0, fromSeq: 1, toSeq: 1, threadId: thread });
+    await seedObsOnStore(other, 'ayse-thread', [obs('obs-0', 'ayse-thread')]);
+    await seedObsOnStore(other, 'bob-thread', [obs('obs-0', 'bob-thread')]);
+    expect((await obsOnStore(other, 'ayse-thread')).length, 'her observations are on the store before the erasure').toBe(1);
     const report = await eraseSubject(storage, 'u-ayse', { memory: other });
     expect(await threadsOf(other)).toEqual(['bob-thread']);
-    expect(await other.memory!.getWorkingMemory(workingMemoryScope.resource('u-ayse'))).toBeUndefined();
-    expect(await other.memory!.getWorkingMemory(workingMemoryScope.resource('u-bob'))).toEqual({ iban: 'TR55-AYSE' });
-    expect(await other.runs.get('om:ayse-thread:observedSeq')).toBeUndefined();
+    expect(await subjectWmOnStore(other, 'u-ayse')).toBeUndefined();
+    expect(await subjectWmOnStore(other, 'u-bob')).toEqual({ iban: 'TR55-AYSE' });
+    expect(await obsOnStore(other, 'ayse-thread')).toEqual([]);
+    expect((await obsOnStore(other, 'bob-thread')).length).toBe(1);
     expect({ threads: report.memoryThreads, wm: report.workingMemory, unreached: report.unreachedThreads }).toEqual({ threads: 1, wm: 1, unreached: [] });
   });
 
@@ -102,12 +113,12 @@ describe('Ş1: a memory kept in another storage than the one erased', () => {
       await createGnl(cfg.config).run('w', { runId: `r-${org}`, prompt: 'r', threadId: 't', caller: user('u-ayse', org) });
     }
     const report = await eraseSubject(storage, 'u-ayse', { orgId: 'acme', memory: other });
-    const acme = withOrgStorage(other, 'acme').memory!;
-    const globex = withOrgStorage(other, 'globex').memory!;
-    expect(await acme.getThread('t')).toBeUndefined();
-    expect(await acme.getWorkingMemory(workingMemoryScope.resource('u-ayse'))).toBeUndefined();
-    expect(await globex.getThread('t')).toBeDefined();
-    expect(await globex.getWorkingMemory(workingMemoryScope.resource('u-ayse'))).toEqual({ iban: 'IBAN-globex' });
+    const acme = withOrgStorage(other, 'acme');
+    const globex = withOrgStorage(other, 'globex');
+    expect(await threadOnStore(acme, 't')).toBeUndefined();
+    expect(await subjectWmOnStore(acme, 'u-ayse')).toBeUndefined();
+    expect(await threadOnStore(globex, 't')).toBeDefined();
+    expect(await subjectWmOnStore(globex, 'u-ayse')).toEqual({ iban: 'IBAN-globex' });
     expect({ threads: report.memoryThreads, wm: report.workingMemory, unreached: report.unreachedThreads }).toEqual({ threads: 1, wm: 1, unreached: [] });
   });
 
@@ -121,100 +132,117 @@ describe('Ş1: a memory kept in another storage than the one erased', () => {
 });
 
 // ── Ş2 ───────────────────────────────────────────────────────────────────────────────────────────
-/** Writes working memory where 0.6.0's AgentMemory did: `res:<id>` for a person, the bare id for a thread. */
-async function write06(store: Storage['memory'], who: string, thread: string, tag: string) {
-  await store!.setWorkingMemory(`res:${who}`, { v: `LEGRES|${tag}|` });
-  await store!.setWorkingMemory(thread, { v: `LEGTHR|${tag}|` });
+/**
+ * The 0.18 world written by the real 0.18 package (`write018`), then opened by THIS copy of durable (the one every import of this file
+ * uses: a test takes durable from one module copy) — refused until `upgrade()` — and upgraded. The same steps as the upgrade tests'
+ * `served018`, which opens the file with durable's own `src`.
+ */
+async function served018Here(write: Parameters<typeof write018>[0]) {
+  const path = await write018(write);
+  const was = process.env.GNL_HMAC_KEY;
+  process.env.GNL_HMAC_KEY = 'test-key-0123456789abcdef-0123456789';
+  const storage = new SqliteStorage(path);
+  let refusal: unknown;
+  try { await storage.memory.getThread('refused-before-the-upgrade'); } catch (e) { refusal = e; }
+  expect(refusal, 'a 0.18 database is refused until the upgrade').toBeDefined();
+  await storage.upgrade();
+  return { storage, close: async () => { await storage.close(); if (was === undefined) delete process.env.GNL_HMAC_KEY; else process.env.GNL_HMAC_KEY = was; } };
 }
-
-describe('Ş2: working memory 0.6.0 wrote', () => {
-  for (const [name, mk] of [['InMemory', () => new InMemoryStorage()], ['SQLite', () => new SqliteStorage(':memory:')]] as const) {
-    it(`${name}: eraseSubject deletes the person's res:<id> and her thread's bare-id key; bob's stay`, async () => {
-      const storage = (mk as () => Storage)();
-      const mem = new AgentMemory({ storage, ...wmOpts });
-      await mem.createThread({ id: 'ayse-thread', resourceId: 'u-ayse' });
-      await mem.createThread({ id: 'bob-thread', resourceId: 'u-bob' });
-      await write06(storage.memory, 'u-ayse', 'ayse-thread', 'ayse');
-      await write06(storage.memory, 'u-bob', 'bob-thread', 'bob');
-
-      const report = await eraseSubject(storage, 'u-ayse');
-
-      expect(await storage.memory!.getWorkingMemory('res:u-ayse')).toBeUndefined();
-      expect(await storage.memory!.getWorkingMemory('ayse-thread')).toBeUndefined();
-      expect(await storage.memory!.getWorkingMemory('res:u-bob')).toEqual({ v: 'LEGRES|bob|' });
-      expect(await storage.memory!.getWorkingMemory('bob-thread')).toEqual({ v: 'LEGTHR|bob|' });
-      expect({ threads: report.memoryThreads, wm: report.workingMemory }).toEqual({ threads: 1, wm: 1 });
-    });
-
-    it(`${name}: in an organization, org:acme:res:<id> and org:acme:<thread> go; globex's same ids stay`, async () => {
-      const storage = (mk as () => Storage)();
-      for (const org of ['acme', 'globex']) {
-        const view = withOrgStorage(storage, org);
-        await new AgentMemory({ storage: view }).createThread({ id: 't', resourceId: 'u-ayse' });
-        await write06(view.memory, 'u-ayse', 't', org);
+/**
+ * A store holding working memory where 0.6.0's AgentMemory wrote it (`res:<id>` for a person, a thread's bare id), as 0.18 keeps
+ * it: written by the real 0.18 package and then upgraded (today's store refuses those keys). `legacy-working-memory` moves them
+ * (CHANGELOG 'Removed: migrateWorkingMemoryKeys' — the upgrade does the same move and carries what it leaves labelled with its
+ * person or thread, so her erasure still reaches it).
+ */
+async function served06(orgs: string[], rows: Array<{ org?: string; who: string; thread: string; tag: string }>) {
+  const old = await legacy018();
+  return served018Here(async (_j, st) => {
+    for (const org of orgs) {
+      const view = org ? old.durable.withOrgStorage(st, org) : st;
+      for (const r of rows.filter((x) => (x.org ?? '') === org)) {
+        await view.memory.upsertThread({ id: r.thread, resourceId: r.who, createdAt: 1, updatedAt: 1 });
+        await view.memory.setWorkingMemory(`res:${r.who}`, { v: `LEGRES|${r.tag}|` });
+        await view.memory.setWorkingMemory(r.thread, { v: `LEGTHR|${r.tag}|` });
       }
-      await eraseSubject(storage, 'u-ayse', { orgId: 'acme' });
-      expect(await storage.memory!.getWorkingMemory('org:acme:res:u-ayse')).toBeUndefined();
-      expect(await storage.memory!.getWorkingMemory('org:acme:t')).toBeUndefined();
-      expect(await storage.memory!.getWorkingMemory('org:globex:res:u-ayse')).toEqual({ v: 'LEGRES|globex|' });
-      expect(await storage.memory!.getWorkingMemory('org:globex:t')).toEqual({ v: 'LEGTHR|globex|' });
-    });
+    }
+  });
+}
+/** Every row of the store that still names `text`. */
+const rowsNaming = async (storage: unknown, text: string) => (await dumpStoreTables(storage)).filter(([, r]) => r.includes(text)).map(([t]) => t);
 
-    it(`${name}: deleting a thread takes its bare-id key — and never a person's, whatever the thread is called`, async () => {
-      const storage = (mk as () => Storage)();
-      const mem = new AgentMemory({ storage });
-      await storage.memory!.setWorkingMemory('plain', { v: 'LEGTHR|plain|' });
-      await storage.memory!.setWorkingMemory('res:u-ayse', { v: 'LEGRES|ayse|' });
-      await storage.memory!.setWorkingMemory(workingMemoryScope.resource('u-ayse'), { v: 'RES|ayse|' });
+describe('Ş2: working memory 0.6.0 wrote (a 0.18 store, upgraded)', () => {
+  // The 0.18 world is a SQLite file: there is no earlier-format InMemory store, so this part has the one SQLite cell.
+  it('SQLite: eraseSubject deletes the person\'s res:<id> and her thread\'s bare-id key; bob\'s stay', async () => {
+    const w = await served06([''], [{ who: 'u-ayse', thread: 'ayse-thread', tag: 'ayse' }, { who: 'u-bob', thread: 'bob-thread', tag: 'bob' }]);
+    try {
+      expect((await rowsNaming(w.storage, 'LEGRES|ayse|')).length, 'her 0.6 working memory is in the store before the erasure').toBeGreaterThan(0);
+      expect((await rowsNaming(w.storage, 'LEGTHR|ayse|')).length).toBeGreaterThan(0);
+      const report = await eraseSubject(w.storage, 'u-ayse');
+      expect(await rowsNaming(w.storage, 'LEGRES|ayse|')).toEqual([]);
+      expect(await rowsNaming(w.storage, 'LEGTHR|ayse|')).toEqual([]);
+      expect((await rowsNaming(w.storage, 'LEGRES|bob|')).length).toBeGreaterThan(0);
+      expect((await rowsNaming(w.storage, 'LEGTHR|bob|')).length).toBeGreaterThan(0);
+      expect(await threadOnStore(w.storage, 'ayse-thread')).toBeUndefined();
+      expect({ threads: report.memoryThreads }).toEqual({ threads: 1 });
+    } finally { await w.close(); }
+  }, 120_000);
+
+  it('SQLite: in an organization, its res:<id> and <thread> keys go; globex\'s same ids stay', async () => {
+    const w = await served06(['acme', 'globex'], [{ org: 'acme', who: 'u-ayse', thread: 't', tag: 'acme' }, { org: 'globex', who: 'u-ayse', thread: 't', tag: 'globex' }]);
+    try {
+      expect((await rowsNaming(w.storage, 'LEGRES|acme|')).length).toBeGreaterThan(0);
+      await eraseSubject(w.storage, 'u-ayse', { orgId: 'acme' });
+      expect(await rowsNaming(w.storage, 'LEGRES|acme|')).toEqual([]);
+      expect(await rowsNaming(w.storage, 'LEGTHR|acme|')).toEqual([]);
+      expect((await rowsNaming(w.storage, 'LEGRES|globex|')).length).toBeGreaterThan(0);
+      expect((await rowsNaming(w.storage, 'LEGTHR|globex|')).length).toBeGreaterThan(0);
+    } finally { await w.close(); }
+  }, 120_000);
+
+  it('SQLite: deleting a thread takes its bare-id key — and never a person\'s, whatever the thread is called', async () => {
+    const old = await legacy018();
+    const w = await served018Here(async (_j, st) => {
+      const m = (st as any).memory;
+      for (const t of ['plain', 'res:u-ayse', 'resource:u-ayse']) await m.upsertThread({ id: t, resourceId: 'u-bob', createdAt: 1, updatedAt: 1 });
+      await m.setWorkingMemory('plain', { v: 'LEGTHR|plain|' });
+      await m.setWorkingMemory('res:u-ayse', { v: 'LEGRES|ayse|' });
+      await m.setWorkingMemory(old.durable.workingMemoryScope.resource('u-ayse'), { v: 'RES|ayse|' });
+    });
+    try {
+      const mem = new AgentMemory({ storage: w.storage as unknown as Storage });
+      expect((await rowsNaming(w.storage, 'LEGTHR|plain|')).length, 'the thread\'s bare-id key is in the store before the delete').toBeGreaterThan(0);
       for (const t of ['plain', 'res:u-ayse', 'resource:u-ayse']) {
-        await mem.createThread({ id: t, resourceId: 'u-bob' });
         await mem.deleteThread(t);
       }
-      expect(await storage.memory!.getWorkingMemory('plain')).toBeUndefined();
-      expect(await storage.memory!.getWorkingMemory('res:u-ayse')).toEqual({ v: 'LEGRES|ayse|' });
-      expect(await storage.memory!.getWorkingMemory(workingMemoryScope.resource('u-ayse'))).toEqual({ v: 'RES|ayse|' });
-    });
-  }
+      expect(await rowsNaming(w.storage, 'LEGTHR|plain|')).toEqual([]);
+      expect((await rowsNaming(w.storage, 'LEGRES|ayse|')).length, 'her legacy person key is not a thread\'s').toBeGreaterThan(0);
+      expect(await subjectWmOnStore(w.storage, 'u-ayse')).toEqual({ v: 'RES|ayse|' });
+    } finally { await w.close(); }
+  }, 120_000);
 
-  it('migrateWorkingMemoryKeys moves 0.6 keys to 0.7 ones, and AgentMemory reads them again', async () => {
+  // `migrateWorkingMemoryKeys` is removed: the 0.18 upgrade moves 0.6's working-memory keys into the store (U-4, covered in
+  // packages/durable/test/store/upgrade/memory.test.ts). The erasure fact Ş2 stands on, re-stated on the store: once a
+  // person's working memory is in the store (however it got there), her erasure takes it, in an organization only that
+  // organization's, and a thread's deletion takes the thread's own.
+  it('a person\'s and her thread\'s working memory in the store go with her erasure — bob\'s, and the same ids in another organization, stay', async () => {
     const storage = new SqliteStorage(':memory:');
-    const mem = new AgentMemory({ storage, workingMemory: { scope: 'resource' } });
-    await mem.createThread({ id: 't-alice', resourceId: 'alice' });
-    await storage.memory!.setWorkingMemory('res:alice', { name: 'Alice Smith' });
-    await storage.memory!.setWorkingMemory('t-alice', { name: 'Alice (thread)' });
-    // Before: 0.7 reads nothing.
-    expect((await mem.loadContext('t-alice', { resourceId: 'alice' })).system ?? '').not.toContain('Alice Smith');
-
-    const report = await migrateWorkingMemoryKeys(storage.memory!);
-
-    expect(report).toEqual({ moved: ['res:alice', 't-alice'], kept: [], skipped: [] });
-    expect((await mem.loadContext('t-alice', { resourceId: 'alice' })).system).toContain('Alice Smith');
-    expect(await storage.memory!.getWorkingMemory(workingMemoryScope.thread('t-alice'))).toEqual({ name: 'Alice (thread)' });
-    expect(await storage.memory!.getWorkingMemory('res:alice')).toBeUndefined();
-    expect(await storage.memory!.getWorkingMemory('t-alice')).toBeUndefined();
-    // Idempotent: a second pass has nothing to move.
-    expect(await migrateWorkingMemoryKeys(storage.memory!)).toEqual({ moved: [], kept: [], skipped: [] });
-  });
-
-  it('migrateWorkingMemoryKeys never overwrites a newer value, skips an ambiguous thread id, and works in an organization', async () => {
-    const storage = new InMemoryStorage();
+    for (const org of ['acme', 'globex']) {
+      const mem = new AgentMemory({ storage: withOrgStorage(storage, org), workingMemory: { scope: 'resource' } });
+      for (const [who, thread] of [['u-ayse', 't-ayse'], ['u-bob', 't-bob']] as const) {
+        await mem.createThread({ id: thread, resourceId: who });
+        await mem.applyWorkingMemoryUpdate(thread, { name: `${who}@${org}` }, who);
+      }
+    }
     const acme = withOrgStorage(storage, 'acme');
-    await acme.memory!.setWorkingMemory('res:u-ayse', { v: 'OLD' });
-    await acme.memory!.setWorkingMemory(workingMemoryScope.resource('u-ayse'), { v: 'NEW' });
-    await acme.memory!.setWorkingMemory('res:u-bob', { v: 'BOB-06' });
-    await acme.memory!.setWorkingMemory('res:x', { v: 'thread-or-person' });
-    await storage.memory!.setWorkingMemory('res:u-bob', { v: 'ROOT-BOB-06' });
-
-    const report = await migrateWorkingMemoryKeys(acme.memory!, { resourceIds: ['u-ayse', 'u-bob'], threadIds: ['res:x'] });
-
-    expect(report).toEqual({ moved: ['res:u-bob'], kept: ['res:u-ayse'], skipped: ['res:x'] });
-    expect(await acme.memory!.getWorkingMemory(workingMemoryScope.resource('u-ayse'))).toEqual({ v: 'NEW' });
-    expect(await acme.memory!.getWorkingMemory('res:u-ayse')).toEqual({ v: 'OLD' });
-    expect(await acme.memory!.getWorkingMemory(workingMemoryScope.resource('u-bob'))).toEqual({ v: 'BOB-06' });
-    expect(await storage.memory!.getWorkingMemory('org:acme:resource:u-bob')).toEqual({ v: 'BOB-06' });
-    // Another partition is not touched: the root's 0.6 bob stays where it was.
-    expect(await storage.memory!.getWorkingMemory('res:u-bob')).toEqual({ v: 'ROOT-BOB-06' });
-    expect(await storage.memory!.getWorkingMemory(workingMemoryScope.resource('u-bob'))).toBeUndefined();
+    const globex = withOrgStorage(storage, 'globex');
+    expect(await subjectWmOnStore(acme, 'u-ayse')).toBeDefined(); // it is on the store before the erasure
+    const report = await eraseSubject(storage, 'u-ayse', { orgId: 'acme' });
+    expect(await subjectWmOnStore(acme, 'u-ayse')).toBeUndefined();
+    expect(await threadOnStore(acme, 't-ayse')).toBeUndefined();
+    expect(await subjectWmOnStore(acme, 'u-bob')).toBeDefined();
+    expect(await subjectWmOnStore(globex, 'u-ayse')).toBeDefined();
+    expect(await threadOnStore(globex, 't-ayse')).toBeDefined();
+    expect(report.workingMemory).toBeGreaterThanOrEqual(1);
   });
 });
 
@@ -231,12 +259,10 @@ async function observed(storage: Storage, p: Who, vectorsFor: (view: Storage) =>
   await mem.compact(p.thread);
   return mem;
 }
-/** Every stored vector text, across the root and both organizations. */
+/** Every stored vector text, across the root and both organizations: the root store with the all-partitions grant reads every organization (CHANGELOG: the grant is the root scope's; an org view passing it is refused). */
 async function vectorTexts(storage: Storage): Promise<string[]> {
   const out = new Set<string>();
-  for (const v of [storage.vectors!, withOrgStorage(storage, 'acme').vectors!, withOrgStorage(storage, 'globex').vectors!]) {
-    for (const m of await v.query([1, 0, 0], 100, { [VECTOR_ALL_PARTITIONS]: true })) out.add(m.text);
-  }
+  for (const m of await storage.vectors!.query([1, 0, 0], 100, { [VECTOR_ALL_PARTITIONS]: true })) out.add(m.text);
   return [...out].sort();
 }
 

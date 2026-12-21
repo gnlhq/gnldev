@@ -4,6 +4,7 @@ import { describe, it, expect } from 'vitest';
 import { InMemoryJournal, createProcessorCtx, readProcessorReports, ProcessorTripwire } from '@gnldev/durable';
 import { tokenLimiter } from '../src/token-limiter.js';
 import { tokenLimit } from '../src/safety.js';
+import { seedRun } from '../../durable/test/store-seed-dist.js';
 
 const ctx = { runId: 'r', journal: {} as any, step: async (_n: string, c: any) => c() } as any;
 const u = (c: string) => ({ role: 'user', content: c });
@@ -127,6 +128,7 @@ describe('tokenLimiter — custom countTokens', () => {
 describe('tokenLimiter — recordProcessorReport (real journal)', () => {
   it('trim-oldest: a report is written with droppedCount when messages are actually dropped', async () => {
     const journal = new InMemoryJournal();
+    await seedRun(journal, 'run-tl-trim'); // the run exists on the store: a report is a row under it
     const rctx = createProcessorCtx(journal, 'run-tl-trim');
     const big = 'x'.repeat(4000);
     const messages = [u(big), a(big), u('final')];
@@ -140,6 +142,7 @@ describe('tokenLimiter — recordProcessorReport (real journal)', () => {
 
   it("'error' strategy: a report is written before the throw", async () => {
     const journal = new InMemoryJournal();
+    await seedRun(journal, 'run-tl-err'); // the run exists on the store: a report is a row under it
     const rctx = createProcessorCtx(journal, 'run-tl-err');
     const proc = tokenLimiter({ maxInputTokens: 5, strategy: 'error' });
     expect(() => proc.processInput!({ messages: [u('x'.repeat(400))] }, rctx)).toThrow(ProcessorTripwire);
@@ -151,6 +154,7 @@ describe('tokenLimiter — recordProcessorReport (real journal)', () => {
 
   it('no report is written when under budget', async () => {
     const journal = new InMemoryJournal();
+    await seedRun(journal, 'run-tl-clean'); // the run exists on the store: a report is a row under it
     const rctx = createProcessorCtx(journal, 'run-tl-clean');
     tokenLimiter({ maxInputTokens: 1000 }).processInput!({ messages: [u('hi')] }, rctx);
     await new Promise((r) => setTimeout(r, 0));

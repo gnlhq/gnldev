@@ -1,7 +1,9 @@
 // Phase 13A — SemanticMemory: given a query, recalls the relevant OLD message (even if outside recentN);
 // without a query, only the last N. Embeddings live in the journal (durable).
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, readJournalLog } from '@gnldev/durable';
+import { InMemoryJournal, InMemoryStorage, toJournal } from '@gnldev/durable';
+import { scopeOf } from '../../durable/dist/store-scope.js';
+import { engineOf } from '../../durable/dist/store/port.js';
 import { SemanticMemory } from '../src/semantic-memory.js';
 
 // Deterministic keyword embed: each dimension is the count of one keyword.
@@ -84,12 +86,18 @@ describe('@gnldev/rag SemanticMemory', () => {
     expect(JSON.stringify(strict)).not.toContain('refund only');
   });
 
-  it('embeddings persist in the journal (durable) + working memory delegation', async () => {
+  it('embeddings persist in the store (durable) + working memory delegation', async () => {
     const journal = new InMemoryJournal();
     const mem = new SemanticMemory({ journal, embed, recentN: 1, topK: 2 });
     await mem.append('t2', [{ role: 'user', content: 'refund please' }]);
-    const log = await readJournalLog<any>(journal, 'sem:t2:log');
-    expect(log?.[0].embedding).toEqual([1, 0, 0, 0]); // embed lives in the journal
+    await mem.append('t2', [{ role: 'user', content: 'nice weather' }]);
+    // A second instance over the same store embeds only the QUERY: the stored message's embedding is read back from
+    // the store's rows (embed lives in the store), not recomputed.
+    const embedded: string[] = [];
+    const mem2 = new SemanticMemory({ journal, embed: async (t) => { embedded.push(t); return embed(t); }, recentN: 1, topK: 2 });
+    const got = await mem2.getMessages('t2', { query: 'refund' });
+    expect(got.map((m) => m.content)).toContain('refund please'); // recalled by its stored embedding (outside recentN)
+    expect(embedded).toEqual(['refund']);
     await mem.setWorkingMemory('t2', 'VIP customer');
     expect(await mem.getWorkingMemory('t2')).toBe('VIP customer');
   });
@@ -115,12 +123,21 @@ describe('a thread id that would rename the keyspace is refused here too', () =>
   it('CONTROL: a sound id still writes, and nothing is left behind by the refusal', async () => {
     // A guard that refuses everything protects nothing. Colons stay legal — only a whole SEGMENT
     // named 'model' or 'tool' is the hazard.
-    const j = new InMemoryJournal();
+    // CHANGELOG: "A write to a thread the store does not hold is refused with `ThreadMissingError` and nothing ..." —
+    // so the sound id's thread exists first (its first message makes it).
+    const storage = new InMemoryStorage();
+    const j = toJournal(storage.runs);
     const m = new SemanticMemory({ journal: j, embed });
+    await m.append('acme:alice', [{ role: 'user', content: 'hi' }]);
     await m.setWorkingMemory('acme:alice', 'kept');
     expect(await m.getWorkingMemory('acme:alice')).toBe('kept');
 
     await expect(m.setWorkingMemory('tool', 'x')).rejects.toThrow();
-    expect(await j.listKeys(''), 'a refused write must not half-land').toEqual(['mem:acme:alice:working']);
+    // A refused write must not half-land: the store holds the one thread and its one working-memory row.
+    const e: any = engineOf((await scopeOf(j, 'semantic-memory')).store);
+    const d = e.dialect;
+    const ids = async (t: string, col: string) => (await e.query(`SELECT ${col} AS id FROM ${d.table(t)}`, [])).rows.map((r: any) => String(r.id)).sort();
+    expect(await ids('threads', 'thread_id')).toEqual(['acme:alice']);
+    expect(await ids('working_memory', 'scope_id')).toEqual(['acme:alice']);
   });
 });

@@ -6,8 +6,9 @@
 //          the same run id; prints what it got.
 import { tool } from 'ai';
 import { z } from 'zod';
-import { createGnl, STAFF, readRunEvents } from '../../src/index.js';
+import { createGnl, STAFF, readRunEvents, readRunOutcome, toJournal } from '../../src/index.js';
 import { PostgresStorage } from '../../src/postgres-storage.js';
+import { execRowOf } from './exec-store.js';
 import { streamingModel, textOf } from '../detached/models.js';
 
 const [role, url, runId, variant] = process.argv.slice(2) as [string, string, string, string];
@@ -36,7 +37,7 @@ if (role === 'start') {
   await storage.close();
   const peek = new PostgresStorage({ connectionString: url });
   const evs = await readRunEvents(peek.runs as any, runId);
-  const out = { role, pid: process.pid, statuses: statuses(evs), text: textOf(evs as any), exec: await (peek.runs as any).get(`__exec__:/${encodeURIComponent(runId)}#`) ?? null, outcome: await (peek.runs as any).get(`${runId}:outcome`) ?? null, tool: await (peek.runs as any).get(`${runId}:tool:call-1`) ?? null };
+  const out = { role, pid: process.pid, statuses: statuses(evs), text: textOf(evs as any), exec: await execRowOf(peek.runs as object, runId).then((r) => (r ? { status: r.execStatus, owner: r.holderProcessId ?? r.lastHolder } : null)), outcome: (await readRunOutcome(peek.runs as any, runId)) ?? null, tool: (await toJournal(peek.runs).readRun(runId)).find((e) => e.key === `${runId}:tool:call-1`)?.value ?? null };
   await peek.close();
   console.log(`A2RESULT ${JSON.stringify(out)}`);
   process.exit(0);
@@ -48,7 +49,7 @@ if (role === 'start') {
     result = { ok: true, text: r.text, finishReason: r.finishReason };
   } catch (e: any) { result = { ok: false, name: e?.name, code: e?.code, message: String(e?.message ?? e).slice(0, 300) }; }
   const evs = await readRunEvents(journal, runId);
-  const out = { role, pid: process.pid, result, statuses: statuses(evs), outcome: await journal.get(`${runId}:outcome`) ?? null, tool: await journal.get(`${runId}:tool:call-1`) ?? null };
+  const out = { role, pid: process.pid, result, statuses: statuses(evs), outcome: (await readRunOutcome(journal, runId)) ?? null, tool: (await toJournal(journal).readRun(runId)).find((e: { key: string }) => e.key === `${runId}:tool:call-1`)?.value ?? null };
   await storage.close();
   console.log(`A2RESULT ${JSON.stringify(out)}`);
   process.exit(0);

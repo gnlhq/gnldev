@@ -1,11 +1,15 @@
 // M3 — Time-travel debugger core. reconstructState (pure): materialize the conversation state at
 // step N from journal entries. forkRun: copy a prefix to a new runId → continue LIVE from step N
 // (snapshot-based durability layers cannot do this structurally with an opaque snapshot).
+import { storeIsRunRecorded } from './store-run-view.js';
 import { runKeys } from './journal.js';
 import { argsHash, forkRunId } from './hash.js';
 import { assertNotCompensated } from './compensation.js';
-import { derivedRunIdBase, rerunRunId, minted, withMintOf } from './run-id-grammar.js';
-import { inheritRunOwner } from './run-identity.js';
+import { derivedRunIdBase, rerunRunId, minted, mintOf, withMintOf, workflowStepIdOf, workflowStepKey } from './run-id-grammar.js';
+import { inheritRunOwner, birthGate } from './run-identity.js';
+import { scopeOf } from './store-scope.js';
+import { effectivePricingTable } from './pricing.js';
+import { decodeStepRecord } from './step-record.js';
 import type { Journal, JournalReader, JournalEntry } from './journal.js';
 
 export interface ReconstructedState {
@@ -226,16 +230,12 @@ export interface ForkResult {
 }
 
 /**
- * Is there already a run living under this id? Used to pick the next free fork number.
- *
- * `:input` first, because that is the key every fork copies and every `runDurable` writes — it is the
- * cheap answer and the right one in the overwhelming majority of cases. But `forkRun` at `step: 0`
- * copies nothing at all when the source has no frozen input, so `:input` alone can call an occupied
- * namespace free; so the whole namespace is asked as well.
+ * Is there already a run living under this id? Used to pick the next free fork number. The store's answer
+ * (`reads.isRunRecorded`: its row exists through the view, with an owner record, details or an outcome); a
+ * journal with no store port is refused.
  */
 async function namespaceTaken(journal: Journal, runId: string): Promise<boolean> {
-  if ((await journal.get(runKeys.input(runId))) !== undefined) return true;
-  return (await journal.listKeys(`${runId}:`)).length > 0;
+  return storeIsRunRecorded(journal, runId);
 }
 
 /**
@@ -308,78 +308,114 @@ export async function forkRun(
   newRunId?: string,
 ): Promise<ForkResult> {
   // A fork of a COMPENSATED run is the same hazard class as resuming it — the copy
-  // would replay memoized successes of side effects that were UNWOUND (the tombstone is a proc key,
-  // invisible to readRun, so the copy itself would silently drop it) → refuse at the source.
+  // would replay memoized successes of side effects that were UNWOUND → refuse at the source.
   await assertNotCompensated(journal, srcRunId);
-  // THE OWNER FIRST (beginFork, which also admits the fork's id). The rows below are copied one by one
-  // and the source's input last; a crash in between used to leave a fork with the source's rows and no
-  // owner record — i.e. an ownerless run that the next end user to name it took over (measured: another
-  // user read the source's secret).
-  const dst = await beginFork(journal, srcRunId, newRunId);
-  const entries = await journal.readRun(srcRunId);
-  const models = entries.filter((e) => e.kind === 'model');
-  const keep = models.slice(0, Math.max(0, step)); // first `step` model steps
+  // THE FORK ON THE STORE (`lineage.forkRun`, design §8 "fork a run: the birth and the copy"): the source checked, THE
+  // BIRTH FIRST (its owner the source's: a crash after it leaves a fork that belongs to the source's owner however far
+  // the copy got), then the source's first `step` model steps and the calls they asked for, row by row in the source's
+  // entry order, then the source's frozen request. The model steps are the store's only (a 0.18 store's are moved
+  // there by `gnl upgrade`).
+  const s = await scopeOf(journal, 'forkRun');
+  const base = derivedRunIdBase(srcRunId);
+  const at = Date.now();
+  // `newRunId` omitted → the engine's spelling (see pickForkRunId): `run1_<d>#fork-<n>`, the first free n; a raw
+  // source's `${srcRunId}:fork:<ts>`. An id the engine picked carries its mark; a caller's is judged like any other.
+  const candidates = (n: number): string | undefined => (base === undefined ? (n === 1 ? rerunRunId(srcRunId, 'fork', at) : undefined) : n < 10_000 ? forkRunId(base, n) : undefined);
+  const gate = birthGate(journal, { ...(newRunId === undefined ? { mint: (id: string) => id } : {}), refuseErased: true });
+  const forked = await s.store.lineage.forkRun({
+    ...s.at, sourceRunId: srcRunId, step, ...(newRunId !== undefined ? { newRunId } : {}), candidates, gate,
+    argsHashOf: (_toolName, input) => argsHash(parseModelInput(input)), costs: { pricing: await effectivePricingTable(journal) },
+  });
+  // Every call of the kept steps is the store's (a windowed call's own row and its window row too, W28): copied by
+  // `forkRun` above, nothing of them is left in the journal.
+  return { newRunId: forked.newRunId, copiedModel: forked.copiedModel, copiedTool: forked.copiedTool };
+}
 
-  let copiedModel = 0;
-  let copiedTool = 0;
-  const toolCalls: { toolCallId: string; toolName: string; input: unknown }[] = [];
-  // What to copy, by source key — written below in the SOURCE's order, so the fork's readRun (first-
-  // write order, JournalReader) reads step, its tools, next step… as the source does. Written as they
-  // were found (every step, then every tool) the fork read back as all steps then all tools — its
-  // reconstructState, rollover and compensation order with it (H7).
-  const copies = new Map<string, () => Promise<void>>();
+// ── A WORKFLOW RUN'S STUDIO DOORS ON THE STORE (B8) ──────────────────────────────────────────────────
+// Studio's core does not import @gnldev/workflow: its workflow-run list, cancel and fork doors call the store's
+// workflow domain through these, on the request's store-made view (its organization; a view with no port is refused).
 
-  for (const m of keep) {
-    const n = m.key.slice(m.key.lastIndexOf(':model:') + ':model:'.length);
-    copies.set(m.key, () => journal.put(runKeys.model(dst, n), m.value));
-    copiedModel++;
-    for (const p of ((m.value as any)?.content ?? []) as any[]) {
-      if (p?.type === 'tool-call' && p.toolCallId) toolCalls.push({ toolCallId: p.toolCallId, toolName: p.toolName, input: p.input });
-    }
-  }
+/** One row of Studio's workflow-run list (the store's status of the run, its work key and owner kind). */
+export interface WorkflowRunRow {
+  runId: string;
+  status: 'suspended' | 'completed' | 'canceled' | 'forked';
+  stepId?: string;
+  waitId?: string;
+  reason?: unknown;
+  workflowName?: string;
+  forkedFrom?: { runId: string; fromStepId: string };
+  workKey?: string;
+  updatedAt: number;
+  suspendSeq: number;
+}
 
-  const entryByKey = new Map<string, JournalEntry>();
-  for (const e of entries) if (e.kind === 'tool') entryByKey.set(e.key, e);
+/** "a workflow's status by `runs_kind`": the workflow runs of the view's scope, in their birth order, newest first. @internal */
+export async function listWorkflowRunRows(journal: object, q: { status?: WorkflowRunRow['status']; limit?: number; cursor?: number; subjectId?: string } = {}): Promise<{ items: WorkflowRunRow[]; nextCursor?: number }> {
+  const s = await scopeOf(journal, 'listWorkflowRuns');
+  const page = await s.store.workflow.listRuns({ ...s.at, ...q });
+  return {
+    items: page.items.map((r) => ({
+      runId: r.runId, status: r.status, ...(r.stepId !== undefined ? { stepId: r.stepId } : {}), ...(r.waitId !== undefined ? { waitId: r.waitId } : {}),
+      ...(r.reason !== undefined ? { reason: r.reason } : {}), ...(r.workflowName !== undefined ? { workflowName: r.workflowName } : {}),
+      ...(r.forkedFrom !== undefined ? { forkedFrom: r.forkedFrom } : {}), ...(r.workKey !== undefined ? { workKey: r.workKey } : {}),
+      updatedAt: r.updatedAt, suspendSeq: r.suspendSeq,
+    })),
+    ...(page.nextCursor !== undefined ? { nextCursor: page.nextCursor } : {}),
+  };
+}
 
-  const copiedDstKeys = new Set<string>(); // avoid double-copy/double-count when several toolCallIds share one args-mode record
-  for (const tc of toolCalls) {
-    const hash = argsHash(parseModelInput(tc.input));
-    const candidates: [string, string][] = [
-      [runKeys.tool(srcRunId, tc.toolCallId), runKeys.tool(dst, tc.toolCallId)],
-      [runKeys.toolByArgs(srcRunId, tc.toolName, hash), runKeys.toolByArgs(dst, tc.toolName, hash)],
-    ];
-    for (const [srcKey, dstKey] of candidates) {
-      if (copiedDstKeys.has(dstKey)) continue;
-      const e = entryByKey.get(srcKey);
-      if (e) {
-        // A mirror of a request-window record (journal.ts runKeys.toolRequest): the fork is a request of
-        // its own, so the record it replays against is copied into the fork's window and the mirror
-        // pointed at it — otherwise the fork finds an empty window and runs the effect again.
-        const mirrorOf = (e.value as { mirrorOf?: unknown } | undefined)?.mirrorOf;
-        const forked = typeof mirrorOf === 'string' ? runKeys.toolRequestIn(mirrorOf, dst) : undefined;
-        copies.set(srcKey, forked
-          ? async () => {
-            const authoritative = await journal.get(mirrorOf as string);
-            if (authoritative !== undefined) await journal.put(forked, authoritative);
-            await journal.put(dstKey, { ...(e.value as object), mirrorOf: forked });
-          }
-          : () => journal.put(dstKey, e.value));
-        copiedDstKeys.add(dstKey);
-        copiedTool++;
-      }
-    }
-  }
+/** "cancel a workflow run from Studio": `not-found` for a run the scope cannot see as a workflow run. @internal */
+export async function cancelWorkflowRunFromStudio(journal: object, runId: string): Promise<{ outcome: 'not-found' } | { outcome: 'done'; cancelled: boolean }> {
+  const s = await scopeOf(journal, 'cancelWorkflowRun');
+  return s.store.workflow.cancelFromStudio({ ...s.at, runId });
+}
 
-  for (const e of entries) await copies.get(e.key)?.();
+/**
+ * "fork a workflow run from Studio": the source (a run of another kind is not found), the fork's birth to the source's
+ * owner under the workflow's name (its id the caller's, or the engine's pick, through THE RUN-ID GATE), the kept steps'
+ * rows copied. No status is written: the fork is run by the caller. @internal
+ */
+export async function forkWorkflowRunFromStudio(
+  journal: Journal,
+  i: { sourceRunId: string; workflowName: string; keptStepIds: readonly string[]; topLevelStepIds: readonly string[]; newRunId?: string },
+): Promise<{ outcome: 'not-found' } | { outcome: 'forked'; newRunId: string; copied: number }> {
+  const s = await scopeOf(journal, 'forkWorkflowRun');
+  const dst = i.newRunId !== undefined ? { runId: i.newRunId } : minted({ runId: await pickForkRunId(journal, i.sourceRunId) });
+  const mint = mintOf(dst);
+  return s.store.workflow.forkFromStudio({
+    ...s.at, sourceRunId: i.sourceRunId, workflowName: i.workflowName, keptStepIds: i.keptStepIds, topLevelStepIds: i.topLevelStepIds, newRunId: dst.runId,
+    gate: birthGate(journal, { ...(mint !== undefined ? { mint: () => mint } : {}), refuseErased: false }),
+  });
+}
 
-  const input = await journal.get(runKeys.input(srcRunId));
-  if (input !== undefined) await journal.put(runKeys.input(dst), input);
-  // The fork's input IS the source's, so the source's account of where that input came from is too.
-  // Not copied, the fork's resume wrote a fresh `:memctx` from TODAY's thread against the copied
-  // input — measured: recentCount 6, incomingCount 0, for a 3-message input. After `:input`, so a
-  // crash in between leaves the fork as it was before this copy existed (a fresh, self-flagged record).
-  const memctx = input !== undefined ? await journal.get(runKeys.memoryContext(srcRunId)) : undefined;
-  if (memctx !== undefined) await journal.put(runKeys.memoryContext(dst), memctx);
+/** A top-level workflow step's output, read from its row on the store (`wf:<step id>`), as `decodeStepRecord` gives it. @internal */
+export async function workflowStepOutputOf(journal: object, runId: string, stepId: string): Promise<unknown> {
+  const s = await scopeOf(journal, 'a workflow step\'s output');
+  const row = await s.store.workflow.readStep({ ...s.at, runId, stepKey: workflowStepKey(stepId) });
+  return row?.output ? decodeStepRecord(row.output.value) : undefined;
+}
 
-  return { newRunId: dst, copiedModel, copiedTool };
+/**
+ * A run's recorded workflow steps on the store (B8, `readRunSteps`): each step's key after `wf:` (`<keyPrefix><step id>`,
+ * any nested, parallel, branch, loop or foreach part included), its output as `decodeStepRecord` gives it, and when its
+ * row was written — in that order. Bookkeeping (counters, claims, resume payloads) is not a step row. @internal
+ */
+export async function listWorkflowStepRows(journal: object, runId: string): Promise<{ stepId: string; output: unknown; at: number }[]> {
+  const s = await scopeOf(journal, 'a workflow run\'s steps');
+  const rows = await s.store.workflow.readRunSteps({ ...s.at, runId });
+  return rows.flatMap((r) => {
+    const stepId = workflowStepIdOf(r.stepKey);
+    return stepId === undefined ? [] : [{ stepId, output: decodeStepRecord(r.output), at: r.at }];
+  });
+}
+
+/** A workflow run's status on the store (its row), for a door that does not import @gnldev/workflow. @internal */
+export async function workflowRunStatusOf(journal: object, runId: string): Promise<WorkflowRunRow | undefined> {
+  const s = await scopeOf(journal, 'a workflow run\'s status');
+  const r = await s.store.workflow.readStatus({ ...s.at, runId });
+  return r === undefined ? undefined : {
+    runId: r.runId, status: r.status, ...(r.stepId !== undefined ? { stepId: r.stepId } : {}), ...(r.waitId !== undefined ? { waitId: r.waitId } : {}),
+    ...(r.reason !== undefined ? { reason: r.reason } : {}), ...(r.workflowName !== undefined ? { workflowName: r.workflowName } : {}),
+    ...(r.forkedFrom !== undefined ? { forkedFrom: r.forkedFrom } : {}), updatedAt: r.updatedAt, suspendSeq: r.suspendSeq,
+  };
 }

@@ -4,7 +4,8 @@
 // `caller` that disagree now throw, on every registry entry (run, stream, runWorkflow, runNetwork).
 // Agreement, a seal alone, and the documented P1.7 override of the `resourceId` shorthand still work.
 import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, createGnl, user, staff, STAFF, sealRequestContext, sealFieldsOf, resolveCaller } from '../src/index.js';
+import { InMemoryStorage, withOrgStorage, createGnl, user, staff, STAFF, sealRequestContext, sealFieldsOf, resolveCaller } from '../src/index.js';
+import { frozenRequestOf, runOwnerOf } from '../src/run-identity.js';
 import { workflow, step } from '../../workflow/src/index.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
@@ -17,9 +18,14 @@ function world() {
     workflows: { w: workflow<any>().then(step('s', async () => 'done')) },
     networks: { n: { router, agents: ['a'] } },
   } as never);
-  return { gnl, runs: storage.runs as any };
+  return { gnl, runs: storage.runs as any, acme: withOrgStorage(storage, 'acme').runs as any };
 }
-const sealedFor = (c: Parameters<typeof sealFieldsOf>[0], org?: string) => sealRequestContext({}, sealFieldsOf(c, org));
+// The run's owner as the store records it (the `runs` row; 0.18: `resourceId` of the `<runId>:input` record).
+const ownerIdOf = async (runs: object, runId: string) => {
+  const o = await runOwnerOf(runs as never, runId);
+  return o.state === 'owned' && o.owner.kind === 'user' ? o.owner.id : undefined;
+};
+const sealedFor =(c: Parameters<typeof sealFieldsOf>[0], org?: string) => sealRequestContext({}, sealFieldsOf(c, org));
 const outcome = (p: Promise<unknown>) => p.then(() => 'OK', (e: Error) => `${e.name}: ${e.message.slice(0, 60)}`);
 
 describe('a seal and a declared caller that disagree are refused, not overruled', () => {
@@ -33,7 +39,7 @@ describe('a seal and a declared caller that disagree are refused, not overruled'
     it(`${label}: sealed ayse, caller mallory → throws, and no run is started`, async () => {
       const { gnl, runs } = world();
       expect(await outcome(go(gnl, { context: sealedFor(user('u-ayse')), caller: user('u-mallory') }))).toMatch(/^TypeError: .*sealed for u-ayse/);
-      expect(await runs.get('r1:input')).toBeUndefined();
+      expect(await frozenRequestOf(runs, 'r1')).toBeUndefined(); // no `runs` row (0.18: no `r1:input`)
     });
   }
 
@@ -48,17 +54,18 @@ describe('a seal and a declared caller that disagree are refused, not overruled'
   it('unchanged (P1.7): the `resourceId` shorthand, the field a body reaches, is still overruled by the seal', async () => {
     const { gnl, runs } = world();
     expect(await outcome(gnl.run('a', { runId: 'p1', prompt: 'x', context: sealedFor(user('u-ayse')), resourceId: 'u-mallory' }))).toBe('OK');
-    expect((await runs.get('p1:input'))?.resourceId).toBe('u-ayse');
+    expect(await ownerIdOf(runs, 'p1')).toBe('u-ayse');
   });
 
   it('controls: agreement, a seal alone, and a caller alone still run as before', async () => {
-    const { gnl, runs } = world();
+    const { gnl, runs, acme } = world();
     expect(await outcome(gnl.run('a', { runId: 'c1', prompt: 'x', context: sealedFor(user('u-ayse', 'acme'), 'acme'), caller: user('u-ayse', 'acme') }))).toBe('OK');
-    expect((await runs.get('c1:input'))?.resourceId).toBe('u-ayse');
+    // A run started on root storage by a caller with an orgId is born in that organization's scope (owner decision A): read from acme.
+    expect(await ownerIdOf(acme, 'c1')).toBe('u-ayse');
     expect(await outcome(gnl.run('a', { runId: 'c2', prompt: 'x', context: sealedFor(user('u-ayse')) }))).toBe('OK');
-    expect((await runs.get('c2:input'))?.resourceId).toBe('u-ayse');
+    expect(await ownerIdOf(runs, 'c2')).toBe('u-ayse');
     expect(await outcome(gnl.run('a', { runId: 'c3', prompt: 'x', caller: user('u-mallory') }))).toBe('OK');
-    expect((await runs.get('c3:input'))?.resourceId).toBe('u-mallory');
+    expect(await ownerIdOf(runs, 'c3')).toBe('u-mallory');
     expect(await outcome(gnl.run('a', { runId: 'c4', prompt: 'x', context: sealedFor(staff('acme'), 'acme'), caller: STAFF }))).toBe('OK');
   });
 

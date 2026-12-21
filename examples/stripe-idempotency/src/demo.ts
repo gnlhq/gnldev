@@ -8,15 +8,17 @@
 // "crashes" before the result is durably recorded):
 //   A) unprotected — no @gnldev/durable at all, naive retry with a FRESH key each attempt → Stripe sees
 //                    two unrelated requests → 2 charges.
-//   B) with GNL    — durableTool + approved retry, NO recover() hook. GNL allows the retry (approval
-//                    was granted) so `execute` genuinely runs twice — but because the injected
-//                    idempotencyKey is DETERMINISTIC (`${runId}:${toolCallId}`), Stripe itself collapses
-//                    the second request onto the first charge. The provider is the backstop even when
-//                    the framework's own retry gate lets a call through.
+//   B) with GNL    — durableTool, the tool declared `idempotent: true`, NO recover() hook, NO approval.
+//                    The example calls `execute` once; after the throw the ENGINE attempts it again inside
+//                    that call (within maxRetries) with the SAME key, so the body genuinely runs twice — and
+//                    because the injected idempotencyKey is
+//                    DETERMINISTIC (`${runId}:${toolCallId}`), Stripe collapses the second request onto
+//                    the first charge. A side-effecting tool NOT declared idempotent is not retried at all:
+//                    its outcome is unknown and a person is asked (see C for the automatic answer).
 //   C) with GNL    — durableTool + a `recover()` hook (H9 ladder): asks Stripe "did this idempotencyKey
 //      (bonus)       already succeed?" BEFORE retrying — `execute` doesn't even run a second time, no
 //                    human approval needed.
-import { scenarioUnprotected, scenarioApprovedRetry, scenarioRecover } from './scenarios.js';
+import { scenarioUnprotected, scenarioIdempotentRetry, scenarioRecover } from './scenarios.js';
 
 function section(title: string): void {
   console.log(`\n— ${title} —`);
@@ -33,11 +35,11 @@ section('Scenario A: unprotected (no GNL)');
 const a = await scenarioUnprotected();
 console.log(`  execute ran ${a.executeCalls} times → Stripe recorded ${a.charges} charge(s)`);
 
-section('Scenario B: with GNL (idempotencyKey injected, approved retry, no recover)');
-const b = await scenarioApprovedRetry();
-if (b.firstAttemptError) console.log(`  attempt 1: ${b.firstAttemptError}`);
-console.log(`  execute ran ${b.executeCalls} times (GNL allowed the approved retry) → Stripe has ${b.charges} charge(s)`);
-console.log(`  attempt 2 result: ${JSON.stringify(b.result)}`);
+section('Scenario B: with GNL (idempotencyKey injected, tool declared idempotent: true, no recover, no approval)');
+const b = await scenarioIdempotentRetry();
+const sameKey = new Set(b.keys ?? []).size === 1;
+console.log(`  the example called execute ${b.callsFromExample} time(s); the body ran ${b.executeCalls} times (the engine attempted the idempotent tool again inside that call, ${Object.keys(b.approvals ?? {}).length} approvals) with ${sameKey ? 'the SAME' : 'DIFFERENT'} key → Stripe has ${b.charges} charge(s)`);
+console.log(`  result: ${JSON.stringify(b.result)}`);
 
 section('Scenario C (bonus): with GNL + recover() hook — automatic, no approval needed');
 const c = await scenarioRecover();
@@ -49,10 +51,10 @@ console.log('\n=== SUMMARY ===');
 console.log('| scenario                                   | execute calls   | Stripe charge count   |');
 console.log('|-------------------------------------------|-----------------|-----------------------|');
 console.log(`| A) unprotected                             | ${a.executeCalls}               | ${a.charges}                     |`);
-console.log(`| B) GNL (idempotencyKey, approved retry)    | ${b.executeCalls}               | ${b.charges}                     |`);
+console.log(`| B) GNL (idempotent: true, automatic retry) | ${b.executeCalls}               | ${b.charges}                     |`);
 console.log(`| C) GNL (idempotencyKey + recover)          | ${c.executeCalls}               | ${c.charges}                     |`);
 
-const ok = a.charges === 2 && b.charges === 1 && c.charges === 1 && c.executeCalls === 1;
+const ok = a.charges === 2 && b.charges === 1 && b.executeCalls === 2 && b.callsFromExample === 1 && sameKey && c.charges === 1 && c.executeCalls === 1;
 console.log(ok
   ? '\n✅ The card was charged ONLY ONCE with GNL (scenarios B and C) — the unprotected scenario charged it twice (scenario A).'
   : '\n❌ UNEXPECTED RESULT');

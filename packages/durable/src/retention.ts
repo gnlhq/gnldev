@@ -2,147 +2,154 @@
 // journal's append-only philosophy — only for legal deletion (PII purge) and retention sweeps.
 // Requires the `deletePrefix` port (InMemory/Sqlite/Postgres adapters provide it); otherwise
 // throws a clear error.
+import { storeIsRealRun } from './store-run-view.js';
 import { runRecordKey } from './run-id-grammar.js';
-import { runKeys, summarizeRun, runIdOfKey, listRunsWhere, assertJournalGuarantees, operatorJournal, type OperatorJournal } from './journal.js';
-import { identityOnlyInput } from './run.js';
-import { workKeyHash } from './hash.js';
-import { memKey, readJournalLogDated, semanticLogKey, SEMANTIC_LOG_PREFIX } from './memory.js';
+import { listRunsWhere, assertJournalGuarantees, operatorJournal, type OperatorJournal } from './journal.js';
 import type { Memory } from './memory.js';
 import { threadOwnerOf } from './thread-owner.js';
 import type { WorkScopeKind } from './hash.js';
 import type { Journal, JournalReader } from './journal.js';
 
-/** What sweepRuns needs off a `:input` record: the freeze stamp, plus whatever identityOnlyInput reads. */
-type FrozenInputLike = { at?: number } & Record<string, unknown>;
 import type { WorkStore, VectorStore } from './storage.js';
 import { VECTOR_ALL_PARTITIONS, assertRootOutsideOrganizations } from './storage.js';
-import type { LogItem } from './durable-log.js';
+import { deleteLogMarker, type LogItem } from './durable-log.js';
 import { createPollLoop } from './polling.js';
-import { orgPrefix, isOrganizationKey } from './organization.js';
+import { orgPrefix, isOrganizationKey, withOrg, orgScopeOf } from './organization.js';
+import { assertTombstoneTtl, type RunTombstone } from './run-tombstone.js';
 import type { PollLoop } from './polling.js';
 import { refuseUnknownNames } from '@gnldev/options';
-import { LOG_SWEEP_TARGET_NAMES, PURGE_ORGANIZATION_NAMES, PURGE_RESOURCE_NAMES, PURGE_RUN_NAMES, PURGE_THREAD_NAMES, RETENTION_SWEEPER_NAMES, SWEEP_LOG_NAMES, SWEEP_RUNS_NAMES, SWEEP_THREADS_NAMES } from './option-names.js';
-// What a run, a thread and a person own, and the one executor that deletes by it (model.ts). The
-// journal primitives (exact and neighbour-safe deletes, the thread-key readers) live there with it.
+import { LOG_SWEEP_TARGET_NAMES, PURGE_CROSS_RUN_CLAIMS_NAMES, PURGE_ORGANIZATION_NAMES, PURGE_RESOURCE_NAMES, PURGE_RUN_NAMES, PURGE_THREAD_NAMES, RETENTION_SWEEPER_NAMES, SWEEP_LOG_NAMES, SWEEP_RUNS_NAMES, PREVIEW_SWEEP_RUNS_NAMES, SWEEP_THREADS_NAMES } from './option-names.js';
+// What a run, a thread and a person own, and the one executor that deletes by it (model.ts).
 import {
-  requireDelete, deleteExactKey, escOwnerPart, ownershipTraceKey, planRun, planThread, planOrganization, executePlan, PERSON_FAMILIES, personRecordPrefix, isOwnLessonRest,
-  MEM_PREFIX, XTHR_PREFIX, threadIdOfMemKey, threadIdOfXthrKey, threadIdOfSemKey,
+  planStoreRun, planThread, planOrganization, executePlan, runsInFlight,
 } from './model.js';
 import type { DeleteTarget } from './model.js';
-import { storageOf, toJournal } from './storage.js';
+import { isStorage, storageOf, toJournal } from './storage.js';
 import type { CacheStore, MetaStore, Storage } from './storage.js';
 import { orgStorageScopeOf } from './org-storage.js';
 import type { SubjectEraser } from './erase.js';
+import { assertRecordedAttached, attachedEraser, attachedVectorStores } from './attached-vectors.js';
 import type { MemoryStore } from './storage.js';
 import { ThreadRunsInFlightError } from './errors.js';
 import { eraseSuggestionsOf } from './suggestions.js';
-import { orgPurgedKey, sweepRunFences } from './erasure-fence.js';
-export { ownershipTraceKey, orgPurgedKey };
+import { readRunOutcome } from './outcome.js';
+import { memoryScopeOf, scopeOf, type StoreScope } from './store-scope.js';
+import { sweepExpiredCacheEverywhere } from './system-store.js';
+import { portIfAny } from './bundled-store.js';
+import { OrganizationNotFoundError, StorePortMissingError } from './store/errors.js';
+import type { DeleteStep } from './model.js';
+import type { RunStatus, RunSummary } from './journal.js';
+export type { RunTombstone };
 
 
-function requireListKeys(journal: Journal): Journal['listKeys'] {
-  assertJournalGuarantees(journal, 'a sweep');
-  return journal.listKeys.bind(journal);
+// ── THE STORE'S HALF OF A DELETION (db16, B6/B12/B14 pulled into one slice) ─────────────────────────────────────────
+// Since a run is born on the store (B3) and its calls, questions, answers and side records live there (B4 S2), a
+// deletion planned from the journal no longer FINDS what it must delete: the journal holds no `:input` for a store-born
+// run, so its thread and its person do not list it, and nothing reached the store's rows. When the journal has a store
+// port, the store FINDS by its own relations (a run's descendants by `parent_run_id`, a thread's runs by `thread_id`, a
+// person's runs and threads by their owner columns, retention by the runs' own times) and DELETES: each run's rows with
+// its tombstone (the erasure fence, erasure-fence.ts) in one transaction. What the journal still holds of a run it
+// found goes FIRST (since B18 nothing of a run's: its `<runId>:` keys are no longer written): the store's rows are the
+// finder, so a deletion killed between the two halves is finished by the next one, which finds them again. A journal with
+// no store port is refused (StorePortMissingError): a deletion that cannot reach the store does not answer as done.
+
+/** The store a deletion's journal belongs to; a journal with no store port is refused (StorePortMissingError). */
+async function deletionStore(given: unknown): Promise<StoreScope> {
+  return scopeOf(given, 'a deletion');
 }
 
+/**
+ * The journal's run steps for a run the store holds and every descendant of it (`planStoreRun`: the store's tree,
+ * children first, and the runs its calls name; the run alone when the store does not hold it). `refuseHeld`: a tree an
+ * owner holds is refused by "purge a run" before it writes anything — asked here, so the refusal comes before the
+ * journal's half too, never after it. An erasure is never refused by a hold (it ends the owners itself).
+ */
+async function storeTreeSteps(journal: Journal & Partial<JournalReader>, s: StoreScope, runId: string, seen: Set<string>, refuseHeld = true): Promise<DeleteStep[]> {
+  return planStoreRun(journal, s, runId, seen, refuseHeld
+    ? async (root, tree) => { if (tree.held.length) await s.store.cancel.purgeRun({ ...s.at, runId: root }); }
+    : undefined);
+}
+
+/** The store's rows of `runIds` and their descendants ("purge a run", each with its `erased` tombstone): the runs deleted. */
+async function purgeStoreRuns(s: StoreScope, runIds: readonly string[]): Promise<number> {
+  let n = 0;
+  for (const runId of runIds) n += (await s.store.cancel.purgeRun({ ...s.at, runId })).deleted.length;
+  return n;
+}
 
 /**
- * Permanently delete ALL traces of a run: `<runId>:*` (model/tool/input/wf/proc/cfg/net) + memory
- * marker + its sub-agents' own journals — RECURSIVE cascade (H5):
- *
- * **Network children** (`net:<runId>:<i>`, parent-prefixed): derived from listKeys as SEPARATE
- *   runIds, each recursed into → their OWN agent-tool children get caught too. If listKeys is
- *   unavailable, a blanket `net:<runId>:` prefix delete is still applied (at least the direct level).
- * **Agent-tool children** (`agent:<toolCallId>`, NOT parent-prefixed): before deletion, toolCallIds
- *   are read from the parent's tool entries (readRun), and every `agent:<tcid>` child with a trace in
- *   the journal is recursed into. If readRun is unavailable, this discovery is skipped (best-effort —
- *   documented legacy behavior).
- * **Workflow-as-tool children** (`wf:<runId>:<tcid>`, registry.ts's buildWorkflowTools): derived from
- *   The SAME tool entries, with the same both-shapes rule. These used to outlive their parent
- *   Entirely — a purged run left the workflow child's step outputs and its `wfrun:` registry record
- *   Behind, advertising a run whose parent no longer exists.
- *
- * **Run-registry record** (`wfrun:<runId>`): top-level by design, so no `<runId>:` prefix delete could
- * reach it. Deleted for THIS run — which covers nested workflow children too, since the cascade
- * recurses into them and each recursion deletes its own.
- *
- * Cycle safety: the same runId is processed once per purge chain (`seen`). GDPR implication: parent
- * purge no longer orphans sub-agent output (which may contain PII) at ANY level.
- *
- * NEIGHBOUR BOUND (see purgeOwnNamespace): a run whose id EXTENDS this one — `conv:msg1` under
- * `conv` — is a different run and is left alone. On a journal with `listKeys` that is enforced; on
- * one without, the `${runId}:` prefix delete still takes it, which is the bound stated rather than
- * assumed away. Every adapter shipped here has listKeys.
+ * `runsInFlight` (model.ts, the one rule) over runs the store lists: a run's ending is still the journal's outcome record
+ * (the store's row says `suspended` when a call waits on a person), and its calls' claims are the store's call rows as
+ * well as the journal's step claims.
  */
+async function storeRunsInFlight(journal: Journal & Partial<JournalReader>, s: StoreScope, runs: ReadonlyArray<{ runId: string; status: string }>): Promise<string[]> {
+  const out: string[] = [];
+  for (const r of runs) {
+    const status = r.status === 'suspended' ? 'suspended' : (await readRunOutcome(journal, r.runId))?.status ?? r.status;
+    if (status === 'completed') continue;
+    if (status === 'running' || (await runsInFlight(journal, [{ runId: r.runId, status } as RunSummary])).length > 0
+      || (await s.store.toolCalls.listRunCalls({ ...s.at, runId: r.runId })).some((c) => c.state === 'running')) out.push(r.runId);
+  }
+  return out;
+}
+
+const runIdsOf = (steps: readonly DeleteStep[]): string[] => steps.flatMap((x) => (x.kind === 'run' ? [x.runId] : []));
+
 
 /**
  * Whether erasing `resourceId` should take `threadId` with it. Only their own threads: a run of theirs
  * on someone else's thread (an older release let one through) made this function delete her messages
  * with his account.
- *  - An owner record, or an owner the runs agree on, decides it.
- *  - A thread that exists with no single owner — staff's, or claimed by two people's runs — is not
- *    theirs to erase.
- *  - No evidence at all (runs swept, no record: a thread from before the record existed) falls back
- *    to the traces `purgeRun` leaves: theirs when no one else's trace points at it. Otherwise the
- *    erasure request would leave their own arguments behind, which is the failure this path exists for.
+ *  - The store's `threads` row decides it (`threadOwnerOf`, the question the gate and the reading ask): its owner, or
+ *    an owner the memory names.
+ *  - A thread that exists with no single owner (staff's, or nobody's) is not theirs to erase.
+ *  - No thread at all (its row gone, nothing left but what a run of theirs named): theirs, so the erasure takes what is
+ *    left of it. 0.18 asked here the ownership traces `purgeRun` left (`resthr:<person>:<thread>`); the store keeps no
+ *    such record (the thread's row and its owner column replace it, and `gnl upgrade` carries none).
  */
 async function threadIsTheirs(journal: Journal, threadId: string, resourceId: string, memory?: Memory): Promise<boolean> {
   // The same question, with the same arguments, the gate and the reading ask (thread-owner.ts).
   const o = await threadOwnerOf(journal, memory, threadId);
   if (o.owner) return o.owner === resourceId;
-  if (o.exists) return false;
-  const pre = ownershipTraceKey('', '').slice(0, -1); // 'resthr:'
-  for (const k of await journal.listKeys(pre)) {
-    const rest = k.slice(pre.length);
-    const cut = rest.indexOf(':');
-    if (cut > 0 && rest.slice(cut + 1) === threadId && rest.slice(0, cut) !== escOwnerPart(resourceId)) return false;
-  }
-  return true;
+  return !o.exists;
 }
 
+/**
+ * Permanently delete a run and every run under it, children first (its sub-agents, its workflows as tools, its
+ * background tasks and their continuations, its network steps: the store's tree by `parent_run_id`).
+ *
+ * THE STORE'S DELETION: "purge a run" (`cancel.purgeRun`) removes each run in its own transaction, its rows, the
+ * window rows it executed, its execution record and its `erased` tombstone together — so a crash leaves a run whole,
+ * or gone with its tombstone, and a worker still running it reads the tombstone and stops (erasure-fence.ts). A tree
+ * an owner holds (a job, a trigger's fire, a batch item) is refused before anything goes (`RunHeldByOwnerError`).
+ *
+ * NEIGHBOUR BOUND: a run whose id EXTENDS this one — `conv:msg1` under `conv` — is a
+ * different run and is left alone. A journal with no store port is refused (StorePortMissingError).
+ */
 export async function purgeRun(
   journalArg: OperatorJournal,
   runId: string,
   seen: Set<string> = new Set(),
-  opts: {
-    /**
-     * Write `resthr:<resourceId>:<threadId>` before deleting the run.
-     *
-     * `purgeResource` finds a person's threads THROUGH their runs. Retention deletes runs by age, so
-     * a sweep that runs first takes the only link with it: the erasure request then walks an empty
-     * list while `xthr:<threadId>:` still holds semantic records built from that person's arguments.
-     * Measured, and until now merely documented: after `sweepRuns` + `purgeResource`, thread state
-     * survived carrying `'createRecord: iban-tr55'`.
-     *
-     * Off by default, and `purgeResource` deliberately leaves it off — writing an ownership record
-     * while erasing that same person would be the opposite of the point. Retention turns it on: the
-     * cost is one write per DELETED run, and nothing at all on the normal path.
-     */
-    ownershipTrace?: boolean;
-  } = {},
+  opts: object = {},
 ): Promise<number> {
-  refuseUnknownNames('purgeRun', opts, PURGE_RUN_NAMES);
+  refuseUnknownNames('purgeRun', opts, PURGE_RUN_NAMES, {
+    ownershipTrace: 'was removed: a deletion writes no ownership trace any more — whose thread a run was is the store\'s `threads` row, which outlives the run.',
+  });
   const journal = operatorJournal(journalArg);
-  requireDelete(journal);
-  return purgeRunPlan(journal, runId, seen, opts.ownershipTrace === true, true);
-}
-
-/**
- * The run and every run under it, children first (model.ts): the plan is read off the run's own
- * records before anything goes, then executed in that order. `fence: false` is retention's own sweep —
- * see `executePlan`.
- */
-async function purgeRunPlan(journal: Journal & Partial<JournalReader>, runId: string, seen: Set<string>, ownershipTrace: boolean, fence: boolean): Promise<number> {
-  return executePlan({ journal }, await planRun(journal, runId, seen), { ...(ownershipTrace ? { ownershipTrace: runId } : {}), ...(fence ? {} : { fence: false }) });
+  const s = await deletionStore(journalArg);
+  const steps = await storeTreeSteps(journal, s, runId, seen);
+  const total = await executePlan({ journal }, steps);
+  // The store's rows LAST (they found the runs): the run's tree, and any run its calls named that the store holds as a
+  // tree of its own, each run with its `erased` tombstone.
+  return total + (await purgeStoreRuns(s, [runId, ...runIdsOf(steps)]));
 }
 
 /**
  * KİŞİ-bazlı silme yüzeyi (GDPR/KVKK md.17): bir resource'un (kullanıcının) kalıcı kimlik ailelerini
  * süpürür — `xid:res:<rid>:` (kanallar-arası iş kimlikleri: düz-metin kimlik + tutar + ilk-koşum
- * referansı) ve `lesson:res:<rid>:` (HERMES kişisel dersleri). Denetçi K27-EK: bu yüzey, xid
- * ailesinin doğduğu diff'te 'yorumda reçete' olarak kalmıştı — çağrılabilir hali budur.
- * `sugg:` records are keyed by id, not by person: `purgeResource` erases them by the owner the record
- * names (`eraseSuggestionsOf`, suggestions.ts).
+ * referansı). Denetçi K27-EK: bu yüzey, xid ailesinin doğduğu diff'te 'yorumda reçete' olarak
+ * kalmıştı — çağrılabilir hali budur. The person's suggestions and lessons are the store's rows:
+ * `purgeResource` erases them on the journal's store (`eraseSuggestionsOf`, suggestions.ts).
  */
 /**
  * BATCH ailesinin silme yüzeyi (denetçi bloker — K27/EK-2): `batch:<batchId>:` tek süpürmede plan
@@ -153,67 +160,31 @@ async function purgeRunPlan(journal: Journal & Partial<JournalReader>, runId: st
  */
 export async function purgeBatch(journal: Journal, batchId: string): Promise<number> {
   if (batchId.includes(':')) throw new Error(`@gnldev/durable: purgeBatch('${batchId}') — batchId must not contain ':' (prefix boundary)`);
-  const del = requireDelete(journal);
-  return del(`batch:${batchId}:`);
+  const s = await deletionStore(journal);
+  // The store's "purgeBatch": its TOMBSTONE first (a re-run of the id is refused from here), each item run removed as
+  // an owner deletion with its row, then the batch's row. An unfinished purge is finished by the maintenance pass, or
+  // by calling this again.
+  return (await s.store.queue.purgeBatch({ ...s.at, batchId })).deleted.length;
 }
 
 /**
- * The person-keyed families (`xid:res:<rid>:`, `lesson:res:<rid>:`, `suggstats:lesson:res:<rid>:`)
- * erased WITHOUT taking a longer id's keys.
- *
- * `xid:res:bob:` is not a boundary: user ids may contain ':', and `xid:res:bob:evil:send:<h>` belongs
- * to `bob:evil`. Measured before this: erasing `bob` deleted `bob:evil`'s cross-channel ids, lessons
- * and lesson counters. What the family writes AFTER the id tells them apart: a lesson ends in one
- * uuid (no ':'), a cross-channel id in `<toolName>:<16-hex hash>` with the tool named in the value. A
- * longer id's key always has a ':' more than that shape allows ("foreign").
- *
- * The same shape as `purgeThreadNamespace`: no foreign key visible (the overwhelmingly common case)
- * → the three prefix deletes of before, which also reach the `suggstats:` COUNTER rows a key listing
- * cannot see. A foreign key visible → exact deletes of this person's keys only, and their counters by
- * the lesson ids found. Without `listKeys` there is nothing to filter on, so the prefix deletes stand —
- * the bound `purgeOwnNamespace` states too; every adapter shipped here has listKeys.
+ * The scenarios the lab kept from the person's conversations are the store's `person_records` rows of namespace
+ * `lab:scenario` (one row per scenario, filed under the person), deleted in one statement (`deletePersonRecords`).
+ * The scope is the journal's: an
+ * organization's view reaches only that organization's rows.
  */
-async function purgePersonFamilies(journal: Journal, resourceId: string): Promise<number> {
-  const del = requireDelete(journal);
-  // The families are the model's (`PERSON_FAMILIES`, model.ts); what follows the id tells each one's own keys apart.
-  const [xidFamily, lessonFamily, statsFamily] = PERSON_FAMILIES;
-  // Records kept about the person: their prefix carries the id's length, so it is theirs alone.
-  const kept = await del(personRecordPrefix(resourceId));
-  const xidPre = `${xidFamily}${resourceId}:`;
-  const lessonPre = `${lessonFamily}${resourceId}:`;
-  const statsPre = `${statsFamily}${resourceId}:`;
-  const own: string[] = [];
-  const suggIds = new Set<string>();
-  let foreign = false;
-  for (const k of await journal.listKeys(xidPre)) {
-    const rest = k.slice(xidPre.length);
-    if (xidShape(rest, await journal.get(k)) === 'own') own.push(k); else foreign = true;
-  }
-  for (const [pre, isStats] of [[lessonPre, false], [statsPre, true]] as const) {
-    for (const k of await journal.listKeys(pre)) {
-      const rest = k.slice(pre.length);
-      if (!isOwnLessonRest(rest)) { foreign = true; continue; }
-      own.push(k);
-      if (!isStats) suggIds.add(rest);
-    }
-  }
-  if (!foreign) return kept + (await del(xidPre)) + (await del(lessonPre)) + (await del(statsPre));
-  let total = kept;
-  for (const k of own) total += await deleteExactKey(journal, k);
-  // A counter row is invisible to listKeys and to get(): reached by its full key. The key ends in a
-  // uuid, so the prefix delete of the full key is that one row.
-  for (const id of suggIds) total += await del(`${statsPre}${id}`);
-  return total;
+async function erasePersonScenarios(journal: Journal, resourceId: string): Promise<number> {
+  const s = await scopeOf(journal, 'purgeResource');
+  // One statement by the key's leading columns `(org_id, subject_id, namespace)`.
+  return s.store.system.deletePersonRecords({ ...s.at, subjectId: resourceId, namespace: 'lab:scenario' });
 }
-/**
- * `xid:res:<rid>:<toolName>:<argsHash>`. `own` when the rest is this person's shape — the tool the
- * record names, then the hash; a rest with fewer than two ':' cannot belong to a longer id either.
- */
-function xidShape(rest: string, value: unknown): 'own' | 'foreign' {
-  const cut = rest.lastIndexOf(':');
-  const tool = (value as { toolName?: unknown } | undefined)?.toolName;
-  if (cut > 0 && /^[0-9a-f]{16}$/.test(rest.slice(cut + 1)) && typeof tool === 'string') return rest.slice(0, cut) === tool ? 'own' : 'foreign';
-  return rest.split(':').length - 1 < 2 ? 'own' : 'foreign';
+
+async function purgePersonFamilies(journal: Journal, resourceId: string): Promise<number> {
+  // The families are the store's rows: the person's records are `person_records` (her lab scenarios below) and her
+  // cross-channel ids are side rows of the scope `('subject', <person>)` (`purgeSubjectSides`, `purgeResourceOnStore`).
+  // No journal record of the families is read or deleted: 0.18's are carried by `gnl upgrade`. A journal with no store
+  // port is refused (StorePortMissingError): an erasure that cannot reach the families does not answer as done.
+  return erasePersonScenarios(journal, resourceId);
 }
 
 /**
@@ -273,14 +244,14 @@ export async function purgeResource(
   } = {},
 ): Promise<number> {
   refuseUnknownNames('purgeResource', opts, PURGE_RESOURCE_NAMES);
-  const del = requireDelete(journal);
+  // A journal with no store port is refused (StorePortMissingError) before anything is deleted.
+  await deletionStore(journal);
   if (opts.vectors && typeof opts.vectors.delete !== 'function') {
     throw new Error('@gnldev/durable: purgeResource was given a vector store that cannot delete, so this person\'s documents cannot be erased');
   }
   if (opts.vectors && opts.outsideOrganizations) assertRootOutsideOrganizations(opts.vectors, '@gnldev/durable: purgeResource');
-  // `suggstats:` carries the FULL lesson key (`suggstats:lesson:res:<rid>:<id>`) — the injection
-  // counter's key itself names the person, so it must die with them (GDPR brief audit, K27 EK-3).
-  // deletePrefix sweeps counter rows since P1.6, so this reaches HINCRBY-backed adapters too.
+  // Her suggestions, her evidence on others', her lessons and their injection counters (`counters` namespace `suggstats`,
+  // labelled with her id), on the store.
   let total =
     (await purgePersonFamilies(journal, resourceId)) + (await eraseSuggestionsOf(journal, resourceId));
 
@@ -299,7 +270,7 @@ export async function purgeResource(
   // told the person their data was gone — the outcome the `listKeys` block below refuses in so many
   // words. A throw is the only honest answer; the request is retried, not reported done.
   const listed = await listRunsWhere(journal, { resourceId });
-  if (listed === undefined) return total;
+  if (listed === undefined) return total + (await purgeResourceOnStore(journal, resourceId, new Set()));
   const threads = new Set<string>();
   const runs: Array<{ runId: string; threadId?: string }> = [];
   for (const r of listed) {
@@ -313,32 +284,69 @@ export async function purgeResource(
   // records existed is still answered from its runs.
   const owned = new Set<string>();
   for (const t of threads) if (await threadIsTheirs(journal, t, resourceId, opts.memory)) owned.add(t);
-  // THE THREADS WHOSE RUNS ARE ALREADY GONE. Everything above reaches a thread through a run, so a
-  // retention sweep that ran first has already taken the only link — and the erasure request would
-  // walk an empty list past `xthr:<threadId>:` records built from this person's own arguments.
-  // `purgeRun` leaves `resthr:<resourceId>:<threadId>` behind precisely for this moment.
-  const tracePrefix = `${ownershipTraceKey(resourceId, '')}`;
-  // NO `.catch(() => [])` HERE, deliberately. An empty list and a failed read produce the same
-  // value, and this is an ERASURE path: swallowing the error means purgeResource returns a count,
-  // the caller tells the person their data is gone, and a record carrying their own arguments is
-  // still on disk. Measured: with listKeys throwing, the thread kept `pay: iban-tr55` and the
-  // function reported success. A throw is the only honest outcome — the request must be retried,
-  // not quietly half-finished.
-  for (const k of await journal.listKeys(tracePrefix)) {
-    const t = k.slice(tracePrefix.length);
-    // A threadId may itself contain ':' ('tenant:7:chat'), so this takes the WHOLE remainder
-    // rather than splitting — the prefix already ends at the resourceId boundary.
-    if (t && (await threadIsTheirs(journal, t, resourceId, opts.memory))) owned.add(t);
-  }
+  // THE THREADS WHOSE RUNS ARE ALREADY GONE are found by the store's `threads` rows, whose owner column outlives every
+  // run (`purgeResourceOnStore` below). 0.18 found them through the ownership traces `purgeRun` left
+  // (`resthr:<person>:<thread>`); nothing writes one any more and `gnl upgrade` carries none, so none is read.
   // Their threads, each deleted as a thread is (model.ts): its runs — theirs, and any other run on it —
   // its journal state, its owner record last. Not refused for a run in flight: an erasure takes what is
   // there (see `subjectRuns` for the order that stops a turn writing after it).
-  for (const t of owned) total += await purgeThread(journal, t, { allowInFlight: true });
-  // Then their runs on no thread of theirs: on no thread at all, or on someone else's.
-  for (const r of runs) if (!(r.threadId && owned.has(r.threadId))) total += await purgeRun(journal, r.runId);
-  // The trace names a person and must not outlive them. Last, so a failure above cannot strand it.
-  total += await del(`${ownershipTraceKey(resourceId, '')}`);
-  return total;
+  //
+  // ON A STORE this is an ERASURE, never refused by a hold: the runs the listing found go with the ones the store finds
+  // (`purgeResourceOnStore`), in the store's erasure batches, which end the owners themselves (each run's `erased`
+  // tombstone: a fire or a batch item that holds one is refused at its next attempt; every unfinished job on them, hers
+  // too, is ended `failed` as erased in the batch). "Purge a run" refuses a held run, so it is not used here.
+  return total + (await purgeResourceOnStore(journal, resourceId, owned, runs.filter((r) => !(r.threadId && owned.has(r.threadId))).map((r) => r.runId)));
+}
+
+/**
+ * An ERASURE's runs on a store ("erase a person"'s run step): the journal's remainder of each run and its descendants
+ * (children first), then the store's erasure batches (`cancel.eraseRuns`). Never refused by a hold, and the owners are
+ * ended by the erasure itself: EVERY unfinished job on the runs, the person's own included, is ended `failed` as erased
+ * in the batch (Q8 with no `subjectId`: `purgeResource` is not followed by the store's erasure of her jobs, and a
+ * running job whose run and lease are deleted under it would otherwise stay `running` with nothing to end it); each run
+ * goes with its `erased` tombstone, so a fire or a batch item that holds one is refused at its next attempt.
+ */
+async function eraseStoreRuns(journal: Journal & Partial<JournalReader>, s: StoreScope, runIds: Iterable<string>): Promise<number> {
+  const ids = new Set(runIds);
+  if (!ids.size) return 0;
+  const seen = new Set<string>();
+  const steps: DeleteStep[] = [];
+  for (const id of ids) steps.push(...(await storeTreeSteps(journal, s, id, seen, false)));
+  const total = await executePlan({ journal }, steps);
+  return total + (await s.store.cancel.eraseRuns({ ...s.at, runIds: [...new Set([...ids, ...runIdsOf(steps)])] })).length;
+}
+
+/**
+ * A thread deleted by a PERSON'S ERASURE (`eraseSubject`): `purgeThread` with `allowInFlight`, except that the thread's
+ * runs the store holds go first as an erasure's runs (`eraseStoreRuns`), so a run on it that a job, a fire or a batch
+ * item holds does not refuse the erasure (an explicit `purgeThread` still refuses it). A journal with no store port is
+ * refused (StorePortMissingError).
+ */
+export async function eraseThread(
+  journal: Journal,
+  threadId: string,
+  opts: { memory?: Pick<MemoryStore, 'deleteThread'>; vectors?: Pick<VectorStore, 'delete'> } = {},
+): Promise<number> {
+  const s = await deletionStore(journal);
+  const n = await eraseStoreRuns(journal, s, (await s.store.reads.listAllRuns({ ...s.at, threadId })).map((r) => r.runId));
+  return n + (await purgeThreadPlan(journal, threadId, { ...opts, allowInFlight: true }));
+}
+
+/**
+ * `purgeResource`'s store half: the person's threads (the store's by her owner column, and `threads`, the ones the
+ * journal's listing found hers) and runs (hers by the store, `runs`, the ones the listing found, and every run on her
+ * threads), then their `('subject', <person>)` side rows.
+ */
+async function purgeResourceOnStore(journal: Journal, resourceId: string, threadsFound: ReadonlySet<string>, runsFound: readonly string[] = []): Promise<number> {
+  const s = await deletionStore(journal);
+  const threads = [...new Set([...threadsFound, ...(await s.store.memory.listThreads({ ...s.at, resourceId })).map((t) => t.id)])];
+  // Her runs and every run on her threads, as an erasure's runs (never refused by a hold, each with its `erased` tombstone).
+  const runIds = new Set([...runsFound, ...(await s.store.reads.listAllRuns({ ...s.at, resourceId })).map((r) => r.runId)]);
+  for (const t of threads) for (const r of await s.store.reads.listAllRuns({ ...s.at, threadId: t })) runIds.add(r.runId);
+  let total = await eraseStoreRuns(journal, s, runIds);
+  // Then her threads, each as a thread is deleted (their runs are gone already), and her own-scope side rows.
+  for (const t of threads) total += await purgeThread(journal, t, { allowInFlight: true });
+  return total + (await s.store.erasure.purgeSubjectSides({ ...s.at, subjectId: resourceId })).deleted;
 }
 
 
@@ -360,7 +368,7 @@ export async function purgeResource(
  * claim was deleted run its effect again. Cancel it (`cancelAgentRun`) and delete, or pass
  * `allowInFlight: true` for a run you know is abandoned (its worker died).
  *
- * Not swept here, by design: a person's `sugg:`/`lesson:` records (`eraseSubject` erases them), and
+ * Not swept here, by design: a person's suggestions and lessons (`eraseSubject` erases them), and
  * cross-run claims (`xrun:`), which are shared by every run that dedups against them.
  */
 export async function purgeThread(
@@ -376,29 +384,61 @@ export async function purgeThread(
   } = {},
 ): Promise<number> {
   refuseUnknownNames('purgeThread', opts, PURGE_THREAD_NAMES);
-  return purgeThreadPlan(journal, threadId, opts, true);
+  return purgeThreadPlan(journal, threadId, opts);
 }
 
-/** `purgeThread`, with `fence: false` for retention's own sweep — see `executePlan`. */
+/** `purgeThread`, for the caller and for retention's own sweep (`sweepThreads`). */
 async function purgeThreadPlan(
   journal: Journal,
   threadId: string,
   opts: { memory?: Pick<MemoryStore, 'deleteThread'>; vectors?: Pick<VectorStore, 'delete'>; allowInFlight?: boolean },
-  fence: boolean,
 ): Promise<number> {
-  requireDelete(journal);
   const target = { journal, ...(opts.memory ? { memory: opts.memory } : {}), ...(opts.vectors ? { vectors: opts.vectors } : {}) };
-  return executePlan(target, await planThread(target, threadId, { ...(opts.allowInFlight ? { allowInFlight: true } : {}) }), fence ? {} : { fence: false });
+  // A journal with no store port is refused (StorePortMissingError) before anything is deleted.
+  const s = await deletionStore(journal);
+  // THE STORE FINDS the thread's runs (`runs.thread_id`); one still executing refuses the deletion before anything goes,
+  // as a run the journal lists does. The engine decides it (`storeRunsInFlight`): a run's ending is still written in the
+  // journal, so the store's own check, which reads the `runs` row's outcome, would call every run executing.
+  const storeRuns = await s.store.reads.listAllRuns({ ...s.at, threadId });
+  if (!opts.allowInFlight) {
+    const inFlight = await storeRunsInFlight(journal, s, storeRuns);
+    if (inFlight.length > 0) throw new ThreadRunsInFlightError(threadId, inFlight);
+  }
+  const planned = await planThread(target, threadId, { ...(opts.allowInFlight ? { allowInFlight: true } : {}) });
+  // On a store the THREAD is the store's (A11, T-PUR): its messages, working memory, observations, builder steps, its
+  // scope's side and mark rows with their late reports (W31), its semantic pairs, its vectors in the store, its `threads`
+  // row last (with its owner). No journal record of the thread is read or deleted: the journal's thread state and owner
+  // records (`mem:`, `xthr:`, `om:`, `sem:`, `resthr:`, `thread:<id>:owner|seen`) are 0.18's, carried by `gnl upgrade`.
+  // What stays here: the runs' journal remainder, and the ports the caller handed in (its observation vectors, a memory
+  // store's half).
+  const runSteps = planned.filter((x) => x.kind === 'run');
+  // THE REFUSAL FIRST, deleting nothing: the store's own check over the thread's runs (a held run always; one in flight
+  // as the memory port's purge would judge it, with the caller's `allowInFlight` — without a port, the engine's check
+  // above decided that). The deletion's steps then run with the owner LAST: the vectors and the runs first, the memory
+  // port's purge (which takes the `threads` row and its owner) after every dependent, so a deletion killed half-way
+  // leaves whatever remains gated by its owner.
+  await s.store.memory.refusePurgeThread({ ...s.at, threadId, ...(opts.allowInFlight || !opts.memory ? { allowInFlight: true } : {}) });
+  const vectorSteps = planned.filter((x) => x.kind === 'thread-vectors');
+  const storeSteps = planned.filter((x) => x.kind === 'thread-store');
+  const seen = new Set(runIdsOf(runSteps));
+  const fromStore: DeleteStep[] = [];
+  for (const x of storeRuns) fromStore.push(...(await storeTreeSteps(journal, s, x.runId, seen)));
+  // The vectors, the journal's half (its runs' remainder, the store's runs' remainder), the memory port, then the store's:
+  // its runs' rows with their `erased` tombstones, every table of the thread, its `threads` row last.
+  let total = await executePlan(target, [...vectorSteps, ...runSteps, ...fromStore, ...storeSteps]);
+  const gone = await s.store.memory.purgeThread({ ...s.at, threadId, allowInFlight: true });
+  total += gone.runs.length + Object.values(gone.rows).reduce((a, b) => a + b, 0);
+  return total + (await purgeStoreRuns(s, runIdsOf(runSteps)));
 }
 
 /**
- * A thread's journal state and records WITHOUT its runs — the half of a thread MOVE that empties the old
- * id (`migrateReservedRootThreads`): the runs keep naming the id they were run under.
- * @internal — @gnldev/memory's migration.
+ * A thread's state and records WITHOUT its runs — the half of a thread MOVE that empties the old id: the runs keep
+ * naming the id they were run under. On a store: the store's thread step alone (W31m: its scope's side and mark rows,
+ * their late reports, its semantic pairs), no journal record of the thread read or deleted.
  */
 export async function purgeThreadState(journal: Journal, threadId: string): Promise<number> {
-  requireDelete(journal);
-  return executePlan({ journal }, await planThread({ journal }, threadId, { runs: false }));
+  const s = await deletionStore(journal);
+  return s.store.memory.purgeThreadState({ ...s.at, threadId });
 }
 
 /** What `purgeOrganization` removed: every row it deleted, in every store, and each eraser's share by its name. */
@@ -414,8 +454,11 @@ export interface OrganizationErasureReport {
  * memory store (threads, messages, observations, batch markers, every working memory), its documents and
  * observation vectors (the namespace `org:<id>`), its queue and event namespaces, its cache and meta
  * entries; its own and its members' owned records in the ROOT work log (`~o~<id>:…`) and what the
- * background packages keep of them (`erasers`); and last its registration and budget records. An
- * organization registered again under the id starts empty.
+ * background packages keep of them (`erasers`); then every row of the organization on the store (runs, calls,
+ * claims and window rows, the cross-run window included, side rows, questions, memory rows…: the store's own
+ * "purge an organization", which fences its writers while it runs); and last its registration and budget records.
+ * A deletion cut off part-way is finished by calling this again. After it the id starts empty: a new run, thread, job
+ * or event under it is a new tenancy (registered again or not); a worker from before the purge stops on its mark.
  *
  * `storage` is the ROOT storage; `memory` the storage its memory was built over, when that is another
  * (its partition there goes too). `erasers`: `jobEraser(storage)`, `triggerEraser(journal)`,
@@ -426,17 +469,18 @@ export interface OrganizationErasureReport {
  * the memory store, the documents and the members' jobs had no call at all, and a new organization under
  * the same id read the old one's threads, messages, working memory and documents (c-erasure CE-1).
  *
- * REFUSES, deleting nothing, a storage whose stores cannot delete what this needs: a journal without
- * `deletePrefix`, a memory store without `deletePartition`, a vector store without `delete`, a work store
- * without `deletePrefix`/`deleteIdPrefix`, a cache or meta store without `deletePrefix`. Every bundled
- * store has them all.
+ * REFUSES, deleting nothing, an id the store holds no organization row for (`OrganizationNotFoundError`): there is
+ * nothing to purge. And a storage whose stores cannot delete what this needs: a memory store without
+ * `deletePartition`, a vector store without `delete`, a work store without `deleteIdPrefix`, a cache or meta
+ * store without `deletePrefix`. Every bundled store has them all.
  *
  * Prefix-boundary safety: `orgPrefix` refuses '' and a ':'-bearing id, and the trailing ':' keeps 'acme'
  * from ever reaching 'acme2'.
  *
  * DELIBERATELY NOT DELETED:
- * - the purge marker (`orgPurgedKey`): when it happened, nothing of anyone. A worker of the organization
- *   still running stops on it, and the organization-scoped audit view starts after it;
+ * - the purge mark (the store's `organizations.purged_at`, erasure-fence.ts `writeOrgPurgeMark`): when it
+ *   happened, nothing of anyone. A worker of the organization still running stops on it, and the
+ *   organization-scoped audit view starts after it;
  * - root `__audit__` entries naming the organization: an audit trail erased by the operation it records
  *   is not one — sweep it on its own schedule (`sweepLog(journal, '__audit__', …)`);
  * - data the deployment wrote for this organization OUTSIDE its scope (no `withOrg`): nothing attributes it;
@@ -445,7 +489,7 @@ export interface OrganizationErasureReport {
 export async function purgeOrganization(
   storage: Storage,
   orgId: string,
-  opts: { erasers?: SubjectEraser[]; memory?: Storage; now?: number } = {},
+  opts: { erasers?: SubjectEraser[]; memory?: Storage } = {},
 ): Promise<OrganizationErasureReport> {
   refuseUnknownNames('purgeOrganization', opts, PURGE_ORGANIZATION_NAMES);
   orgPrefix(orgId); // refuses '' (which would sweep `org::`) and a ':'-bearing id — before anything else
@@ -458,14 +502,86 @@ export async function purgeOrganization(
   }
   const targets = [organizationTarget(storage, 'purgeOrganization')];
   if (opts.memory !== undefined && opts.memory !== storage) targets.push(organizationTarget(opts.memory, "purgeOrganization's `memory`"));
-  const byEraser: Record<string, number> = {};
+  // Every storage's store, found before anything is deleted: one with no port is refused by name (StorePortMissingError).
+  const stores: StoreScope[] = [];
+  for (const t of targets) {
+    const s = await scopeOf(t.journal, 'purgeOrganization');
+    if (!stores.some((x) => x.store === s.store)) stores.push(s);
+  }
   const [root, ...others] = targets;
-  // The other storage holds data of the organization's, never its registration: its partition goes first,
-  // so a retry of a killed deletion still finds the organization registered.
+  const [rootStore, ...otherStores] = stores;
+  // An id the store holds no organization row for is refused, typed, before anything is written (CHANGELOG E7): there is
+  // nothing to purge, and a mistyped id is told so instead of reported done. (The purge mark below would otherwise
+  // create the row.)
+  if ((await rootStore!.store.owners.readOrganization({ via: rootStore!.at.via, orgId })) === undefined) throw new OrganizationNotFoundError(orgId);
+  // A vector store recorded as attached but not attached in this process: refused before anything is deleted.
+  await assertRecordedAttached({ orgId }, storage, opts.memory);
+  // The handles' partitions first, the purge mark at their head (a worker of the organization stops on it). The other
+  // storage holds data of the organization's, never its registration.
   let deleted = 0;
-  for (const t of others) deleted += await executePlan(t, planOrganization(orgId, { records: false }), { ...(opts.now !== undefined ? { now: opts.now } : {}) });
-  deleted += await executePlan({ ...root!, ...(opts.erasers ? { erasers: opts.erasers } : {}) }, planOrganization(orgId), { byEraser, ...(opts.now !== undefined ? { now: opts.now } : {}) });
-  return { deleted, byEraser };
+  for (const t of others) deleted += await executePlan(t, planOrganization(orgId, { records: false }));
+  deleted += await executePlan(root!, planOrganization(orgId));
+  // Then the organization's rows on the store ("purge an organization", plan A13): its runs, calls, claims and window
+  // rows (the cross-run window too), side rows, questions, memory, budget settings…, the erasers handed in, its audit
+  // lines anonymised, and its registration LAST (`purged`), so a retry of a killed deletion still finds it and finishes.
+  const onRoot = await rootStore!.store.erasure.purgeOrganization({
+    via: rootStore!.at.via, orgId,
+    // The vector stores attached to the storage (and to `memory`) after the handed-in erasers: the organization's
+    // namespace there goes too, or the purge fails naming the store (`VectorStoreErasureError`) and a second call finishes it.
+    erasers: [...(opts.erasers ?? []), ...attachedVectorStores(storage, opts.memory).map(attachedEraser)]
+      .map((e) => ({ name: e.name, erase: async () => 0, eraseOrganization: () => e.eraseOrganization!(orgId) })),
+  });
+  deleted += countOf(onRoot.counts) + countOf(onRoot.byEraser);
+  // A second storage's store holds the organization's data only when it holds its row.
+  for (const s of otherStores) {
+    try {
+      deleted += countOf((await s.store.erasure.purgeOrganization({ via: s.at.via, orgId })).counts);
+    } catch (e) {
+      if (!(e instanceof OrganizationNotFoundError)) throw e;
+    }
+  }
+  return { deleted, byEraser: { ...onRoot.byEraser } };
+}
+
+const countOf = (c: Record<string, number>): number => Object.values(c).reduce((a, n) => a + n, 0);
+
+export interface PurgeCrossRunClaimsOptions {
+  /** The organization whose cross-run claims go; absent: the root's (outside every organization), as a root journal's prefix was. */
+  orgId?: string;
+  /** Rows per transaction (default 500); each batch is its own transaction, so a large window never holds one long lock. */
+  batchSize?: number;
+}
+
+/**
+ * Deletes the CROSS-RUN WINDOW (`idempotencyWindow: 'cross-run'`): every claim of it, whatever its state, with its late
+ * reports. Such a claim belongs to no run, thread or person, so no run retention, thread purge or erasure takes it:
+ * the application decides when (a schedule of its own, as for any shared dedup state). It may hold a tool's result
+ * and so a person's data.
+ *
+ * Scope, as the other purges: `storage` is the ROOT storage; `orgId` names one organization (its window only), and
+ * without it only the root's window goes — never another organization's. A journal is taken too (as
+ * `releaseFailedClaim` takes one): its own scope, a `withOrg` view's being that organization's. A call deduped against a deleted claim runs
+ * again on its next request: deleting the window ends its protection for what was in it, nothing else.
+ *
+ * 0.19, breaking: the claims were journal records under `xrun:` and the documented cleanup was
+ * `journal.deletePrefix('xrun:')`. They are rows of the store's window now, and the journal has no prefix deletion:
+ * this is the one call that deletes them.
+ */
+export async function purgeCrossRunClaims(storage: Storage | Journal, opts: PurgeCrossRunClaimsOptions = {}): Promise<{ deleted: number; batches: number }> {
+  refuseUnknownNames('purgeCrossRunClaims', opts, PURGE_CROSS_RUN_CLAIMS_NAMES);
+  let journal: Journal;
+  if (isStorage(storage)) {
+    const scoped = orgStorageScopeOf(storage);
+    if (scoped !== undefined) {
+      throw new Error(`@gnldev/durable: purgeCrossRunClaims was handed organization '${scoped}''s storage. Pass the root storage and name the organization with \`{ orgId }\`.`);
+    }
+    journal = toJournal(storage.runs);
+  } else {
+    journal = storage;
+  }
+  if (opts.orgId !== undefined) orgPrefix(opts.orgId); // refuses '' and a ':'-bearing id
+  const s = await scopeOf(opts.orgId === undefined ? journal : withOrg(journal, opts.orgId), 'purgeCrossRunClaims');
+  return s.store.toolCalls.deleteCrossRunWindow({ ...s.at, ...(opts.batchSize !== undefined ? { batchSize: opts.batchSize } : {}) });
 }
 
 /** The root stores of a storage, as an organization deletion reaches them — refused, deleting nothing, when one cannot delete. */
@@ -480,7 +596,7 @@ function organizationTarget(storage: Storage, who: string): DeleteTarget {
   const missing: string[] = [];
   if (storage.memory && typeof storage.memory.deletePartition !== 'function') missing.push('its memory store cannot `deletePartition`');
   if (storage.vectors && typeof storage.vectors.delete !== 'function') missing.push('its vector store cannot `delete`');
-  if (storage.work && (typeof storage.work.deletePrefix !== 'function' || typeof storage.work.deleteIdPrefix !== 'function')) missing.push('its work store cannot `deletePrefix` and `deleteIdPrefix`');
+  if (storage.work && typeof storage.work.deleteIdPrefix !== 'function') missing.push('its work store cannot `deleteIdPrefix`');
   if (storage.cache && typeof storage.cache.deletePrefix !== 'function') missing.push('its cache cannot `deletePrefix`');
   if (typeof storage.meta?.deletePrefix !== 'function') missing.push('its meta store cannot `deletePrefix`');
   if (missing.length) {
@@ -490,19 +606,19 @@ function organizationTarget(storage: Storage, who: string): DeleteTarget {
     journal,
     ...(storage.memory ? { memory: storage.memory } : {}),
     ...(storage.vectors ? { vectors: storage.vectors } : {}),
-    ...(storage.work ? { work: storage.work as Required<Pick<WorkStore, 'deletePrefix' | 'deleteIdPrefix'>> } : {}),
+    ...(storage.work ? { work: storage.work as Pick<WorkStore, 'deleteIdPrefix'> } : {}),
     ...(storage.cache ? { cache: storage.cache as Required<Pick<CacheStore, 'deletePrefix'>> } : {}),
     meta: storage.meta as Required<Pick<MetaStore, 'deletePrefix'>>,
   };
 }
 
 export interface SweepOptions {
-  /** Runs older than this (ms) are deleted. Age = the run's LAST entry time (last activity). */
+  /** Runs at least this old (ms) are deleted. Age = the run's LAST entry time (last activity). */
   olderThanMs: number;
   /** Suspended (awaiting-approval) runs are preserved (default true) — pending work isn't silently deleted. */
   keepSuspended?: boolean;
   /**
-   * FAZ-4: even with keepSuspended, a suspended run older than THIS (ms, by last activity) becomes
+   * FAZ-4: even with keepSuspended, a suspended run at least THIS old (ms, by last activity) becomes
    * sweepable — the answer to "suspended runs accumulate forever" (retention deliberately protects
    * them; layers 2-3 raise the suspend volume, so an expiry arm stopped being optional). Uses the
    * SLOW scan (the indexed fast path cannot age suspended runs separately). Undefined = today's
@@ -510,62 +626,17 @@ export interface SweepOptions {
    */
   suspendedTtlMs?: number;
   /**
-   * FAZ-4: write a `${runId}:swept` TOMBSTONE after purging each run. A late retry of that runId can
-   * then be REFUSED under `tombstonePolicy: 'reject'` (the critical profile) instead of silently
-   * re-running side effects whose dedup window died with the journal. LIFECYCLE, stated honestly:
-   * Under 'reject' the tombstone is effectively PERMANENT: after the purge the run's only key is the
-   * tombstone itself, which no sweep scan lists (it is invisible to the run readers) — removal only
-   * happens on the 'ignore'+re-run+second-sweep chain. The safe direction, but know it. The REAL
-   * contract is and remains: retention window >= client retry horizon.
-   *
-   * WHAT THE MARKER HOLDS (§10.3): the sweep instant, plus — if the run had declared one — the HASH
-   * of its workKey and the KIND of its scope. Never the workKey text, and never the scope value. See
-   * `tombstoneFor` for why a permanent record is the last place a business name may survive.
+   * The explicit horizon of TOMBSTONES (ms). Every swept run leaves one, always (run-tombstone.ts): a
+   * digest-keyed record that refuses the id (`RunSweptError`) wherever a run is admitted, so work whose
+   * records retention deleted is not silently run again by a late retry, a redelivery or a repaired trigger.
+   * They are kept INDEFINITELY unless you set this: only then are tombstones written more than this long
+   * before the sweep removed, and an id older than that can run again. The ordinary run-retention horizon
+   * (`olderThanMs`) never removes one. Cost, measured on Postgres: about 270 bytes per tombstone, index
+   * included (1 000 000 ≈ 257 MB); the lookup is one primary-key read at each run's birth.
    */
-  tombstones?: boolean;
+  tombstoneTtlMs?: number;
   /** Testability: "now" (default Date.now()). */
   now?: number;
-}
-
-/** What a `${runId}:swept` marker holds. `at` is the sweep instant; the rest is package #2's addition. */
-export interface RunTombstone {
-  at: number;
-  /** 16 hex of sha256 over the swept run's declared workKey — see `workKeyHash` for the pseudonym caveat. */
-  workKeyHash?: string;
-  /** Which kind of address that name lived in. The VALUE (a resourceId, an orgId) is not kept. */
-  workScope?: WorkScopeKind;
-}
-
-/**
- * The marker a swept run leaves behind — READ BEFORE THE PURGE, because after it there is nothing
- * left to read.
- *
- * A tombstone is the one record that deliberately outlives an erasure (under
- * `tombstonePolicy: 'reject'` it is effectively permanent — see SweepOptions.tombstones), which makes
- * what goes into it a privacy decision rather than a debugging convenience. §10.3 settles it: the
- * HASH of the workKey, never the text. A workKey is a business name ('invoice-4471'), it is the kind
- * of string that names a person's affairs, and a deletion that keeps it forever in a marker nobody
- * enumerates is a deletion in name only.
- *
- * The hash is for DIAGNOSIS, not matching: nothing looks a run up by it, and it is deliberately not
- * `workDigest` (that one is an identity, with an agent and a scope hashed around it — a matching key
- * in a place that must not enable matching). The scope KIND rides along for the same diagnostic
- * reason and its VALUE does not: 'resource' tells an operator what kind of job died, the resourceId
- * would name whose.
- *
- * The other half of the honesty is elsewhere: the `run_swept` refusal reflects the caller's workKey
- * from the REQUEST, not from here (§10.3, packages #3/#5). The caller already knows their own name —
- * the error can still speak while the deletion stays deleted.
- */
-async function tombstoneFor(journal: Journal, runId: string, at: number): Promise<RunTombstone> {
-  const tomb: RunTombstone = { at };
-  // Best-effort, like every other read on the deletion path: a journal that cannot answer must not
-  // stop the sweep from finishing (a run half-purged is worse than a marker missing a hash).
-  const frozen = await journal.get<{ workKey?: unknown; workScope?: { kind?: unknown } }>(runKeys.input(runId)).catch(() => undefined);
-  if (typeof frozen?.workKey === 'string' && frozen.workKey.length > 0) tomb.workKeyHash = workKeyHash(frozen.workKey);
-  const kind = frozen?.workScope?.kind;
-  if (kind === 'resource' || kind === 'org') tomb.workScope = kind;
-  return tomb;
 }
 
 export interface SweepResult {
@@ -586,16 +657,19 @@ export interface SweepResult {
    */
   skippedGhosts?: string[];
   /**
-   * Fences of deleted runs (erasure-fence.ts) older than `olderThanMs`, removed by this sweep: past the
-   * horizon after which a run counts as abandoned, its worker is presumed gone. Absent when none.
+   * Fences of deleted runs (their `erased` tombstones, erasure-fence.ts) at least `olderThanMs` old, turned `swept` by
+   * this sweep: past the horizon after which a run counts as abandoned, its worker is presumed gone; the id stays
+   * refused. Absent when none.
    */
   fencesSwept?: number;
+  /** Tombstones older than `tombstoneTtlMs` removed by this sweep (only when that horizon was given). Absent when none. */
+  tombstonesSwept?: number;
 }
 
 /**
  * Does a run row correspond to a run that actually ran?
  *
- * `parseJournalKey` claims any key with a `:model:`/`:tool:` SEGMENT as a run record, whatever
+ * `RECORD_KEY_RE` claims any key with a `:model:`/`:tool:` SEGMENT as a run record, whatever
  * namespace it started in, so a thread, organization or resource named `model` mints a run row named
  * after its own keyspace — `mem`, `xthr`, `org`. The row is real; the run never was. Measured on
  * real Postgres and real Redis: one such id, one sweep, and two unrelated users' threads were gone.
@@ -606,135 +680,129 @@ export interface SweepResult {
  * is, to fix something only the purge does. So ownership is asymmetric on purpose: loose where it
  * lists, strict where it deletes by prefix.
  *
- * `:input` is the rule because run.ts writes it unconditionally, before the first model call, for
- * every run — the same property `runIdOfKey` leans on. A run that died at step 0 therefore still has
- * one and is still swept; only a row no run ever wrote is refused.
+ * The run's row on the store is the rule (`reads.isRealRun`: the row exists through the view AND its owner was
+ * recorded): every run is admitted before its first model call, so a run that died at step 0 is still swept; a
+ * prefix no run was ever admitted under (`appendLog(journal, 'mem', payload, 'input')` writes an unstamped
+ * `mem:input` through the public API) is refused, and with it the prefix purge that would take two unrelated users'
+ * threads. A failed read answers TRUE (the store's read does): "I could not look" is not "this is a ghost", or an
+ * unreachable backend would look like a clean journal and quietly stop retention altogether. A journal with no store
+ * port is refused (StorePortMissingError): it is a caller's mistake, not an answer about the run.
  */
 export async function isRealRun(journal: Journal, runId: string): Promise<boolean> {
-  // A failed read is not an absent key. Treating "I could not look" as "this is a ghost" would make
-  // an unreachable backend look like a clean journal and quietly stop retention altogether.
-  const key = runRecordKey(runId, 'input');
   try {
-    // runIdOfKey, not a second spelling of the rule: it requires the record to carry stampFormat's
-    // `_v`, i.e. to have been written BY the journal rather than by a caller's payload. Existence
-    // alone was a bypass, and a reachable one — `appendLog(journal, 'mem', payload, 'input')` writes
-    // an unstamped `mem:input` through the public API, and that was enough to open this gate and
-    // let the prefix purge take two unrelated users' threads. Measured, all three ways: by hand,
-    // through appendLog, and with a real stamped input as the control.
-    return runIdOfKey(key, await journal.get(key)) === runId;
-  } catch {
-    // A failed read is not an absent key. Treating "I could not look" as "this is a ghost" would
-    // make an unreachable backend look like a clean journal and quietly stop retention altogether.
+    return await storeIsRealRun(journal, runId);
+  } catch (e) {
+    if (e instanceof StorePortMissingError) throw e;
     return true;
   }
 }
 
 /**
- * Retention sweep: permanently deletes runs whose last activity is older than `olderThanMs`.
+ * Retention sweep: permanently deletes runs whose last activity is at least `olderThanMs` old.
  * Safety defaults: suspended runs and runs without a timestamp are NOT deleted.
- * Requires a reader (listRuns/readRun) + deletePrefix.
+ *
+ * THE STORE'S SWEEP: it picks by the runs' own times (`ended_at`, `last_activity_at`, a birth record's `created_at`),
+ * keeps what waits on a person and what an owner holds, and writes each swept run's `swept` tombstone in the run's own
+ * transaction (run-tombstone.ts), and turns the `erased` tombstones (the erasure fences) at least as old as the horizon into
+ * `swept` ones. A journal with no store port is refused (StorePortMissingError).
  */
 export async function sweepRuns(journalArg: OperatorJournal, opts: SweepOptions): Promise<SweepResult> {
   refuseUnknownNames('sweepRuns', opts, SWEEP_RUNS_NAMES);
-  const journal = operatorJournal(journalArg);
-  requireDelete(journal);
-  if (typeof journal.listRuns !== 'function' || typeof journal.readRun !== 'function') {
-    throw new Error("@gnldev/durable: sweepRuns requires a journal read surface (listRuns/readRun)");
-  }
-  const now = opts.now ?? Date.now();
+  assertTombstoneTtl(opts.tombstoneTtlMs);
   const keepSuspended = opts.keepSuspended !== false;
-
-  // H8b FAST PATH: if the adapter provides an indexed age query (gnl_runs.updated_at), get stale
-  // ids directly without pulling ALL of every run's entries (the old O(entire-DB) scan). The result
-  // contract is the same; keptSuspended/keptNoTs are reported as 0 by definition on this path
-  // (SQL already filtered).
-  // FAZ-4: suspendedTtlMs needs the slow scan — the indexed query cannot age suspended runs on a
-  // SEPARATE cutoff (it either includes them at the general cutoff or not at all).
-  if (typeof (journal as Journal).listStaleRuns === 'function' && opts.suspendedTtlMs === undefined) {
-    const cutoff = now - opts.olderThanMs;
-    const stale = await (journal as Journal).listStaleRuns!(cutoff, { includeSuspended: !keepSuspended });
-    const fast: SweepResult = { scanned: stale.length, purged: [], keptSuspended: 0, keptNoTs: 0, deletedEntries: 0 };
-    for (const runId of stale) {
-      // A row no run ever wrote is refused here rather than purged by prefix — see isRealRun.
-      if (!(await isRealRun(journal, runId))) { (fast.skippedGhosts ??= []).push(runId); continue; }
-      // BEFORE the purge — `tombstoneFor` reads the run's own `:input`, which the next line deletes.
-      const tomb = opts.tombstones ? await tombstoneFor(journal, runId, now) : undefined;
-      fast.deletedEntries += await purgeRunPlan(journal, runId, new Set(), true, false);
-      if (tomb) await journal.put(runRecordKey(runId, 'swept'), tomb);
-      fast.purged.push(runId);
-    }
-    const fencesSwept = await sweepRunFences(journal, now - opts.olderThanMs);
-    if (fencesSwept > 0) fast.fencesSwept = fencesSwept;
-    return fast;
+  let result: SweepResult = { scanned: 0, purged: [], keptSuspended: 0, keptNoTs: 0, deletedEntries: 0 };
+  for (const sc of await sweepScopesOf(journalArg)) {
+    const view = operatorJournal(sc.view);
+    result = addSweep(result, await sweepStoreRuns(view, await scopeOf(sc.view, 'sweepRuns'), opts, keepSuspended), sc.prefix);
   }
-
-  // SAYFALAMA — `listRuns()` argümansız çağrıldığında üç adaptörün üçünde de varsayılan `limit=50`.
-  // Yani süpürme, journal'da kaç koşum olursa olsun EN FAZLA 50 tanesine bakıyordu ve bunu hiçbir
-  // yerde söylemiyordu: 51'inci koşumdan sonrası hiç süpürülmüyor, sessizce büyüyordu.
-  // Bugüne kadar gizli kalmasının sebebi, hızlı yolun (`suspendedTtlMs === undefined`) bu bloğa hiç
-  // girmemesiydi — yani tam da TTL'i açan, süpürmeye en çok ihtiyaç duyan kurulum tavana çarpıyordu.
-  const paged = (journal as unknown as {
-    listRunsPaged?: (q: { limit: number; cursor?: string }) => Promise<{ items: { runId: string }[]; nextCursor?: string }>;
-  }).listRunsPaged;
-  const runs: { runId: string }[] = [];
-  if (typeof paged === 'function') {
-    let cursor: string | undefined;
-    do {
-      const page = await paged.call(journal, { limit: 500, ...(cursor ? { cursor } : {}) });
-      runs.push(...page.items);
-      cursor = page.nextCursor;
-    } while (cursor);
-  } else {
-    // Sayfalamayan bir adaptör: eski davranış aynen korunur (yaptığından fazlasını iddia etmemek).
-    const listed = await journal.listRuns();
-    runs.push(...(Array.isArray(listed) ? listed : (listed as { items: { runId: string }[] }).items));
-  }
-  const result: SweepResult = { scanned: 0, purged: [], keptSuspended: 0, keptNoTs: 0, deletedEntries: 0 };
-
-  for (const r of runs) {
-    result.scanned++;
-    const entries = await journal.readRun(r.runId);
-    const summary = summarizeRun(r.runId, entries);
-    const stamps = entries.map((e) => e.ts).filter((t): t is number => t != null);
-    let lastActivity = stamps.length ? Math.max(...stamps) : undefined;
-    // A NAME TAG IS ALSO A RECORD, and it used to be an immortal one. A workflow/batch/network run
-    // writes only an identity record to `<runId>:input` (claimIdentityInput) — enough for listRuns to
-    // report the run, but `:input` is invisible to parseJournalKey so readRun hands back NOTHING.
-    // Age therefore could not be measured, keptNoTs preserved it "on the safe side", and the safe
-    // side turned out to be forever: the one record class that carries a subject's name (resourceId,
-    // threadId, the workflow's own name) sat outside every retention window.
-    // Narrow on purpose — only a record that NAMES ITSELF as identity-only (the same predicate the
-    // agent door refuses on, run.ts's identityOnlyInput) is dated this way. An entry-less run with a
-    // genuine frozen input is still undateable and still kept: `at` describes when the input was
-    // frozen, and for a real run that is a start time, not a last activity.
-    if (lastActivity === undefined) {
-      const frozen = await journal.get<FrozenInputLike>(runKeys.input(r.runId));
-      if (identityOnlyInput(frozen as never) && typeof frozen?.at === 'number') lastActivity = frozen.at;
-    }
-    if (keepSuspended && summary.status === 'suspended') {
-      // FAZ-4 expiry arm: a suspended run past suspendedTtlMs stops being protected — nobody is
-      // coming to approve it, and layers 2-3 made suspends routine enough that "forever" leaks.
-      const expired = opts.suspendedTtlMs !== undefined && lastActivity !== undefined && now - lastActivity > opts.suspendedTtlMs;
-      if (!expired) {
-        result.keptSuspended++;
-        continue;
-      }
-    }
-    if (lastActivity === undefined) {
-      result.keptNoTs++; // age can't be measured → safe side: preserve
-      continue;
-    }
-    if (now - lastActivity > opts.olderThanMs || (summary.status === 'suspended' && opts.suspendedTtlMs !== undefined && now - lastActivity > opts.suspendedTtlMs)) {
-      if (!(await isRealRun(journal, r.runId))) { (result.skippedGhosts ??= []).push(r.runId); continue; }
-      const tomb = opts.tombstones ? await tombstoneFor(journal, r.runId, now) : undefined; // BEFORE the purge
-      result.deletedEntries += await purgeRunPlan(journal, r.runId, new Set(), true, false);
-      if (tomb) await journal.put(runRecordKey(r.runId, 'swept'), tomb);
-      result.purged.push(r.runId);
-    }
-  }
-  const fencesSwept = await sweepRunFences(journal, now - opts.olderThanMs);
-  if (fencesSwept > 0) result.fencesSwept = fencesSwept;
   return result;
+}
+
+/**
+ * THE SCOPES A SWEEP TAKES (ruling T7): an organization's view, its own runs only; the ROOT, its own and every
+ * organization's the store holds (its `organizations` row), each organization's through its own view, judged by the same horizon
+ * and options. A run of an organization is reported as the root lists it (`org:<id>:<runId>`). A journal with no store
+ * port is refused (StorePortMissingError).
+ */
+async function sweepScopesOf(journal: OperatorJournal): Promise<Array<{ view: OperatorJournal; prefix: string }>> {
+  const s = await scopeOf(journal, 'sweepRuns');
+  if (orgScopeOf(journal) !== undefined) return [{ view: journal, prefix: '' }];
+  // Every organization the store holds, registered or not (as `pendingWork` lists them, and as 0.18's root sweep took
+  // every `org:<id>:` run its listing held): an organization's runs are its own, and a root sweep is the operator's.
+  const root = operatorJournal(journal);
+  const orgs = (await s.store.owners.listOrganizations({ via: s.at.via })).map((o) => o.orgId).filter((o) => o !== '' && !o.includes(':'));
+  return [{ view: journal, prefix: '' }, ...orgs.map((o) => ({ view: withOrg(root, o) as OperatorJournal, prefix: orgPrefix(o) }))];
+}
+
+/** One scope's sweep added to the report, its runs named as the root lists them. */
+function addSweep(a: SweepResult, b: SweepResult, prefix: string): SweepResult {
+  const ghosts = [...(a.skippedGhosts ?? []), ...(b.skippedGhosts ?? []).map((id) => prefix + id)];
+  const fences = (a.fencesSwept ?? 0) + (b.fencesSwept ?? 0);
+  const tombs = (a.tombstonesSwept ?? 0) + (b.tombstonesSwept ?? 0);
+  return {
+    scanned: a.scanned + b.scanned, purged: [...a.purged, ...b.purged.map((id) => prefix + id)], keptSuspended: a.keptSuspended + b.keptSuspended,
+    keptNoTs: a.keptNoTs + b.keptNoTs, deletedEntries: a.deletedEntries + b.deletedEntries, ...(ghosts.length ? { skippedGhosts: ghosts } : {}),
+    ...(fences > 0 ? { fencesSwept: fences } : {}), ...(tombs > 0 ? { tombstonesSwept: tombs } : {}),
+  };
+}
+
+/** The store's retention sweep (today's semantics: a run past the horizon is deleted, never ended first). */
+async function sweepStoreRuns(journal: Journal & Partial<JournalReader>, s: StoreScope, opts: SweepOptions, keepSuspended: boolean): Promise<SweepResult> {
+  const deletedEntries = 0;
+  // The ages on the store's clock, unless the caller names the instant (`now`).
+  const r = await s.store.cancel.sweepRuns({
+    ...s.at, ...sweepPick(opts, keepSuspended),
+    ...(opts.tombstoneTtlMs !== undefined ? { tombstoneTtlMs: opts.tombstoneTtlMs } : {}),
+  });
+  return {
+    scanned: r.scanned, purged: [...r.purged], keptSuspended: r.keptSuspended, keptNoTs: r.keptNoTs, deletedEntries: deletedEntries + r.purged.length,
+    ...(r.skippedGhosts?.length ? { skippedGhosts: [...r.skippedGhosts] } : {}),
+    ...(r.fencesSwept ? { fencesSwept: r.fencesSwept } : {}), ...(r.tombstonesSwept ? { tombstonesSwept: r.tombstonesSwept } : {}),
+  };
+}
+
+/** The store's pick of a retention sweep, as `sweepRuns` and `previewSweepRuns` both ask it (ruling R3: one rule). */
+function sweepPick(opts: Pick<SweepOptions, 'olderThanMs' | 'suspendedTtlMs' | 'now'>, keepSuspended: boolean) {
+  return {
+    mode: 'delete' as const, olderThanMs: opts.olderThanMs, keepSuspended,
+    ...(opts.now !== undefined ? { now: opts.now } : {}),
+    ...(opts.suspendedTtlMs !== undefined ? { suspendedTtlMs: opts.suspendedTtlMs } : {}),
+  };
+}
+
+/** One run `previewSweepRuns` lists: its status and its last activity on the store's clock (epoch ms). */
+export interface SweepPreviewRun { runId: string; status: RunStatus; lastActivity: number }
+
+/** What `sweepRuns` with the same options would delete, read with nothing written. */
+export interface SweepPreview {
+  /** The candidates the sweep's picks read. */
+  scanned: number;
+  /** The runs the sweep would delete, children first, in its order. */
+  wouldPurge: SweepPreviewRun[];
+  keptSuspended: number;
+  /** Always 0: every run the store holds carries its times. */
+  keptNoTs: number;
+  /** Runs no run ever wrote (see `isRealRun`), which the sweep refuses. Absent when empty. */
+  skippedGhosts?: string[];
+}
+
+/**
+ * THE SWEEP'S PREVIEW (`gnl sweep` without `--yes`): exactly the runs `sweepRuns` with the same options would delete,
+ * read off the store's own sweep selection (the same picks, judgement, closure under delegated descendants and per-run
+ * condition), with nothing written. A run that changes between the preview and the sweep is judged again by the sweep.
+ * A journal with no store port is refused (StorePortMissingError).
+ */
+export async function previewSweepRuns(journalArg: OperatorJournal, opts: Omit<SweepOptions, 'tombstoneTtlMs'>): Promise<SweepPreview> {
+  refuseUnknownNames('previewSweepRuns', opts, PREVIEW_SWEEP_RUNS_NAMES);
+  const out: SweepPreview = { scanned: 0, wouldPurge: [], keptSuspended: 0, keptNoTs: 0 };
+  for (const sc of await sweepScopesOf(journalArg)) {
+    const s = await scopeOf(sc.view, 'previewSweepRuns');
+    const r = await s.store.cancel.previewSweep({ ...s.at, ...sweepPick(opts, opts.keepSuspended !== false) });
+    out.scanned += r.scanned; out.keptSuspended += r.keptSuspended; out.keptNoTs += r.keptNoTs;
+    out.wouldPurge.push(...r.wouldPurge.map((x) => ({ runId: sc.prefix + x.runId, status: x.status, lastActivity: x.lastActivity })));
+    if (r.skippedGhosts?.length) (out.skippedGhosts ??= []).push(...r.skippedGhosts.map((id) => sc.prefix + id));
+  }
+  return out;
 }
 
 // ── Journal-based append-log + BasicMemory sweeping (the core-hardening review) ─────────────
@@ -745,11 +813,11 @@ export async function sweepRuns(journalArg: OperatorJournal, opts: SweepOptions)
 // is counted in the report.
 
 export interface LogSweepOptions {
-  /** Log entries older than this (ms) are deleted. Age = the entry's `at` field (written by appendLog). */
+  /** Log entries at least this old (ms) are deleted. Age = the entry's `at` field (written by appendLog). */
   olderThanMs: number;
   /**
-   * Consume marker key(s) belonging to the deleted entry. HONEST NOTE: in journal-based durable-log,
-   * the marker schema is NOT FIXED — `consumeOnce(journal, marker)` leaves the marker key entirely up
+   * Consume marker key(s) belonging to the deleted entry, each `<ns>:<id>` as `consumeOnce` took it (the store
+   * record that key names is deleted; 1 per marker found). HONEST NOTE: the marker schema is NOT FIXED — `consumeOnce(journal, marker)` leaves the marker key entirely up
    * to the caller (qdone/evtack-like schemas live in the WorkStore layer, see @gnldev/queue, @gnldev/events).
    * Because of this, markers can't be auto-discovered; declare your own schema via this callback
    * (e.g. `(it) => \`ack:worker1:\${it.id}\``) — the markers of every deleted entry get cleaned up too.
@@ -771,64 +839,28 @@ export interface LogSweepResult {
 
 /**
  * Sweeps a durable-log namespace: permanently deletes entries whose `at` (the epoch-ms written by
- * appendLog) is older than the threshold. Requires listKeys + deletePrefix (requireDelete pattern).
- * Safe side: entries without/with malformed `at` are not deleted (counted in keptNoTs).
+ * appendLog) is at least the threshold old, on the store (a journal with no store port is refused,
+ * StorePortMissingError). Safe side: entries without/with malformed `at` are not deleted (counted in keptNoTs).
  */
 export async function sweepLog(journal: Journal, ns: string, opts: LogSweepOptions): Promise<LogSweepResult> {
   refuseUnknownNames('sweepLog', opts, SWEEP_LOG_NAMES);
-  const del = requireDelete(journal);
-  const list = requireListKeys(journal);
-  const now = opts.now ?? Date.now();
-  const prefix = `${ns}:`;
-  // Ordered scan: the journal has no single-key `delete`, deletion is done via deletePrefix(fullKey).
-  // A key can be a PREFIX of another key (custom ids, e.g. `approval:<runId>:<tc>` — one can be a
-  // prefix of another). In lexicographic order, a key's extensions come right after it → if one of
-  // the extensions is NOT going to be deleted, deletePrefix on the short key is unsafe, so that entry
-  // is skipped.
-  const keys = (await list(prefix)).sort();
-  const result: LogSweepResult = { scanned: 0, deleted: 0, keptNoTs: 0, deletedMarkers: 0 };
-
-  // First collect everyone's decision (expired?), then delete — so prefix-neighbor checks can see the decisions.
-  const records = new Map<string, { rec: any; expired: boolean }>();
-  for (const key of keys) {
-    result.scanned++;
-    const rec = await journal.get<any>(key);
-    if (rec === undefined) continue; // vanished between scan and read → nothing to do
-    const at = rec && typeof rec === 'object' ? rec.at : undefined;
-    if (typeof at !== 'number' || !Number.isFinite(at)) {
-      result.keptNoTs++; // age can't be measured → safe side: preserve (same philosophy as sweepRuns keptNoTs)
-      continue;
-    }
-    records.set(key, { rec, expired: now - at > opts.olderThanMs });
-  }
-
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    const entry = records.get(key);
-    if (!entry?.expired) continue;
-    // Prefix-neighbor guard: don't delete if one of the neighbors that extends this key is staying.
-    let unsafe = false;
-    for (let j = i + 1; j < keys.length && keys[j].startsWith(key); j++) {
-      if (!records.get(keys[j])?.expired) { unsafe = true; break; }
-    }
-    if (unsafe) continue;
-    // deletePrefix(fullKey): extension-neighbors are also expired → deleting them together is
-    // correct behavior; when the loop reaches them, del returns 0 → deleted isn't double-counted.
-    const n = await del(key);
-    result.deleted += n;
-    if (n > 0 && opts.markerFor) {
-      const item: LogItem = { id: entry.rec.id ?? key.slice(prefix.length), key, payload: entry.rec.payload, at: entry.rec.at };
-      const markers = opts.markerFor(item);
-      for (const m of Array.isArray(markers) ? markers : markers ? [markers] : []) {
-        result.deletedMarkers += await del(m);
-      }
-    }
-  }
-  return result;
+  // B11: the audit trail's lines are the store's `audit_log` rows (the writers, `appendAudit`), and every other
+  // namespace's lines are `ext_records` rows (durable-log.ts): the sweep is the store's SWEEP BY AGE, the namespace mapped
+  // to its table. Over the audit trail the platform's view sweeps every organization's lines and the root's, an
+  // organization's view deletes nothing and answers zeros (PL115d), and age is the store's clock when `now` is not given
+  // (G16). A marker `markerFor` names is the store record its key names (`consumeOnce`), deleted by its key.
+  // The journal's guarantees are asked as before (a sweep of an `appendLog` namespace, a marker's delete).
+  if (ns !== '__audit__' || opts.markerFor) assertJournalGuarantees(journal, ns === '__audit__' ? 'a deletion (purge, sweep, erasure)' : 'a sweep');
+  const s = await scopeOf(journal, 'sweepLog');
+  return s.store.system.sweepLog({
+    via: s.at.via, ns, olderThanMs: opts.olderThanMs,
+    ...(opts.now !== undefined ? { now: opts.now } : {}),
+    ...(opts.markerFor ? { markerFor: opts.markerFor as never, deleteMarker: (key: string) => deleteLogMarker(journal, key) } : {}),
+  });
 }
 
 export interface ThreadSweepOptions {
-  /** Threads whose last message is older than this (ms) are deleted. */
+  /** Threads whose last message is at least this old (ms) are deleted. */
   olderThanMs: number;
   /** Testability: "now" (default Date.now()). */
   now?: number;
@@ -838,7 +870,7 @@ export interface ThreadSweepResult {
   scanned: number;
   /** threadIds deleted via purgeThread. */
   purged: string[];
-  /** Number of threads whose age couldn't be measured (and were thus preserved) because none of their messages had a recognized ts field. */
+  /** Always 0: a thread's age is its `last_activity_at`, which every thread row has (kept for the result's shape). */
   keptNoTs: number;
   /**
    * Threads holding `xthr:` state (dedup markers, the thread idempotency window, semantic records
@@ -851,7 +883,7 @@ export interface ThreadSweepResult {
    * or a deployment that keeps chat history in BasicMemory so these ids are discoverable.
    */
   orphanThreadState: string[];
-  /** `xthr:` keys whose family this build does not know — see OrphanThreadState.unrecognisedKeys. */
+  /** Always empty: the sweep reads the store's columns, never a journal key (kept for the result's shape). */
   unrecognisedXthrKeys?: string[];
   /**
    * Threads old enough to go, kept because a run on them is still in flight (`purgeThread` takes a
@@ -861,46 +893,6 @@ export interface ThreadSweepResult {
   keptInFlight?: string[];
 }
 
-
-/** Reads a timestamp from a message. HONEST NOTE: BasicMemory doesn't timestamp messages itself
- *  (AI SDK's ModelMessage has no ts field) — only common fields added by the caller are recognized
- *  (`ts`/`at`/`createdAt`, an epoch-ms number or a parseable date string/Date). */
-function readMessageTs(msg: any): number | undefined {
-  if (!msg || typeof msg !== 'object') return undefined;
-  for (const field of ['ts', 'at', 'createdAt']) {
-    const v = msg[field];
-    if (typeof v === 'number' && Number.isFinite(v)) return v;
-    if (v instanceof Date && Number.isFinite(v.getTime())) return v.getTime();
-    if (typeof v === 'string') {
-      const parsed = Date.parse(v);
-      if (Number.isFinite(parsed)) return parsed;
-    }
-  }
-  return undefined;
-}
-
-/** Thread ids the memory port knows about, off `mem:` keys. Shared so the read-only orphan listing
- *  and the sweep cannot drift into two different answers to "which threads exist". */
-
-async function threadIdsFromMemory(
-  list: NonNullable<Journal['listKeys']>,
-  unrecognised?: string[],
-): Promise<Set<string>> {
-  const threadIds = new Set<string>();
-  for (const key of await list(MEM_PREFIX)) {
-    const owner = threadIdOfMemKey(key);
-    const matched = owner !== undefined;
-    if (owner !== undefined) threadIds.add(owner);
-    // A `mem:` key this build cannot read is REPORTED, the same way an unknown `xthr:` family is.
-    // The structural fix above (one shared leaf list) stops the drift at its source; this is what
-    // catches a writer that built the key by hand instead of going through memKey — and rag's
-    // semantic-memory does exactly that. Silence here is the expensive kind: the thread drops out of
-    // the known set and its live state gets reported as an orphan, with nothing on the report saying
-    // a key was skipped.
-    if (!matched) unrecognised?.push(key);
-  }
-  return threadIds;
-}
 
 /**
  * Thread-scoped state (`xthr:`) belonging to no thread the memory port knows — and therefore to no
@@ -929,116 +921,70 @@ export interface OrphanThreadState {
 }
 
 export async function listOrphanThreadState(journal: Journal): Promise<OrphanThreadState> {
-  const list = requireListKeys(journal);
-  const unrecognised: string[] = [];
-  const threadIds = await threadIdsFromMemory(list, unrecognised);
+  const threadIds = await knownThreads(journal, 'listOrphanThreadState');
   const orphans = new Set<string>();
-  for (const key of await list(XTHR_PREFIX)) {
-    const threadId = threadIdOfXthrKey(key);
-    if (threadId === undefined) { unrecognised.push(key); continue; }
-    if (!threadIds.has(threadId)) orphans.add(threadId);
-  }
-  return { threadIds: [...orphans], unrecognisedKeys: unrecognised };
+  for (const t of await storeThreadState(journal)) if (!threadIds.has(t)) orphans.add(t);
+  // The store keeps a thread's state in its own column, so no key is left unread: `unrecognisedKeys` is always empty
+  // (0.18 listed `xthr:` journal keys of a family it did not know; the store holds no key).
+  return { threadIds: [...orphans], unrecognisedKeys: [] };
 }
 
 /**
- * Sweeps BasicMemory and SemanticMemory threads: threads whose last message is older than the
- * threshold are permanently deleted via purgeThread (`mem:<threadId>:` prefix — messages + working
- * together; `sem:<threadId>:log`). A message is dated by its own `ts`/`at`/`createdAt`, else by when its
- * append was written (the journal log records that since 0.10 — an agent turn's messages carry no time).
- * Safe side: threads none of whose messages can be dated (no messages, or only messages appended by
- * 0.9 or earlier without a timestamp) are NOT deleted (`keptNoTs`).
- * Requires listKeys + deletePrefix (requireDelete pattern).
+ * The threads the sweep knows, and so the ones its orphan report leaves out: every thread of the store scope (its
+ * `threads` rows; a journal-kept memory's messages and working memory are the store's, B5-S3 and B12). `sweepThreads`
+ * and `listOrphanThreadState` read this one list, so the report names the same threads as the sweep. (0.18 also took
+ * the threads a `mem:` journal key named; the store holds no such key.)
+ */
+async function knownThreads(journal: Journal, where: string): Promise<Set<string>> {
+  const s = await memoryScopeOf(journal, where);
+  return new Set((await s.store.memory.listAllThreads({ ...s.at })).map((t) => t.id));
+}
+
+/**
+ * The threads whose STORE scope holds state (a call-mode call's duplicate markers and semantic records live there since
+ * B4 S2.2): read by the store's own column, so a thread id is never parsed out of a key. None without a store port.
+ */
+async function storeThreadState(journal: Journal): Promise<string[]> {
+  const s = await deletionStore(journal);
+  return s.store.memory.threadsWithState({ ...s.at });
+}
+
+/**
+ * Sweeps idle threads: the store's thread retention (`store.memory.sweepThreads`, A11): a `live` thread whose last
+ * activity (`threads.last_activity_at`: its last turn, append or change) is at least the threshold old is deleted with its
+ * runs and every row of the thread, a thread with no message included. Retention writes no tombstone (THE TOMBSTONE
+ * RULE: a run it removes may be started again under its id). Each thread's pick is repeated under its lock, so a turn
+ * that lands after the pick keeps it. A thread with a run in flight, held by an owner (a job, a trigger's fire, a
+ * batch item) or waiting on a person (suspended, an outcome question open, a call awaiting an answer: the run sweep's
+ * rule) is kept for a later round and named (`keptInFlight`). Requires a store port.
  *
- * THE DISCOVERY GAP, reported rather than silently closed (`orphanThreadState`).
+ * THE DISCOVERY GAP, reported rather than silently closed (`orphanThreadState`): a thread scope that holds state (a dup
+ * marker, a semantic record carrying its canonical sentence) with no `threads` row has no activity to age it by; it is
+ * listed, not deleted — `purgeThread` per id closes it.
  *
- * This is the only AGE-BASED sweep for thread state, and it finds threads by listing `mem:`. A
- * deployment that keeps chat history elsewhere — its own database, `@gnldev/memory`'s observational
- * store, or nothing at all because it uses `threadId` purely for idempotency — writes no `mem:` keys,
- * so its threads are not in that list. Measured: a run with a threadId and no BasicMemory left two
- * `xthr:` records (a dup marker and a semantic record carrying its canonical sentence) and this
- * function returned `{scanned: 0, purged: [], keptNoTs: 0}` — "nothing to do", not "I could not see
- * it". Unmeasured and clean produced the same numbers, which is the shape this field removes.
- *
- * It does NOT delete them, and that is a decision rather than an omission:
- *  - `purgeThread` takes `mem:` WITH `xthr:`, so sweeping a discovered-by-xthr thread on ITS age
- *    could delete chat history that is younger than the dedup state beside it.
- *  - Deleting more data than a previous version did is the one change a minor upgrade must not make
- *    on its own. The equivalent surprise on the question side is why the rule ladder is opt-in.
- *  - Ages here are not comparable: a `mem:` thread ages by its last MESSAGE, `xthr:` records age by
- *    their own `at` stamps, and picking one for the other is a policy the caller owns.
- *
- * TWO THINGS THIS LIST IS ALSO THE SIGNAL FOR, both measured:
- *  - `ttlMs` on `sideEffectDuplicates` is a READ-SIDE filter (an expired record stops being a
- *    candidate); it deletes nothing. A short ttl is not a retention policy.
- *  - `purgeResource` (the person-erasure surface) finds threads through the person's RUNS. Once
- *    those runs have been swept by `sweepRuns`, the threadId is no longer reachable and the
- *    erasure silently leaves this state behind. Measured: sweepRuns then purgeResource deleted 1 key
- *    and left the thread's canonical sentence in place; purgeResource alone cleared it.
- *    So erase people BEFORE their runs age out, or carry the thread ids yourself.
+ * Erase people BEFORE their runs age out, or carry the thread ids yourself: `purgeResource` finds threads through the
+ * person's runs and their owner column, and a thread this sweep took is no longer there to find.
  */
 export async function sweepThreads(journal: Journal, opts: ThreadSweepOptions): Promise<ThreadSweepResult> {
   refuseUnknownNames('sweepThreads', opts, SWEEP_THREADS_NAMES);
-  requireDelete(journal);
-  const list = requireListKeys(journal);
-  const now = opts.now ?? Date.now();
-
-  // Extract the thread set from keys under `mem:`. Keys with unrecognized suffixes don't contribute
-  // a threadId to the set (safe: only the recognized schema is swept), but if they belong to a
-  // recognized thread they still go with it via purgeThread's prefix delete.
-  const threadIds = await threadIdsFromMemory(list);
-  // SemanticMemory's threads (@gnldev/rag) keep their messages in `sem:<threadId>:log` — a thread with
-  // only that log is a thread too, and its messages date it.
-  for (const key of await list(SEMANTIC_LOG_PREFIX)) {
-    const t = threadIdOfSemKey(key);
-    if (t !== undefined) threadIds.add(t);
+  const s = await memoryScopeOf(journal, 'sweepThreads');
+  const result: ThreadSweepResult = { scanned: 0, purged: [], keptNoTs: 0, orphanThreadState: [], unrecognisedXthrKeys: [] };
+  const kept = new Set<string>();
+  // The store sweeps a bounded page of idle threads per call; the next call picks the next page. A page that purged
+  // nothing (every pick kept) ends the round, so a page of kept threads is not asked again.
+  const PAGE = 1000;
+  for (;;) {
+    const a = await s.store.memory.sweepThreads({ ...s.at, olderThanMs: opts.olderThanMs, ...(opts.now !== undefined ? { now: opts.now } : {}), limit: PAGE });
+    result.scanned += a.scanned;
+    result.purged.push(...a.purged);
+    for (const t of a.keptInFlight ?? []) kept.add(t);
+    if (a.scanned < PAGE || a.purged.length === 0) break;
   }
-
-  const result: ThreadSweepResult = { scanned: 0, purged: [], keptNoTs: 0, orphanThreadState: [] };
-  for (const threadId of threadIds) {
-    result.scanned++;
-    // Each message is dated by its own timestamp, else by when its append was written (the log
-    // records that — an agent turn's messages carry no time of their own). Keys come from the same
-    // builders the memories write with; an id they refuse is not read, and so not dated: kept.
-    const dated = async <T>(key: () => string, message: (e: T) => unknown) => {
-      let k: string;
-      try { k = key(); } catch { return []; }
-      return (await readJournalLogDated<T>(journal, k)).map(({ entry, appendedAt }) => readMessageTs(message(entry)) ?? appendedAt);
-    };
-    const stamps = [
-      ...(await dated<unknown>(() => memKey(threadId, 'messages'), (m) => m)),
-      ...(await dated<{ message?: unknown }>(() => semanticLogKey(threadId), (e) => e?.message)),
-    ].filter((t): t is number => t !== undefined);
-    if (stamps.length === 0) {
-      result.keptNoTs++; // age can't be measured → safe side: preserve
-      continue;
-    }
-    const lastActivity = Math.max(...stamps);
-    if (now - lastActivity > opts.olderThanMs) {
-      // A thread delete takes its runs (model.ts), so a thread with a run still executing is kept for a
-      // later round rather than pulled out from under it — named, not silently skipped.
-      try {
-        await purgeThreadPlan(journal, threadId, {}, false);
-      } catch (e) {
-        if (!(e instanceof ThreadRunsInFlightError)) throw e;
-        (result.keptInFlight ??= []).push(threadId);
-        continue;
-      }
-      result.purged.push(threadId);
-    }
-  }
-
-  // AFTER the sweep, so a thread this round just purged is not reported as orphaned. What is left
-  // under `xthr:` with no `mem:` sibling is state no age-based sweep can reach.
-  const orphans = new Set<string>();
-  const unrecognisedXthr: string[] = [];
-  for (const key of await list(XTHR_PREFIX)) {
-    const threadId = threadIdOfXthrKey(key);
-    if (threadId === undefined) { unrecognisedXthr.push(key); continue; }
-    if (!threadIds.has(threadId)) orphans.add(threadId);
-  }
-  result.orphanThreadState = [...orphans];
-  if (unrecognisedXthr.length) result.unrecognisedXthrKeys = unrecognisedXthr;
+  if (kept.size) result.keptInFlight = [...kept];
+  // AFTER the sweep, so a thread this round just purged is not reported as orphaned: what is left in a thread scope the
+  // store holds no thread row for is state no age-based sweep can reach.
+  const known = await knownThreads(journal, 'sweepThreads');
+  result.orphanThreadState = (await storeThreadState(journal)).filter((t) => !known.has(t));
   return result;
 }
 
@@ -1072,6 +1018,22 @@ export interface RetentionSweepSummary {
   purgedRuns: number;
   /** Total number of log entries deleted this round (if logSweep was given). */
   deletedLog: number;
+  /** Expired cache entries removed this round (the maintenance pass; the platform's view only, else 0). */
+  expiredCache: number;
+  /** Batch purges a crash left unfinished, finished this round (their batch ids; the platform's view only). */
+  finishedBatchPurges: string[];
+}
+
+/**
+ * The maintenance pass's batch step: every `purgeBatch` a crash left unfinished (a `purging` row), in every organization
+ * the store holds and the root, finished (as calling `purgeBatch` again would). The platform's view only (an unbound
+ * port); any bound view does nothing.
+ */
+async function finishBatchPurges(journal: unknown): Promise<string[]> {
+  const s = await scopeOf(journal, 'createRetentionSweeper');
+  if (s.at.orgId === undefined) return []; // a bound view: an organization's (or the root's own) is not the platform's
+  const orgs = (await s.store.owners.listOrganizations({ via: s.at.via })).map((o) => o.orgId);
+  return [...(await s.store.queue.passBatchPurges({ ...s.at, orgs })).finished];
 }
 
 export interface RetentionSweeper extends PollLoop {
@@ -1094,6 +1056,7 @@ export function createRetentionSweeper(
   const journal = operatorJournal(journalArg);
   refuseUnknownNames('createRetentionSweeper', opts, RETENTION_SWEEPER_NAMES);
   refuseUnknownNames('createRetentionSweeper: sweep', opts.sweep, SWEEP_RUNS_NAMES);
+  assertTombstoneTtl(opts.sweep.tombstoneTtlMs, 'createRetentionSweeper: sweep');
   for (const t of [opts.logSweep ?? []].flat()) refuseUnknownNames('createRetentionSweeper: logSweep', t, LOG_SWEEP_TARGET_NAMES);
   const intervalMs = opts.intervalMs ?? 60 * 60_000;
   const logTargets = opts.logSweep ? (Array.isArray(opts.logSweep) ? opts.logSweep : [opts.logSweep]) : [];
@@ -1116,13 +1079,31 @@ export function createRetentionSweeper(
         opts.onError?.(err);
       }
     }
-    return { purgedRuns, deletedLog };
+    // THE MAINTENANCE PASS (B11): the store's background steps, each on its own (one failing does not stop the others,
+    // its error goes to `onError` as the steps above), on the platform's view only (an organization's view does nothing).
+    // A journal with no store behind it (no port) holds no store rows to maintain: the steps are not taken; its other
+    // steps report their own refusal above.
+    let expiredCache = 0;
+    let finishedBatchPurges: string[] = [];
+    if (portIfAny(journal) !== undefined) {
+      try {
+        expiredCache = await sweepExpiredCacheEverywhere(journal, 'createRetentionSweeper');
+      } catch (err) {
+        opts.onError?.(err);
+      }
+      try {
+        finishedBatchPurges = await finishBatchPurges(journal);
+      } catch (err) {
+        opts.onError?.(err);
+      }
+    }
+    return { purgedRuns, deletedLog, expiredCache, finishedBatchPurges };
   }
 
   const loop = createPollLoop(
     async () => {
       const summary = await runOnce();
-      return summary.purgedRuns + summary.deletedLog > 0;
+      return summary.purgedRuns + summary.deletedLog + summary.expiredCache + summary.finishedBatchPurges.length > 0;
     },
     { pollMs: intervalMs, backoff: false },
   );

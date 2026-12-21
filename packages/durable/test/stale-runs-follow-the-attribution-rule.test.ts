@@ -1,32 +1,42 @@
-// Every store dates the same runs for retention: the runs `runRecordOf` names, the outcome-only run included.
+// Every store dates the same runs for retention: an outcome-only run, a run with only its birth, and a run with steps are all
+// aged by the run's own record on the store and are all swept.
 //
-// A run canceled before it started has one record, its outcome. The SQL stores list it (its outcome write
-// creates its row) and date it; the in-memory store's stale-run scan kept its own copy of the
-// record → run rule, without the outcome, so that run was never stale there and retention never swept it.
-// The rule now has one owner (`runRecordOf`), and the scan reads it.
-import { it, expect, vi, afterEach } from 'vitest';
-import { newDb } from 'pg-mem';
-import { InMemoryJournal } from '../src/journal.js';
-import { stampFormat } from '../src/format.js';
+// A run canceled before it started has one record, its ending. The SQL stores list it (its ending creates its row) and date it;
+// the in-memory store's stale-run scan once kept its own copy of the record → run rule, without the outcome, so that run was
+// never stale there and retention never swept it. The rule has one owner on the store now (a run is a `runs` row, dated by the
+// store's clock), and retention (`sweepRuns`) reads it. (`listStaleRuns` and the journal's lock keys are gone with the key-value
+// port, CHANGELOG "its key methods are gone (K34), as are `listStaleRuns`": there is no key that is not a run.)
+// Stores: InMemory, Sqlite; with GNL_PG_URL a real Postgres (pg-mem is refused), one fresh database per store.
+import { it, expect } from 'vitest';
+import { InMemoryStorage, sweepRuns } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
-
-afterEach(() => { vi.restoreAllMocks(); });
+import { scopeOf } from '../src/store-scope.js';
+import { seedRun, seedModelStep } from './store-seed.js';
+import { age } from './store/cancel/fixture.js';
+import { freshPostgresDatabase } from './real-backends.js';
 
 const STORES: Array<[string, () => any]> = [
-  ['InMemory', () => new InMemoryJournal()],
-  ['Sqlite', () => new SqliteStorage(':memory:').runs],
-  ['Postgres (pg-mem)', () => { const { Pool } = newDb().adapters.createPg(); return new PostgresStorage({ pool: new Pool() }).runs; }],
+  ['InMemory', () => new InMemoryStorage()],
+  ['Sqlite', () => new SqliteStorage(':memory:')],
 ];
+if (process.env.GNL_PG_URL) STORES.push(['Postgres (real)', async () => new PostgresStorage({ connectionString: await freshPostgresDatabase(process.env.GNL_PG_URL!) })]);
 
-it.each(STORES)('%s: an outcome-only run, a run with only its :input and a run with steps are all dated — a lock key is not a run', async (_name, make) => {
-  const j = make();
-  const old = Date.now() - 60_000;
-  vi.spyOn(Date, 'now').mockReturnValue(old);
-  await j.put('never:outcome', { status: 'canceled', at: old });
-  await j.put('early:input', stampFormat({ at: old, prompt: 'x' }));
-  await j.put('steps:model:0', { text: 'a' });
-  await j.put('nothing:lock', { at: old });
-  vi.restoreAllMocks();
-  expect((await j.listStaleRuns(Date.now() - 1_000)).sort()).toEqual(['early', 'never', 'steps']);
+it.each(STORES)('%s: an outcome-only run, a run with only its birth and a run with steps are all dated and swept', async (_name, make) => {
+  const storage = await make();
+  const j = storage.runs;
+  const s = await scopeOf(j, 'test');
+  // An outcome-only run: admitted, then canceled before any step.
+  await seedRun(j, 'never');
+  await s.store.cancel.cancelRun({ ...s.at, runId: 'never' } as never);
+  // A run with only its birth.
+  await seedRun(j, 'early');
+  // A run with a step.
+  await seedModelStep(j, 'steps', { content: [], finishReason: 'stop' }, { end: 'open' });
+  for (const runId of ['never', 'early', 'steps']) await age(s.store, s.at.orgId ?? '', runId, 60_000, ['last_activity_at', 'created_at', 'ended_at']);
+  const listed = (await j.listRuns({ limit: 100 })).items.map((r: any) => r.runId).sort();
+  expect(listed, 'the three runs existed').toEqual(['early', 'never', 'steps']);
+  const res = await sweepRuns(j, { olderThanMs: 1_000, keepSuspended: false });
+  expect(res.purged.sort()).toEqual(['early', 'never', 'steps']);
+  expect((await j.listRuns({ limit: 100 })).items).toEqual([]);
 });

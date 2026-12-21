@@ -2,25 +2,21 @@
 // + the OpenAPI spec includes the workflow paths. createGnl goes durable via listWorkflows/runWorkflow.
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '@gnldev/durable';
+import { workflow, step } from '@gnldev/workflow';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
 
-// Minimal structural WorkflowLike (satisfies the registry's structural type): 2 steps, writes to the journal.
+// A real two-step workflow: the engine records each step's output on the store.
 function makeWorkflow() {
-  return {
-    build: () => [{ id: 'fetch' }, { id: 'summarize' }],
-    run: async (input: any, ctx: { runId: string; journal: any }) => {
-      await ctx.journal.put(`${ctx.runId}:wf:fetch`, { fetched: input?.q });
-      await ctx.journal.put(`${ctx.runId}:wf:summarize`, { summary: `summary: ${input?.q}` });
-      return { done: true, echo: input };
-    },
-  };
+  return workflow<any>()
+    .then(step('fetch', async (input: any) => ({ fetched: input?.q })))
+    .then(step('summarize', async (prev: any) => ({ done: true, echo: { q: prev.fetched } })));
 }
 
 describe('#4 auto-REST — workflows', () => {
   it('GET /workflows + POST /workflows/:name/run (durable) + OpenAPI workflow path', async () => {
     const journal = new InMemoryJournal();
-    const api = createRestApi({ journal, workflows: { research: makeWorkflow() } });
+    const api = createRestApi({ journal, workflows: { research: makeWorkflow() } }, { allowOpenAccess: true });
     const json = (r: Response) => r.json() as any;
 
     // GET /workflows → metadata (name + steps)
@@ -57,7 +53,7 @@ describe('#4 auto-REST — workflows', () => {
 
   it('does not generate an OpenAPI workflow path when there are no workflows', async () => {
     const journal = new InMemoryJournal();
-    const api = createRestApi({ journal, agents: {} });
+    const api = createRestApi({ journal, agents: {} }, { allowOpenAccess: true });
     const spec = (await (await call(api, '/openapi.json')).json()) as any;
     expect(spec.paths['/workflows']).toBeUndefined();
   });

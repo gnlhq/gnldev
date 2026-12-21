@@ -19,7 +19,7 @@ const call = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'pur
 
 async function rpc(opts: Record<string, unknown>, headers: Record<string, string>, body: unknown = call) {
   const ran: string[] = [];
-  const server = createMcpServer({ tools: { purge: { description: 'purge', execute: async () => { ran.push('purge'); return 'ok'; } } }, ...opts } as any);
+  const server = createMcpServer({ tools: { purge: { description: 'purge', execute: async () => { ran.push('purge'); return 'ok'; } } }, allowOpenAccess: true, ...opts } as any);
   const { WebStandardStreamableHTTPServerTransport } = (await import('@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js')) as any;
   const t = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   await serveMcp(server, t);

@@ -34,11 +34,11 @@ describe('the registry and scoreRun build one sample for a run', () => {
     const judge: Scorer = { name: 'rel', score: () => { calls++; return { score: 0.9 }; } };
     const gnl = createGnl({ journal, agents: { a: { model: echoModel(), scorers: [judge] } } });
     await gnl.run('a', { runId: 'x1', prompt: 'capital of France?' });
-    const memo = await journal.get('x1:proc:eval:rel');
     const r = await scoreRun(journal, 'x1', [judge]);
     expect(calls).toBe(1);
     expect(r.scores.rel.score).toBe(0.9);
-    expect(await journal.get('x1:proc:eval:rel')).toEqual(memo);
+    expect((await scoreRun(journal, 'x1', [judge])).scores).toEqual(r.scores); // the memo stands: no second judging, no overwrite
+    expect(calls).toBe(1);
   });
 
   it('SIBLING: a run started with `messages` — both runners read the same question', async () => {

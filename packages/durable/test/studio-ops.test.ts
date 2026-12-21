@@ -3,8 +3,9 @@ import { describe, it, expect } from 'vitest';
 import { stepCountIs } from 'ai';
 import { createStudioApi } from '../../studio/src/server.js';
 import { bearerAuth } from '../../studio/src/auth.js';
-import { InMemoryJournal } from '../src/journal.js';
-import { runDurable } from '../src/run.js';
+// The journal and the run come from the same @gnldev/durable Studio is built against (its `dist`): the store's
+// port of a journal is known only to the module that made it, and Studio prices a run through that port.
+import { InMemoryJournal, runDurable } from '@gnldev/durable';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 import { call } from './call.js';
 
@@ -20,7 +21,7 @@ const get = (api: any, p: string, h?: any) => call(api, p, h ? { headers: h } : 
 
 describe('studio v2 ops endpoints', () => {
   it('/runs/:id/cost + /trace (timed span) + /metrics', async () => {
-    const api = createStudioApi({ reader: await seed() });
+    const api = createStudioApi({ allowOpenAccess: true, reader: await seed() });
     const cost = await get(api, '/runs/r1/cost');
     expect(cost.modelCalls).toBe(2);
     expect(cost.toolCalls).toBe(1);
@@ -36,7 +37,7 @@ describe('studio v2 ops endpoints', () => {
   });
 
   it('/runs/:id/diff: messages added at step N', async () => {
-    const api = createStudioApi({ reader: await seed() });
+    const api = createStudioApi({ allowOpenAccess: true, reader: await seed() });
     const d1 = await get(api, '/runs/r1/diff?step=1');
     expect(d1.added.length).toBeGreaterThanOrEqual(1); // first model step was added
     expect(d1.step).toBe(1);

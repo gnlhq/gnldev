@@ -61,7 +61,7 @@ describe.each(TARGETS)('a frozen process keeps its direct claim — %s', (_name,
     const t = await make();
     // The schema exists before P writes (P and this process would otherwise race to create it).
     const mine = t.open();
-    await mine.runs.get('warm');
+    await mine.runs.readRun('warm');
     const dir = mkdtempSync(join(tmpdir(), 'gnl-frozen-fx-'));
     ends.push(() => rmSync(dir, { recursive: true, force: true }));
     const effects = join(dir, 'effects');
@@ -101,7 +101,7 @@ describe.skipIf(!PG_URL || !TXPOOL_URL)('a store reached through a transaction-m
     const pooled = at(TXPOOL_URL!);
     const storage = new PostgresStorage({ connectionString: pooled });
     ends.push(() => storage.close());
-    await storage.runs.get('warm');
+    await storage.runs.readRun('warm');
     return { pooled, direct: at(PG_URL!), storage };
   };
   const call = (storage: PostgresStorage, count: () => void) => durableTool(

@@ -381,7 +381,7 @@ describe('the boot warning', () => {
 
   it('is printed when the host turns on per-organization scoping', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    createStudioApi({ reader: new InMemoryJournal(), org: {}, ...hosts() } as never);
+    createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), org: {}, ...hosts() } as never);
 
     const printed = warn.mock.calls.flat().map(String).join('\n');
     for (const what of ['queue', 'cache', 'vectors', 'workflowStore']) {
@@ -391,7 +391,7 @@ describe('the boot warning', () => {
 
   it('is not printed for stores passed as a function of the organization', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    createStudioApi({ reader: new InMemoryJournal(), org: {}, ...hosts(true) } as never);
+    createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), org: {}, ...hosts(true) } as never);
 
     expect(warn.mock.calls.flat().filter((m) => String(m).includes('are refused')),
       'a host that gave a store per organization was warned anyway').toEqual([]);

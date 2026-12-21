@@ -1,0 +1,185 @@
+{
+ "runId": "r018-y1",
+ "store": "pg",
+ "action": "suspend",
+ "effects": "payCard-body 1790429\nbank-charged 1790429\n",
+ "seen": "{\"id\":\"consumed-failure-dedup-a\",\"pid\":1790429,\"results\":0,\"seen\":\"{}\"}\n{\"id\":\"consumed-failure-dedup-a\",\"pid\":1790429,\"results\":1,\"seen\":\"{\\\"payCard\\\":{\\\"type\\\":\\\"error-text\\\",\\\"value\\\":\\\"Error: payCard failed before charging: the card network refused\\\"}}\"}\n",
+ "tables": {
+  "gnl_run_journal": [
+   {
+    "key": "thread:records:v1",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"at\":1794713474120,\"firstContact\":true}}",
+    "created_at": "1794713474120",
+    "owner": null,
+    "ord": "2"
+   },
+   {
+    "key": "thread:th-y1:owner",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"at\":1794713474122,\"resourceId\":\"u-y1\"}}",
+    "created_at": "1794713474122",
+    "owner": "u-y1",
+    "ord": "3"
+   },
+   {
+    "key": "r018-y1:input",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"at\":1794713474139,\"prompt\":\"pay for A-1 and ship it\",\"messages\":null,\"system\":null,\"threadId\":\"th-y1\",\"resourceId\":\"u-y1\",\"hash\":\"689e1cf1d680f805\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794713474126",
+    "owner": null,
+    "ord": "4"
+   },
+   {
+    "key": "r018-y1:outcome",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"running\",\"at\":1794713474134,\"attempt\":1794713474132}}",
+    "created_at": "1794713474134",
+    "owner": null,
+    "ord": "5"
+   },
+   {
+    "key": "r018-y1:cfg:limits",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"sideEffectDuplicates\":{\"action\":\"suspend\",\"scope\":\"thread\"}}}",
+    "created_at": "1794713474143",
+    "owner": null,
+    "ord": "7"
+   },
+   {
+    "key": "r018-y1:proc:__gnl_model_claim:0",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794713474177,\"reqHash\":\"25c6df66dca06123\"}}",
+    "created_at": "1794713474173",
+    "owner": null,
+    "ord": "8"
+   },
+   {
+    "key": "r018-y1:model:0",
+    "run_id": "r018-y1",
+    "kind": "model",
+    "suspended": false,
+    "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-card.gnl-3wm3qtie-0-0\",\"toolName\":\"payCard\",\"input\":\"{\\\"order\\\":\\\"A-1\\\",\\\"amount\\\":50}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"consumed-failure-dedup-a\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794713474175",
+    "owner": null,
+    "ord": "9"
+   },
+   {
+    "key": "r018-y1:tool:call-card.gnl-3wm3qtie-0-0",
+    "run_id": "r018-y1",
+    "kind": "tool",
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"failed\",\"error\":\"Error: payCard failed before charging: the card network refused\",\"attempts\":1,\"sideEffect\":true,\"toolName\":\"payCard\",\"idempotencyKey\":\"r018-y1:call-card.gnl-3wm3qtie-0-0\",\"_v\":2}}",
+    "created_at": "1794713474192",
+    "owner": null,
+    "ord": "10"
+   },
+   {
+    "key": "xthr:th-y1:dup-payCard-9fe1a1c7ea7d3561",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"firstToolCallId\":\"call-card.gnl-3wm3qtie-0-0\",\"firstRunId\":\"r018-y1\",\"at\":1794713474210,\"released\":true}}",
+    "created_at": "1794713474196",
+    "owner": null,
+    "ord": "11"
+   },
+   {
+    "key": "xid:res:u-y1:payCard:3f6ba4db7de6bae6",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"v\":1,\"toolName\":\"payCard\",\"identity\":{},\"amounts\":{},\"first\":{\"runId\":\"r018-y1\",\"toolCallId\":\"call-card.gnl-3wm3qtie-0-0\",\"at\":1794713474211},\"released\":true}}",
+    "created_at": "1794713474198",
+    "owner": null,
+    "ord": "12"
+   },
+   {
+    "key": "r018-y1:proc:__gnl_limits_state",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"lastToolName\":\"payBank\",\"lastArgsHash\":\"9fe1a1c7ea7d3561\",\"consecutiveRepeats\":1,\"subRunIds\":[\"call-card.gnl-3wm3qtie-0-0\",\"call-ship.gnl-3wm3qtie-1-1\",\"call-bank.gnl-3wm3qtie-1-0\"]}}",
+    "created_at": "1794713474205",
+    "owner": null,
+    "ord": "13"
+   },
+   {
+    "key": "r018-y1:proc:__gnl_model_claim:1",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794713474219,\"reqHash\":\"7ff2c1f95c57d295\"}}",
+    "created_at": "1794713474216",
+    "owner": null,
+    "ord": "14"
+   },
+   {
+    "key": "r018-y1:model:1",
+    "run_id": "r018-y1",
+    "kind": "model",
+    "suspended": false,
+    "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-bank.gnl-3wm3qtie-1-0\",\"toolName\":\"payBank\",\"input\":\"{\\\"order\\\":\\\"A-1\\\",\\\"amount\\\":50}\"},{\"type\":\"tool-call\",\"toolCallId\":\"call-ship.gnl-3wm3qtie-1-1\",\"toolName\":\"ship\",\"input\":\"{\\\"order\\\":\\\"A-1\\\",\\\"amount\\\":50}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"consumed-failure-dedup-a\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794713474218",
+    "owner": null,
+    "ord": "15"
+   },
+   {
+    "key": "r018-y1:tool:call-ship.gnl-3wm3qtie-1-1",
+    "run_id": "r018-y1",
+    "kind": "tool",
+    "suspended": true,
+    "value": "{\"json\":{\"status\":\"suspended\",\"output\":{\"__gnl_suspend\":{\"toolCallId\":\"call-ship.gnl-3wm3qtie-1-1\",\"toolName\":\"ship\",\"args\":{\"order\":\"A-1\",\"amount\":50},\"reason\":\"'ship' requires explicit confirmation before it runs.\",\"kind\":\"confirm\",\"needs\":\"confirm\"}},\"toolName\":\"ship\",\"idempotencyKey\":\"r018-y1:call-ship.gnl-3wm3qtie-1-1\",\"_v\":2}}",
+    "created_at": "1794713474223",
+    "owner": null,
+    "ord": "16"
+   },
+   {
+    "key": "r018-y1:tool:call-bank.gnl-3wm3qtie-1-0",
+    "run_id": "r018-y1",
+    "kind": "tool",
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"succeeded\",\"output\":{\"paid\":\"bank\"},\"argsHash\":\"9fe1a1c7ea7d3561\",\"toolName\":\"payBank\",\"idempotencyKey\":\"r018-y1:call-bank.gnl-3wm3qtie-1-0\",\"resolvedToolCallIds\":[\"call-bank.gnl-3wm3qtie-1-0\"],\"resolvedBy\":[{\"runId\":\"r018-y1\",\"toolCallId\":\"call-bank.gnl-3wm3qtie-1-0\"}],\"_v\":2}}",
+    "created_at": "1794713474225",
+    "owner": null,
+    "ord": "17"
+   },
+   {
+    "key": "xthr:th-y1:dup-payBank-9fe1a1c7ea7d3561",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"firstToolCallId\":\"call-bank.gnl-3wm3qtie-1-0\",\"firstRunId\":\"r018-y1\",\"at\":1794713474232}}",
+    "created_at": "1794713474227",
+    "owner": null,
+    "ord": "18"
+   }
+  ],
+  "gnl_runs": [
+   {
+    "run_id": "r018-y1",
+    "model_steps": 2,
+    "tool_calls": 3,
+    "suspended_count": 1,
+    "outcome": "running",
+    "status": "suspended",
+    "created_at": "1794713474129",
+    "updated_at": "1794713474230",
+    "thread_id": "th-y1",
+    "resource_id": "u-y1"
+   }
+  ]
+ }
+}

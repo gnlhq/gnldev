@@ -31,18 +31,21 @@ describe('describeProtections — what the config actually turned on', () => {
     // imply they do (policy-matrix.ts: "Workflow/lock/strictInput kapıları bu ikisine GELMEZ").
     expect(row(rows, 'strictInput').mark).toBe('off');
     expect(row(rows, 'actorLock').mark).toBe('off');
-    expect(row(rows, 'tombstonePolicy').mark).toBe('off');
+    // K-7a: a swept id is refused on every profile — the tombstone is not a hardness package.
+    expect(row(rows, 'tombstonePolicy')).toMatchObject({ mark: 'on', from: 'default' });
   });
 
-  it("preset: 'critical' → the three overlay-written rows read `from: 'preset'`, not 'explicit'", () => {
+  it("preset: 'critical' → the two overlay-written rows read `from: 'preset'`, not 'explicit'", () => {
     // The honesty this column exists for. Nobody wrote `strictInput` anywhere; the profile did, per
     // call, in registry.ts's run(). Reporting that as 'explicit' would credit the author with a
-    // decision they did not make — and hide that removing the preset removes all three.
+    // decision they did not make — and hide that removing the preset removes both. (The third row of this
+    // kind, `tombstonePolicy`, stopped being the profile's in K-7a: every profile refuses a swept id.)
     const rows = describeProtections({ journal: journal(), preset: 'critical' });
-    for (const id of ['strictInput', 'actorLock', 'tombstonePolicy'] as const) {
+    for (const id of ['strictInput', 'actorLock'] as const) {
       expect(row(rows, id).mark).toBe('on');
       expect(row(rows, id).from).toBe('preset');
     }
+    expect(row(rows, 'tombstonePolicy')).toMatchObject({ mark: 'on', from: 'default' });
     expect(row(rows, 'tombstonePolicy').value).toContain('reject');
   });
 

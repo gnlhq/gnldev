@@ -19,6 +19,7 @@
 // real-provider.test.ts asserts the same property against the live provider when a key is present.
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
+import { seedModelStep } from './store-seed.js';
 import { getRunCost, toTraceSpans } from '../src/cost.js';
 
 const MODEL = 'stepfun-ai/step-3.7-flash';
@@ -58,8 +59,7 @@ const generateRecord = () => ({
 describe('pricing a streamed step', () => {
   it('attributes the step to the model that produced it, not to \'unknown\'', async () => {
     const j = new InMemoryJournal();
-    await j.put('s1:input', { prompt: 'hi' });
-    await j.put('s1:model:0', streamRecord());
+    await seedModelStep(j, 's1', streamRecord());
 
     const cost = await getRunCost(j, 's1', { pricing: PRICING });
     expect(Object.keys(cost.byModel), 'the streamed step was attributed to a model').toEqual([MODEL]);
@@ -69,12 +69,10 @@ describe('pricing a streamed step', () => {
   it('prices a stream and a generate of the same size the same', async () => {
     // The two records carry identical usage, so any difference is the identity lookup and nothing else.
     const js = new InMemoryJournal();
-    await js.put('s2:input', { prompt: 'hi' });
-    await js.put('s2:model:0', streamRecord());
+    await seedModelStep(js, 's2', streamRecord());
 
     const jg = new InMemoryJournal();
-    await jg.put('g2:input', { prompt: 'hi' });
-    await jg.put('g2:model:0', generateRecord());
+    await seedModelStep(jg, 'g2', generateRecord());
 
     const s = await getRunCost(js, 's2', { pricing: PRICING });
     const g = await getRunCost(jg, 'g2', { pricing: PRICING });
@@ -87,8 +85,7 @@ describe('pricing a streamed step', () => {
     // ordinary (every mock in this suite is one); what matters is that it is REPORTED as unpriced
     // rather than silently costing zero under a real model's name.
     const j = new InMemoryJournal();
-    await j.put('s3:input', { prompt: 'hi' });
-    await j.put('s3:model:0', streamRecord());
+    await seedModelStep(j, 's3', streamRecord());
 
     const cost = await getRunCost(j, 's3', { pricing: {} });
     expect(Object.keys(cost.byModel)).toEqual([MODEL]); // identity is still recovered
@@ -112,8 +109,7 @@ describe('pricing a streamed step', () => {
 describe('tracing a streamed step', () => {
   it('reports the real token counts, not zeros', async () => {
     const j = new InMemoryJournal();
-    await j.put('t1:input', { prompt: 'hi' });
-    await j.put('t1:model:0', streamRecord());
+    await seedModelStep(j, 't1', streamRecord());
 
     const span = (await toTraceSpans(j, 't1')).find((s) => s.kind === 'model');
     expect(span, 'no model span was produced at all').toBeDefined();
@@ -125,8 +121,7 @@ describe('tracing a streamed step', () => {
     // Undefined here is not merely a blank field: gen_ai.response.model is how a backend groups spend
     // by model, so every streamed span landed in the same nameless bucket.
     const j = new InMemoryJournal();
-    await j.put('t2:input', { prompt: 'hi' });
-    await j.put('t2:model:0', streamRecord());
+    await seedModelStep(j, 't2', streamRecord());
 
     const span = (await toTraceSpans(j, 't2')).find((s) => s.kind === 'model');
     expect(span!.attributes['gen_ai.response.model']).toBe(MODEL);
@@ -134,8 +129,7 @@ describe('tracing a streamed step', () => {
 
   it('carries the finish reason, which also only lived on the generate shape', async () => {
     const j = new InMemoryJournal();
-    await j.put('t3:input', { prompt: 'hi' });
-    await j.put('t3:model:0', streamRecord());
+    await seedModelStep(j, 't3', streamRecord());
 
     const span = (await toTraceSpans(j, 't3')).find((s) => s.kind === 'model');
     expect(span!.attributes['gen_ai.response.finish_reason'], 'a streamed step traced with no finish reason').toBe('stop');
@@ -146,12 +140,10 @@ describe('tracing a streamed step', () => {
     // reason, so every gen_ai attribute must match. A future reader that learns one shape and not the
     // other fails here without anyone having to predict which field it forgot.
     const js = new InMemoryJournal();
-    await js.put('t4:input', { prompt: 'hi' });
-    await js.put('t4:model:0', streamRecord());
+    await seedModelStep(js, 't4', streamRecord());
 
     const jg = new InMemoryJournal();
-    await jg.put('g4:input', { prompt: 'hi' });
-    await jg.put('g4:model:0', generateRecord());
+    await seedModelStep(jg, 'g4', generateRecord());
 
     const s = (await toTraceSpans(js, 't4')).find((x) => x.kind === 'model')!;
     const g = (await toTraceSpans(jg, 'g4')).find((x) => x.kind === 'model')!;
@@ -162,8 +154,7 @@ describe('tracing a streamed step', () => {
     // The opposite direction, so the fix cannot be read as "always produce numbers". A corrupt or
     // half-written record must not be traced as a real step that used no tokens.
     const j = new InMemoryJournal();
-    await j.put('t5:input', { prompt: 'hi' });
-    await j.put('t5:model:0', { parts: [{ type: 'stream-start', warnings: [] }], rest: {} });
+    await seedModelStep(j, 't5', { parts: [{ type: 'stream-start', warnings: [] }], rest: {} });
 
     const span = (await toTraceSpans(j, 't5')).find((x) => x.kind === 'model')!;
     expect(span.attributes['gen_ai.response.model']).toBeUndefined();

@@ -144,10 +144,6 @@ function listsRun(body: string, runId: string): boolean {
 
 function world() {
   const storage = new InMemoryStorage();
-  const runs = storage.runs as any;
-  const fail = new Set<string>();
-  const g = runs.get.bind(runs);
-  runs.get = async (k: string) => { if ([...fail].some((f) => k.endsWith(f))) throw new Error('EIO (injected)'); return g(k); };
   const config: any = {
     storage,
     // Memory from each organization's own storage (the documented factory form). An explicit `memory`
@@ -170,9 +166,77 @@ function world() {
   };
   const gnls = new Map<string, any>();
   const gnlOf = (org: string) => gnls.get(org) ?? gnls.set(org, createGnl(scoped(org).config)).get(org);
-  return { storage, runs, fail, config, scoped, gnlOf, lazy: new Map<string, unknown>() };
+  return { storage, config, scoped, gnlOf, lazy: new Map<string, unknown>() };
 }
 type W = ReturnType<typeof world>;
+
+// ── the store behind the world ──────────────────────────────────────────────────────────────────
+// A run's row, its owner and its frozen request live on the store (`runs`, `run_details`), not in the journal.
+const STORE_LINK = Symbol.for('@gnldev/durable.storeLink');
+const STORE_ENGINE = Symbol.for('@gnldev/durable.storeEngine');
+type Sql = {
+  query(text: string, args: unknown[]): Promise<{ rows: Array<Record<string, unknown>>; rowCount?: number }>;
+  dialect: { table(name: string): string; boolParam(p: string): string };
+};
+/** The store's connection behind the world's storage: the structural read `auth-ee` makes (store/link.ts). */
+const sqlOf = (w: W): Promise<Sql> => { const runs = w.storage.runs as any; return runs[STORE_LINK](runs)[STORE_ENGINE](); };
+const plain = (v: unknown) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? Number(x) : x instanceof Uint8Array ? Buffer.from(x).toString('hex') : x));
+/** The run ids the store holds in the target's organization. */
+async function runIdsOf(w: W): Promise<string[]> {
+  const e = await sqlOf(w);
+  return (await e.query(`SELECT run_id FROM ${e.dialect.table('runs')} WHERE org_id = $1`, [ORG])).rows.map((x) => String(x.run_id));
+}
+/** Whether the store holds, in organization `org`, a run (`runs`) or a thread (`gnl_threads`) under this id. */
+async function storeHoldsIn(w: W, org: string, col: 'run_id' | 'thread_id', id: string): Promise<boolean> {
+  const e = await sqlOf(w);
+  const runs = (await e.query(`SELECT 1 AS x FROM ${e.dialect.table('runs')} WHERE org_id = $1 AND ${col} = $2`, [org, id])).rows.length > 0;
+  if (runs || col === 'run_id') return runs;
+  return (await e.query(`SELECT 1 AS x FROM ${e.dialect.table('threads')} WHERE org_id = $1 AND thread_id = $2`, [org, id])).rows.length > 0;
+}
+/** The ONE run a birth started since `before` (and that `which` names): what a birth that composes its own id produced. */
+async function bornSince(w: W, before: string[], which: (id: string) => boolean = () => true): Promise<string> {
+  const born = (await runIdsOf(w)).filter((id) => !before.includes(id) && which(id));
+  if (born.length !== 1) throw new Error(`expected one run born, the store holds ${plain(born)}`);
+  return born[0]!;
+}
+/**
+ * "The owner record is missing, the run's rows are present" in the store's own form: the run the upgrade moves
+ * from a journal that holds its rows and no `:input` record (store/upgrade/runs.ts U-3, `recordless`) — its `runs`
+ * row with owner staff and `owner_recorded` false, never admitted, and no `run_details` row. Deleting the `runs`
+ * row instead is the plain `missing` state (the other rows do not go with it, and nothing reads them as a run).
+ */
+async function loseOwnerRecord(w: W, runId: string): Promise<void> {
+  const e = await sqlOf(w);
+  const t = (n: string) => e.dialect.table(n);
+  await e.query(`DELETE FROM ${t('run_details')} WHERE org_id = $1 AND run_id = $2`, [ORG, runId]);
+  await e.query(`UPDATE ${t('runs')} SET owner_kind = 'staff', subject_id = NULL, owner_recorded = ${e.dialect.boolParam('$3')}, admitted_at = NULL WHERE org_id = $1 AND run_id = $2`, [ORG, runId, false]);
+}
+/**
+ * An owner record the store cannot read. A run with a frozen request gets one that is not the payload codec's text
+ * (its read throws). A run born with no `run_details` row (the scheduler's fire) has no stored bytes to spoil, so
+ * the store's read of its owner fails as a server's read error does.
+ */
+async function spoilOwnerRecord(w: W, runId: string): Promise<void> {
+  const e = await sqlOf(w);
+  const r = await e.query(`UPDATE ${e.dialect.table('run_details')} SET input = $3 WHERE org_id = $1 AND run_id = $2`, [ORG, runId, '{not the payload codec']);
+  if (Number(r.rowCount ?? 0) > 0) return;
+  const query = e.query.bind(e);
+  e.query = (text, args) => (/\bowner_kind\b/.test(text) && text.includes(e.dialect.table('run_details')) && args?.[1] === runId
+    ? Promise.reject(new Error('EIO (injected)')) : query(text, args));
+}
+/** The target's rows on the store: every table keyed by run id (its ids), and the thread's own tables (its thread). */
+async function storeRowsOf(w: W, ids: string[], threadId: string | undefined, out: Record<string, string>): Promise<void> {
+  const e = await sqlOf(w);
+  const cols = (await e.query(`SELECT m.name AS tab, c.name AS col FROM sqlite_master m JOIN pragma_table_info(m.name) c WHERE m.type = 'table' AND c.name IN ('run_id', 'thread_id', 'org_id')`, [])).rows;
+  const has = (tab: string, col: string) => cols.some((x) => x.tab === tab && x.col === col);
+  for (const tab of [...new Set(cols.map((x) => String(x.tab)))].sort()) {
+    if (!has(tab, 'org_id')) continue;
+    const by = has(tab, 'run_id') ? { col: 'run_id', vals: ids } : has(tab, 'thread_id') && threadId ? { col: 'thread_id', vals: [threadId] } : undefined;
+    if (!by) continue;
+    const rows = (await e.query(`SELECT * FROM "${tab}" WHERE org_id = $1 AND ${by.col} IN (${by.vals.map((_v, i) => `$${i + 2}`).join(', ')})`, [ORG, ...by.vals])).rows;
+    rows.forEach((r, i) => { out[`store:${tab}:${String(r[by.col])}:${i}`] = plain(r); });
+  }
+}
 /** The target a birth produced: its run id, its thread when it has one, and what else belongs to it. */
 type Target = { runId: string; threadId?: string; also?: string[] };
 /** The same helper everywhere a stream is read: an unfinished stream must not stall the table. */
@@ -372,8 +436,9 @@ export const BIRTHS: Record<string, Birth> = {
     start: async (w, who) => {
       const e = ctxOf(w, who);
       const helper = createAgentTool({ journal: e.journal, model: echo } as never);
+      const before = await runIdsOf(w);
       await runDurable({ runId: 'tgtP', journal: e.journal, model: delegating, tools: { helper }, prompt: SECRET, stopWhen: stepCountIs(4), caller: e.caller } as never);
-      const childId = (await e.journal.listKeys('')).find((k: string) => k.endsWith(':input') && k !== 'tgtP:input')!.slice(0, -':input'.length);
+      const childId = await bornSince(w, before, (id) => id !== 'tgtP');
       return { runId: childId, also: ['tgtP'] };
     },
   },
@@ -393,10 +458,9 @@ export const BIRTHS: Record<string, Birth> = {
     sites: ['mcp/src/server.ts'], starters: [],
     cannot: { staff: 'the default work scope (`resource`) derives the id from a user: a caller with none (staff, unknown) is refused and no run is born' },
     start: async (w, who) => {
-      const before = new Set(await w.storage.runs.listKeys!(''));
+      const before = await runIdsOf(w);
       await mcpDoor(w, who)({ s: SECRET }, 'tgtM');
-      const k = (await w.storage.runs.listKeys!('')).find((x) => !before.has(x) && x.endsWith(':input'))!;
-      return { runId: k.replace(/^org:[^:]+:/, '').slice(0, -':input'.length) };
+      return { runId: await bornSince(w, before) };
     },
   },
   'cross-run tool record (an agent run that called a cross-run tool)': {
@@ -405,7 +469,7 @@ export const BIRTHS: Record<string, Birth> = {
   },
   'studio workflow fork': {
     // Born through the engine's fork birth (time-travel.ts beginFork), as forkRun's fork is.
-    sites: ['durable/src/time-travel.ts'], starters: [],
+    sites: ['durable/src/time-travel.ts'], starters: ['forkWorkflowRunFromStudio'],
     start: async (w, who) => {
       const e = ctxOf(w, who);
       await e.gnl.runWorkflow('w', { s: SECRET }, { runId: 'tgtVs', caller: e.caller });
@@ -426,9 +490,9 @@ export const BIRTHS: Record<string, Birth> = {
     // continues it through runWorkflow.
     sites: ['scheduler/src/index.ts', 'durable/src/registry.ts'], starters: [],
     start: async (w, who) => {
+      const before = await runIdsOf(w);
       await schedulerDoor(w)(who, 'tgtC', { s: SECRET });
-      const k = (await w.storage.runs.listKeys!('')).find((x) => x.includes('sched:') && x.endsWith(':input'))!;
-      return { runId: k.replace(/^org:[^:]+:/, '').slice(0, -':input'.length) };
+      return { runId: await bornSince(w, before, (id) => id.startsWith('sched:')) };
     },
   },
 };
@@ -443,12 +507,11 @@ export const NOT_A_BIRTH: Record<string, string> = {
   followedRun: 'a reading (follows a run already started)', 'gnl.follow': 'a reading (follows a run already started)',
   'gnl.cancel': 'stops a run already started (its cancel record) — writes nothing a run is born from; the door decides who may',
   admitThreadRun: 'the thread gate',
-  decideRun: 'a decision', runOwnerOf: 'a reading', runTargetOf: 'a reading', isRealRun: 'a reading', runStarted: 'a reading',
-  runCanceled: 'a reading', runCompensated: 'a reading', summarizeRun: 'a reading', runIdOfKey: 'key parsing', runRecordOf: 'key parsing', runEventKey: 'key building', runRecordKey: 'key building (run-id grammar)', runRecordPrefix: 'key building (run-id grammar)', runIdFamilyOf: 'id parsing (run-id grammar)',
-  runIdentity: 'builds an identity value', forkRunId: 'derives an id', rolloverKey: 'derives a key',
+  decideRun: 'a decision', runOwnerOf: 'a reading', runTargetOf: 'a reading', isRealRun: 'a reading', runCompensated: 'a reading', summarizeRun: 'a reading', runIdOfKey: 'key parsing', runRecordOf: 'key parsing', runEventKey: 'key building', runRecordKey: 'key building (run-id grammar)', runRecordPrefix: 'key building (run-id grammar)', runIdFamilyOf: 'id parsing (run-id grammar)',
+  runIdentity: 'builds an identity value', forkRunId: 'derives an id',
   runBusyMessage: 'an error message', streamFinishError: 'an error helper',
   cancelAgentRun: 'stops a run (REST/studio cancel op)', cancelPendingRun: 'stops a run (gnl pending: cancelAgentRun through the run\'s scope)', compensateRun: 'unwinds a run (studio op)', purgeRun: 'erasure',
-  runMigrationCheck: 'schema migration, not a run', runRuleLadder: 'semantic rules, not a run',
+  runRuleLadder: 'semantic rules, not a run',
   runScoreSample: 'reads a finished run to build a scoring sample, starts none',
   createProcessorCtx: 'a processor context', createRetentionSweeper: 'erasure worker', createSuggestions: 'suggestion store',
   createPollLoop: 'a timer', createBoundedUsageCache: 'a cache',
@@ -587,16 +650,10 @@ createProcessorCtx: 'processor plumbing', createRetentionSweeper: 'erasure worke
 
 // ── snapshots ───────────────────────────────────────────────────────────────────────────────────
 async function targetState(w: W, t: Target): Promise<Record<string, string>> {
-  const saved = [...w.fail]; w.fail.clear();
   const ids = [t.runId, ...(t.also ?? [])];
   const out: Record<string, string> = {};
-  try {
-    for (const k of (await w.storage.runs.listKeys!('')).sort()) {
-      if (!k.startsWith(`org:${ORG}:`)) continue; // the target lives in its owner's organization; another org's partition is not it
-      const bare = k.slice(`org:${ORG}:`.length);
-      if (ids.some((id) => bare === `wfrun:${id}` || bare.startsWith(`${id}:`)) || (t.threadId && k.includes(t.threadId))) out[k] = JSON.stringify(await w.storage.runs.get(k));
-    }
-  } finally { saved.forEach((k) => w.fail.add(k)); }
+  // The target's state is the store's rows (every table keyed by its run ids, and its thread's tables), in its owner's organization.
+  await storeRowsOf(w, ids, t.threadId, out);
   return out;
 }
 
@@ -619,8 +676,8 @@ async function prepare(birth: Birth, state: State): Promise<{ w: W; t: Target; b
   let t: Target;
   try { t = await birth.start(w, CALLERS[born]); } catch (e) { return { skip: `cannot be started for ${born}: ${(e as Error).message.slice(0, 120)}` }; }
   await new Promise((r) => setTimeout(r, 5)); // a stream's last write lands after its text resolves
-  if (state === 'record-missing-rows-present') for (const k of await w.storage.runs.listKeys!('')) if (k === `org:${ORG}:${t.runId}:input`) await w.storage.runs.deletePrefix!(k);
-  if (state === 'unreadable') w.fail.add(`${t.runId}:input`);
+  if (state === 'record-missing-rows-present') await loseOwnerRecord(w, t.runId);
+  if (state === 'unreadable') await spoilOwnerRecord(w, t.runId);
   const o = await runOwnerOf(w.scoped(ORG).journal, t.runId);
   const got = o.state === 'owned' ? `${o.owner.kind}${o.owner.kind === 'user' ? `:${o.owner.id}` : ''}${o.recorded ? '' : ' (not recorded)'}` : o.state;
   const want: Record<State, (s: string) => boolean> = {
@@ -705,11 +762,11 @@ export async function walk(filter?: { births?: string[]; doors?: string[] }) {
               // caller's own thread was answered "runId … was started for thread <the victim's>").
               // Another organization may hold a thread of its own under the same id (an earlier cell opened it there).
               const sameThreadInOwnOrg = !!t.threadId && orgOf(CALLERS[ck]) !== ORG
-                && (await w.storage.runs.listKeys!(`org:${orgOf(CALLERS[ck])}:`)).some((k: string) => k.includes(t.threadId!));
+                && await storeHoldsIn(w, orgOf(CALLERS[ck])!, 'thread_id', t.threadId);
               if (t.threadId && !op.typesThread && res.body.includes(t.threadId) && !sameThreadInOwnOrg) findings.push(`${label(cell)} | ${res.status} | body names the target's thread`);
               // Another organization may hold a run of its own under the same id (an earlier cell started
               // it there); its listing showing that id is its own run, not the target.
-              const sameIdInOwnOrg = orgOf(CALLERS[ck]) !== ORG && (await w.storage.runs.listKeys!(`org:${orgOf(CALLERS[ck])}:${t.runId}:`)).length > 0;
+              const sameIdInOwnOrg = orgOf(CALLERS[ck]) !== ORG && await storeHoldsIn(w, orgOf(CALLERS[ck])!, 'run_id', t.runId);
               if (op.kind === 'list' && listsRun(res.body, t.runId) && !sameIdInOwnOrg) findings.push(`${label(cell)} | ${res.status} | listing shows ${t.runId}`);
               if (changed.length) findings.push(`${label(cell)} | ${res.status} | changed ${changed.slice(0, 3).join(',')}`);
               // ORACLE: an end user (or unknown) must not tell "exists, not yours" from "does not exist".

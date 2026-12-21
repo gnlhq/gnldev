@@ -22,8 +22,10 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { PostgresStorage } from '../src/postgres-storage.js';
+import { holdStatements } from './statement-hold.js';
 import { eraseSubject, type Memory } from '../src/index.js';
 import { runDurable } from '../src/run.js';
+import { ThreadMissingError } from '../src/store/memory/errors.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
 const PG_URL = process.env.GNL_PG_URL;
@@ -32,41 +34,27 @@ afterAll(async () => { for (const e of ends.reverse()) await e(); });
 const gate = () => { let open!: () => void; const p = new Promise<void>((r) => { open = r; }); return { p, open }; };
 const msg = (role: string, text: string) => ({ role, text, ts: Date.now(), message: { role, content: text } });
 
-/** A pool whose statements matching an armed pattern wait, once each, until released — on any connection. */
-function holdingPool(url: string) {
-  const pool = new pg.Pool({ connectionString: url, max: 8 });
-  const holds: Array<{ at: RegExp; param?: string; reached: ReturnType<typeof gate>; release: ReturnType<typeof gate>; hit: boolean }> = [];
-  const hold = async (sql: string, params?: unknown[]) => {
-    const h = holds.find((x) => !x.hit && x.at.test(sql) && (x.param === undefined || (params ?? []).includes(x.param)));
-    if (!h) return;
-    h.hit = true;
-    h.reached.open();
-    await h.release.p;
-  };
-  const connect = pool.connect.bind(pool);
-  const wrapped = new WeakSet<object>();
-  const wrap = (c: pg.PoolClient) => {
-    if (wrapped.has(c)) return c; // a pooled client comes back: wrapped once
-    wrapped.add(c);
-    const cq = c.query.bind(c) as (sql: string, p?: unknown[]) => Promise<pg.QueryResult>;
-    (c as any).query = async (sql: string, p?: unknown[]) => { await hold(String(sql), p); return cq(sql, p); };
-    return c;
-  };
-  (pool as any).connect = async () => wrap(await connect());
-  // `pool.query` checks a client out through a callback; one checked out here goes through `hold` too.
-  (pool as any).query = async (sql: string, p?: unknown[]) => {
-    const c = await (pool as any).connect();
-    try { return await c.query(sql, p); } finally { c.release(); }
-  };
-  return {
-    pool,
-    /** `param`: only a statement carrying this parameter. */
-    arm(at: RegExp, param?: string) {
-      const h = { at, param, reached: gate(), release: gate(), hit: false };
-      holds.push(h);
-      return { reached: h.reached.p, release: () => h.release.open() };
-    },
-  };
+/** The thread's purge, as the store issues it today: one `DELETE FROM <table> WHERE org_id = $1 AND thread_id = $2 AND (...)` per batch of rows, table by table (messages first, then the batch markers). Quoting and column order are the store's own; match by table and by the thread's id as a parameter. */
+const MARKERS_DELETE = /^\s*DELETE\s+FROM\s+"?gnl_message_batches"?\s+WHERE\b/i;
+
+/**
+ * The hold's statement was reached within `ms`, or the test fails at once: when the operation that should send it ended
+ * first (its own error, or it finished without sending it), or when `ms` passed. The message names which, and the
+ * statements naming the marker table that the store did send.
+ */
+async function reachedOrFail(held: { reached: Promise<void> }, what: string, op: Promise<unknown>, seen: string[], ms = 10_000): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const sent = () => `; statements naming the marker table: ${seen.length ? JSON.stringify(seen) : 'none'}`;
+  try {
+    await Promise.race([
+      held.reached,
+      op.then(
+        () => new Promise<never>((_, rej) => setTimeout(() => rej(new Error(`setup: the operation ended without sending the held statement (${what})${sent()}`)), 0)),
+        (e) => { throw new Error(`setup: the operation failed before the held statement (${what}): ${e instanceof Error ? e.message : String(e)}${sent()}`); },
+      ),
+      new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error(`setup: the held statement was never sent (${what}): its pattern does not match the statements the store sends${sent()}`)), ms); }),
+    ]);
+  } finally { clearTimeout(timer); }
 }
 
 /** Until a statement is waiting for an advisory lock (the thread's), or `done` settles. */
@@ -81,26 +69,32 @@ async function untilWaitingOrDone(pool: pg.Pool, done: Promise<unknown>): Promis
 }
 
 describe.skipIf(!PG_URL)('a thread deleted under an append (postgres, real)', () => {
-  it('the turn that lands during the deletion is still taken back whole by its marker', { timeout: 30_000 }, async () => {
-    const h = holdingPool(PG_URL!);
-    const s = new PostgresStorage({ pool: h.pool as any });
+  it('the turn that lands during the deletion is refused (the thread is being deleted), nothing written, and a retract of its batch leaves nothing', { timeout: 30_000 }, async () => {
+    const s = new PostgresStorage({ connectionString: PG_URL! });
     ends.push(() => s.close());
+    const h = await holdStatements(s);
     const memory = s.memory!;
     const T = `t-del-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     await memory.appendMessagesOnce!(T, [msg('user', 'earlier')], 'mem-appended:r-0');
 
     // The deletion, held after it took the messages and before it took the batch markers.
-    const held = h.arm(/^DELETE FROM gnl_working_memory WHERE scope_id = \$1$/);
+    const held = h.arm(MARKERS_DELETE, T);
     const deleting = memory.deleteThread(T);
-    await held.reached;
-    // A turn of a run being deleted appends meanwhile (its fence read came before the deletion's fence).
-    const appending = memory.appendMessagesOnce!(T, [msg('user', 'question'), msg('assistant', 'answer')], 'mem-appended:r-1');
+    await reachedOrFail(held, "the thread's batch-marker purge", deleting, h.seen);
+    expect(held.fired(), 'setup: the hold caught the deletion between its message purge and its marker purge').toBe(true);
+    // A turn of a run being deleted appends meanwhile (its fence read came before the deletion's fence): the thread is
+    // being deleted, so the append is refused and writes nothing.
+    const appending = memory.appendMessagesOnce!(T, [msg('user', 'question'), msg('assistant', 'answer')], 'mem-appended:r-1')
+      .then(() => undefined as unknown, (e: unknown) => e);
     // Until it has committed, or is waiting for the thread's lock.
     await untilWaitingOrDone(s.pool, appending);
     held.release();
-    await Promise.all([deleting, appending]);
+    const [, refusal] = await Promise.all([deleting, appending]);
+    expect(refusal, 'the append to a thread being deleted is refused').toBeInstanceOf(ThreadMissingError);
+    expect((refusal as ThreadMissingError).state, 'the thread was being deleted').toBe('deleting');
+    expect((refusal as ThreadMissingError).threadId).toBe(T);
 
-    // The worker's settle (model.ts settleErasedRun): it meets the fence and takes back its batch.
+    // The worker's settle (model.ts settleErasedRun): it meets the fence and takes back its batch (none was written).
     await memory.retractBatch!(T, 'mem-appended:r-1');
     const left = (await memory.getMessages(T)).items.map((m) => m.text);
     expect(left, 'messages of the deleted thread that no marker names any more').toEqual([]);
@@ -129,9 +123,9 @@ function storeMemory(store: NonNullable<PostgresStorage['memory']>): Memory {
 
 describe.skipIf(!PG_URL)('a person erased while a plain turn is being appended (postgres, real) — no background tool', () => {
   it('the turn that lands during the erasure goes: the run meets its fence and takes it back', { timeout: 30_000 }, async () => {
-    const h = holdingPool(PG_URL!);
-    const s = new PostgresStorage({ pool: h.pool as any });
+    const s = new PostgresStorage({ connectionString: PG_URL! });
     ends.push(() => s.close());
+    const h = await holdStatements(s);
     const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     const who = `alice-${id}`;
     const T = `t-${id}`;
@@ -139,16 +133,16 @@ describe.skipIf(!PG_URL)('a person erased while a plain turn is being appended (
     // The turn's answer: its append is held after it took the thread's lock (its fence read came first).
     let appendHeld!: { reached: Promise<void>; release: () => void };
     const model = createMockModel(async () => {
-      appendHeld = h.arm(/^INSERT INTO gnl_message_batches/, `mem-appended:${runId}`);
+      appendHeld = h.arm(/^\s*INSERT\s+INTO\s+"?gnl_message_batches"?/i, `mem-appended:${runId}`);
       return finalTextResult('the answer');
     });
     const running = runDurable({ runId, journal: s.runs, model, memory: storeMemory(s.memory!), prompt: 'a question', threadId: T, resourceId: who } as any)
       .catch((e: unknown) => e);
     await new Promise<void>((r) => { const t = setInterval(() => { if (appendHeld) { clearInterval(t); r(); } }, 5); });
-    await appendHeld.reached;
+    await reachedOrFail(appendHeld, "the turn's batch-marker insert", running, h.seen);
 
     // The erasure: held, once it gets there, between the thread's messages and its batch markers.
-    const deleteHeld = h.arm(/^DELETE FROM gnl_working_memory WHERE scope_id = \$1$/);
+    const deleteHeld = h.arm(MARKERS_DELETE, T);
     const erasing = eraseSubject(s as any, who);
     await Promise.race([deleteHeld.reached, untilWaitingOrDone(s.pool, erasing)]);
     appendHeld.release();
@@ -164,6 +158,9 @@ describe.skipIf(!PG_URL)('a person erased while a plain turn is being appended (
     deleteHeld.release();
     await erasing;
     await running;
+    // The erasure either reached the marker purge before the turn committed (held there), or waited for the thread's lock and
+    // reached it after; in both it sent the statement once the hold was armed: a pattern that matches nothing fails here.
+    expect(deleteHeld.fired(), 'setup: the erasure sent the thread\'s batch-marker purge and the hold caught it').toBe(true);
 
     const left = (await s.memory!.getMessages(T)).items.map((m) => m.role);
     expect(left, 'messages left in the erased person\'s thread').toEqual([]);

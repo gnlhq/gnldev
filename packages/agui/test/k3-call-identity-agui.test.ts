@@ -34,7 +34,7 @@ describe('k3 AG-UI — two calls of one run with a repeated id reach the client 
   for (const streamedArgs of ['none', 'all', 'first'] as const) for (const ids of ['same', 'unique'] as const) {
     it(`ids=${ids} · arguments streamed: ${streamedArgs}`, async () => {
       const paid: number[] = [];
-      const h = createAguiRoute({ journal: new InMemoryJournal(), agents: { a: { model: model(ids, streamedArgs), tools: { pay: { description: 'pay', inputSchema: z.object({ amount: z.number() }), sideEffect: true, execute: async (a: any) => { paid.push(a.amount); return { charged: a.amount }; } } } } } } as any, { allowedHosts: ['localhost'] } as any);
+      const h = createAguiRoute({ journal: new InMemoryJournal(), agents: { a: { model: model(ids, streamedArgs), tools: { pay: { description: 'pay', inputSchema: z.object({ amount: z.number() }), sideEffect: true, execute: async (a: any) => { paid.push(a.amount); return { charged: a.amount }; } } } } } } as any, { allowOpenAccess: true, allowedHosts: ['localhost'] } as any);
       const res = await h(new Request('http://localhost/agents/a/run', { method: 'POST', headers: { host: 'localhost', 'content-type': 'application/json' }, body: JSON.stringify({ runId: `k3-agui-${ids}-${streamedArgs}`, prompt: 'pay 5 then 7' }) }));
       const raw = await res.text();
       const events = raw.split('\n').filter((l) => l.startsWith('data: ')).map((l) => { try { return JSON.parse(l.slice(6)); } catch { return null; } }).filter(Boolean);

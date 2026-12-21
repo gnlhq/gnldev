@@ -2,14 +2,9 @@
 // On Continue (maxSteps+1), earlier steps REPLAY from the journal: real run counts don't increase.
 import { describe, it, expect } from 'vitest';
 import { workflow, step, waitFor } from '../src/workflow.js';
+import { storeJournal } from './fixtures/store-journal.js';
 
-function memJournal() {
-  const m = new Map<string, unknown>();
-  return {
-    async get<T = unknown>(k: string): Promise<T | undefined> { return m.get(k) as T | undefined; },
-    async put(k: string, v: unknown): Promise<void> { m.set(k, v); },
-  };
-}
+const memJournal = storeJournal;
 
 describe('workflow step-through (maxSteps)', () => {
   it('step by step: each Continue runs only the NEXT step, earlier ones replay', async () => {

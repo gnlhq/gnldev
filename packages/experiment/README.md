@@ -100,8 +100,9 @@ conversation as it is.
 
 ## Prices
 
-Costs come from `@gnldev/durable`'s price table: the journal's `__pricing__` document over the
-defaults, or the `pricing` you pass. A model missing from the table is reported as unpriced, not as
+Costs come from `@gnldev/durable`'s price table: the store's pricing document (`gnl pricing`, Studio's
+Pricing page) over the defaults, or the `pricing` you pass. Without `pricing`, the journal you pass must be
+one the store made (the store, `storage.runs`, `toJournal(storage)`, or a view of them). A model missing from the table is reported as unpriced, not as
 free.
 
 ## License

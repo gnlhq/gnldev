@@ -28,13 +28,13 @@ const base = () => ({ storage: new InMemoryStorage(), agents: {} });
 
 describe('a conversation store that cannot be scoped', () => {
   it('is refused at construction when organizations are configured', () => {
-    expect(() => createRestApi({ ...base(), memory: hostMemory() } as never, { org: {} } as never))
+    expect(() => createRestApi({ ...base(), memory: hostMemory() } as never, { allowOpenAccess: true, org: {} } as never))
       .toThrow(/memoryFactory/);
   });
 
   it('names the fix, because the fix is a one-line config change', () => {
     let message = '';
-    try { createRestApi({ ...base(), memory: hostMemory() } as never, { org: {} } as never); }
+    try { createRestApi({ ...base(), memory: hostMemory() } as never, { allowOpenAccess: true, org: {} } as never); }
     catch (e) { message = (e as Error).message; }
 
     expect(message, 'the refusal does not say what to do instead').toMatch(/memoryFactory/);
@@ -42,11 +42,11 @@ describe('a conversation store that cannot be scoped', () => {
   });
 
   it('is allowed without organizations — a single tenant has nothing to isolate from', () => {
-    expect(() => createRestApi({ ...base(), memory: hostMemory() } as never)).not.toThrow();
+    expect(() => createRestApi({ ...base(), memory: hostMemory() } as never, { allowOpenAccess: true })).not.toThrow();
   });
 
   it('accepts `memory: false`, which is the host saying there is no store at all', () => {
-    expect(() => createRestApi({ ...base(), memory: false } as never, { org: {} } as never)).not.toThrow();
+    expect(() => createRestApi({ ...base(), memory: false } as never, { allowOpenAccess: true, org: {} } as never)).not.toThrow();
   });
 });
 
@@ -58,7 +58,7 @@ describe('memoryFactory under organizations', () => {
     const api = createRestApi({
       ...base(),
       memoryFactory: (j: unknown) => { seen.push(j); return hostMemory(); },
-    } as never, { org: { resolve: (req: Request) => req.headers.get('x-gnl-org') ?? undefined } } as never);
+    } as never, { allowOpenAccess: true, org: { resolve: (req: Request) => req.headers.get('x-gnl-org') ?? undefined } } as never);
 
     const hit = (org: string) => (api as unknown as (r: Request) => Promise<Response>)(
       new Request('http://x/runs', { headers: { 'x-gnl-org': org } }));
