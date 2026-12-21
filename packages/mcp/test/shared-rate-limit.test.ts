@@ -13,10 +13,11 @@
 // like if the limit did NOT hold: each server allowing its own `maxCalls`, so 2× the intended number of
 // side effects — asserted directly, against the built-in, so the comparison has a baseline that
 // reproduces the problem.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { InMemoryJournal, type Journal } from '@gnldev/durable';
 import { createMcpServer, type McpServerOptions } from '../src/server.js';
 import { usersByToken } from './principals.js';
+import { dumpStoreTables } from '../../memory/test/store-rows.js';
 
 /**
  * A rate limit every instance shares, as a `rateLimit` function.
@@ -105,19 +106,28 @@ describe('a rate limit shared across instances', () => {
   }, 60_000);
 
   it('the window reopens, and both instances see it reopen', async () => {
-    const { a, b, ran, journal } = twoInstances((j) => sharedRateLimit(j, { maxCalls: 1, windowMs: 1_000 }));
-    await a.callTool({ name: 'charge', arguments: { n: 1 }, idempotencyKey: 'w1', caller });
-    const blockedOnB: any = await b.callTool({ name: 'charge', arguments: { n: 2 }, idempotencyKey: 'w2', caller });
-    expect(blockedOnB.isError, 'the second instance must see the first one’s count').toBe(true);
+    // The bucket is derived from the clock, so the test steers the clock (Date only) instead of racing it: both
+    // calls of the first window sit at the start of one 1 s bucket however loaded the machine is, and the window
+    // passes by moving the clock, not by sleeping.
+    const bucketStart = Math.floor(Date.now() / 1_000) * 1_000 + 1_000;
+    vi.useFakeTimers({ toFake: ['Date'], now: bucketStart });
+    try {
+      const { a, b, ran, journal } = twoInstances((j) => sharedRateLimit(j, { maxCalls: 1, windowMs: 1_000 }));
+      await a.callTool({ name: 'charge', arguments: { n: 1 }, idempotencyKey: 'w1', caller });
+      const blockedOnB: any = await b.callTool({ name: 'charge', arguments: { n: 2 }, idempotencyKey: 'w2', caller });
+      expect(blockedOnB.isError, 'the second instance must see the first one’s count').toBe(true);
 
-    // The bucket is derived from the clock, so moving past the window is enough — no shared state to reset.
-    const keysBefore = (await journal.listKeys!('__ratelimit:')).length;
-    await new Promise((r) => setTimeout(r, 1_050));
-    const after: any = await b.callTool({ name: 'charge', arguments: { n: 3 }, idempotencyKey: 'w3', caller });
-    expect(after?.isError, 'and it must reopen for both').toBeUndefined();
-    expect(ran).toEqual([1, 3]);
-    // A clock-derived bucket means old keys are inert rather than wrong — but they are not free, which is
-    // the trade against the in-process version's sweep.
-    expect((await journal.listKeys!('__ratelimit:')).length).toBeGreaterThan(keysBefore);
+      // The bucket is derived from the clock, so moving past the window is enough — no shared state to reset.
+      const bucketsOf = async () => (await dumpStoreTables(journal)).filter(([, row]) => row.includes('__ratelimit:'));
+      const keysBefore = (await bucketsOf()).length;
+      expect(keysBefore, 'the first window left a counter row in the store').toBeGreaterThan(0);
+      vi.setSystemTime(bucketStart + 1_050);
+      const after: any = await b.callTool({ name: 'charge', arguments: { n: 3 }, idempotencyKey: 'w3', caller });
+      expect(after?.isError, 'and it must reopen for both').toBeUndefined();
+      expect(ran).toEqual([1, 3]);
+      // A clock-derived bucket means old keys are inert rather than wrong — but they are not free, which is
+      // the trade against the in-process version's sweep.
+      expect((await bucketsOf()).length).toBeGreaterThan(keysBefore);
+    } finally { vi.useRealTimers(); }
   }, 60_000);
 });

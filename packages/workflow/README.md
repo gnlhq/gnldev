@@ -20,7 +20,9 @@ const greet = step('greet', async (u: { name: string }) => `Hello ${u.name}`);
 const wf = workflow<number>().then(fetchUser).then(greet);
 
 const out = await wf.run(1, { runId: 'w1', journal: new SqliteStorage('runs.db').runs });
-// Crash → run again with the same runId → completed steps come back from the journal, continuing where it left off.
+// Crash → run again with the same runId → completed steps come back from the store, continuing where it left off.
+// `journal` is any object that carries the store's link: the store, `storage.runs`, `toJournal(storage)`, or a view
+// made from them. A hand-made `{ get, put }` or a copy of one is refused at run time (`StorePortMissingError`).
 ```
 
 ## API
@@ -31,7 +33,7 @@ const out = await wf.run(1, { runId: 'w1', journal: new SqliteStorage('runs.db')
 - `wf.runResumable(input, ctx)` — for suspending steps (`sleep` / `waitFor`); suspends with `WorkflowSuspended`, resumes on event/time.
 
 ## How it works
-Each step's output is journaled under `${runId}:wf:${stepId}` → the step doesn't rerun on replay. An output of `undefined` is stored as `{ __gnlStepRecord: 'void' }` (a stored `undefined` reads back like a missing key), and an output that itself has a `__gnlStepRecord` key is stored wrapped, so every output replays as exactly what the step returned. Reading step records yourself? `decodeStepRecord(v)` from `@gnldev/durable` gives back the output; `isVoidStepRecord(v)` recognises the void record. Two step uses that would share one journal key — the same id twice, a top-level `pay:check` next to `asStep('pay')` with an inner `check`, a step named like a retry's `<id>:attempts`, or one of the engine's own keys (`_suspend`, `_canceled`, `_input`, `_resume:*`) — are refused where the workflow is built, and the error names the rename that separates them. `parallel` sub-steps are journaled individually; `branch`/`loop` preserve deterministic replay.
+Each step's output is recorded on the store, in the run's step row keyed `wf:<keyPrefix><stepId>` → the step doesn't rerun on replay. An output of `undefined` is stored as `{ __gnlStepRecord: 'void' }`, and an output that itself has a `__gnlStepRecord` key is stored wrapped, so every output replays as exactly what the step returned. Reading a step's output yourself? `readWorkflowStepOutput(journal, runId, 'wf:<stepId>')` gives `{ output }` for a step that completed (`output` is `undefined` for a void step) and `undefined` for a step with no recorded output (`isVoidStepRecord(v)` still recognises the void record in a raw value). Two step uses that would share one journal key — the same id twice, a top-level `pay:check` next to `asStep('pay')` with an inner `check`, a step named like a retry's `<id>:attempts`, or one of the engine's own keys (`_suspend`, `_canceled`, `_input`, `_resume:*`) — are refused where the workflow is built, and the error names the rename that separates them. `parallel` sub-steps are journaled individually; `branch`/`loop` preserve deterministic replay.
 
 ## Side-effect steps (the crash window, closed)
 
@@ -41,8 +43,8 @@ effect and the engine writes a **write-ahead claim** before executing:
 
 ```ts
 step('charge', async (input, ctx) => {
-  // ctx.idempotencyKey === `${runId}:wf:charge` — carry it to the provider (Stripe Idempotency-Key)
-  // and the journal's dedup extends downstream, to the provider itself.
+  // ctx.idempotencyKey === `${runId}:wf:charge` — carry it to the provider (an Idempotency-Key header)
+  // and the store's dedup extends downstream, to the provider itself.
   return chargeCard(input, { idempotencyKey: ctx.idempotencyKey });
 }, {
   sideEffect: true,
@@ -57,9 +59,11 @@ step('charge', async (input, ctx) => {
 Resume state machine: output present → replay; claim absent → run; claim live → `StepRetryBlockedError`
 (`state: 'in-flight'`, clears by itself); claim stale or the attempt threw → `recover` is asked first —
 `{done:true}` journals the found output without re-running, `{done:false}` re-runs safely; no `recover` →
-`'unresolved'`: the engine refuses to guess. Manual exits for `'unresolved'`: effect LANDED →
-`journal.put(detail.key, output)`; effect NEVER fired → `journal.put(detail.key + ':_claim',
-{ startedAt: Date.now(), released: true })`. A clean suspend re-runs on resume (the documented
+`'unresolved'`: the engine refuses to guess. Manual exit for `'unresolved'`, after checking the
+external system: effect LANDED → `resolveWorkflowStep(journal, err.detail, { kind: 'landed', output })`
+(the resume replays that output); effect NEVER fired → `resolveWorkflowStep(journal, err.detail,
+{ kind: 'never-fired' })` (the resume adopts the claim and runs the step again). It answers `true` when it
+wrote, `false` (writing nothing) when the step is not unresolved. A clean suspend re-runs on resume (the documented
 contract); `retry()` carries the declaration and consults `recover` BETWEEN in-process attempts —
 without `recover`, a side-effect step's first throw propagates instead of blind-re-firing.
 Combinators (`parallel`/`branch`) carry the declaration through; `foreach`/`loop` bodies are bare

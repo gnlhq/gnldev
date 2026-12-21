@@ -7,6 +7,7 @@ import { describe, it, expect } from 'vitest';
 import { workflow, step, isVoidStepRecord } from '@gnldev/workflow';
 import { InMemoryStorage } from '../src/in-memory-storage.js';
 import { toJournal } from '../src/storage.js';
+import { scopeOf } from '../src/store-scope.js';
 import { createGnl } from '../src/registry.js';
 import { encodeStepRecord, decodeStepRecord } from '../src/index.js';
 
@@ -28,7 +29,11 @@ describe('the workflow writer and the durable reader agree on every output', () 
   it.each(OUTPUTS)('%s: what the engine stored decodes to what the step returned', async (_n, value) => {
     const journal = toJournal(new InMemoryStorage().runs);
     await workflow<number>().then(step('s', async () => value)).run(1, { runId: 'p', journal });
-    const stored = await journal.get('p:wf:s');
+    // The step's record as the store holds it (the run's workflow step rows).
+    const sc = await scopeOf(journal, 'parity');
+    const rows = await sc.store.workflow.readRunSteps({ ...sc.at, runId: 'p' } as never);
+    expect(rows.map((r) => [r.stepKey, r.state]), 'the engine stored the step').toEqual([['wf:s', 'succeeded']]);
+    const stored = rows[0]!.output;
     expect(decodeStepRecord(stored)).toEqual(value);
     // …and the durable copy of the encoder writes the same record the engine did.
     expect(encodeStepRecord(value)).toEqual(stored);

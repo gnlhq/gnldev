@@ -3,8 +3,7 @@
 // the flow in network.test.ts.)
 import { describe, it, expect } from 'vitest';
 import { createStudioApp } from '../../studio/src/server.js';
-import { InMemoryJournal } from '../src/journal.js';
-import { runNetwork } from '../src/network.js';
+import { InMemoryJournal, runNetwork } from '@gnldev/durable';
 import { createMockModel, finalTextResult } from './mock.js';
 import { call } from './call.js';
 
@@ -26,7 +25,7 @@ describe('studio network trace endpoint', () => {
       task: 'research',
     });
 
-    const app = createStudioApp({ reader: journal });
+    const app = createStudioApp({ allowOpenAccess: true, reader: journal });
     const res = (await (await call(app, '/api/runs/net-run/network')).json()) as any;
     expect(res.routes).toHaveLength(2);
     expect(res.routes[0].decision).toEqual({ action: 'route', agent: 'ara', task: 'find sources' });
@@ -35,7 +34,7 @@ describe('studio network trace endpoint', () => {
   });
 
   it('run with no network record → empty tree (not an error)', async () => {
-    const app = createStudioApp({ reader: new InMemoryJournal() });
+    const app = createStudioApp({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const res = (await (await call(app, '/api/runs/none-at-all/network')).json()) as any;
     expect(res).toEqual({ routes: [], steps: [] });
   });

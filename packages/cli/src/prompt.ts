@@ -39,9 +39,10 @@ export interface SelectState {
 export function initState(
   items: PromptItem[],
   preChecked: Iterable<string> = [],
-  opts: { single?: boolean } = {},
+  opts: { single?: boolean; cursor?: number } = {},
 ): SelectState {
-  return { items, cursor: 0, checked: new Set(preChecked), done: false, cancelled: false, single: !!opts.single };
+  const at = opts.cursor !== undefined && opts.cursor >= 0 && opts.cursor < items.length ? opts.cursor : 0;
+  return { items, cursor: at, checked: new Set(preChecked), done: false, cancelled: false, single: !!opts.single };
 }
 
 /**
@@ -206,6 +207,23 @@ export function visibleWindow(
   return { start, end: start + capacity };
 }
 
+/**
+ * A title as rows no wider than `width`, broken at spaces (a word wider than the row is left to `clamp`).
+ * A title is the question; cutting it with an ellipsis hides the part a person must read (the AM2 sentence in
+ * `gnl pending` is ~140 characters). Wrapping here is safe for the repaint arithmetic: every row is counted.
+ */
+function wrapTitle(title: string, width: number): string[] {
+  if (visibleLength(title) <= width) return [title];
+  const rows: string[] = [];
+  let cur = '';
+  for (const word of title.split(' ')) {
+    const next = cur === '' ? word : `${cur} ${word}`;
+    if (cur !== '' && visibleLength(next) > width) { rows.push(cur); cur = word; } else cur = next;
+  }
+  if (cur !== '') rows.push(cur);
+  return rows;
+}
+
 export function renderLines(state: SelectState, title: string, width = 80, rows?: number): string[] {
   // Below six rows the chrome itself does not fit beside a single option, so it gives way in the
   // order it can be spared: the blank line first, then the help line. Found by attacking this
@@ -215,9 +233,10 @@ export function renderLines(state: SelectState, title: string, width = 80, rows?
   const help = dim(state.single
     ? '  ↑/↓ move · enter choose · q cancel'
     : '  ↑/↓ move · space toggle · a all/none · enter confirm · q cancel');
-  const lines = !rows || rows >= 6 ? [bold(title), help, '']
-    : rows >= 4 ? [bold(title), help]
-    : [bold(title)];
+  const titleRows = wrapTitle(title, width).map((t) => bold(t));
+  const lines = !rows || rows >= 5 + titleRows.length ? [...titleRows, help, '']
+    : rows >= 3 + titleRows.length ? [...titleRows, help]
+    : titleRows;
   const { start, end } = visibleWindow(state.items.length, state.cursor, rows, lines.length);
   state.items.slice(start, end).forEach((it, offset) => {
     const i = start + offset;
@@ -240,7 +259,9 @@ export function renderLines(state: SelectState, title: string, width = 80, rows?
   // cannot be wrong: whatever was decided, the block never exceeds the rows it was given. If this
   // ever actually cuts something, the window maths has a bug — but the reader still gets a prompt
   // that repaints in place instead of a header walking down their screen.
-  const fitted = rows && Number.isFinite(rows) ? lines.slice(0, Math.max(1, rows)) : lines;
+  // `rows - 1`, as the window leaves one row unwritten: the last newline of a block as tall as the terminal scrolls it
+  // and the question's first words leave the screen on the first draw (AS6). A block taller than that is cut from below.
+  const fitted = rows && Number.isFinite(rows) ? lines.slice(0, Math.max(1, rows - 1)) : lines;
   return fitted.map((l) => clamp(l, width));
 }
 
@@ -325,13 +346,13 @@ export function decodeStream(chunk: string, carry = ''): { keys: Key[]; carry: s
  */
 export async function checkboxPrompt(
   items: PromptItem[],
-  opts: { title?: string; preChecked?: Iterable<string>; single?: boolean } = {},
+  opts: { title?: string; preChecked?: Iterable<string>; single?: boolean; initial?: string } = {},
 ): Promise<string[] | undefined> {
   const title = opts.title ?? 'Select features';
   const input = process.stdin;
   const output = process.stdout;
 
-  let state = initState(items, opts.preChecked, { single: opts.single });
+  let state = initState(items, opts.preChecked, { single: opts.single, cursor: opts.initial === undefined ? undefined : items.findIndex((it) => it.id === opts.initial) });
   let prevLineCount = 0;
 
   const draw = (): void => {
@@ -414,9 +435,9 @@ export async function checkboxPrompt(
  */
 export async function selectPrompt(
   items: PromptItem[],
-  opts: { title?: string } = {},
+  opts: { title?: string; initial?: string } = {},
 ): Promise<string | null | undefined> {
-  const picked = await checkboxPrompt(items, { title: opts.title ?? 'Select one', single: true });
+  const picked = await checkboxPrompt(items, { title: opts.title ?? 'Select one', single: true, initial: opts.initial });
   if (picked === undefined) return undefined;
   return picked[0] ?? null;
 }

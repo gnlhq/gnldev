@@ -16,12 +16,15 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal, runKeys, nestedAgentRunId } from '../src/journal.js';
 import { assertRunIdSafe } from '../src/run.js';
+import { runOwnerOf } from '../src/run-identity.js';
 import { derivedRunId } from '../src/hash.js';
 import { mintCallId } from '../src/call-identity.js';
 import { rolloverRun } from '../src/rollover.js';
 import { purgeRun } from '../src/retention.js';
 import { enforceStepLimits } from '../src/limits.js';
 import { createGnl } from '../src/registry.js';
+import { scopeOf } from '../src/store-scope.js';
+import { readModelStep, readToolEntry } from './store-seed.js';
 import { createMockModel, finalTextResult, toolCallResult, countToolResults } from './mock.js';
 
 /** Şekil olarak motorun basabileceği bir dijest — 32 küçük harf hex. */
@@ -111,11 +114,12 @@ describe('devrilmiş ebeveyn uçtan uca devredebilir', () => {
 
     expect(child).toBe(`${parent}:${callId}`.replace(/^/, 'agent:'));
     // Kırmızıda burası boştu: çocuk hiç doğmuyordu, çünkü kendi id'si reddediliyordu.
-    expect(await journal.get(runKeys.input(child)), 'alt koşumun `:input` kaydı yok — hiç doğmamış').toBeDefined();
-    expect(await journal.get(runKeys.model(child, 0)), 'alt koşumun model adımı yok').toBeDefined();
+    // Birth is the store's `runs` row since B3 (no `:input` key): the owner state reads `owned` once the child was born.
+    expect((await runOwnerOf(journal as never, child)).state, 'alt koşumun doğum kaydı (runs satırı) yok — hiç doğmamış').toBe('owned');
+    expect(await readModelStep(journal, child, 0), 'alt koşumun model adımı yok').toBeDefined();
     // Ve ebeveyn devri gerçekten tamamlar (araç bir hatayla dönmez).
     expect(res.text).toBe('devir sonrası bitti');
-    const toolRec = await journal.get<{ status?: string; output?: any }>(runKeys.tool(parent, callId));
+    const toolRec = await readToolEntry(journal, parent, runKeys.tool(parent, callId)) as { status?: string; output?: any } | undefined;
     expect(toolRec?.status).toBe('succeeded');
     expect(JSON.stringify(toolRec?.output)).toContain(ALT_CEVABI);
   });
@@ -123,23 +127,25 @@ describe('devrilmiş ebeveyn uçtan uca devredebilir', () => {
   it('purge kaskadı çocuğu YENİDEN TÜRETEREK bulur', async () => {
     const journal = new InMemoryJournal();
     const { parent, child } = await devirSonrasiDelegasyon(journal, 'call-purge');
-    expect(await journal.get(runKeys.model(child, 0))).toBeDefined();
+    expect(await readModelStep(journal, child, 0), 'alt koşumun adımı purge öncesi var').toBeDefined();
 
     await purgeRun(journal as never, parent);
 
     // Kaskad `nestedAgentRunId(parent, tcid)` ile yeniden türetiyor — `#`'li ebeveynde de tutmalı,
     // yoksa alt ajanın çıktısı (PII taşıyabilir) silme talebinden sonra yetim kalır.
-    expect(await journal.get(runKeys.model(child, 0)), 'alt koşumun kaydı purge sonrası yaşıyor').toBeUndefined();
-    expect(await journal.get(runKeys.input(child))).toBeUndefined();
+    expect(await readModelStep(journal, child, 0), 'alt koşumun kaydı purge sonrası yaşıyor').toBeUndefined();
+    // The child's birth record went with its run (B6 erasure moves the `runs` row delete; until then this is the part left red).
+    expect((await runOwnerOf(journal as never, child)).state).toBe('missing');
   });
 
   it('sumSubRuns yeniden-türetmesi çocuğun jetonlarını tavana katar', async () => {
     const journal = new InMemoryJournal();
     const { parent, child } = await devirSonrasiDelegasyon(journal, 'call-tavan');
 
-    // Sayaçlar `incrBy`/`getCounters` alanında yaşıyor (bkz. limits.ts readCounters), düz `get`'te değil.
+    // Sayaçlar mağazanın `toolCalls.readCounters` okumasında yaşıyor (bkz. limits.ts storeSpend).
+    const sc = await scopeOf(journal, 'test');
     const tokensOf = async (id: string) =>
-      (await (journal as any).getCounters(runKeys.proc(id, '__gnl_limits_counters')))?.totalTokens as number | undefined;
+      (await sc.store.toolCalls.readCounters({ ...sc.at, runId: id, requestRootId: id })).run?.totalTokens as number | undefined;
     const kidTokens = await tokensOf(child);
     const parentTokens = await tokensOf(parent);
     expect(kidTokens, 'alt koşum hiç jeton saymamış').toBeGreaterThan(0);

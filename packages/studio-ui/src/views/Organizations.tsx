@@ -70,7 +70,7 @@ function BudgetMeter({ label, used, limit, unit, exceeded }: { label: string; us
 }
 
 /**
- * Budget editor: writes the __budget__ document in the journal (the @gnldev/server write path reads it
+ * Budget editor: writes the budget settings in the store (the @gnldev/server write path reads it
  * LIVE → save = takes effect without a deploy). A field left empty means unlimited; if both are
  * empty, the budget is deleted.
  */
@@ -340,7 +340,7 @@ export function Organizations() {
                       <div className="flex flex-col gap-1">
                         <BudgetEditor id={row.id} initial={row.budget} onDone={() => setEditing(null)} />
                         {/* Pre-filling and editing an inherited (default-derived) budget — saving it creates
-                            a __budget__ document SPECIFIC to this organization (see bug report #3). */}
+                            budget settings SPECIFIC to this organization (see bug report #3). */}
                         {row.budget?.inherited && (
                           <span className="text-[10px] text-muted-foreground">
                             {t('inheritedNote')}

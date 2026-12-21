@@ -5,11 +5,16 @@
 //              all-seeing operator); (4) an org-admin cannot write another org.
 //   • EE OFF → legacy behavior EXACTLY: an org-less identity is the all-seeing operator (proved here + by
 //              the existing auth-org suite).
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, withOrg } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
 import { roleAuth, type AuthProvider, type Principal } from '@gnldev/auth';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the journal this file makes, the helper that seeds it and the code under test that reads it share
+// one store link (a second copy refuses the first copy's journal by design).
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 // A fake PAID provider: token → Principal, capabilities().multiOrganization = true (as real @gnldev/auth-ee
 // with a valid `multiOrg` license). Write requires admin OR platform-admin; read is open to any principal.
@@ -41,8 +46,10 @@ const PRINCIPALS: Record<string, Principal> = {
 };
 
 async function seed(journal: InMemoryJournal) {
-  await journal.put('org:acme:r-acme:model:0', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
-  await journal.put('org:globex:r-globex:model:0', { content: [{ type: 'text', text: 'g' }], finishReason: 'stop' });
+  // Each organization's run is born and answered through the store, in that organization's scope (no `org:<id>:` key).
+  const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
+  await seedModelStep(withOrg(journal, 'acme'), 'r-acme', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop', usage });
+  await seedModelStep(withOrg(journal, 'globex'), 'r-globex', { content: [{ type: 'text', text: 'g' }], finishReason: 'stop', usage });
 }
 
 const H = (t: string) => ({ authorization: `Bearer ${t}` });

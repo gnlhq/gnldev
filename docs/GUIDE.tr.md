@@ -529,8 +529,9 @@ yeniden koşabilir.** Başarısız işi yeniden denemek normal durumdur, kaçı�
 Tanıma, metnin değil saklanan kaydın özelliğidir. Süpürme o koşuyu sildiği an anahtar yeniden
 yabancıdır. Yani ayarlanacak sayı "koşuları ne kadar tutayım" değil, bir karşılaştırmadır: **saklama
 pencereniz, istemcilerinizin üretebileceği en uzun yeniden denemeden kısa olmamalı.** Bunu garanti
-edemiyorsanız mezar taşlarını açın (`tombstones: true` + `tombstonePolicy: 'reject'`): geç deneme,
-işi sessizce baştan başlatmak yerine `409 run_swept` ile reddedilir. Mezar taşı bir rettir, cevap
+edemiyorsanız bir şey açmanız gerekmez: süpürülen her koşu bir mezar taşı bırakır ve geç deneme,
+işi sessizce baştan başlatmak yerine `409 run_swept` ile reddedilir (mezar taşları `sweepRuns({ tombstoneTtlMs })`
+verilmedikçe süresiz tutulur). Mezar taşı bir rettir, cevap
 değil — ve içinde anahtarın yalnız **hash**'i durur.
 
 Son bir dürüstlük cümlesi: **`runId`, `workKey`'inizin kararlı bir takma adıdır (pseudonym),

@@ -18,7 +18,7 @@ export interface StudioOptimizerOptions {
   config: { agents?: Record<string, { tools?: unknown }> };
   /** The candidate models a replay may use, by the name Studio shows. */
   models: Record<string, LanguageModel>;
-  /** Prices. The journal's `__pricing__` over the defaults when omitted. */
+  /** Prices. The store's pricing document over the defaults when omitted (read through the journal's store port). */
   pricing?: Record<string, ModelPricing>;
 }
 

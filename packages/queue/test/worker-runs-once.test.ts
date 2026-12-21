@@ -6,7 +6,7 @@
 // simply free, and the handler ran a second time. Measured on Postgres, 3 workers × 400 jobs: 3-5% of
 // jobs ran twice, 0.9.0 included. The check now also runs under the lease (`isTerminal`).
 //
-// The interleaving is forced here, deterministically: worker A's "finished?" read is held open until
+// The interleaving is forced here, deterministically: worker A's take of the store is held open until
 // worker B has run the job to the end. Then the same rule under real contention: separate OS processes
 // on one SQLite file, and (with GNL_PG_URL) real Postgres pools.
 import { describe, it, expect } from 'vitest';
@@ -16,60 +16,49 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { InMemoryStorage, type Storage, type WorkStore } from '@gnldev/durable';
+import { InMemoryStorage, type Storage } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { createWorker, enqueue } from '../src/index.js';
 import { listAllJobs as listJobs } from './fixtures/k5-list-all.js';
+import { storeOf } from './fixtures/queue-store-view.js';
 
-/** A view of `storage` whose work store holds the FIRST read of `holdKey` open until `release()`. */
-function holdingFirstRead(storage: Storage, holdKey: string) {
+/**
+ * Holds the FIRST take of the store's queue domain open until `release()`: that take's caller (worker A) has asked
+ * the store for a job but the store has not answered. Both workers share the opened store, so the one spy sits on
+ * the object each of them calls.
+ */
+async function holdingFirstTake(storage: Storage) {
+  const q = (await storeOf(storage.work!)).queue;
+  const real = q.takeJob.bind(q);
   let open!: () => void;
   const gate = new Promise<void>((r) => { open = r; });
   let reached!: () => void;
   const atGate = new Promise<void>((r) => { reached = r; });
   let held = false;
-  const base = storage.work!;
-  const work = new Proxy(base, {
-    get(t, p) {
-      if (p === 'get') {
-        return async (key: string) => {
-          const v = await t.get(key);
-          if (key === holdKey && !held) { held = true; reached(); await gate; }
-          return v;
-        };
-      }
-      const v = (t as any)[p];
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  }) as WorkStore;
-  const view = new Proxy(storage, {
-    get(t, p) {
-      if (p === 'work') return work;
-      const v = (t as any)[p];
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  }) as Storage;
-  return { view, atGate, release: () => open() };
+  q.takeJob = async (i: unknown) => {
+    if (!held) { held = true; reached(); await gate; }
+    return real(i);
+  };
+  return { atGate, release: () => open(), restore: () => { q.takeJob = real; } };
 }
 
 describe('worker: "finished?" is answered under the lease', () => {
-  it('A read "not done", B ran the job to the end and released, A takes the free lease — the handler does not run again', async () => {
+  it('A asked for the job, B ran it to the end and released, A is answered afterwards — the handler does not run again', async () => {
     const storage = new InMemoryStorage();
-    const id = await enqueue(storage.work!, 't', {});
+    await enqueue(storage.work!, 't', {});
     const effects: string[] = [];
     const handler = (who: string) => ({ t: async () => { effects.push(who); } });
-    const a = holdingFirstRead(storage, `qdone:${id}`);
-    // k5 E3: A's take holds the job's entry as its lease would be held — in a store no liveness answers
-    // for (in memory), by its age — so B reaches it only once A's stamp is older than its ttlMs.
-    const workerA = createWorker(a.view, handler('A'), { owner: 'A', heartbeat: false, ttlMs: 30 });
+    const hold = await holdingFirstTake(storage);
+    const workerA = createWorker(storage, handler('A'), { owner: 'A', heartbeat: false, ttlMs: 30 });
     const workerB = createWorker(storage, handler('B'), { owner: 'B', heartbeat: false, ttlMs: 30 });
 
     const runA = workerA.runOnce();
-    await a.atGate; // A has read "not done"
-    await new Promise((r) => setTimeout(r, 45));
-    expect(await workerB.runOnce()).toBe(true); // B: lease, handler, qdone, release
-    a.release();
+    await hold.atGate; // A's take is in flight, unanswered
+    expect(await workerB.runOnce()).toBe(true); // B: its take answers, handler, end, release
+    expect((await listJobs(storage.work!))[0]).toMatchObject({ status: 'done', attempts: 1 }); // the job is finished before A is answered
+    hold.release();
     await runA;
+    hold.restore();
 
     expect(effects).toEqual(['B']); // was ['B', 'A']
     expect((await listJobs(storage.work!))[0]).toMatchObject({ status: 'done', attempts: 1 }); // B's one attempt
@@ -77,19 +66,20 @@ describe('worker: "finished?" is answered under the lease', () => {
 
   it('the same for a dead letter: B failed it at its last attempt — A does not hand it to the handler once more', async () => {
     const storage = new InMemoryStorage();
-    const id = await enqueue(storage.work!, 't', {});
+    await enqueue(storage.work!, 't', {});
     const effects: string[] = [];
     const handler = (who: string) => ({ t: async () => { effects.push(who); throw new Error('down'); } });
-    const a = holdingFirstRead(storage, `qfail:${id}`);
-    const workerA = createWorker(a.view, handler('A'), { owner: 'A', heartbeat: false, maxAttempts: 1, ttlMs: 30 });
+    const hold = await holdingFirstTake(storage);
+    const workerA = createWorker(storage, handler('A'), { owner: 'A', heartbeat: false, maxAttempts: 1, ttlMs: 30 });
     const workerB = createWorker(storage, handler('B'), { owner: 'B', heartbeat: false, maxAttempts: 1, ttlMs: 30 });
 
     const runA = workerA.runOnce();
-    await a.atGate;
-    await new Promise((r) => setTimeout(r, 45));
+    await hold.atGate;
     await workerB.runOnce();
-    a.release();
+    expect((await listJobs(storage.work!))[0]).toMatchObject({ status: 'failed', attempts: 1 }); // dead before A is answered
+    hold.release();
     await runA;
+    hold.restore();
 
     expect(effects).toEqual(['B']); // was ['B', 'A'], and A's failure bumped qatt past maxAttempts
     expect((await listJobs(storage.work!))[0]).toMatchObject({ status: 'failed', attempts: 1 });

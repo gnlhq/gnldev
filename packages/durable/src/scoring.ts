@@ -9,6 +9,8 @@
 import type { Journal, JournalEntry } from './journal.js';
 import { runKeys } from './journal.js';
 import { argsHash } from './hash.js';
+import { scopeOf } from './store-scope.js';
+import { StorePortMissingError } from './store/errors.js';
 
 /** The fields a scorer reads. Every runner builds it with `scoreSample`. */
 export interface ScoreSampleFields {
@@ -117,21 +119,12 @@ function finalModelText(entries: readonly JournalEntry[]): string {
 }
 
 /**
- * Record the output a completed run RETURNED, for `runScoreSample` (`runKeys.output`). Called by run.ts
- * at completion. `processed` = output processors CHANGED the text: then it is written (an identity
- * processor writes nothing — the model's text is still what the run returned). Otherwise it
- * is written only over an existing record — a run re-driven without the processor returns the model's
- * text again, and a stale processed record must not keep answering for it. A run that never had an
- * output processor writes nothing (one point read). The processed write is not best-effort: without
- * it a rescore would read the raw model text the processor removed.
+ * The output a completed run RETURNED (`run_details.output`, written by its "complete" when an output processor changed
+ * it, I:27), or undefined: one store read. A 0.18 store's `<runId>:output` is moved there by `gnl upgrade`.
  */
-export async function recordRunOutput(journal: Journal, runId: string, text: string, processed: boolean): Promise<void> {
-  const key = runKeys.output(runId);
-  if (processed) { await journal.put(key, { text }); return; }
-  // The stale-record check is housekeeping on a path that never wrote one before: it may not fail a run.
-  try {
-    if ((await journal.get(key)) !== undefined) await journal.put(key, { text });
-  } catch { /* advisory */ }
+export async function readRunOutputOf(journal: unknown, runId: string): Promise<string | undefined> {
+  const s = await scopeOf(journal, 'readRunOutput');
+  return s.store.reads.readRunOutput({ ...s.at, runId });
 }
 
 /**
@@ -155,24 +148,33 @@ export async function recordRunOutput(journal: Journal, runId: string, text: str
  * so the second runner missed the first's memo, asked the judge again and overwrote the record, and
  * a trajectory scorer on an agent got no `runId`.
  *
- * `input` overrides the frozen question (scoreRun's `opts.input`, for a wrapped prompt). A journal that
- * cannot be read by key (a bare reader) gives no question rather than a wrong one, and no `:output`.
+ * `input` overrides the frozen question (scoreRun's `opts.input`, for a wrapped prompt); otherwise it is the store's frozen
+ * input. A given with no store port gives no question and no stored output.
  * @internal — engine plumbing shared with the GNL door, memory and rag packages; gnl builds its argument, no host writes it.
  */
 export async function runScoreSample(
-  journal: { get?: Journal['get'] },
+  journal: object,
   runId: string,
   fields: { output?: string; entries?: readonly JournalEntry[]; input?: unknown; expected?: string; context?: string | string[] },
 ): Promise<ScoreSampleFields> {
-  const canGet = typeof journal.get === 'function';
-  const input = fields.input !== undefined
-    ? fields.input
-    : canGet ? await journal.get!(runKeys.input(runId)) : undefined;
-  const returned = canGet ? await journal.get!<{ text?: unknown }>(runKeys.output(runId)) : undefined;
-  const output = typeof returned?.text === 'string'
-    ? returned.text
-    : fields.output ?? (fields.entries ? finalModelText(fields.entries) : '');
+  const input = fields.input !== undefined ? fields.input : await frozenInputOf(journal, runId);
+  let returned: string | undefined;
+  // A CONTRACT, not a swallow (lead ruling, PL75d exception): a scorer handed a port-less journal scores the fields it was given; every other failure is thrown.
+  try { returned = await readRunOutputOf(journal, runId); } catch (e) { if (!(e instanceof StorePortMissingError)) throw e; }
+  const output = returned ?? fields.output ?? (fields.entries ? finalModelText(fields.entries) : '');
   return scoreSample({ output, input, expected: fields.expected, context: fields.context, runId });
+}
+
+/**
+ * The run's frozen input, as the store holds it (`run_details.input`, the processed input: `{ prompt, messages, system }`),
+ * or undefined when none is frozen. A given with no store port gives no question rather than a wrong one.
+ */
+async function frozenInputOf(journal: object, runId: string): Promise<unknown> {
+  let s;
+  // A CONTRACT, not a swallow (lead ruling, PL75d exception): a port-less given asks no question rather than a wrong one; every other failure is thrown.
+  try { s = await scopeOf(journal, 'runScoreSample'); } catch (e) { if (e instanceof StorePortMissingError) return undefined; throw e; }
+  const frozen = await s.store.admission.readFrozenRequest({ ...s.at, runId });
+  return frozen?.hasInput ? frozen.input : undefined;
 }
 
 /** What a scorer must look like to be memoized: a name, a `score`, and optionally its own fingerprint. */
@@ -195,9 +197,13 @@ export function scorerFingerprint(scorer: FingerprintedScorer): string {
 }
 
 /**
- * Score one run with one scorer, memoized under `<runId>:proc:eval:<name>` and replayed only for the
- * same sample AND the same scorer (`scorerFingerprint`). Every run-scoring runner calls this, so the
- * memo key and its basis have one owner.
+ * Score one run with one scorer, memoized as the run's score memo on the store (`records.scoreMemo`, the `steps` row
+ * `proc:eval:<name>`) and replayed only for the same sample AND the same scorer (`scorerFingerprint`), hashed as the
+ * memo's basis. Every run-scoring runner calls this, so the memo key and its basis have one owner.
+ * FIRST WINS for one basis: two scorers of one (run, scorer, basis) may both compute; the value recorded first is
+ * what both return, and a replay reuses it. A memo of another basis is recomputed and replaced. A journal with no
+ * store port is refused (StorePortMissingError). A 0.18 store's `<runId>:proc:eval:<name>` keys are moved by
+ * `gnl upgrade`; nothing here reads them.
  */
 export function scoreRunMemoized<T>(
   journal: Journal,
@@ -205,7 +211,7 @@ export function scoreRunMemoized<T>(
   scorer: FingerprintedScorer & { score: (sample: ScoreSampleFields) => Promise<T> | T },
   sample: ScoreSampleFields,
 ): Promise<T> {
-  return memoizeScoring(journal, runId, `eval:${scorer.name}`, { sample, scorer: scorerFingerprint(scorer) }, () => scorer.score(sample));
+  return memoizeScoring(journal, runId, `${SCORE_STEP}${scorer.name}`, { sample, scorer: scorerFingerprint(scorer) }, () => scorer.score(sample));
 }
 
 /**
@@ -234,11 +240,22 @@ export function assertDistinctScorerNames(scorers: readonly { name: string }[], 
   });
 }
 
+/** The `ext_records` namespace of a memo that is not a run's score memo (design §7b `evals:memo`). */
+const EVALS_MEMO = 'evals:memo';
+
+/** The step of a run's score memo (`eval:<scorer>`): the store's "score's memo" row `proc:eval:<scorer>`. */
+const SCORE_STEP = 'eval:';
+
 /**
- * `durableProcessorStep` for a score: memoized under the same key (`<runId>:proc:<step>`, in the same
- * `{ v }` shape the Studio scores route and `rebuildMetrics` read), and replayed only for the SAME
- * basis — the sample (or case) it was computed from, hashed. A record with another basis, or none,
- * is recomputed and replaced.
+ * `durableProcessorStep` for a score: replayed only for the SAME basis — the sample (or case) it was computed from,
+ * hashed. A record with another basis, or none, is recomputed and replaced.
+ *
+ * A RUN'S SCORE MEMO (step `eval:<scorer>`) is the run's `steps` row on the store ("a score's memo", store/records
+ * `scoreMemo`), FIRST WINS for one basis: two scorers of one (run, scorer, basis) may both compute; the value recorded
+ * first is what both return, and a replay reuses it. A journal with no store port is refused (StorePortMissingError);
+ * a 0.18 store's `<runId>:proc:eval:<scorer>` keys are moved by `gnl upgrade`, nothing here reads them.
+ * ANY OTHER STEP (@gnldev/evals' dataset case memo: `evalds:<scope>` / `case:<id>`, an id that names no run, so the store
+ * has no run row to keep it under) is the store's `evals:memo` record keyed `<runId>:proc:<step>`, same basis rule.
  *
  * Why: a memo is only as good as the input it was computed on. 0.9.0 gave the judges no `input`, and
  * memoized their `0` ("input required"); keyed by name alone, that 0 was replayed after the upgrade,
@@ -253,11 +270,17 @@ export async function memoizeScoring<T>(
   basisOf: unknown,
   compute: () => Promise<T> | T,
 ): Promise<T> {
-  const key = runKeys.proc(runId, step);
   const basis = argsHash(basisOf);
-  const hit = await journal.get<{ v: T; basis?: string }>(key);
-  if (hit !== undefined && hit.basis === basis) return hit.v;
+  if (step.startsWith(SCORE_STEP)) {
+    const s = await scopeOf(journal, 'memoizeScoring');
+    return s.store.records.scoreMemo<T>({ ...s.at, runId, scorer: step.slice(SCORE_STEP.length), basis, compute: async () => compute() });
+  }
+  // Any other step's memo is an `ext_records` row of namespace `evals:memo` (design §7b), keyed by today's key.
+  const s = await scopeOf(journal, 'memoizeScoring');
+  const key = runKeys.proc(runId, step);
+  const hit = await s.store.owners.getRecord<{ v: T; basis?: string }>({ ...s.at, namespace: EVALS_MEMO, key });
+  if (hit !== undefined && hit.value?.basis === basis) return hit.value.v;
   const v = await compute();
-  await journal.put(key, { v, basis });
+  await s.store.owners.putRecord({ ...s.at, namespace: EVALS_MEMO, key, value: { v, basis } });
   return v;
 }

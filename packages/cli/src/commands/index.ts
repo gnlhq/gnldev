@@ -17,7 +17,10 @@ import { rmCommand } from './rm.js';
 import { adoptOrgCommand } from './adopt-org.js';
 import { upgradeCommand } from './upgrade.js';
 import { pendingCommand } from './pending.js';
+import { callsCommand } from './calls.js';
 import { evalCommand } from './eval.js';
+import { triggersCommand } from './triggers.js';
+import { erasuresCommand } from './erasures.js';
 
 export type { Command, CommandCtx, CommandGroup } from './types.js';
 
@@ -38,6 +41,9 @@ export const commandList: Command[] = [
   rmCommand,
   adoptOrgCommand,
   pendingCommand,
+  callsCommand,
+  triggersCommand,
+  erasuresCommand,
   upgradeCommand,
 ];
 

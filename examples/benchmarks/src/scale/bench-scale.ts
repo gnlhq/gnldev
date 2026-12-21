@@ -1,28 +1,46 @@
 // Scale benchmark — puts numbers (not guesses) on "can a large workload use the duplicate layer?".
-// Real Postgres, real key shapes, real vector size (2048, same as nemotron-3-embed-1b). The embed
-// closure is fake and deterministic: API latency is a separate line item and must not pollute the
-// journal cost being measured here.
+// Real Postgres, real vector size (2048, same as nemotron-3-embed-1b). The model and the embed closure
+// are fake and deterministic: model and API latency are separate line items and must not pollute the
+// store cost being measured here.
 //
-// Honest scope: findSemanticCandidate is not exported, so recallScan() below reproduces its cost
-// profile (listKeys + N gets + N base64-decode + 2048-dim cosine) rather than calling it. The cost is
-// journal I/O plus that loop, which is what this measures.
+// What the store keeps, and so what is measured: a side-effecting call's duplicate marker and semantic
+// record are rows the call writes in its own transaction, so the only way to put N of them in a thread
+// is N real calls (`runDurable` with a scripted model, one `createOrder` call per run). The scan and the
+// marker read are the engine's own, not a reproduction of them. Each is measured as the time of one
+// gated call in a thread that holds N records, next to the same call in an empty thread: the difference
+// is what N records cost that call.
+//
+// Before the tabled store this script timed the journal's key/value calls (`listKeys` + N `get`s, one
+// `get` per marker, a `listKeys` scan of the suggestions). Those calls no longer exist: a thread's semantic
+// records are one indexed query, a marker one keyed row, the suggestions one query. The figures it
+// printed then are not comparable with these.
 //
 // Requires: DATABASE_URL (any Postgres). Run: pnpm scale
 import { PostgresStorage } from '@gnldev/durable/postgres';
-import { toJournal, semKey } from '@gnldev/durable';
+import { toJournal, runDurable, createSuggestions, eraseSubject } from '@gnldev/durable';
+import { toolCallingModel, echoModel } from '@gnldev/durable/mock';
+import { jsonSchema } from 'ai';
 
 const DIM = 2048;
 if (!process.env.DATABASE_URL) console.warn('DATABASE_URL is not set — falling back to a local Postgres on 127.0.0.1:5544.');
 const storage = new PostgresStorage({ connectionString: process.env.DATABASE_URL ?? 'postgres://gnl:gnl@127.0.0.1:5544/gnl' });
 const journal = toJournal(storage);
+const RUN = Date.now().toString(36);
+// Every run, record and suggestion this script writes belongs to this one person, erased at the end.
+const BENCH_SUBJECT = `bench-${RUN}`;
 
-function fakeVec(seed: number): number[] {
+// The skus carry their thread: a sku is the person's identity of the work, so the same sku in another of her threads
+// is the same order (a cross-channel duplicate) and would be asked about.
+// A distinct sparse vector per text: no two seeded orders look alike, so the scan reads every record and
+// asks nobody (a question would change what the timed call does).
+function fakeVec(text: string): number[] {
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 16777619) >>> 0;
   const v = new Array(DIM).fill(0);
-  for (let i = 0; i < 8; i++) v[(seed * 131 + i * 977) % DIM] = 1;
+  for (let i = 0; i < 8; i++) v[(h + i * 977) % DIM] = 1;
   return v;
 }
-const b64 = (vec: number[]) => Buffer.from(new Float32Array(vec).buffer).toString('base64');
-const fakeEmbed = async (texts: string[]) => texts.map((t) => fakeVec(t.length));
+const fakeEmbed = async (texts: string[]) => texts.map(fakeVec);
 
 async function timeIt<T>(fn: () => Promise<T>): Promise<[number, T]> {
   const t0 = performance.now();
@@ -30,83 +48,93 @@ async function timeIt<T>(fn: () => Promise<T>): Promise<[number, T]> {
   return [performance.now() - t0, r];
 }
 
-const decodeVec = (x: string) => { const b = Buffer.from(x, 'base64'); return new Float32Array(b.buffer, b.byteOffset, Math.floor(b.byteLength / 4)); };
-function cosine(a: Float32Array, b: Float32Array): number {
-  let dot = 0, na = 0, nb = 0;
-  for (let i = 0; i < Math.min(a.length, b.length); i++) { dot += a[i]! * b[i]!; na += a[i]! * a[i]!; nb += b[i]! * b[i]!; }
-  return na && nb ? dot / (Math.sqrt(na) * Math.sqrt(nb)) : 0;
-}
-async function recallScan(threadId: string, canonical: string): Promise<{ kind: string; candidates: number }> {
-  const prefix = `xthr:${threadId}:sem-createOrder-`;
-  const keys = await journal.listKeys!(prefix);
-  const [qv] = await fakeEmbed([canonical]);
-  const q = new Float32Array(qv!);
-  let best = -1; let n = 0;
-  for (const k of keys) {
-    const rec = await journal.get<{ vecB64?: string }>(k);
-    if (!rec?.vecB64) continue;
-    n++;
-    const s = cosine(q, decodeVec(rec.vecB64));
-    if (s > best) best = s;
-  }
-  return { kind: best >= 0.6 ? 'suspend-candidate' : 'none', candidates: n };
+const tools = {
+  createOrder: {
+    description: 'Create an order',
+    sideEffect: true as const,
+    recover: async () => ({ done: false as const }),
+    inputSchema: jsonSchema({ type: 'object', properties: { sku: { type: 'string' }, amount: { type: 'number' } }, required: ['sku'] } as never),
+    semanticIdentity: { keys: ['sku'], amountFields: ['amount'] },
+    execute: async () => ({ ok: true }),
+  },
+};
+const exactLimits = { sideEffectDuplicates: { action: 'suspend' as const, scope: 'thread' as const } };
+const semLimits = { sideEffectDuplicates: { ...exactLimits.sideEffectDuplicates, semantic: { embed: fakeEmbed, embedModelId: 'bench', rules: true as const } } };
+
+let seq = 0;
+/** One run, one `createOrder` call in `threadId`. Throws when the call did not run plainly (a question would skew the timing). */
+async function order(threadId: string, sku: string, limits: object): Promise<void> {
+  const r = (await runDurable({
+    runId: `bench-${RUN}-${++seq}`, journal, threadId, resourceId: BENCH_SUBJECT, memory: false, limits, tools: tools as never,
+    model: toolCallingModel({ toolName: 'createOrder', input: { sku, amount: seq * 10 }, doneText: 'done' }),
+    messages: [{ role: 'user', content: `order ${sku}` }],
+  } as never)) as { interrupts?: unknown[] };
+  if (r.interrupts?.length) throw new Error(`bench: the call for ${sku} was asked about; the timing would not be a plain call's`);
 }
 
-async function seedThread(threadId: string, n: number) {
+async function seed(threadId: string, n: number, limits: object): Promise<number> {
   const t0 = performance.now();
-  for (let i = 0; i < n; i++) {
-    await journal.put(semKey(threadId, 'createOrder', `hash-${i}`), {
-      v: 1, toolName: 'createOrder', argsHash: `hash-${i}`, embedModelId: 'bench', templateVersion: '1',
-      canonical: `createOrder: sku-${i}`, vecB64: b64(fakeVec(i)),
-      identity: { sku: `sku-${i}` }, amounts: { amount: i * 10 }, discriminators: {},
-      firstToolCallId: `call-${i}`, at: Date.now(),
-    });
-  }
-  return performance.now() - t0;
+  for (let i = 0; i < n; i++) await order(threadId, `${threadId}-sku-${i}`, limits);
+  return n ? (performance.now() - t0) / n : 0;
 }
 
-async function benchSem(n: number) {
-  const threadId = `bench-sem-${n}-${Date.now().toString(36)}`;
-  const seedMs = await seedThread(threadId, n);
-  const canonical = `createOrder: sku-${Math.floor(n / 2)}`;
-  // cold, then warm (Postgres buffer cache)
-  const [cold, v1] = await timeIt(() => recallScan(threadId, canonical));
-  const [warm, v2] = await timeIt(() => recallScan(threadId, canonical));
-  console.log(`sem  N=${String(n).padStart(5)}  seed=${(seedMs / n).toFixed(1)}ms/record  recall: cold=${cold.toFixed(0)}ms warm=${warm.toFixed(0)}ms  (${v1.candidates} candidates, ${v2.kind})`);
-  await journal.deletePrefix!(`xthr:${threadId}:`);
+/** Cold, then warm: two gated calls (new skus) in the thread. */
+async function probe(threadId: string, limits: object, tag: string): Promise<[number, number]> {
+  const [cold] = await timeIt(() => order(threadId, `${threadId}-probe-${tag}-1`, limits));
+  const [warm] = await timeIt(() => order(threadId, `${threadId}-probe-${tag}-2`, limits));
+  return [cold, warm];
+}
+
+async function benchSem(n: number, base: [number, number]) {
+  const threadId = `bench-sem-${n}-${RUN}`;
+  const seedMs = await seed(threadId, n, semLimits);
+  const [cold, warm] = await probe(threadId, semLimits, 'sem');
+  console.log(`sem  N=${String(n).padStart(5)}  seed=${seedMs.toFixed(1)}ms/call  gated call: cold=${cold.toFixed(0)}ms warm=${warm.toFixed(0)}ms  (empty thread ${base[0].toFixed(0)}/${base[1].toFixed(0)}ms → N records add ~${(warm - base[1]).toFixed(0)}ms)`);
 }
 
 async function benchExact(n: number) {
-  const threadId = `bench-ex-${Date.now().toString(36)}`;
-  for (let i = 0; i < n; i++) await journal.put(`xthr:${threadId}:dup-createOrder-h${i}`, { firstToolCallId: `c${i}`, at: Date.now() });
-  const [ms] = await timeIt(async () => {
-    for (let i = 0; i < 100; i++) await journal.get(`xthr:${threadId}:dup-createOrder-h${i * Math.floor(n / 100)}`);
-  });
-  console.log(`exact marker get (100 reads among ${n} records): total=${ms.toFixed(0)}ms → ${(ms / 100).toFixed(2)}ms/read`);
-  await journal.deletePrefix!(`xthr:${threadId}:`);
+  const empty = `bench-ex-0-${RUN}`;
+  const full = `bench-ex-${n}-${RUN}`;
+  await seed(full, n, exactLimits);
+  const avg = async (threadId: string, tag: string) => {
+    const [ms] = await timeIt(async () => { for (let i = 0; i < 100; i++) await order(threadId, `${threadId}-probe-${tag}-${i}`, exactLimits); });
+    return ms / 100;
+  };
+  const a0 = await avg(empty, 'e0');
+  const aN = await avg(full, 'eN');
+  console.log(`exact marker (100 gated calls): empty thread ${a0.toFixed(2)}ms/call, thread with ${n} markers ${aN.toFixed(2)}ms/call`);
 }
 
+/** The learning pass's model: a distinct lesson per call, so every pass births its own suggestion. */
+let lesson = 0;
+const learnModel = {
+  specificationVersion: 'v4', provider: 'mock', modelId: 'bench-learn', supportedUrls: {},
+  doGenerate: async () => ({
+    content: [{ type: 'text', text: JSON.stringify({ found: true, rule: `Confirm the warehouse before booking batch ${++lesson}.`, mechanism: 'A wrong warehouse is the costly mistake.' }) }],
+    finishReason: { unified: 'stop', raw: 'stop' },
+    usage: { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 1, text: 1, reasoning: undefined } },
+    warnings: [],
+  }),
+  doStream: async () => { throw new Error('bench: the learning pass does not stream'); },
+};
+
 async function benchSuggestions(n: number) {
-  const pre = `bench-sugg-${Date.now().toString(36)}`;
+  const sugg = createSuggestions(journal, { generate: true, apply: false, model: learnModel as never });
+  const resourceId = BENCH_SUBJECT; // only this run's records, never the database's own
   for (let i = 0; i < n; i++) {
-    await journal.put(`sugg:${pre}-${i}`, {
-      v: 1, id: `${pre}-${i}`, type: 'memory-lesson', scope: 'personal', resourceId: `u-${i % 50}`,
-      status: 'pending', rule: `rule ${i}`, mechanism: 'because', evidence: [{ runId: `r${i}`, resourceId: `u-${i % 50}`, at: Date.now() }], at: Date.now(),
-    });
+    const runId = `bench-${RUN}-sugg-${i}`;
+    await runDurable({ runId, journal, model: echoModel(), resourceId, memory: false, messages: [{ role: 'user', content: `task ${i}` }] } as never);
+    await sugg.generateFor({ runId, resourceId, prompt: `task ${i}`, output: 'done' });
   }
-  const [ms, count] = await timeIt(async () => {
-    const ks = await journal.listKeys!(`sugg:${pre}`); // only this run's records, never the database's own
-    let c = 0;
-    for (const k of ks) { if ((await journal.get(k)) !== undefined) c++; }
-    return c;
-  });
-  console.log(`suggestions list-style full scan (${count} records): ${ms.toFixed(0)}ms → ${(ms / count).toFixed(2)}ms/record`);
-  await journal.deletePrefix!(`sugg:${pre}`);
+  const [ms, rows] = await timeIt(() => sugg.list({ scope: 'personal', resourceId }));
+  console.log(`suggestions inbox read (${rows.length} records): ${ms.toFixed(0)}ms → ${(ms / Math.max(rows.length, 1)).toFixed(2)}ms/record`);
 }
 
 console.log(`\n— SCALE BENCH (real Postgres, vector dim=${DIM}) —\n`);
 await benchExact(2000);
-for (const n of [100, 500, 2000]) await benchSem(n);
+const base = await probe(`bench-sem-0-${RUN}`, semLimits, 'base');
+for (const n of [100, 500, 2000]) await benchSem(n, base);
 await benchSuggestions(2000);
+await eraseSubject(storage, BENCH_SUBJECT, { deleteCrossRunCalls: true });
 await (storage as { close?: () => Promise<void> }).close?.();
 console.log();

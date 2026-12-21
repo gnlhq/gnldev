@@ -16,7 +16,7 @@
 // each marked `source: 'unknown'`, and the plan says why. A tool call and its result are never split
 // between two parts: a provider refuses a conversation that holds one without the other.
 import { asSchema, jsonSchema, tool, type LanguageModel, type ModelMessage, type ToolSet } from 'ai';
-import { argsHash, effectivePricingTable, priceFor, runKeys, type JournalReader, type ModelPricing } from '@gnldev/durable';
+import { argsHash, effectivePricingTable, priceFor, readRunInput, type JournalReader, type ModelPricing } from '@gnldev/durable';
 import { refuseUnknownNames } from '@gnldev/options';
 import { readerOf, usageOfRun, type JournalSource } from './journal.js';
 import { explainRun, explainRunSize, type ExplainRunResult } from './explain-run.js';
@@ -39,7 +39,7 @@ export interface StudioLabOptions {
   config: { agents?: Record<string, { tools?: unknown; system?: unknown }> };
   /** The models an explanation may use, by the name Studio shows. */
   models: Record<string, LanguageModel>;
-  /** Prices. The journal's `__pricing__` over the defaults when omitted. */
+  /** Prices. The store's pricing document over the defaults when omitted (read through the journal's store port). */
   pricing?: Record<string, ModelPricing>;
   /** Most parts proposed for a run, or sections of a new agent's prompt (default 6 — 64 subsets). */
   maxParts?: number;
@@ -345,8 +345,8 @@ export interface StudioLabApi {
   runScenarios(journal: ScenarioJournal, request: LabRunScenariosRequest, control?: LabRunControl): Promise<LabScenarioRuns>;
 }
 
-/** The journal scenarios are kept in: Studio's organization-scoped, writable one. */
-export type ScenarioJournal = JournalReader & { put: (k: string, v: unknown) => Promise<void>; deletePrefix?: (p: string) => Promise<number> };
+/** Where a scenario is kept: a store-made reader (its port carries the store's records; one without a port is refused by name). */
+export type ScenarioJournal = JournalReader;
 export interface LabSaveScenarioRequest {
   runId: string;
   title: string;
@@ -419,7 +419,7 @@ export function studioLab(opts: StudioLabOptions): StudioLabApi {
   };
   const load = async (journal: JournalReader, runId: string, partsCap = maxParts) => {
     const j = readerOf(journal as JournalSource);
-    const input = await j.get<{ system?: unknown; messages?: unknown; prompt?: unknown; agent?: string; threadId?: unknown }>(runKeys.input(runId));
+    const input = (await readRunInput(j, runId)) as { system?: unknown; messages?: unknown; prompt?: unknown; agent?: string; threadId?: unknown } | undefined;
     if (!input) throw new RangeError(`@gnldev/lab: run '${runId}' has no recorded input`);
     const agent = input.agent;
     if (!agent || !(agent in (config.agents ?? {}))) throw Object.assign(new RangeError(`@gnldev/lab: run '${runId}' is not a run of an agent the lab offers`), { code: 'agent-not-offered', agent: agent ?? null });

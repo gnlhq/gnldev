@@ -18,6 +18,8 @@
 //   I. Per-run window — a NEW runId gets a fresh chain (a genuinely new business request runs).
 //   J. Time-travel — the reflected record resolves its pending call (no eternally-pending entry).
 //   K. Streaming parity — streamDurable shares the same durable-tool gate (nudge works mid-stream).
+import { scopeOf } from '../src/store-scope.js';
+import { readToolEntry } from './store-seed.js';
 import { describe, it, expect } from 'vitest';
 import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
@@ -175,8 +177,8 @@ describe('loop reflection — causality & soundness', () => {
     // A,A executed; B executed (chain reset — NOT nudged despite 2 prior calls of the same tool);
     // then A,A executed again (fresh window); the 3rd A of the new window (call-6) was nudged.
     expect(counter.runs).toBe(5);
-    expect(await journal.get(`inter-1:tool:${mintCallId('call-3', 'inter-1', 2, 0)}`)).toMatchObject({ status: 'succeeded' }); // B ran
-    expect(await journal.get(`inter-1:tool:${mintCallId('call-6', 'inter-1', 5, 0)}`)).toMatchObject({ status: 'reflected' });
+    expect(await readToolEntry(journal, 'inter-1', `inter-1:tool:${mintCallId('call-3', 'inter-1', 2, 0)}`)).toMatchObject({ status: 'succeeded' }); // B ran
+    expect(await readToolEntry(journal, 'inter-1', `inter-1:tool:${mintCallId('call-6', 'inter-1', 5, 0)}`)).toMatchObject({ status: 'reflected' });
   });
 
   it('E per-tool isolation: a DIFFERENT tool with the SAME arguments is not a repeat', async () => {
@@ -198,10 +200,10 @@ describe('loop reflection — causality & soundness', () => {
     expect(res.text).toBe('Done.');
     expect(c1.runs).toBe(2);
     expect(c2.runs).toBe(1); // t2 executed — no false-positive nudge across tools
-    expect(await journal.get(`iso-1:tool:${mintCallId('call-3', 'iso-1', 2, 0)}`)).toMatchObject({ status: 'succeeded' });
+    expect(await readToolEntry(journal, 'iso-1', `iso-1:tool:${mintCallId('call-3', 'iso-1', 2, 0)}`)).toMatchObject({ status: 'succeeded' });
   });
 
-  it('F escalation survives internal-state loss: the reflected flag is reconstructed from the JOURNALED record', async () => {
+  it('F escalation is durable: the nudge given is on the run\'s row, so a second process hard-blocks the next identical attempt', async () => {
     const journal = new InMemoryJournal();
     const counter = { runs: 0 };
     const insisting = () => createMockModel(async ({ prompt }: any) => {
@@ -216,10 +218,12 @@ describe('loop reflection — causality & soundness', () => {
     ).rejects.toBeInstanceOf(ToolLoopDetectedError);
     expect(counter.runs).toBe(2);
 
-    // Simulate loss of the INTERNAL limit-state keys (chain + counters) — the journal records survive.
-    await journal.deletePrefix('seed-1:proc:');
+    // CHANGELOG: "A run's loop chain lives in the store ... the chain is not rebuilt from the run's history": there is
+    // no internal limit-state key to lose any more, so the promise is asserted on what holds it, the run's row.
+    const s = await scopeOf(journal, 'chain');
+    expect(await s.store.toolCalls.readLoopChain({ ...s.at, runId: 'seed-1' })).toMatchObject({ reflected: true });
 
-    // Run 2 (same runId): the chain is re-seeded FROM HISTORY (including the 'reflected' record) →
+    // Run 2 (same runId, a new process): the chain is read from the run's row (including the nudge given) →
     // the very next identical attempt hard-blocks immediately; NO second nudge is handed out.
     await expect(
       runDurable({ runId: 'seed-1', journal, model: insisting(), tools: { stuck: makeStuck(counter) }, prompt: 'loop', stopWhen: stepCountIs(20), limits }),
@@ -249,7 +253,7 @@ describe('loop reflection — causality & soundness', () => {
     });
     expect(res.text).toBe('Done.');
     expect(counter.runs).toBe(3); // A×2 + NEW — the nudge consumed nothing
-    expect(await journal.get(`purity-1:tool:${mintCallId('call-4', 'purity-1', 3, 0)}`)).toMatchObject({ status: 'succeeded' });
+    expect(await readToolEntry(journal, 'purity-1', `purity-1:tool:${mintCallId('call-4', 'purity-1', 3, 0)}`)).toMatchObject({ status: 'succeeded' });
   });
 
   it('H layering: with `idempotency: "args"` the dedup fast-path already guarantees single execution — the detector never fires', async () => {
@@ -294,7 +298,7 @@ describe('loop reflection — causality & soundness', () => {
     // The SAME tool + SAME args under a NEW runId: fresh window → executes (not nudged at call-1).
     await runDurable({ runId: 'win-2', journal, model: model(), tools: { stuck: makeStuck(counter) }, prompt: 'b', stopWhen: stepCountIs(20), limits });
     expect(counter.runs).toBe(4); // 2 more real executions in the new run
-    expect(await journal.get(`win-2:tool:${mintCallId('call-1', 'win-2', 0, 0)}`)).toMatchObject({ status: 'succeeded' });
+    expect(await readToolEntry(journal, 'win-2', `win-2:tool:${mintCallId('call-1', 'win-2', 0, 0)}`)).toMatchObject({ status: 'succeeded' });
   });
 
   it('J time-travel: the reflected record RESOLVES its pending tool call (nothing stays pending forever)', async () => {
@@ -353,6 +357,6 @@ describe('loop reflection — causality & soundness', () => {
     });
     expect(await res.text).toBe('Recovered.');
     expect(counter.runs).toBe(2);
-    expect(await journal.get(`stream-1:tool:${mintCallId('call-3', 'stream-1', 2, 0)}`)).toMatchObject({ status: 'reflected' });
+    expect(await readToolEntry(journal, 'stream-1', `stream-1:tool:${mintCallId('call-3', 'stream-1', 2, 0)}`)).toMatchObject({ status: 'reflected' });
   });
 });

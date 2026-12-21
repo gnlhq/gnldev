@@ -14,6 +14,7 @@ import type { Hono } from 'hono';
 const app = async () => {
   const { createStudioApp } = await import('../src/server.js');
   return createStudioApp({
+    allowOpenAccess: true,
     reader: { listRuns: async () => [], readRun: async () => [] } as any,
   }) as unknown as Hono;
 };

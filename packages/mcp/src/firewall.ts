@@ -2,13 +2,13 @@
 // their DEFINITIONS (description/inputSchema) are untrusted data coming from the server. `@gnldev/durable`'s
 // guard contract is already pluggable (see guard.ts, policy.ts) — this file, WITHOUT TOUCHING `durable`,
 // produces an MCP-specific Guard: allowlist/denylist + description-pinning (rug-pull defense) + per-tool limit.
-import { claim } from '@gnldev/durable';
+import { systemOf, pinDigestOf, type SystemStoreOps } from '@gnldev/durable/system-store';
 import type { Guard, GuardCall, GuardDecision, Journal, JournalReader } from '@gnldev/durable';
 import type { McpToolSummary } from './index.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { MCP_FIREWALL_NAMES } from './option-names.js';
 
-/** Journal key for the pinned description hash — invisible to parseJournalKey (not a model/tool). */
+/** The old journal key of a pin. B11: no longer written or read (pins are `mcp_pins` rows); kept as a public export. */
 export function mcpPinKey(server: string, toolName: string): string {
   return `__mcp_pin__:${server}:${toolName}`;
 }
@@ -54,7 +54,7 @@ function matches(name: string, patterns: ReadonlyArray<string | RegExp> | undefi
  *
  *  2. DESCRIPTION PINNING (tool-poisoning/rug-pull defense): a tool's description+inputSchema
  *     hash (`McpToolSummary.descriptionHash`) is WRITTEN to the journal via `claim()` the FIRST TIME
- *     it is SEEN (key: `__mcp_pin__:<server>:<tool>`) — the winning call is the PERMANENT pin for that
+ *     it is SEEN (a row of `mcp_pins`: organization, server, tool) — the winning call is the PERMANENT pin for that
  *     run/journal. On EVERY subsequent guard call, the current hash from `opts.tools` is compared
  *     against the pin; if the hash HAS CHANGED (the server sneakily changed the description — rug-pull)
  *     it returns 'require-approval' + a reason message ("tool description changed — poisoning risk") —
@@ -69,6 +69,7 @@ function matches(name: string, patterns: ReadonlyArray<string | RegExp> | undefi
 export function mcpFirewall(opts: McpFirewallOptions): Guard {
   refuseUnknownNames('mcpFirewall', opts, MCP_FIREWALL_NAMES);
   const { server, journal, allow, deny, maxCallsPerRun } = opts;
+  let pins: SystemStoreOps | undefined;
 
   return async (call: GuardCall): Promise<GuardDecision> => {
     const { toolName, runId } = call;
@@ -84,16 +85,17 @@ export function mcpFirewall(opts: McpFirewallOptions): Guard {
     // 2) Description pinning — tool-poisoning/rug-pull defense.
     const current = opts.tools.find((t) => t.name === toolName);
     if (current) {
-      const pinKey = mcpPinKey(server, toolName);
-      const won = await claim(journal, pinKey, { descriptionHash: current.descriptionHash, pinnedAt: Date.now() } satisfies McpPinRecord);
-      if (!won) {
-        const pinned = await journal.get<McpPinRecord>(pinKey);
-        if (pinned && pinned.descriptionHash !== current.descriptionHash) {
-          return {
-            action: 'require-approval',
-            reason: `mcpFirewall: '${toolName}' tool description changed — poisoning risk (pinned: ${pinned.descriptionHash}, current: ${current.descriptionHash})`,
-          };
-        }
+      // B11: the pin is a row of `mcp_pins` on the journal's own store (first write wins; the full digest is kept).
+      const outcome = await (pins ??= systemOf(journal, 'mcpFirewall')).pinTool({ server, tool: toolName, descriptionHash: pinDigestOf(current) });
+      if (outcome.outcome === 'changed') {
+        return {
+          action: 'require-approval',
+          reason: `mcpFirewall: '${toolName}' tool description changed — poisoning risk (pinned: ${outcome.pinned}, current: ${current.descriptionHash})`,
+        };
+      }
+      // An unreadable pin, or a name the table cannot hold, fails CLOSED (design §9g.4 (6); store `pinTool`).
+      if (outcome.outcome === 'unparsed' || outcome.outcome === 'refused-name') {
+        return { action: 'require-approval', reason: `mcpFirewall: '${toolName}' has no readable pin (${outcome.outcome}) — approval required` };
       }
     }
 

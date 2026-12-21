@@ -4,8 +4,12 @@
 import { describe, it, expect } from 'vitest';
 import { runDurable, streamDurable, InMemoryStorage, listRunsArray, readRunOutcome, runKeys, BasicMemory, RunBusyError, sweepRuns, appendLog } from '../src/index.js';
 import { durableTool } from '../src/durable-tool.js';
-import { stampFormat } from '../src/format.js';
-import { claimRunOwner, STAFF } from '../src/run-identity.js';
+import { admitIn, STAFF } from '../src/run-identity.js';
+import { scopeOf } from '../src/store-scope.js';
+import { completeRunOnStore, failRunOnStore, currentAttemptEpoch } from '../src/outcome.js';
+import { seedModelStep, seedRun } from './store-seed.js';
+import { ageClaim } from './store/tool-calls/fixture.js';
+import { hookCalls } from './fixtures/hook-writes.js';
 import type { DurableCtx } from '../src/journal.js';
 import { tool } from 'ai';
 import { z } from 'zod';
@@ -35,37 +39,36 @@ describe('AUDIT-1: a takeover must not clobber a terminal record', () => {
     // completed call, re-ran the side effect, and the journal ended holding the duplicate's output
     // with ch_ORIGINAL gone. (Seeding 'succeeded' from the start would NOT test this — the
     // exactly-once gate at the top returns before the takeover branch is ever reached.)
-    const inner = new InMemoryStorage().runs;
+    const journal: any = new InMemoryStorage().runs;
     const runId = 'takeover-1';
-    const key = runKeys.tool(runId, 'call-1');
-    await inner.put(key, stampFormat({ status: 'running', startedAt: Date.now() - 120_000, toolName: 'charge' }));
+    // The slow worker's claim: taken through the store, then its renewal moved into the past (a stale `running` claim).
+    const epoch = await seedModelStep(journal, runId, { content: [], finishReason: 'tool-calls' }, { end: 'open' });
+    const sc = await scopeOf(journal, 'audit-1');
+    const call = { callId: `c-${runId}-call-1`, toolCallId: 'call-1', toolName: 'charge', callAddress: `${runId}:tool:call-1`, argsHash: '0000000000000007', sideEffect: false };
+    const slow = await sc.store.toolCalls.takeClaim({ ...sc.at, runId, attemptEpoch: epoch, call, claimTtlMs: 30_000, holdId: 'h-slow' } as never);
+    if (slow.outcome !== 'taken') throw new Error(`the claim was not taken: ${JSON.stringify(slow)}`);
+    await ageClaim(sc.store, '', call.callId, 120_000);
 
-    let reads = 0;
-    const journal: any = new Proxy(inner, {
-      get(t2, prop, r) {
-        if (prop === 'get') {
-          return async (k: string) => {
-            if (k === key) {
-              reads++;
-              // After the staleness verdict has been reached on read #1, the slow worker completes.
-              if (reads === 2) await inner.put(key, stampFormat({ status: 'succeeded', output: { chargeId: 'ch_ORIGINAL' }, toolName: 'charge' }));
-            }
-            return inner.get(k);
-          };
-        }
-        const v = Reflect.get(t2, prop, r);
-        return typeof v === 'function' ? v.bind(t2) : v;
-      },
-    });
+    // After the staleness verdict, just before the takeover's write, the slow worker completes.
+    let finished = false;
+    await hookCalls(journal, async (c, next) => {
+      if (c.name === 'toolCalls.takeClaim' && !finished && (c.input as any)?.over) {
+        finished = true;
+        await sc.store.toolCalls.endCall({ ...sc.at, runId, holder: slow.holder, ending: { state: 'succeeded', result: { chargeId: 'ch_ORIGINAL' } } } as never);
+      }
+      return next();
+    }, { scopeOf });
 
     const { t, executions } = sideEffectTool({ idempotent: true, sideEffect: false });
     const ctx: DurableCtx = { journal, runId } as DurableCtx;
     const out = await durableTool(t as any, ctx, 'charge').execute!({ amount: 1 }, { toolCallId: 'call-1' });
 
+    expect(finished, 'the slow worker finished between the verdict and the takeover').toBe(true);
     expect(out, 'the recorded output is served, not recomputed').toEqual({ chargeId: 'ch_ORIGINAL' });
     expect(executions(), 'the side effect must not run a second time').toBe(0);
-    const rec = await inner.get<any>(key);
-    expect(rec?.output?.chargeId, 'the original record survives').toBe('ch_ORIGINAL');
+    const rec: any = await sc.store.toolCalls.readCall({ ...sc.at, callId: call.callId } as never);
+    expect(rec?.state, 'the call stays succeeded').toBe('succeeded');
+    expect(JSON.stringify(rec, (_k, v) => (typeof v === 'bigint' ? String(v) : v)), 'the original record survives').toContain('ch_ORIGINAL');
   });
 });
 
@@ -162,16 +165,19 @@ describe('AUDIT-4: a stale failure cannot bury a later success', () => {
   it('the newer verdict stands regardless of write order', async () => {
     const journal = new InMemoryStorage().runs;
     const runId = 'race-1';
-    // Worker B's resume succeeded and wrote its verdict…
-    await runDurable({ runId, journal, model: good, prompt: 'x' } as any);
+    // Worker A began the run (attempt 1); worker B resumed it (attempt 2) and its verdict was written…
+    const aEpoch = await seedRun(journal, runId);
+    const bEpoch = (await admitIn(journal as any, { runId, caller: STAFF, kind: 'agent' })).attemptEpoch;
+    expect(bEpoch, 'the resume is a newer attempt').toBeGreaterThan(aEpoch);
+    expect(await completeRunOnStore(journal, runId, bEpoch)).toBe('completed');
     const afterSuccess = await readRunOutcome(journal, runId);
     expect(afterSuccess?.status).toBe('completed');
 
-    // …and worker A's 'failed' put, from an attempt that began earlier, finally lands (GC pause,
+    // …and worker A's 'failed' write, from the attempt that began earlier, finally lands (GC pause,
     // contended DB). Plain last-writer-wins let it stamp a succeeded run failed, permanently — measured
     // in the audit. (an-older-attempts-verdict-does-not-replace-a-newer-one.test.ts drives it through the engine.)
-    const { runFailed } = await import('../src/outcome.js');
-    await runFailed(journal, runId, new Error('401 invalid api key'), Date.now(), (afterSuccess!.attempt ?? afterSuccess!.at) - 60_000);
+    const late = await failRunOnStore(journal, runId, aEpoch, new Error('401 invalid api key'));
+    expect(['stale', 'yielded'], 'the store answers the older verdict without writing it').toContain(late);
 
     const final = await readRunOutcome(journal, runId);
     expect(final?.status, 'the stale verdict must lose').toBe('completed');
@@ -212,18 +218,19 @@ describe('AUDIT-5: a thread named after a key kind cannot take the memory keyspa
 describe('AUDIT-6 (adjacent): a mid-flight fence fills the outcome without burying the survivor', () => {
   it('a fenced-out attempt records failed only while no verdict exists', async () => {
     const journal = new InMemoryStorage().runs;
-    const { runFailedIfUnrecorded, runSucceeded } = await import('../src/outcome.js');
     // The outcome is a run's record: the runs exist (born) before their attempts write it.
-    for (const id of ['fence-1', 'fence-2']) await claimRunOwner(journal as any, id, STAFF);
+    const e1 = await seedRun(journal, 'fence-1');
+    const e2 = await seedRun(journal, 'fence-2');
 
     // Case 1: no verdict yet → the fence-abort fills it (a run that aborted no longer reads completed).
-    await runFailedIfUnrecorded(journal, 'fence-1', new RunBusyError('fenced mid-flight'), Date.now());
+    expect(await readRunOutcome(journal, 'fence-1')).toMatchObject({ status: 'running' });
+    expect(await failRunOnStore(journal, 'fence-1', e1, new RunBusyError('fenced mid-flight'))).toBe('failed');
     expect((await readRunOutcome(journal, 'fence-1'))?.status).toBe('failed');
 
     // Case 2: the survivor already succeeded → the fence-abort must not touch it, even though its
     // wall-clock time is later.
-    await runSucceeded(journal, 'fence-2', Date.now() - 60_000);
-    await runFailedIfUnrecorded(journal, 'fence-2', new RunBusyError('fenced mid-flight'), Date.now());
+    expect(await completeRunOnStore(journal, 'fence-2', e2)).toBe('completed');
+    expect(await failRunOnStore(journal, 'fence-2', e2, new RunBusyError('fenced mid-flight'))).not.toBe('failed');
     expect((await readRunOutcome(journal, 'fence-2'))?.status, "the survivor's verdict stands").toBe('completed');
   });
 });

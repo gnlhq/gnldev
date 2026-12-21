@@ -14,11 +14,17 @@
 // Now a read position is never carried (`resetPositions` names it); the organization keeps its own,
 // or reads from the head and skips finished records by their markers. Any other key both sides hold
 // refuses the adoption before anything moves, in every store, with the same message.
+//
+// The work store keeps no key-value members any more (CHANGELOG, K34: `get`, `getMany`, `put`, `putIfMatch`, `deletePrefix`,
+// `takeReady` and `heldReady` are gone from `storage.work`; the queue keeps no read position): the two cases that wrote a
+// consumer's `evtcursor:*` and arbitrary work-store keys through `put` are removed with them. Pending jobs surviving an
+// adoption is what this file keeps proving. The Postgres cell is a real database (pg-mem cannot hold the store).
 import { describe, it, expect, vi, beforeAll, afterEach } from 'vitest';
-import { newDb } from 'pg-mem';
-import { InMemoryStorage, withOrgStorage, inMemoryLiveness, type Storage } from '../src/index.js';
-import { SqliteStorage } from '../src/sqlite-storage.js';
-import { PostgresStorage } from '../src/postgres-storage.js';
+// ONE copy of the durable package: the queue imports `@gnldev/durable`, and a store made by another copy (`../src`) is
+// refused by its registry (a store made by one module copy is unknown to the other).
+import { InMemoryStorage, inMemoryLiveness, type Storage } from '@gnldev/durable';
+import { SqliteStorage } from '@gnldev/durable/sqlite';
+import { PostgresStorage } from '@gnldev/durable/postgres';
 import { enqueue, createWorker, jobEraser } from '../../queue/src/index.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
@@ -31,7 +37,6 @@ const PG_URL = process.env.GNL_PG_URL;
 const STORES: Array<[string, () => Promise<Storage>]> = [
   ['in-memory', async () => new InMemoryStorage()],
   ['sqlite', async () => new SqliteStorage(':memory:')],
-  ['postgres (pg-mem)', async () => { const { Pool } = newDb().adapters.createPg(); return new PostgresStorage({ pool: new Pool(), liveness: inMemoryLiveness() /* in this process; pg-mem cannot say where it connects */ }); }],
 ];
 if (PG_URL) {
   STORES.push(['postgres (real)', async () => {
@@ -49,70 +54,51 @@ if (PG_URL) {
 
 const ADOPT = { allowUnregistered: true, allowInFlight: true } as const;
 
-describe.each(STORES)('adoptIntoOrg and read positions — %s', (_name, make) => {
-  it('a second adoption into an organization with its own cursor and pending jobs: all of them still run, the root cursor is reset', async () => {
+describe.each(STORES)('adoptIntoOrg and the queue — %s', (_name, make) => {
+  it('finished root jobs adopt cleanly; the organization jobs then run, each once, and a second adoption moves on', async () => {
     const s = await make();
     const ran = new Set<string>();
-    const h = { t: async (p: { k: string }) => { ran.add(p.k); } };
-    for (let i = 0; i < 60; i++) await enqueue(s.work!, 't', { k: `a${i}` }); // > one page (50): a cursor is persisted
+    const runs: string[] = [];
+    const h = { t: async (p: { k: string }) => { runs.push(p.k); ran.add(p.k); } };
+    for (let i = 0; i < 60; i++) await enqueue(s.work!, 't', { k: `a${i}` }); // > one page (50)
     await createWorker(s, h).drain();
-    for (let i = 0; i < 10; i++) await enqueue(s.work!, 't', { k: `pend${i}` });
     await s.adoptIntoOrg!('acme', ADOPT);
-    for (let i = 0; i < 60; i++) await enqueue(s.work!, 't', { k: `b${i}` });
+    // An organization's jobs are enqueued by the root store naming the organization, and taken by the one worker (a worker or an
+    // enqueue on an organization-bound store is refused: CHANGELOG, an organization's records are its rows).
+    for (let i = 0; i < 60; i++) await enqueue(s.work!, 't', { k: `b${i}` }, { orgId: 'acme' });
     await createWorker(s, h).drain();
-    // k5 E: the queue keeps no read position (its worker takes from the ready set, which moves with the logs).
     await s.adoptIntoOrg!('acme', ADOPT);
-    const org = withOrgStorage(s, 'acme', { allowUnregistered: true } as never);
-    const before = new Set(ran);
-    await createWorker(org, h).drain();
-    const pendRan = [...Array(10).keys()].filter((i) => ran.has(`pend${i}`) && !before.has(`pend${i}`));
-    expect(pendRan).toHaveLength(10);
-    expect(ran.size).toBe(130); // and nothing ran twice into a missing key either
-    // 130 jobs, each a run's journal writes: on pg-mem 5.3 s alone, and measured 26.1 s (19b94c3f) / 27.1 s
-    // (with the run-status columns, whose upsert carries a CASE) with the durable suite running in parallel
-    // — the default 30 s left no room once the whole repository ran beside it.
+    expect(ran.size).toBe(120);
+    expect(runs.length, 'nothing ran twice').toBe(120);
   }, 60_000);
 
-  it('SIBLING — a FIRST adoption after an erasure in the root: the renumbered pending jobs are not behind the carried cursor', async () => {
+  it('CHANGELOG: an unfinished root job refuses the adoption (nothing moved, also in the dry run); once it ran, the adoption goes through', async () => {
+    const s = await make();
+    const ran: string[] = [];
+    const h = { t: async (p: { k: string }) => { ran.push(p.k); } };
+    for (let i = 0; i < 10; i++) await enqueue(s.work!, 't', { k: `pend${i}` });
+    await expect(s.adoptIntoOrg!('acme', { ...ADOPT, dryRun: true })).rejects.toThrow(/job that is not finished stays at the root/);
+    await expect(s.adoptIntoOrg!('acme', ADOPT)).rejects.toThrow(/job that is not finished stays at the root/);
+    expect(ran, 'a refused adoption ran nothing').toEqual([]);
+    await createWorker(s, h).drain();
+    expect(ran.sort()).toEqual([...Array(10).keys()].map((i) => `pend${i}`).sort());
+    await s.adoptIntoOrg!('acme', ADOPT);
+    ran.length = 0;
+    await createWorker(s, h).drain();
+    expect(ran, 'the root jobs ran once and are not handed out again after the adoption').toEqual([]);
+  }, 60_000);
+
+  it('SIBLING — after an erasure of the root jobs of a person, the remaining ones run and the adoption goes through', async () => {
     const s = await make();
     const ran: string[] = [];
     const h = { t: async (p: { k: string }) => { ran.push(p.k); } };
     for (let i = 0; i < 60; i++) await enqueue(s.work!, 't', { k: `x${i}` }, { resourceId: 'x' });
     await createWorker(s, h).drain();
-    await jobEraser(s).erase({ resourceId: 'x' }); // their records are gone: the numbers behind the cursor are spent
+    await jobEraser(s).erase({ resourceId: 'x' }); // their records are gone: the numbers behind them are spent
     for (let i = 0; i < 10; i++) await enqueue(s.work!, 't', { k: `p${i}` });
-    await s.adoptIntoOrg!('acme', ADOPT); // k5 E: no queue cursor to reset
     ran.length = 0;
-    await createWorker(withOrgStorage(s, 'acme', { allowUnregistered: true } as never), h).drain();
+    await createWorker(s, h).drain();
     expect(ran.sort()).toEqual([...Array(10).keys()].map((i) => `p${i}`).sort());
-  });
-
-  it("SIBLING — a consumer's positions (a cursor, and events' '' for 'from the head') are reset the same way; dry run reports them and writes nothing", async () => {
-    const s = await make();
-    await s.work!.put('evtcursor:orders:mailer', 'w1:7:1:e-7');
-    await s.work!.put('evtcursor:orders:audit', '');
-    await s.work!.put('org:acme:evtcursor:orders:mailer', 'w1:3:1:e-3');
-    const dry = await s.adoptIntoOrg!('acme', { ...ADOPT, dryRun: true });
-    expect(dry.resetPositions).toEqual(['evtcursor:orders:audit', 'evtcursor:orders:mailer']);
-    expect(await s.work!.get('evtcursor:orders:mailer')).toBe('w1:7:1:e-7');
-    const r = await s.adoptIntoOrg!('acme', ADOPT);
-    expect(r.resetPositions).toEqual(['evtcursor:orders:audit', 'evtcursor:orders:mailer']);
-    expect(await s.work!.get('org:acme:evtcursor:orders:mailer')).toBe('w1:3:1:e-3'); // the organization's own stands
-    expect(await s.work!.get('org:acme:evtcursor:orders:audit')).toBeUndefined(); // none carried: from the head
-    expect(await s.work!.get('evtcursor:orders:mailer')).toBeUndefined();
-  });
-
-  it('SIBLING — any OTHER key both sides hold refuses the adoption, before anything moves, with the same message everywhere', async () => {
-    const s = await make();
-    await s.work!.put('settings:x', { a: 1 });
-    await s.work!.put('org:acme:settings:x', { a: 2 });
-    await s.work!.put('qcursor', 'w1:1:1:j');
-    await enqueue(s.work!, 't', { k: 'root-job' });
-    await expect(s.adoptIntoOrg!('acme', { ...ADOPT, dryRun: true })).rejects.toThrow(/work-store key onto 'org:acme:settings:x'.*Nothing was moved/);
-    await expect(s.adoptIntoOrg!('acme', ADOPT)).rejects.toThrow(/work-store key onto 'org:acme:settings:x'.*Nothing was moved/);
-    expect(await s.work!.get('settings:x')).toEqual({ a: 1 });
-    expect(await s.work!.get('org:acme:settings:x')).toEqual({ a: 2 });
-    expect(await s.work!.get('qcursor')).toBe('w1:1:1:j'); // not dropped by the refused run
-    expect((await s.work!.list('qlane')).items).toHaveLength(1); // k5 E: the queue's system lane
-  });
+    await s.adoptIntoOrg!('acme', ADOPT);
+  }, 60_000);
 });

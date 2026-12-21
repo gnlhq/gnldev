@@ -24,7 +24,7 @@ describe('Studio agent routes: a caller-conflict refusal carries its code', () =
     it(`/agents/b/${route} with agent a's runId → 409 run_target_mismatch, through the real engine`, async () => {
       const journal = new InMemoryJournal();
       const cfg = { journal, agents: { a: { model: mk('a') }, b: { model: mk('b') } } } as any;
-      const api = createStudioApi({ reader: journal, gnl: createStudioRunner(createGnl(cfg), cfg, { toJsonSchema: () => ({}) } as any) } as any) as any;
+      const api = createStudioApi({ allowOpenAccess: true, reader: journal, gnl: createStudioRunner(createGnl(cfg), cfg, { toJsonSchema: () => ({}) } as any) } as any) as any;
       expect((await post(api, '/agents/a/run', { runId: 'r1', prompt: 'hi' })).status).toBe(200);
       const res = await post(api, `/agents/b/${route}`, { runId: 'r1', prompt: 'hi' });
       const body = await res.json();
@@ -43,7 +43,7 @@ describe('Studio agent routes: a caller-conflict refusal carries its code', () =
           listAgents: () => [{ name: 'x', model: 'custom', hasTools: false, maxSteps: 6 }],
           run: async () => { throw err; }, stream: async () => { throw err; },
         } as any;
-        const res = await post(createStudioApi({ reader: new InMemoryJournal(), gnl: runner } as any), `/agents/x/${route}`, { runId: 'r1', prompt: 'hi' });
+        const res = await post(createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), gnl: runner } as any), `/agents/x/${route}`, { runId: 'r1', prompt: 'hi' });
         expect(res.status).toBe(409);
         expect((await res.json()).code).toBe(code);
       });

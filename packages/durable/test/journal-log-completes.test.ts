@@ -1,4 +1,4 @@
-// Invariant: a journal-log append (`appendToJournalLog`) keeps every entry AND completes, whatever
+// Invariant: an append to a thread (B5-S3: the store's `messages` rows; 0.18's `appendToJournalLog`) keeps every entry AND completes, whatever
 // the entries hold.
 //
 // The compare-and-set that keeps a second process from erasing an append compared the stored log
@@ -13,19 +13,21 @@ import { describe, it, expect } from 'vitest';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { newDb } from 'pg-mem';
 import {
-  BasicMemory, InMemoryJournal, InMemoryStorage, appendToJournalLog, readJournalLog, toJournal,
-  JournalLogContentionError, type Journal,
+  BasicMemory, InMemoryJournal, InMemoryStorage, toJournal, type Journal,
 } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
+import { freshPostgresDatabase } from './real-backends.js';
 
-const journals: [string, () => Journal][] = [
+const PG_URL = process.env.GNL_PG_URL;
+
+// pg-mem is refused by name: the Postgres cell is the real server's (GNL_PG_URL), a database of its own per journal.
+const journals: [string, () => Promise<Journal> | Journal][] = [
   ['InMemoryJournal', () => new InMemoryJournal()],
   ['InMemoryStorage.runs', () => toJournal(new InMemoryStorage().runs)],
   ['SqliteStorage.runs', () => new SqliteStorage(':memory:').runs as unknown as Journal],
-  ['PostgresStorage.runs (pg-mem)', () => toJournal(new PostgresStorage({ pool: new (newDb().adapters.createPg().Pool)() }).runs)],
+  ...(PG_URL ? [['PostgresStorage.runs (real)', async () => toJournal(new PostgresStorage({ connectionString: await freshPostgresDatabase(PG_URL) }).runs)] as [string, () => Promise<Journal>]] : []),
 ];
 
 class Money { constructor(public amount: number) {} }
@@ -45,7 +47,7 @@ const awkward: [string, unknown][] = [
 
 describe.each(journals)('a journal-log append completes, whatever it holds (%s)', (_name, make) => {
   it.each(awkward)('after a message holding %s, the next appends complete and keep everything', async (_label, value) => {
-    const mem = new BasicMemory(make());
+    const mem = new BasicMemory(await make());
     await mem.append('t', [{ role: 'tool', content: 'x', metadata: { value } }]);
     await mem.append('t', [{ role: 'user', content: 'next' }]);
     await mem.append('t', [{ role: 'user', content: 'and next' }]);
@@ -53,7 +55,7 @@ describe.each(journals)('a journal-log append completes, whatever it holds (%s)'
   });
 
   it('what a message held reads back the way the journal stores it', async () => {
-    const mem = new BasicMemory(make());
+    const mem = new BasicMemory(await make());
     await mem.append('t', [{ role: 'tool', content: 'x', metadata: { at: new Date(5), error: new Error('boom') } }]);
     const [m] = await mem.getMessages('t');
     expect(m.metadata.at).toBeInstanceOf(Date);
@@ -61,27 +63,11 @@ describe.each(journals)('a journal-log append completes, whatever it holds (%s)'
     expect(m.metadata.error).toBeInstanceOf(Error);
     expect(m.metadata.error.message).toBe('boom');
   });
-
-  it('a 0.9.0 log (a plain array under the key) is read as-is and kept by the next append', async () => {
-    const j = make();
-    await j.put('mem:t:messages', [{ role: 'user', content: 'old' }]);
-    const mem = new BasicMemory(j);
-    expect((await mem.getMessages('t')).map((m) => m.content)).toEqual(['old']);
-    await mem.append('t', [{ role: 'user', content: 'new' }]);
-    expect((await mem.getMessages('t')).map((m) => m.content)).toEqual(['old', 'new']);
-  });
-
-  it('a 0.9.0 log that already holds an Error is upgraded, not frozen on', async () => {
-    const j = make();
-    await j.put('mem:t:messages', [{ role: 'tool', content: 'old', metadata: { error: new Error('boom') } }]);
-    const mem = new BasicMemory(j);
-    await mem.append('t', [{ role: 'user', content: 'new' }]);
-    await mem.append('t', [{ role: 'user', content: 'newer' }]);
-    expect((await mem.getMessages('t')).map((m) => m.content)).toEqual(['old', 'new', 'newer']);
-  });
+  // (A 0.9.0 log under `mem:<thread>:messages` is carried into the store's rows by the upgrade, once; its tests are
+  // packages/durable/test/store/upgrade and the from-0.9.0 suite. No runtime read of such a key is left to test here.)
 });
 
-describe('two SqliteStorage connections on one file (the queue cannot help, only the compare)', () => {
+describe('two SqliteStorage connections on one file (only the store transaction orders them)', () => {
   it('40 concurrent appends from each side keep all 80, with an Error already in the log', async () => {
     const file = join(mkdtempSync(join(tmpdir(), 'gnl-log-')), 'db.sqlite');
     const s1 = new SqliteStorage(file); await s1.init();
@@ -94,26 +80,5 @@ describe('two SqliteStorage connections on one file (the queue cannot help, only
       m2.append('t', [{ role: 'user', content: `b${i}` }]),
     ]).flat());
     expect(await m1.getMessages('t')).toHaveLength(81);
-  });
-});
-
-describe('a compare that never succeeds ends in a named error, not a frozen process', () => {
-  it('retries are bounded, yield to the event loop, and name the key', async () => {
-    const inner = new InMemoryJournal();
-    // A store whose compare always loses — a broken adapter, or a writer that never stops winning.
-    const j: Journal = {
-      get: (k) => inner.get(k), put: (k, v) => inner.put(k, v),
-      putIfAbsent: (k, v) => inner.putIfAbsent(k, v), putIfMatch: async () => false,
-    };
-    await appendToJournalLog(j, 'log', [1]);
-    let ticks = 0;
-    const timer = setInterval(() => { ticks++; }, 0);
-    try {
-      const err = await appendToJournalLog(j, 'log', [2]).catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(JournalLogContentionError);
-      expect((err as Error).message).toContain("'log'");
-    } finally { clearInterval(timer); }
-    expect(ticks).toBeGreaterThan(0); // timers ran while it retried: the loop yielded
-    expect(await readJournalLog(j, 'log')).toEqual([1]);
   });
 });

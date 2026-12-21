@@ -9,6 +9,7 @@ import { stepCountIs } from 'ai';
 import { InMemoryJournal, runKeys } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { mintCallId } from '../src/index.js';
+import { readToolEntry } from './store-seed.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 const model = () => createMockModel(async ({ prompt }: any) => countToolResults(prompt) === 0 ? toolCallResult('payFee', 'c1', { shipment: 's-1' }) : finalTextResult('done'));
@@ -20,9 +21,9 @@ async function askThenAnswer(guard: (a: any) => Promise<any>, answer = true) {
   const tools = { payFee: { sideEffect: true, confirm: true, execute: async () => { bodyRuns++; return { ok: 1 }; } } };
   const args = { runId: 'u8', journal: j, model: model(), tools, guard, prompt: 'x', stopWhen: stepCountIs(4) } as any;
   await runDurable(args);
-  const asked = await j.get<any>(runKeys.tool('u8', c1));
+  const asked = await readToolEntry(j, 'u8', runKeys.tool('u8', c1));
   await runDurable({ ...args, model: model(), approvals: { [c1]: answer } });
-  const after = await j.get<any>(runKeys.tool('u8', c1));
+  const after = await readToolEntry(j, 'u8', runKeys.tool('u8', c1));
   return { asked, after, bodyRuns };
 }
 

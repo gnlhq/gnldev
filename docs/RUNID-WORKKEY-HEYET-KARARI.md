@@ -179,8 +179,8 @@ agent: { workScope: 'org' }        // org-geneli iş (cron, mutabakat): tetikley
 > değil.** Tanıma, metnin değil saklanan kaydın özelliğidir. Süpürme o koşuyu sildiği an anahtar
 > yeniden yabancıdır. Ayarlanacak sayı "koşuları ne kadar tutayım" değil, bir karşılaştırmadır:
 > **saklama pencereniz, istemcilerinizin üretebileceği en uzun yeniden denemeden kısa olmamalı.**
-> Bunu garanti edemiyorsanız mezar taşlarını açın (`tombstones: true` + `tombstonePolicy:
-> 'reject'`): geç deneme işi sessizce baştan başlatmak yerine `409 run_swept` ile reddedilir.
+> Bunu garanti edemiyorsanız (0.19'dan beri açılacak bir şey yok: süpürülen her koşu mezar taşı bırakır):
+> geç deneme işi sessizce baştan başlatmak yerine `409 run_swept` ile reddedilir.
 > Mezar taşı bir rettir, cevap değil.
 > (Temporal'ın retention-uniqueness tuzağı bu paragrafın varlık sebebi: sonucu söylenmeyen
 > pencere, kullanıcının forumda öğrendiği sürpriz olur.)

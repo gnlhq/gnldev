@@ -3,8 +3,7 @@
 import { describe, it, expect } from 'vitest';
 import { stepCountIs } from 'ai';
 import { createStudioApp } from '../../studio/src/server.js';
-import { InMemoryJournal } from '../src/journal.js';
-import { runDurable, resumeRun } from '../src/run.js';
+import { InMemoryJournal, runDurable, resumeRun } from '@gnldev/durable';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 import { call } from './call.js';
 
@@ -21,7 +20,7 @@ describe('M3 studio time-travel', () => {
     expect(charges.n).toBe(1);
 
     // read-only studio: fork disabled → 501
-    const ro = createStudioApp(journal);
+    const ro = createStudioApp({ reader: journal, allowOpenAccess: true });
     expect((await (await call(ro, '/api/capabilities')).json()).fork).toBe(false);
     const ro501 = await call(ro, '/api/runs/o1/fork', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ step: 1 }),
@@ -30,6 +29,7 @@ describe('M3 studio time-travel', () => {
 
     // embedded studio: resume closure → fork enabled
     const app = createStudioApp({
+      allowOpenAccess: true,
       reader: journal,
       resume: async (runId, approvals) => {
         const r = await resumeRun(runId, {

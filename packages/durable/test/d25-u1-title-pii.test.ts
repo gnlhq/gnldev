@@ -2,11 +2,11 @@
 // Claim (agent 24): TCKN/phone leak into gnl_threads.title; purgeThread leaves the thread row, eraseSubject removes it.
 // Red = claim holds.
 import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, eraseSubject } from '../src/index.js';
-import { SqliteStorage } from '../src/sqlite-storage.js';
-import { runDurable } from '../src/run.js';
-import { toJournal } from '../src/storage.js';
-import { purgeThread } from '../src/retention.js';
+import { InMemoryStorage, eraseSubject } from '@gnldev/durable';
+import { SqliteStorage } from '@gnldev/durable/sqlite';
+import { runDurable } from '@gnldev/durable';
+import { toJournal } from '@gnldev/durable';
+import { purgeThread } from '@gnldev/durable';
 import { AgentMemory } from '../../memory/src/index.js';
 import { piiRedactor } from '../../processors/src/index.js';
 import { createMockModel } from './mock.js';
@@ -26,33 +26,31 @@ async function setup() {
 
 describe('U1 PII in thread title', () => {
   it('title and stored message: which of them carries raw PII', async () => {
-    const { memory } = await setup();
-    const th = await (memory as any).store.getThread('u1-t');
-    const msgs = await (memory as any).store.getMessages('u1-t', { limit: 10 });
+    const { storage, memory } = await setup();
+    const th = await memory.getThreadById('u1-t');
+    const msgs = await new AgentMemory({ storage, recentN: 1000 }).getMessages('u1-t');
     console.log('TITLE =', JSON.stringify(th?.title));
-    console.log('MESSAGES =', JSON.stringify(msgs.items.map((m: any) => m.message?.content ?? m.text)));
+    console.log('MESSAGES =', JSON.stringify(msgs.map((m: any) => m.content ?? m.text)));
     // the message body is redacted by the processor; the title must be too
     expect(th?.title).not.toMatch(/12345678901|0532 123 45 67|ayse@example\.com/);
   });
 
-  it('purgeThread(journal) WITHOUT memory leaves the thread row BY DESIGN (the docs now say pass { memory }); AgentMemory.deleteThread removes it', async () => {
+  it("purgeThread removes the thread's record from the store even without a memory option", async () => {
     const { storage, memory } = await setup();
     await purgeThread(toJournal(storage.runs), 'u1-t', { allowInFlight: true });
-    expect(await (memory as any).store.getThread('u1-t')).toBeTruthy(); // journal half only: the documented contract
-    await memory.deleteThread('u1-t', { allowInFlight: true });
-    expect(await (memory as any).store.getThread('u1-t')).toBeFalsy();
+    expect(await memory.getThreadById('u1-t')).toBeFalsy();
   });
 
   it('purgeThread(journal, { memory }) removes the row', async () => {
     const { storage, memory } = await setup();
-    await purgeThread(toJournal(storage.runs), 'u1-t', { memory: (memory as any).store, allowInFlight: true });
-    expect(await (memory as any).store.getThread('u1-t')).toBeFalsy();
+    await purgeThread(toJournal(storage.runs), 'u1-t', { memory, allowInFlight: true });
+    expect(await memory.getThreadById('u1-t')).toBeFalsy();
   });
 
   it('eraseSubject removes the thread row', async () => {
-    const { storage } = await setup();
+    const { storage, memory } = await setup();
     await eraseSubject(storage, 'ayse');
-    expect(await storage.memory.getThread('u1-t')).toBeFalsy();
+    expect(await memory.getThreadById('u1-t')).toBeFalsy();
   });
 });
 
@@ -66,7 +64,7 @@ describe('U1 fix: the title and the title model see the chain\'s output', () => 
       model: model(), prompt: PROMPT, ...(opts.processors ? { processors: opts.processors } : {}),
     } as any);
     await new Promise((r) => setTimeout(r, 30)); // generateTitle is fire-and-forget
-    return (memory as any).store.getThread('u1f-t');
+    return memory.getThreadById('u1f-t');
   }
 
   it('generateTitle receives the masked text, never the raw first message', async () => {

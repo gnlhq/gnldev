@@ -3,8 +3,7 @@
 // holds GNL ids (what a chat client, memory or a Studio-kept thread holds); the provider must get only its own ids.
 import { describe, it, expect, vi, beforeAll } from 'vitest';
 import { stepCountIs } from 'ai';
-import { InMemoryJournal } from '../src/journal.js';
-import { runDurable } from '../src/run.js';
+import { InMemoryJournal, runDurable } from '@gnldev/durable';
 import { replayCounterfactual } from '../../experiment/src/index.js';
 import { playAgent, runScenarios, checkPrune, sampledToolChoice } from '../../lab/src/index.js';
 import { guessPrompt } from '../../lab/src/thread-diagnose.js';

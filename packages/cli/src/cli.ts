@@ -90,6 +90,14 @@ async function main(): Promise<void> {
     return;
   }
 
+  // `--help` / `-h` on any command prints its help and does nothing else (AS5). Arguments after `--` are never flags.
+  const rest = argv.slice(1);
+  const sep = rest.indexOf('--');
+  if ((sep < 0 ? rest : rest.slice(0, sep)).some((a) => a === '--help' || a === '-h')) {
+    console.log(`${command.usage}\n\n  ${command.summary}`);
+    return;
+  }
+
   // Every command except init/add loads a gnl.config.ts — real projects write it with the standard
   // TS+NodeNext convention (relative imports end in `.js`, resolving to a sibling `.ts` source file).
   // Plain `node` can strip TS syntax but does not remap a `.js` specifier to `.ts` the way a bundler

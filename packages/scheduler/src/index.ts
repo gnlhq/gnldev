@@ -1,13 +1,18 @@
 // @gnldev/scheduler — durable workflow scheduler on top of @gnldev/durable.
-// Keeps triggers in the journal (definition immutable, state mutable). The poll loop (now=Date.now())
-// fires due triggers exactly-once (acquireRunLock + per-fireCount runId). The workflow run carries its
-// own durable guarantee. Time = DATA (nextRunAt in the journal) → resolve-then-freeze, replay-safe.
-import { acquireRunLock, argsHash, toJournal, attemptEndOf, executionGrant, createPollLoop, holdWhile, isDraining, orgPrefix, ownedName, ownedPrefix, ownerOfName, stableStringify, user, staff, UNKNOWN, refuseRunIdThatCannotBeBorn, withOrg, claimRunOwner, composerMark, markUpgradeDue, clearUpgradeDue } from '@gnldev/durable';
-import type { Journal, Caller, UpgradeStep, UpgradeStepFactory, UnheededText } from '@gnldev/durable';
+// The triggers and their fires are the store's rows (`@gnldev/durable` store, scheduler domain): one row per
+// trigger, its definition and its state together, and one `trigger_fires` row per fire. The poll loop holds a due
+// trigger's fire (a hold with a token, on the row), freezes its occurrence, births the fire's run
+// (`sched:<id>:<fireCount>`), counts the entry, runs it, and commits its outcome conditioned on the hold and on the
+// state it read: exactly-once per fire. Time is data (the frozen slot on the row): resolve-then-freeze, replay-safe.
+import { orgScopeOf, toJournal, executionGrant, createPollLoop, holdWhile, isDraining, stableStringify, refuseRunIdThatCannotBeBorn, withOrg, claimRunOwner, storeLiveness, bindOwnLiveness } from '@gnldev/durable';
+import { attemptEndOf, orgPrefix, ownedName, composerMark, orgStorageScopeOf } from '@gnldev/durable/contract';
+import type { Journal, Caller, ProcessLiveness, UpgradeStep, UpgradeStepFactory, UnheededText } from '@gnldev/durable/contract';
+import { schedulerOf, judgeAlive, upgradeTriggersOf, ownStoreFormatOf, isStoreUpgradeRefusal } from '@gnldev/durable/scheduler-store';
+import type { SchedulerStoreOps, TriggerRow, TriggerDefinition, StoreTriggerRef, TriggerSeen, FireOutcome, CommitFireAnswer } from '@gnldev/durable/scheduler-store';
 import { canonicalTimeZone, cronNeverFires, nextCronTime } from './cron.js';
 import { rootJournal } from './root-journal.js';
 import { refuseUnknownNames } from '@gnldev/options';
-import { SCHEDULE_WORKFLOW_INPUT_NAMES, POLL_SCHEDULER_OPTS_NAMES, CREATE_SCHEDULER_OPTS_NAMES, MOVE_TRIGGER_TO_NAMES, UPGRADE_TRIGGERS_OPTS_NAMES } from './option-names.js';
+import { SCHEDULE_WORKFLOW_INPUT_NAMES, POLL_SCHEDULER_OPTS_NAMES, CREATE_SCHEDULER_OPTS_NAMES, UPGRADE_TRIGGERS_OPTS_NAMES } from './option-names.js';
 
 export { nextCronTime, parseField } from './cron.js';
 export { createWorkflowWaker } from './workflow-waker.js';
@@ -128,20 +133,6 @@ const UNHEEDED: UnheededText = {
   signal: "the runner's signal (WorkflowRunner opts.signal)",
   lost: "createGnl().runWorkflow stops at its next step boundary on it; work outside the workflow's recorded steps may be repeated by the poller that took the lock.",
 };
-/** The upgrade step that rewrites 0.16 'skip' records (`schedulerUpgrade`), and the note a poller leaves for it. */
-const MISFIRE_STEP = 'scheduler/misfire-default';
-/**
- * A poller that reads a 0.16 'skip' record notes it once per journal (@gnldev/durable `markUpgradeDue`):
- * a `storage.upgrade()` where `schedulerUpgrade` is not registered then says so. `upgradeTriggers` clears it.
- * Never fails a poll: the record is read as "none named" either way (`misfireOf`).
- */
-const misfireNoted = new WeakSet<object>();
-function noteLegacyMisfire(journal: Journal): void {
-  if (misfireNoted.has(journal)) return;
-  misfireNoted.add(journal);
-  markUpgradeDue(journal, MISFIRE_STEP, { by: '@gnldev/scheduler', register: 'registerUpgradeSteps(storage, [schedulerUpgrade])' })
-    .catch(() => misfireNoted.delete(journal));
-}
 interface TriggerDef {
   name: string;
   input: unknown;
@@ -185,13 +176,6 @@ function asSpecified(def: TriggerDef): TriggerDef {
   return rest;
 }
 
-/** The caller a trigger's recorded owner stands for — the ONE reading every fire uses. */
-function callerOfTrigger(def: TriggerDef): Caller {
-  if (typeof def.resourceId === 'string' && def.resourceId !== '') return user(def.resourceId, def.orgId);
-  if (def.ownerKind === 'staff') return staff(def.orgId);
-  return UNKNOWN;
-}
-
 /** The owner fields a trigger records, from its spec. One owner per trigger. */
 function triggerOwnerOf(spec: Pick<ScheduleSpec, 'caller' | 'resourceId' | 'orgId'>): { resourceId?: string; orgId?: string; ownerKind?: 'staff' } {
   const c = spec.caller;
@@ -232,115 +216,18 @@ interface TriggerState {
    * everything but the fire counter.
    */
   status: 'pending' | 'done' | 'failed' | 'paused' | 'removed';
-  /** Set by `moveTrigger` on the retired system trigger: the owned id it now lives under. */
-  movedTo?: string;
   /**
-   * The fingerprint of the definition this state was computed FOR (`definitionFingerprint`). A state
+   * The fingerprint of the definition this state was computed FOR (`argsHash` of it). A state
    * whose `of` names another definition is a half-written trigger, and a registration repairs it.
    * Absent on states written before 0.10 — those are trusted (see `stateBelongsTo`).
    */
   of?: string;
 }
 
-const DEF = (id: string) => `sched:def:${id}`;
-const STATE = (id: string) => `sched:state:${id}`;
-
-/** What a state's `of` names: the stable hash of the definition, the same reading `stableStringify` equality uses. */
-function definitionFingerprint(def: TriggerDef): string {
-  return argsHash(def);
-}
-
-/**
- * Whether a stored state was computed for this definition. A state without `of` was written before
- * the fingerprint existed and is trusted: treating it as foreign would reset every running trigger
- * on the upgrade boot, and re-fire a one-shot that is already `done`.
- */
-function stateBelongsTo(state: TriggerState, def: TriggerDef): boolean {
-  return state.of === undefined || state.of === definitionFingerprint(def);
-}
-
-/**
- * THE ONE WRITER OF A TRIGGER — both halves, `sched:def:<id>` and `sched:state:<id>`, as one unit.
- *
- * A trigger is two records and the poller needs both to agree. Written as two puts, a crash between
- * them left a definition next to a state computed for the PREVIOUS one: a `done` one-shot replaced by
- * `every: 1000` stayed done, a 0.9 `every: 0` trigger marked failed stayed failed, and the identical
- * registration on the next boot read only the definition, found "the same spec", and did nothing —
- * so the trigger never fired again and the advice in `sched:fail:` ("call scheduleWorkflow again")
- * stopped working. Measured: 4/4 crash scenarios, in-memory and SQLite.
- *
- * Two mechanisms, one rule ("after any crash, re-running the same registration converges to a state
- * the poller fires"):
- *   - `applyBatch` (every first-party journal): both puts land in one transaction / Lua call, so there
- *     is no window at all.
- *   - a journal without it: definition first, then the state, and the state carries `of` — the
- *     fingerprint of its definition. A crash in between leaves a state whose `of` names the old
- *     definition, and `scheduleWorkflow`'s same-spec path repairs exactly that (`stateBelongsTo`).
- *     Writing the state FIRST would not do: the poller would fire the OLD definition with the new
- *     state (a `done` one-shot fires again).
- */
-async function writeTrigger(journal: Journal, id: string, def: TriggerDef, state: TriggerState): Promise<TriggerState>;
-/**
- * The same writer, for a TRANSITION of a trigger whose stored definition stays: a fire's outcome, a
- * pause, a resume, a removal. Only the state changes, so one write is the whole unit — a CAS against
- * the state the caller read (`expected`). Returns `null` when somebody else wrote the state in between
- * (another poller's fire, an operator's pause): the caller re-reads and decides again, it never
- * overwrites a transition it did not see.
- */
-async function writeTrigger(journal: Journal, id: string, def: TriggerDef, state: TriggerState, expected: TriggerState): Promise<TriggerState | null>;
-async function writeTrigger(journal: Journal, id: string, def: TriggerDef, state: TriggerState, expected?: TriggerState): Promise<TriggerState | null> {
-  const stamped: TriggerState = { ...state, of: definitionFingerprint(def) };
-  if (expected !== undefined) {
-    return (await journal.putIfMatch(STATE(id), expected, stamped)) ? stamped : null;
-  }
-  await journal.applyBatch({ puts: [{ key: DEF(id), value: def }, { key: STATE(id), value: stamped }] });
-  return stamped;
-}
-const FAIL = (id: string) => `sched:fail:${id}`;
-const BUDGET_SKIP = (id: string) => `sched:budget-skip:${id}`;
-const BUSY_SKIP = (id: string) => `sched:busy-skip:${id}`;
-
-/**
- * THE FIRE LOCK'S KEY — deliberately NOT the runId.
- *
- * This lock answers "is another POLLER firing this occurrence?". The runId's own lock answers "is
- * this RUN executing anywhere?". Two different questions, and for a long time they were written to
- * the same place: `acquireRunLock(journal, runId, …)` produces `<runId>:lock`, so a poller holding
- * the fire lock was holding the run's lock too.
- *
- * That was invisible until a run started taking its own lock. Measured, in a `preset: 'critical'`
- * app: the poller locked `sched:saglik-5dk:0:lock`, then called `runWorkflow` with that same runId,
- * and the critical preset's run-lock (registry.ts) found the key occupied and refused —
- * `RunBusyError`, "already running, locked by another process". The other process was the caller.
- * Five polls, five refusals, `status: 'failed'`, and not one step ever ran. Nothing raced; it simply
- * could not work.
- *
- * The two locks now live on separate keys and are free to be held at the same time, which is the
- * correct arrangement: they nest rather than compete. Fire exclusivity is unchanged (the key is still
- * per-occurrence and still CAS-claimed).
- *
- * SUFFIXED rather than moved to a `sched:fire:…` namespace of its own, and that is not a style
- * choice. `<runId>:fire:lock` stays UNDER the run's own key prefix, which is the prefix `purgeRun` /
- * `sweepRuns` delete by — a sibling namespace would have left one small orphan record per fire
- * behind forever, and a five-minute trigger fires a hundred thousand times a year. `parseJournalKey`
- * still ignores it (it claims only `:model:`/`:tool:`), so it stays invisible to replay exactly as
- * `<runId>:lock` always has.
- *
- * MIXED-VERSION NOTE, honestly: during a rolling deploy an old poller and a new one hold DIFFERENT
- * keys for the same occurrence, so both can start the fire. That window is covered by what already
- * covers every other lock loss here — the state write is a CAS (`commit`), so only one poller's
- * result is recorded, and under the critical preset the run's own lock refuses the second executor
- * outright. UNDER THE CRITICAL PRESET it degrades to documented takeover behaviour, not to a double
- * side effect; a non-critical preset has no run lock, so two executors in this window CAN each run a
- * side-effecting tool once — drain the pollers over an upgrade if that matters to the workflow.
- */
-const FIRE_LOCK = (runId: string) => `${runId}:fire`;
-const FIRE_AT = (runId: string) => `${runId}:fire:at`;
-
 /**
  * 1.4: optional budget/quota hook — called BEFORE the trigger starts (before runner.runWorkflow is
  * CALLED). Throws on overage (typically `@gnldev/durable`'s `assertBudget` — `BudgetExceededError`);
- * `pollScheduler` does NOT RUN this trigger (skip + records/logs to `sched:budget-skip:<id>`,
+ * `pollScheduler` does NOT RUN this trigger (skip + a warning line,
  * `out.skipped` increments), state is DEFERRED to retry after `retryMs` but `attempts` DOES NOT
  * increase (a budget overage isn't the workflow's fault → doesn't count toward maxAttempts, `status`
  * stays 'pending'). IF NOT GIVEN (default) behavior is UNCHANGED — no quota check (backward compat).
@@ -528,37 +415,53 @@ function backoff(attempts: number): number {
   return Math.min(1000 * 2 ** (attempts - 1), 60_000);
 }
 
-/**
- * Where a REPAIRED trigger's fire counter has to start, and why it is not zero.
- *
- * `fireCount` is not bookkeeping: it is part of the run's id (`sched:<id>:<fireCount>`), and a
- * durable run is exactly-once PER ID. A repair that started the counter at 0 would point the first
- * fire at a run that already completed — the engine would hand back the recorded answer, no step
- * would execute, the counter would tick to 1 and do it again. The trigger would look alive on every
- * dashboard and do nothing, which is the same silence this repair exists to end.
- *
- * So the journal is asked what it already knows: the highest `<n>` that ever appeared under this
- * trigger's own key prefix, plus one. Every fire leaves something there — the run's entries, and the
- * fire lock even when the run itself was swept — so the answer is a floor, not a guess.
- */
-async function fireCountAfterLoss(journal: Journal, id: string): Promise<number> {
-  const prefix = `sched:${id}:`;
-  let highest = -1;
-  try {
-    for (const key of await journal.listKeys(prefix)) {
-      const n = /^(\d+)(?::|$)/.exec(key.slice(prefix.length));
-      if (n) highest = Math.max(highest, Number(n[1]));
-    }
-  } catch {
-    return 0; // a reader that cannot answer is not evidence that nothing ever fired — but see the warn
-  }
-  return highest + 1;
+/** A trigger's row key (the store's): its organization, its person and the id the developer gave (`''`: none). */
+function keyOf(owner: { resourceId?: string; orgId?: string }, id: string): StoreTriggerRef {
+  return { orgId: owner.orgId ?? '', ownerKey: owner.resourceId ?? '', triggerId: id };
+}
+
+/** The id the scheduler speaks for a row's key (THE ID REBUILD RULE: `ownedName`, `''` read as absent). */
+function idOfKey(k: StoreTriggerRef): string {
+  return ownedName(k.triggerId, { ...(k.orgId !== '' ? { orgId: k.orgId } : {}), ...(k.ownerKey !== '' ? { resourceId: k.ownerKey } : {}) });
+}
+
+/** The store's definition columns of a validated definition. `maxCatchup: Infinity` is "no limit", the column absent. */
+function storeDefinitionOf(def: TriggerDef): TriggerDefinition {
+  const ownerKind = def.resourceId !== undefined ? 'user' as const : def.ownerKind === 'staff' ? 'staff' as const : 'unknown' as const;
+  return {
+    ownerKind, workflowName: def.name, input: def.input, kind: def.kind, maxAttempts: def.maxAttempts,
+    ...(def.kind === 'at' ? { atMs: def.value as number } : def.kind === 'every' ? { everyMs: def.value as number } : { cronExpr: def.value as string, ...(def.tz !== undefined ? { tz: def.tz } : {}) }),
+    ...(def.misfire !== undefined ? { misfire: def.misfire } : {}),
+    ...(def.maxCatchup !== undefined && def.maxCatchup !== Infinity ? { maxCatchup: def.maxCatchup } : {}),
+  };
+}
+
+/** A stored row's definition as the calendar reads it (`slotToFire`, `slotAfter`, `resumedRunAt`). */
+function defOfRow(r: TriggerRow): TriggerDef {
+  const d = r.definition;
+  return {
+    name: d.workflowName, input: d.input, kind: d.kind, value: d.kind === 'at' ? d.atMs! : d.kind === 'every' ? d.everyMs! : d.cronExpr!,
+    maxAttempts: d.maxAttempts,
+    ...(d.misfire !== undefined ? { misfire: d.misfire } : {}),
+    ...(d.maxCatchup !== undefined ? { maxCatchup: d.maxCatchup } : {}),
+    ...(r.ownerKey !== '' ? { resourceId: r.ownerKey } : {}),
+    ...(r.orgId !== '' ? { orgId: r.orgId } : {}),
+    ...(d.ownerKind === 'staff' ? { ownerKind: 'staff' as const } : {}),
+    ...(d.tz !== undefined ? { tz: d.tz } : {}),
+  };
+}
+
+/** The store's clock, read once (THE CLOCK, ruling S1): a journal on the store answers `now()`. */
+async function storeNow(journal: Journal): Promise<number> {
+  return journal.now ? journal.now() : Date.now();
 }
 
 /**
  * Schedules a workflow (at | every | cron). Returns the id. Idempotent: the same spec under the same id
  * again is a no-op. A DIFFERENT spec under an id already scheduled is refused unless `ifExists` says
- * otherwise (see `ScheduleSpec.ifExists`).
+ * otherwise (see `ScheduleSpec.ifExists`). The trigger is one row of the store ("register, replace,
+ * re-register a trigger"): its definition and its state are written in one statement, so no crash leaves one
+ * without the other.
  */
 export async function scheduleWorkflow(journal: Journal, input: ScheduleSpec, now: number = Date.now()): Promise<string> {
   refuseUnknownNames('scheduleWorkflow', input, SCHEDULE_WORKFLOW_INPUT_NAMES);
@@ -571,140 +474,47 @@ export async function scheduleWorkflow(journal: Journal, input: ScheduleSpec, no
   if (spec.resourceId !== undefined && (typeof spec.resourceId !== 'string' || spec.resourceId === '')) {
     throw new Error(`@gnldev/scheduler: invalid resourceId '${String(spec.resourceId)}' — must be a non-empty string, or omitted for a system trigger`);
   }
-  // A name within its owner (`ownedName`): triggers of every organization share this journal, and the
-  // id defaults to the workflow's name, so the second user to schedule it got the first one's trigger.
-  const id = ownedName(spec.id ?? spec.name, { resourceId: owner.resourceId, orgId: owner.orgId });
-  // Validated BEFORE any write, so a refused spec leaves nothing behind (0.9.0 wrote the definition
-  // first and threw after it, and the orphan then shadowed the corrected registration).
+  // A name within its owner (`ownedName`): triggers of every organization share the store, and the id defaults to
+  // the workflow's name, so the second user to schedule it would get the first one's trigger.
+  const given = spec.id ?? spec.name;
+  const id = ownedName(given, { resourceId: owner.resourceId, orgId: owner.orgId });
+  // Validated BEFORE any write, so a refused spec leaves nothing behind.
   const def = definitionOf(spec, id, owner);
   const ifExists = spec.ifExists ?? 'refuse';
   if (ifExists !== 'refuse' && ifExists !== 'replace' && ifExists !== 'keep') {
     throw new Error(`@gnldev/scheduler: trigger '${id}' — ifExists must be 'refuse', 'replace' or 'keep', got ${JSON.stringify(ifExists)}. Nothing was written.`);
   }
-  const stored = await journal.get<TriggerDef>(DEF(id));
-  if (stored !== undefined) {
-    // A REMOVED trigger is absent (`unscheduleWorkflow`): registering the id again is a new trigger,
-    // whatever its spec and whatever `ifExists` says. Only its fire counter survives, moved past every
-    // run id the removed one used — a reused id would replay a finished run instead of firing.
-    const prev = await journal.get<TriggerState>(STATE(id));
-    if (prev?.status === 'removed') {
-      await writeTrigger(journal, id, def, {
-        nextRunAt: firstRunAt(def, now), attempts: 0,
-        fireCount: Math.max(prev.fireCount, await fireCountAfterLoss(journal, id)), status: 'pending',
-      });
-      return id;
-    }
+  // An id whose fires no run could carry (`sched:tool:0` — `:tool` is where a run's tool records start) is refused
+  // at scheduling, not deferred at every fire.
+  // Asked of a trigger nobody has seen before, as today (its first fire's run is `sched:<id>:0`).
+  const sched = schedulerOf(journal, 'scheduleWorkflow');
+  const stored = await sched.readTrigger(keyOf(owner, given));
+  if (stored === undefined) {
+    await refuseRunIdThatCannotBeBorn(def.orgId !== undefined ? withOrg(journal, def.orgId) : journal, `sched:${id}:0`, composerMark(`sched:${id}:0`));
   }
-  const storedProblem = stored === undefined ? undefined : definitionProblem(stored);
-  // "Already scheduled" is an answer only for the SAME spec. For a different one it was the silent
-  // failure: 0.9 stored `{ at }`, the host now passes `{ every }`, and the one-shot that had already
-  // fired stayed done forever while every boot was told all was well.
-  const changed = stored !== undefined && storedProblem === undefined && stableStringify(asSpecified(stored)) !== stableStringify(def);
-  if (changed && ifExists === 'refuse') {
-    throw new Error(
-      `@gnldev/scheduler: trigger '${id}' is already scheduled with a different spec (differs in ${definitionDiff(stored, def)}). `
-      + `Nothing was changed. Pass ifExists: 'replace' to apply this spec, ifExists: 'keep' to leave the stored one, or use a new id.`,
-    );
+  // THE STORED DEFINITION, read by the calendar the store does not have: one that cannot fire (only 0.9.0 could store one)
+  // is replaced by a different spec whatever `ifExists` says, as in 0.18; one that can fire gives `keep` its own first time,
+  // which a row failed by its record takes when `keep` repairs it (the stored schedule, not the one it was told to ignore).
+  const storedDef = stored !== undefined && stored.status !== 'removed' ? defOfRow(stored) : undefined;
+  const storedProblem = storedDef !== undefined ? definitionProblem(storedDef) : undefined;
+  const a = await sched.registerTrigger({
+    ...keyOf(owner, given), definition: storeDefinitionOf(def), firstRunAt: firstRunAt(def, now), ifExists,
+    ...(storedProblem !== undefined ? { replaceInvalid: stored!.seen.definitionHash } : {}),
+    ...(storedDef !== undefined && storedProblem === undefined && ifExists === 'keep' ? { storedFirstRunAt: firstRunAt(storedDef, now) } : {}),
+  });
+  if (a.outcome === 'inserted' && a.repairedFireCount !== undefined) {
+    // LOUD, as 0.18's orphan repair: a trigger whose row was lost (a too-wide purge or retention rule) while its fires'
+    // runs stayed is found again only here, and what deleted it will usually delete it again.
+    console.warn(`[scheduler] orphaned trigger state repaired (trigger ${id}, workflow ${def.name}) — runs of earlier fires exist but the trigger itself was missing, so it was invisible to the poller and to listTriggers. It was written again: nextRunAt=${firstRunAt(def, now)}, attempts=0, fireCount=${a.repairedFireCount}. Find out what deleted it (a too-wide purge or a retention sweep is the usual cause) — this will happen again otherwise.`);
+  } else if (a.outcome === 'repaired') {
+    console.warn(`[scheduler] trigger ${id} repaired (workflow ${def.name}) — it was failed by its record (${stored?.lastError ?? 'it could not fire from what was stored'}); this scheduleWorkflow call set its time from the stored definition: status pending, attempts=0, fireCount=${a.fireCount}.`);
+  } else if (a.outcome === 'replaced' && storedProblem !== undefined) {
+    console.warn(`[scheduler] invalid trigger definition replaced (trigger ${id}, workflow ${def.name}) — the stored one could not fire (${storedProblem}); the definition from this scheduleWorkflow call was written in its place.`);
+  } else if (a.outcome === 'replaced') {
+    console.warn(`[scheduler] trigger ${id} replaced (ifExists: 'replace') — the definition from this scheduleWorkflow call was written in its place, attempts reset${a.canceledRun ? `; its fire's run ${a.canceledRun} was canceled` : ''}.`);
+  } else if (a.outcome === 'missed') {
+    console.warn(`[scheduler] trigger ${id}: its one-shot time ${new Date(def.value as number).toISOString()} is older than the smallest 'done' horizon ever swept with — it was written done and fires nothing.`);
   }
-  if (stored !== undefined && (storedProblem !== undefined || (changed && ifExists === 'replace'))) {
-    // Replaced: a stored definition that cannot fire (written by 0.9.0 — an orphan from a refused spec,
-    // or an `every: 0`) whatever `ifExists` says, since it has no schedule worth keeping; or a valid
-    // one the caller asked to replace. The fire counter moves to one no run has used: it is part of
-    // the run id, and a run id that already ran replays its recorded answer instead of firing. (A
-    // one-shot that fired is `done` with its counter unmoved, so the stored count alone is not enough.)
-    const prev = await journal.get<TriggerState>(STATE(id));
-    const state = await writeTrigger(journal, id, def, {
-      nextRunAt: firstRunAt(def, now),
-      attempts: 0,
-      fireCount: Math.max(prev?.fireCount ?? 0, await fireCountAfterLoss(journal, id)),
-      // A pause is the operator's, not the spec's: a new spec does not lift it.
-      status: prev?.status === 'paused' ? 'paused' : 'pending',
-    });
-    console.warn(
-      storedProblem !== undefined
-        ? `[scheduler] invalid trigger definition replaced (trigger ${id}, workflow ${spec.name}) — the stored one could not fire (${storedProblem}); the definition from this scheduleWorkflow call was written in its place, fireCount=${state.fireCount}.`
-        : `[scheduler] trigger ${id} replaced (ifExists: 'replace') — it differed in ${definitionDiff(stored, def)}; nextRunAt=${state.nextRunAt}, fireCount=${state.fireCount}.`,
-    );
-    return id;
-  }
-  if (stored !== undefined) {
-    /**
-     * THE DEFINITION EXISTS. That used to end the function — and it was reading only half the record.
-     *
-     * A trigger is two entries written together, `sched:def:<id>` and `sched:state:<id>`, and only the
-     * second one can be lost on its own: the definition is immutable and nothing rewrites it, while
-     * the state is written on every fire and is what a too-wide purge or a retention sweep takes. Once
-     * it is gone the trigger is not broken loudly, it is INVISIBLE — `pollScheduler` skips it on its
-     * `!state` branch, `listTriggers` drops it as a "partial record" so it is absent from Studio, and
-     * this function said "already scheduled" to every restart. Nothing fires and nothing complains.
-     * Measured in production: the discovery was somebody noticing that work had not happened.
-     *
-     * The repair belongs HERE because this is the only place that still holds the spec. `firstRunAt`
-     * needs `at | every | cron`, and neither the poller nor a listing has them — they have a def, but
-     * a def that has already lost its state has no honest "next time" either. Hosts already call this
-     * on every boot (that is the idempotency promise), so the trigger for the repair is free.
-     *
-     * DEF + STATE BOTH PRESENT: nothing is written, not even the definition — this is the same spec
-     * again, or a different one with `ifExists: 'keep'`. A running trigger's schedule is never
-     * redefined silently: a different spec was refused above unless the caller said which it wanted.
-     */
-    const current = await journal.get<TriggerState>(STATE(id));
-    if (current !== undefined && !stateBelongsTo(current, stored)) {
-      // HALF-WRITTEN: the definition was replaced and the process stopped before its state landed
-      // (reachable for a trigger an earlier version wrote in two puts — see writeTrigger). The state still
-      // describes the previous definition, so it is replaced like a lost one; the counter keeps
-      // climbing past every run id either definition used.
-      const state = await writeTrigger(journal, id, stored, {
-        nextRunAt: firstRunAt(stored, now),
-        attempts: 0,
-        fireCount: Math.max(current.fireCount, await fireCountAfterLoss(journal, id)),
-        status: 'pending',
-      });
-      console.warn(
-        `[scheduler] half-written trigger repaired (trigger ${id}, workflow ${spec.name}) — 'sched:state:${id}' was computed for a different definition than the stored one (a registration stopped between its two writes). A state for the stored definition was written: nextRunAt=${state.nextRunAt}, attempts=0, fireCount=${state.fireCount}.`,
-      );
-      return id;
-    }
-    if (current !== undefined && !Number.isFinite(current.nextRunAt) && (current.status === 'pending' || current.status === 'failed' || current.status === 'paused')) {
-      // NO VALID TIME: the poller failed it (or would), since it cannot fire from there. Registering the
-      // same spec is the way out it names — and a host registers on every boot, so a restart repairs it.
-      // The time comes from the definition; a pause stays the operator's.
-      const state = await writeTrigger(journal, id, stored, {
-        ...current,
-        nextRunAt: firstRunAt(stored, now),
-        attempts: 0,
-        status: current.status === 'paused' ? 'paused' : 'pending',
-      });
-      console.warn(
-        `[scheduler] trigger ${id} had no valid next time (${String(current.nextRunAt)}) — set from its definition by this scheduleWorkflow call: nextRunAt=${state.nextRunAt}, status=${state.status}.`,
-      );
-      return id;
-    }
-    if (current === undefined) {
-      const state = await writeTrigger(journal, id, stored, {
-        nextRunAt: firstRunAt(stored, now),
-        attempts: 0,
-        fireCount: await fireCountAfterLoss(journal, id),
-        status: 'pending',
-      });
-      // LOUD, and deliberately not a debug line. A system that heals itself in silence never shows
-      // the operator the thing that keeps breaking it — and what breaks this is usually a purge or a
-      // retention rule that runs again next week. `attempts` is reset because the previous attempt
-      // history is genuinely gone; the trigger is honestly starting over.
-      console.warn(
-        `[scheduler] orphaned trigger state repaired (trigger ${id}, workflow ${spec.name}) — the definition was in the journal but 'sched:state:${id}' was missing, so the trigger was invisible to the poller AND to listTriggers, and could not have fired again. A fresh state was written: nextRunAt=${state.nextRunAt}, attempts=0, fireCount=${state.fireCount}. Find out what deleted it (a too-wide purge or a retention sweep is the usual cause) — this will happen again otherwise.`,
-      );
-    }
-    return id;
-  }
-  // A trigger nobody has seen before: both halves are written here, and only here. Its first fire's run
-  // (`sched:<id>:0`) is born at that fire (`claimRunOwner`); an erasure that took this id's earlier fires
-  // fenced it, and a fenced id is never born again — refused here by that same rule, before anything is
-  // written, instead of a trigger that fails at every fire (e2e F1, its scheduler sibling).
-  // Asked here too: an id whose fires no run could carry (`sched:tool:0` — `:tool` is where a run's tool
-  // records start) is refused at scheduling, not deferred at every fire. The scheduler composes the id.
-  await refuseRunIdThatCannotBeBorn(def.orgId !== undefined ? withOrg(journal, def.orgId) : journal, `sched:${id}:0`, composerMark(`sched:${id}:0`));
-  await writeTrigger(journal, id, def, { nextRunAt: firstRunAt(def, now), attempts: 0, fireCount: 0, status: 'pending' });
   return id;
 }
 
@@ -713,28 +523,34 @@ export interface PollResult {
   rescheduled: number;
   failed: number;
   /**
-   * Triggers that were NOT RUN and are NOT a failure — the three deferral reasons, counted together
-   * because they mean the same thing to a caller ("nothing happened, come back later"):
-   *   - another poller holds the fire lock for this occurrence (no record; the lock IS the record),
-   *   - `budgetGuard` was given and threw on overage (`sched:budget-skip:<id>`),
-   *   - the run is already in flight elsewhere (`sched:busy-skip:<id>`).
+   * Triggers that were NOT RUN and are NOT a failure — counted together because they mean the same thing to
+   * a caller ("nothing happened, come back later"):
+   *   - another poller holds this trigger's fire, or moved it first,
+   *   - `budgetGuard` was given and threw on overage (logged),
+   *   - the run is already in flight elsewhere (`TriggerInfo.deferrals` counts it),
+   *   - the scheduler's own store refused, or this process released the fire (a drain).
    * None of them consume an attempt. Without a guard and without contention this stays 0.
    */
   skipped: number;
 }
 
 export interface PollOptions {
+  /** Kept for compatibility of the options bag: a fire's hold is named by its own token, not by this name. */
   owner?: string;
   retryMs?: number;
   budgetGuard?: BudgetGuard;
   lockTtlMs?: number;
   runnerForOrg?: RunnerForOrg;
+  /**
+   * Accepted and checked. A trigger's next time is a typed column of its row, written only by the store, so a
+   * stored time that is not a number no longer exists: neither policy has anything left to act on.
+   */
   onInvalidTime?: InvalidTimePolicy;
   /**
    * How many fires run at once in this scheduler (default: no limit). A fire never holds up the decision about
    * another trigger: the poll decides, the fire runs beside it. When every slot is busy, the triggers
    * still due stay due — not skipped, not failed — and fire as soon as a slot frees. Two fires of ONE
-   * trigger never overlap: its next occurrence is decided only after its fire ends.
+   * trigger never overlap: its row is held for the length of the fire.
    */
   concurrency?: number;
 }
@@ -746,372 +562,407 @@ export interface PollOptions {
 interface FireSlots {
   limit: number;
   inFlight: Set<string>;
+  /**
+   * THE TRIGGERS ITS OWN STORE REFUSES, in this process's memory only (never in the stored state): each is asked again
+   * no sooner than `retryAt`, the gap doubling from `backoffMs` to 32 x `backoffMs` (the queue's empty-poll backoff).
+   * What was SAID about it is kept apart (`said`), so the N-2 drop below resets the pacing only.
+   * A fire that ends any other way removes its entry, and so does a poll that finds the trigger no longer due, or
+   * finds that ANOTHER process fired it: the stored `fireCount` or `nextRunAt` differs from the one the refusal was
+   * made on (a refusal writes nothing, so only another writer can move them).
+   */
+  refused: Map<string, { gapMs: number; retryAt: number; fireCount: number; nextRunAt: number }>;
+  /**
+   * WHAT THIS PROCESS SAID about a trigger its own store refuses, per trigger: a refusal is said once (`refuses`); a question
+   * that cannot be answered is said again while it keeps failing, at most once a minute (`unknownAt`).
+   */
+  said: Map<string, { refuses: boolean; unknownAt: number }>;
+  /** The first gap after a refusal: the scheduler's poll interval (0 for a one-shot `pollScheduler`, which keeps no memory across calls). */
+  backoffMs: number;
+  /** THE RECLAIM PASS under way in this scheduler (one at a time). */
+  reclaiming?: Promise<void>;
+  /** The store's liveness in this process, settled once per scheduler. */
+  liveness?: Promise<ProcessLiveness | undefined>;
 }
 
-function fireSlots(concurrency: number | undefined, fn: string): FireSlots {
+function fireSlots(concurrency: number | undefined, fn: string, backoffMs = 0): FireSlots {
   const limit = concurrency ?? Infinity;
   if (limit !== Infinity && (!Number.isInteger(limit) || limit < 1)) {
     throw new TypeError(`@gnldev/scheduler: ${fn} — concurrency must be a positive integer (or Infinity), got ${String(concurrency)}.`);
   }
-  return { limit, inFlight: new Set() };
+  return { limit, inFlight: new Set(), refused: new Map(), said: new Map(), backoffMs };
 }
 
 /**
- * Fires triggers that are due ('pending' && now≥nextRunAt) and resolves when those fires have ended.
- * Double-firing is prevented via the run-lock; the real exactly-once guarantee comes from the durable
- * workflow run (per-fireCount runId).
+ * Fires triggers that are due and resolves when those fires have ended. A due trigger is one whose next time has
+ * come by THE STORE'S CLOCK (`next_run_at <= STORE_NOW()`), and the misfire calendar is read on that clock too. `now`
+ * is only the time handed to `budgetGuard` (omitted: the store's clock).
  *
- * Y2: the lock is kept alive by a heartbeat while the workflow runs (`lockTtlMs`, default 60s, renewed
- * every ttl/3) — a long workflow no longer lets a second poller take the fire over. And EVERY state
- * write is a CAS (`putIfMatch`) against the state read at the start of the fire, so even if a takeover
- * does happen the late poller cannot write its stale result back.
+ * Exactly-once per fire: the trigger's row is HELD for the fire (a token on the row, renewed every ttl/3 while the
+ * workflow runs, `lockTtlMs`, default 60 s), its run is born once under `sched:<id>:<fireCount>`, and every write of
+ * the fire's outcome is conditioned on the hold and on the state the fire read, so a late poller cannot write a
+ * stale result back. A holder that stopped (its process gone, or its hold expired with no process named) is freed
+ * by THE RECLAIM PASS at the start of a poll; a LIVE process that stopped renewing keeps its hold until it exits
+ * (`gnl triggers release <id>` frees it).
  */
 export async function pollScheduler(
   journal: Journal,
   runner: WorkflowRunner,
-  now: number = Date.now(),
+  now?: number,
   opts: PollOptions = {},
 ): Promise<PollResult> {
   refuseUnknownNames('pollScheduler', opts, POLL_SCHEDULER_OPTS_NAMES);
   journal = rootJournal(journal, 'pollScheduler');
   const out: PollResult = { fired: 0, rescheduled: 0, failed: 0, skipped: 0 };
   const fires = await dispatchDue(journal, runner, now, opts, fireSlots(opts.concurrency, 'pollScheduler'), out);
-  // Every fire ends before the answer; a journal error in one of them is the poll's error, as it was.
+  // Every fire ends before the answer; a store error in one of them is the poll's error, as it was.
   const ended = await Promise.allSettled(fires);
   const failed = ended.find((e): e is PromiseRejectedResult => e.status === 'rejected');
   if (failed) throw failed.reason;
   return out;
 }
 
+/** One due read's size (the store's own bound): a full page is read again in the same poll. */
+const DUE_PAGE = 100;
+
 /**
- * THE DECISION: which due triggers fire now, each under its fire lock and with its occurrence frozen —
- * and nothing else. A fire is started, not awaited: the returned promises are the fires, each held
- * (`holdWhile`) from its lock to its release, so a drain still waits for every one of them. The lock is
- * taken with the time the decision was made at, never a time a previous fire has aged.
+ * The store's liveness in this process (`storeLiveness`), settled once per scheduler; a failed settle is asked again.
+ * A store that answers for its own liveness is bound first (`bindOwnLiveness`, the one rule every primitive uses), so a
+ * bare scheduler — nothing else in the process touched the store — names its process on its fire holds.
+ */
+function livenessOf(journal: Journal, slots: FireSlots): Promise<ProcessLiveness | undefined> {
+  slots.liveness ??= bindOwnLiveness(journal).then(() => storeLiveness(journal));
+  slots.liveness.catch(() => { slots.liveness = undefined; });
+  return slots.liveness;
+}
+
+/**
+ * THE RECLAIM PASS (the store's "release a fire hold" by the pass): the holds of a process the liveness judges dead,
+ * and the expired holds that name no process, freed; a crash re-entry waits its backoff. An expired hold of a LIVE
+ * process is kept (F10). One at a time per scheduler; a pass that fails is said and does not stop the poll.
+ */
+function reclaimHolds(sched: SchedulerStoreOps, slots: FireSlots, judging: ProcessLiveness | undefined): Promise<void> {
+  slots.reclaiming ??= sched.reclaimFires({ ...(judging ? { isDead: async (p: string) => (await judgeAlive(judging, p)) === false } : {}) })
+    .then(() => undefined, (err: unknown) => { console.warn('[scheduler] the reclaim pass failed (asked again at the next poll):', err); })
+    .finally(() => { slots.reclaiming = undefined; });
+  return slots.reclaiming;
+}
+
+/**
+ * THE DECISION: which due triggers fire now, each under its hold and with its occurrence frozen — and nothing else.
+ * A fire is started, not awaited: the returned promises are the fires, each held (`holdWhile`) from its hold to its
+ * end, so a drain still waits for every one of them.
  */
 async function dispatchDue(
   journal: Journal,
   runner: WorkflowRunner,
-  now: number,
+  given: number | undefined,
   opts: PollOptions,
   slots: FireSlots,
   out: PollResult,
 ): Promise<Promise<void>[]> {
-  const owner = opts.owner ?? `sched-${Math.random().toString(36).slice(2, 8)}`;
+  const sched = schedulerOf(journal, 'pollScheduler');
   const retryMs = opts.retryMs ?? 30_000;
   const lockTtlMs = opts.lockTtlMs ?? 60_000;
-  const onInvalidTime = invalidTimePolicy(opts.onInvalidTime, 'pollScheduler');
+  invalidTimePolicy(opts.onInvalidTime, 'pollScheduler');
   const fires: Promise<void>[] = [];
+  const live = await livenessOf(journal, slots);
+  // A liveness that can judge other processes names this one on its holds (not the in-memory one, which knows only its own ids).
+  const judging = live && !live.processOnly ? live : undefined;
+  await reclaimHolds(sched, slots, judging);
+  // THE CLOCK (ruling S1): the due read is judged on the store's clock, so the calendar is read on it too. A `now` given
+  // by the caller is not used to decide anything here: behind the store, a due trigger's calendar would read "not yet"
+  // and fire the same future slot on every poll; ahead of it, a misfire policy would freeze an occurrence that has not
+  // come yet. It is the time handed to `budgetGuard`.
+  const now = await storeNow(journal);
+  const guardNow = given ?? now;
 
-  const due: Array<{ id: string; def: TriggerDef; state: TriggerState }> = [];
-  const defKeys = await journal.listKeys('sched:def:');
-  for (const dkey of defKeys) {
-    const id = dkey.slice('sched:def:'.length);
-    const def = await journal.get<TriggerDef>(DEF(id));
-    if ((def?.misfire as unknown) === LEGACY_MISFIRE) noteLegacyMisfire(journal);
-    const state = await journal.get<TriggerState>(STATE(id));
-    // A definition with NO state is invisible otherwise: skipped here, dropped by listTriggers. 0.9.0
-    // wrote one for a cron it then refused (`'99 * * * *'`, `'hello'`): it never fires and nothing says
-    // so, forever if the host no longer registers that id. An invalid one is failed here, created only if
-    // its state is still absent, so it shows in listTriggers and Studio with the reason. A VALID one is left
-    // to the registration that repairs it (the next scheduleWorkflow for the id — a host that registers on
-    // boot does it on start); listTriggers shows it meanwhile. Writing a state for it here would stop that
-    // repair, which leaves a definition that has a state alone.
-    if (def && !state) {
-      const orphanProblem = definitionProblem(def);
-      if (orphanProblem !== undefined) {
-        const failed: TriggerState = { nextRunAt: 0, attempts: 0, fireCount: await fireCountAfterLoss(journal, id), status: 'failed', of: definitionFingerprint(def) };
-        const won = await journal.putIfAbsent(STATE(id), failed);
-        if (won) {
-          await journal.put(FAIL(id), { error: invalidDefinitionError(orphanProblem), at: now });
-          console.warn(`[scheduler] trigger ${id} has an invalid definition and no state (${orphanProblem}) — marked failed, not fired.`);
+  /**
+   * A REFUSAL BY THE SCHEDULER'S OWN STORE (its gate refuses, or the question cannot be answered): nothing is spent, the
+   * trigger is asked again after its doubling gap (`slots.refused`). A refusal says `refusesWhy` once per period; an
+   * unanswerable question names the first line of the error that made it fail, at most once a minute, and not `gnl upgrade`.
+   */
+  const noteRefused = (id: string, row: TriggerRow, answer: { answer: 'refuses' } | { answer: 'unknown'; error: unknown }, refusesWhy: string): void => {
+    const before = slots.refused.get(id);
+    const gapMs = before === undefined ? slots.backoffMs : Math.min(before.gapMs * 2, slots.backoffMs * 32);
+    slots.refused.set(id, { gapMs, retryAt: now + gapMs, fireCount: row.fireCount, nextRunAt: row.nextRunAtMs });
+    let said = slots.said.get(id);
+    if (said === undefined) { said = { refuses: false, unknownAt: 0 }; slots.said.set(id, said); }
+    if (answer.answer === 'refuses') {
+      if (!said.refuses) { said.refuses = true; console.warn(`[scheduler] trigger ${id}: ${refusesWhy}`); }
+    } else if (said.unknownAt === 0 || now - said.unknownAt >= 60_000 || now < said.unknownAt) {
+      said.unknownAt = now;
+      console.warn(`[scheduler] trigger ${id}: ${gateUnanswered(answer.error)}`);
+    }
+  };
+
+  // THE DUE READ: free rows only (a held row is another fire's), oldest due occurrence first — when the slots are
+  // fewer than the due triggers, the one that has waited longest takes the next free slot.
+  // THE PAGES (0.18 fired every due trigger in one poll): the store reads at most DUE_PAGE due rows at a time, so the poll
+  // reads again while a page came back full and held something new — a held row is no longer free, so the next page is
+  // the rest. Rows seen in an earlier page of this poll (refused, in hand, moved first) are not decided twice.
+  const seenIds = new Set<string>();
+  for (let more = true; more;) {
+    const page = (await sched.dueTriggers({ limit: DUE_PAGE })).sort((x, y) => x.nextRunAtMs - y.nextRunAtMs);
+    const rows = page.filter((r) => !seenIds.has(idOfKey(r)));
+    more = page.length === DUE_PAGE && rows.length > 0;
+    const due: TriggerRow[] = [];
+    for (const row of rows) {
+      const id = idOfKey(row);
+      seenIds.add(id);
+      // ANOTHER PROCESS FIRED IT: a refusal writes nothing, so a stored counter or next time that moved since this process's
+      // refusal was written by another poller. Its refusal period is over here.
+      const ownRefusal = slots.refused.get(id);
+      if (ownRefusal !== undefined && (ownRefusal.fireCount !== row.fireCount || ownRefusal.nextRunAt !== row.nextRunAtMs)) slots.refused.delete(id);
+      // Its fire is in hand here: the row is held until that fire ends.
+      if (slots.inFlight.has(id)) continue;
+      // Refused by its own store a moment ago: not asked again before its backoff has passed (a clock set back ends the wait).
+      const refusal = slots.refused.get(id);
+      if (refusal !== undefined && now < refusal.retryAt && now >= refusal.retryAt - refusal.gapMs) continue;
+      due.push(row);
+    }
+
+    for (const row of due) {
+      // GRACEFUL DRAIN (@gnldev/durable drainProcess): a process shutting down fires nothing new. The
+      // trigger stays due; a process that is not leaving fires it.
+      if (isDraining()) { more = false; break; }
+      // Every slot busy: the triggers still due stay due, untouched, for the next poll.
+      if (slots.inFlight.size >= slots.limit) { more = false; break; }
+      const id = idOfKey(row);
+      const ref: StoreTriggerRef = { orgId: row.orgId, ownerKey: row.ownerKey, triggerId: row.triggerId };
+      const def = defOfRow(row);
+      // CAN IT FIRE, asked before "is it time" (as 0.18): a stored definition the calendar cannot read (only 0.9.0 could
+      // store one, carried by the upgrade) is failed BY ITS RECORD with the reason and the way out, and not fired.
+      const problem = definitionProblem(def);
+      if (problem !== undefined) {
+        if (await sched.failTrigger({ ref, seen: row.seen, error: invalidDefinitionError(problem) })) {
+          console.warn(`[scheduler] trigger ${id} has an invalid definition (${problem}) — marked failed, not fired.`);
           out.failed++;
         }
+        continue;
       }
-      continue;
-    }
-    if (!def || !state || state.status !== 'pending') continue;
-
-    // Two questions, asked in this order: can this stored trigger fire at all, and is it time. A
-    // trigger that cannot fire is answered on the first poll that sees it, whatever its time says.
-    //
-    // Its DEFINITION cannot fire — only 0.9.0 could store one (`scheduleWorkflow` now refuses it):
-    // firing it would run the workflow and then throw in computeNext, or fire on every poll for
-    // `every: 0`. Failed, with the reason and the way out.
-    const problem = definitionProblem(def);
-    if (problem !== undefined) {
-      // Stamped with the definition it failed FOR (writeTrigger): the corrected registration then
-      // replaces both halves, and if it stops between them the state still names the bad definition —
-      // which the same-spec path reads as half-written and repairs.
-      if (await failTrigger(journal, id, def, state, now, invalidDefinitionError(problem))) {
-        console.warn(`[scheduler] trigger ${id} has an invalid definition (${problem}) — marked failed, not fired.`);
-        out.failed++;
+      // THE MISFIRE POLICY, read once per occurrence (`slotToFire`) and frozen with the hold; a slot already frozen (a
+      // born run, a drain, a retry) is kept as it is: every later attempt of this run id is told the same occurrence.
+      const plan = row.slotMs === null ? slotToFire(def, row.nextRunAtMs, now) : undefined;
+      if (plan !== undefined && plan.fire === undefined) {
+        // Nothing runs: the calendar goes on (one statement conditioned on the state read).
+        if (await sched.calendarGoesOn({ ref, seen: row.seen, resumeAt: plan.resume })) out.rescheduled++;
+        continue;
       }
-      continue;
-    }
-    // Its definition is valid but its stored next time is not a number — a state no registration
-    // writes (a foreign writer, a hand edit). It is never fired from that state: a fire computes the next
-    // slot FROM the stored time, so an `every` fired on every poll and an `at` fired before its time
-    // (measured, 15 of 15). By default it is failed, visible, with the way out; `onInvalidTime: 'repair'`
-    // sets the time from the definition instead and fires at that time.
-    if (!Number.isFinite(state.nextRunAt)) {
-      if (onInvalidTime === 'repair') {
-        const repaired = await writeTrigger(journal, id, def, { ...state, nextRunAt: firstRunAt(def, now) }, state);
-        if (repaired) {
-          console.warn(`[scheduler] trigger ${id} had no valid next time (${String(state.nextRunAt)}) — set from its definition to ${repaired.nextRunAt} (onInvalidTime: 'repair'), not fired.`);
-          out.rescheduled++;
-        }
-      } else if (await failTrigger(journal, id, def, state, now, `the trigger's stored next time is not a number (${String(state.nextRunAt)}). Call scheduleWorkflow again for this id (a restart that registers it does): its time is set from the definition. Or pass onInvalidTime: 'repair' to the scheduler.`)) {
-        console.warn(`[scheduler] trigger ${id} has no valid next time (${String(state.nextRunAt)}) — marked failed, not fired.`);
-        out.failed++;
-      }
-      continue;
-    }
-    if (!isDue(state, now)) continue;
-    // Its fire is in hand here: the state moves when that fire ends, and the next occurrence is decided then.
-    if (slots.inFlight.has(id)) continue;
-    due.push({ id, def, state });
-  }
-  // THE OLDEST DUE OCCURRENCE FIRST: when the slots are fewer than the due triggers, the one that has
-  // waited longest takes the next free slot — the order of ids in the journal never starves a trigger.
-  due.sort((x, y) => x.state.nextRunAt - y.state.nextRunAt);
-  for (const { id, def, state: decided } of due) {
-    let state = decided;
-    // GRACEFUL DRAIN (@gnldev/durable drainProcess): a process shutting down fires nothing new. The
-    // trigger stays due; a process that is not leaving fires it.
-    if (isDraining()) break;
-    // Every slot busy: the triggers still due stay due, untouched, for the next poll.
-    if (slots.inFlight.size >= slots.limit) break;
-
-    const runId = `sched:${id}:${state.fireCount}`;
-    // The fire lock, on its OWN key — see FIRE_LOCK. `runId` below is the RUN's name and is passed to
-    // the runner untouched; the two must not be the same lock.
-    // The fire lock names this process: `acquireRunLock` binds the store's liveness itself (run-lock.ts),
-    // so a frozen holder keeps it and a dead one loses it at once, whatever component attached first.
-    // Dated on the store's clock (run-lock.ts H2), not this poll's `now`: `now` was read at the start of
-    // the poll, before every earlier fire of it ran — a lock dated by it was born expired behind a long one.
-    const lock = await acquireRunLock(journal, FIRE_LOCK(runId), owner, lockTtlMs);
-    if (lock) {
-      // THE DECISION, CONFIRMED UNDER THE LOCK — one CAS against the state it was made from, which also
-      // freezes the occurrence (`slotToFire`; kept if already frozen): every later attempt of this run id
-      // — a retry, a resume, another poller after a takeover — is told the same one. The state was read
-      // BEFORE the lock: another poller may have fired this occurrence, committed and released in
-      // between, and taking the released lock is not permission to start it again (measured: the same
-      // run id started twice, k4 S5b/S5c). A lost CAS means exactly that — decided again on the next poll.
-      const plan = state.slot === undefined ? slotToFire(def, state.nextRunAt, now) : undefined;
-      const frozen: TriggerState = plan === undefined ? state
-        : plan.fire === undefined ? { ...state, nextRunAt: plan.resume } // nothing runs: the calendar goes on
-        : { ...state, slot: plan.fire, resumeAt: plan.resume };
-      const confirmed = await writeTrigger(journal, id, def, frozen, state);
-      if (!confirmed) {
-        await lock.release();
+      // A NEW OCCURRENCE IS FROZEN ONLY WHILE ITS STORE SERVES: a store that is not upgraded refused this poll's first read
+      // (`StoreFormatError`), so nothing reaches here and nothing is written to the trigger.
+      // THE HOLD, which also freezes the occurrence: one statement conditioned on the state this poll read. Another
+      // poller that held it, or moved the state, first wins; this one goes on to the next trigger.
+      const hold = await sched.holdFire({
+        ref, seen: row.seen, slotAt: plan?.fire ?? row.slotMs!, resumeAt: plan === undefined ? row.resumeAtMs : def.kind === 'at' ? null : plan.resume,
+        ttlMs: lockTtlMs, ...(judging ? { processId: judging.id } : {}),
+      });
+      if (!hold) {
+        out.skipped++;
         continue;
       }
       if (plan?.dropped) {
         console.warn(`[scheduler] trigger ${id}: ${plan.dropped.count} missed occurrence(s) were not run because of maxCatchup ${def.maxCatchup} — the oldest was ${new Date(plan.dropped.oldest).toISOString()}.`);
       }
-      if (plan !== undefined && plan.fire === undefined) {
-        await lock.release();
-        out.rescheduled++;
-        continue;
-      }
-      state = confirmed;
+      // THE FIRE IN HAND, from its hold to its end (@gnldev/durable `holdWhile`): a drain waits for it, and `gnl pending`
+      // lists it. The workflow runs as part of it — a drain from inside the fire does not wait for itself (R2-7).
+      slots.inFlight.add(id);
+      fires.push(holdWhile(() => fireHeld(id, ref, def, hold.token, hold.runId), {
+        journal, name: hold.runId, what: `trigger '${id}' is firing`, ...(def.orgId !== undefined ? { scope: def.orgId } : {}),
+      }).finally(() => slots.inFlight.delete(id)));
     }
-    const slot = state.slot ?? state.nextRunAt;
-    if (!lock) {
-      // SESSİZ DEĞİL: bu dal `out.skipped`'a da yazmıyordu, log da basmıyordu — yani zamanlanmış bir
-      // tetik atlandığında hiçbir iz kalmıyordu. Atlama DOĞRU (başka bir poller o ateşlemeyi tutuyor),
-      // ama görünmez olması "sessiz-VE-görünmez hiçbir şey olamaz" kuralının ihlali: operatör
-      // "tetik çalışmadı mı, atlandı mı, çakıştı mı" sorusunu cevaplayamıyordu.
-      out.skipped++;
-      continue;
-    }
+  }
+  // A refusal period of a trigger no longer due (removed, paused, done, failed, fired elsewhere) ends here.
+  for (const id of slots.refused.keys()) if (!seenIds.has(id) && !slots.inFlight.has(id)) slots.refused.delete(id);
+  for (const id of slots.said.keys()) if (!seenIds.has(id) && !slots.inFlight.has(id)) slots.said.delete(id);
+  return fires;
 
-    // Y2 (heartbeat): the lock TTL used to be a FIXED 60s that was never renewed — a workflow running
-    // longer than that let the lock expire, a second poller took it over and fired the SAME trigger
-    // again. The core's `RunLock.renew()` (run-lock.ts) exists exactly for this: "long-running jobs
-    // should call this at an interval shorter than the ttl". We renew every ttl/3 for as long as the
-    // trigger is in flight — the same pattern as @gnldev/queue's createWorker.
-    // The renewal is this poller's RIGHT TO THE FIRE (@gnldev/durable executionGrant): a renew that
-    // answers false (a real takeover) or throws three times in a row revokes it as `lease-lost`, and the
-    // workflow this poller started is told through the runner's `signal` — it stops at its next step
-    // boundary instead of running on beside the poller that took the lock (it used to: the CAS below
-    // covered the write, not the execution). The STATE WRITES are still gated by the CAS in `commit`,
-    // which decides atomically at write time; the grant decides whether this poller keeps executing.
-    const grant = executionGrant(`[scheduler] trigger ${id}, run ${runId}`, { unheededAfterMs: lockTtlMs, unheeded: UNHEEDED });
-    grant.keep(() => lock.renew(lockTtlMs), {
+  /** One fire this poller holds: its birth (or continuation), its entry, the workflow, and its commit. */
+  async function fireHeld(id: string, ref: StoreTriggerRef, def: TriggerDef, token: string, heldRunId: string): Promise<void> {
+    // Whether the fire ended refused by the scheduler's own store (its backoff entry then stays; any other ending removes it).
+    let refusedByOwnStore = false;
+    // Whether the fire ended RELEASED (refused by its own store, drained, liveness unavailable): nothing fired.
+    let released = false;
+    // Whether the hold is no longer this poller's (committed, released, or lost): else it is released on the way out.
+    let ended = false;
+    // THE RIGHT TO THE FIRE (@gnldev/durable executionGrant): a renewal that answers false (the hold was freed or taken)
+    // or throws three times in a row revokes it as `lease-lost`, and the workflow is told through the runner's `signal`.
+    const grant = executionGrant(`[scheduler] trigger ${id}, run ${heldRunId}`, { unheededAfterMs: lockTtlMs, unheeded: UNHEEDED });
+    grant.keep(() => sched.renewFire({ ref, token, ttlMs: lockTtlMs }), {
       everyMs: lockTtlMs / 3,
       onTransient: (err) => console.warn(`[scheduler] renew transient error (trigger ${id}), the next tick will retry:`, err),
     });
-
-    // Fencing: every state write is a CAS against the state we read AT THE START of this fire
-    // (`expected = state`). CAS — not a "do I still hold the lock?" hunch — is the AUTHORITY FOR THE
-    // WRITE (and only for the write; execution is not fenced, see the KNOWN LIMIT above): the
-    // lock is advisory and any ownership check is inherently a read at a point in time (it can go
-    // stale between the check and the write), whereas putIfMatch decides ATOMICALLY at write time,
-    // inside the journal. If somebody else advanced the trigger (took the fire over and wrote its
-    // own result), our record no longer matches and this write is REJECTED — a late poller can no
-    // longer roll fireCount/nextRunAt back or resurrect `attempts`. The write of the poller that
-    // genuinely holds the lock always matches, so a correct poller is never blocked.
-    // Every state the poller writes names the definition it was computed from (see writeTrigger), so
-    // a state the poller has touched once is never mistaken for a half-written one.
-    //
-    // PAUSED DURING THE FIRE is the one lost CAS that is not a competing poller: `pauseTrigger` changed
-    // only the status, so the counter and attempts this fire was computed from are still the stored ones.
-    // The outcome is then recorded UNDER the pause (counter advanced, still paused) — discarding it would
-    // make resume fire the same run id again, a finished run replayed instead of the next occurrence.
-    const commit = async (computed: TriggerState, what: string): Promise<boolean> => {
-      if (await writeTrigger(journal, id, def, computed, state)) return true;
-      const current = await journal.get<TriggerState>(STATE(id));
-      if (current?.status === 'paused' && current.fireCount === state.fireCount && current.attempts === state.attempts) {
-        const underPause: TriggerState = { ...computed, status: computed.status === 'pending' ? 'paused' : computed.status };
-        if (await writeTrigger(journal, id, def, underPause, current)) return true;
-      }
-      console.warn(`[scheduler] stale state write rejected (trigger ${id}, ${what}) — another poller advanced this trigger; this poller's result is DISCARDED.`);
-      return false;
+    const commit = async (seen: TriggerSeen, outcome: FireOutcome, what: string): Promise<CommitFireAnswer> => {
+      const a = await sched.commitFire({ ref, token, seen, outcome });
+      if (a.kind !== 'moved') ended = true;
+      if (a.kind === 'lost') console.warn(`[scheduler] stale state write rejected (trigger ${id}, ${what}) — the hold or the trigger moved (another poller, a remove, a replace); this poller's result is DISCARDED.`);
+      return a;
     };
-
-    // THE FIRE IN HAND, from here to its lock's release (@gnldev/durable `holdWhile`): a drain waits for it,
-    // and `gnl pending` lists it — from this process, or from its shadow in another. The unit IS this block:
-    // it ends when the block does, on every way out (each `return` below goes on to the next trigger), and
-    // the workflow runs as part of it — a drain from inside the fire does not wait for itself (R2-7).
-    slots.inFlight.add(id);
-    fires.push(holdWhile(async (): Promise<void> => {
-      try {
-        // 1.4: optional budget/quota hook — checked before runner.runWorkflow is CALLED.
-        if (opts.budgetGuard) {
-          try {
-            await opts.budgetGuard({
-              triggerId: id, workflowName: def.name, input: def.input, now,
-              ...(def.orgId !== undefined ? { orgId: def.orgId } : {}),
-              ...(def.resourceId !== undefined ? { resourceId: def.resourceId } : {}),
-            });
-          } catch (e) {
-            // attempts DOES NOT increase; the diagnostic record is only written if the CAS was won (a
-            // stale poller must not leave a budget-skip note on someone else's fire either).
-            if (await commit({ ...state, nextRunAt: now + retryMs }, 'budget-skip')) {
-              await journal.put(BUDGET_SKIP(id), { error: String((e as any)?.message ?? e), at: now });
-              out.skipped++;
-            }
-            return;
+    /** A committed failed attempt: `failed` at `maxAttempts`, else a retry after its backoff. */
+    const countRetry = (a: CommitFireAnswer): void => {
+      if (a.kind !== 'committed') return;
+      if (a.status === 'failed') out.failed++;
+      else out.rescheduled++;
+    };
+    try {
+      // The occurrence as frozen by the hold, read back with the exact state the birth is conditioned on.
+      const held = await sched.readTrigger({ orgId: ref.orgId, ownerKey: ref.ownerKey, triggerId: ref.triggerId });
+      if (!held || held.fireToken !== token || held.slotMs === null) return;
+      const slot = held.slotMs;
+      // THE FIRE'S BIRTH: the run `sched:<id>:<fireCount>` born now for the trigger's owner (`runs` with the owner's
+      // hold, `trigger_fires` with its occurrence), or the born slot continued; an id an older life used is skipped.
+      const b = await sched.birthFire({ ref, token, seen: held.seen, ttlMs: lockTtlMs });
+      if (b.kind === 'lost') { ended = true; return; }
+      if (b.kind === 'skip-bound') {
+        ended = true;
+        out.skipped++;
+        console.warn(`[scheduler] trigger ${id}: the fire ids up to ${b.fireCount} were used by earlier runs; the next poll goes on from there.`);
+        return;
+      }
+      if (b.kind === 'refused') {
+        // The owner is being erased or purged: the occurrence counts as missed, the hold is cleared (S9).
+        ended = true;
+        out.skipped++;
+        console.warn(`[scheduler] trigger ${id}: fire '${heldRunId}' was not born - ${b.reason}`);
+        return;
+      }
+      let seen = b.seen;
+      const runId = b.runId;
+      if (b.kind === 'continued' && b.decision !== 'enter') {
+        // THE CONTINUATION'S DECISION: an ended run is committed without running it again.
+        if (b.decision === 'commit-retry') {
+          const a = await commit(seen, { kind: 'retry', error: "the fire's run failed", backoffMs: backoff(seen.attempts + 1), entered: false }, 'retry');
+          if (a.kind !== 'moved') { countRetry(a); return; }
+          // `moved`: a person resumed the run in between; it is entered again below.
+        } else {
+          const outcome: FireOutcome = b.decision === 'commit-completed' ? { kind: 'completed' } : b.decision === 'commit-canceled' ? { kind: 'canceled' } : { kind: 'run-deleted' };
+          const a = await commit(seen, outcome, outcome.kind);
+          if (a.kind === 'committed') { if (outcome.kind === 'completed') out.fired++; else out.rescheduled++; }
+          return;
+        }
+      }
+      // THE ATTEMPT IS COUNTED AT THE ENTRY: a fire entered more than `maxAttempts` times is given up (its calendar goes on).
+      const e = await sched.countEntry({ ref, token, seen, attemptEpoch: b.kind === 'born' ? b.attemptEpoch : (b.attemptEpoch ?? 0) });
+      if (e.kind === 'lost') { ended = true; return; }
+      if (e.kind === 'limit') {
+        const a = await commit(seen, { kind: 'give-up' }, 'give-up');
+        if (a.kind === 'committed') {
+          if (a.as === 'completed') out.fired++;
+          else if (a.as === 'retry') countRetry(a);
+          else if (a.as === 'canceled') out.rescheduled++;
+          else {
+            out.failed++;
+            console.warn(`[scheduler] trigger ${id}: fire '${runId}' was given up after ${def.maxAttempts} entries (its process stopped during the fire); the trigger goes on with its next occurrence.`);
           }
         }
-        let result: { suspended?: boolean; output?: unknown };
+        return;
+      }
+      seen = e.seen;
+
+      // 1.4: optional budget/quota hook — checked before runner.runWorkflow is CALLED. No attempt is spent.
+      if (opts.budgetGuard) {
         try {
-          // Inside this try on purpose: a trigger whose organization cannot be reached fails like any other
-          // fire — counted, retried, and written to `sched:fail:` — instead of running where it does not belong.
-          const target = def.orgId === undefined ? runner : opts.runnerForOrg?.(def.orgId);
-          if (!target) {
-            throw new Error(
-              `@gnldev/scheduler: trigger '${id}' belongs to organization '${def.orgId}', and this scheduler has no runnerForOrg — ` +
-              `it was NOT run on the organization-less runner, where that organization could not see it. Pass runnerForOrg to createScheduler/pollScheduler.`,
-            );
-          }
-          // The fire runs AS the trigger's recorded owner (ADR-0002): the caller is decided here, once,
-          // from the definition — the runner does not get to pick it, and forgetting it cannot happen.
-          // The scheduler composed `sched:<trigger>:<fire>`, so the scheduler begins it, here, for the
-          // trigger's owner (run-id-grammar.ts `begin: 'composer'`) — as the queue begins a job's run at
-          // its lease. The runner is handed a run that exists and continues it, whatever it is: createGnl,
-          // a wrapper, a runDurable of its own. A stranger who named the id first could not have begun it.
-          // In the organization's run space, where the runner for that organization keeps its runs.
-          const caller = callerOfTrigger(def);
-          await claimRunOwner((def.orgId !== undefined ? withOrg(journal, def.orgId) : journal) as never, runId, caller, composerMark(runId));
-          await (def.orgId !== undefined ? withOrg(journal, def.orgId) : journal).putIfAbsent(FIRE_AT(runId), slot);
-          result = await target.runWorkflow(def.name, def.input, { runId, caller, scheduledFor: slot, signal: grant.signal });
-        } catch (e) {
-          // DEFERRAL, not attempt: the run is already in flight elsewhere — the engine refused this poller AT
-          // LOCK ACQUISITION, before the run did anything. Nothing was tried and nothing went wrong; counting it
-          // against `maxAttempts` is how a busy minute became a permanently dead trigger (the live finding:
-          // five deferrals spent as five failures). A MID-FLIGHT RunBusyError (this poller got in, ran, and was
-          // fenced out) is an ordinary failure: something did happen, and it is worth a retry budget.
-          // `attempts` is untouched, `status` stays 'pending', and — this is the half that cost the live
-          // investigation its diagnosis — NOTHING is written to `sched:fail:`. That record is where an
-          // operator reads WHY a trigger died, and a run-busy message answers a question nobody asked
-          // while burying the answer to the one they did (the live record said "already running"; the
-          // real reason the workflow could not run was never written down anywhere).
-          //
-          // Not silent, though: a deferral that repeats forever is a trigger that never fires, so the
-          // record carries a RUNNING TOTAL (never reset — a lifetime count is the number an operator can
-          // compare against `fireCount`). There is no cap on purpose: "wait for the other holder" has no
-          // honest deadline, and the other side is already bounded by its own lock TTL.
-          // WHETHER IT COUNTS (@gnldev/durable `attemptEndOf` — the one answer the queue gives too).
-          const end = attemptEndOf(e, runId);
-          // RELEASED, not failed: this process drains ("another process continues it") or cannot judge other
-          // processes right now. Nothing is written — the trigger stays due, its attempts as they were — and a
-          // process that is not leaving fires it (the same run id: it continues from its journal). Counted, a
-          // drain failed the trigger for good on its last attempt (audit C5).
-          if (end === 'released') {
+          await opts.budgetGuard({
+            triggerId: id, workflowName: def.name, input: def.input, now: guardNow,
+            ...(def.orgId !== undefined ? { orgId: def.orgId } : {}),
+            ...(def.resourceId !== undefined ? { resourceId: def.resourceId } : {}),
+          });
+        } catch (err) {
+          const a = await commit(seen, { kind: 'budget-skip', at: { plusMs: retryMs } }, 'budget-skip');
+          if (a.kind === 'committed') {
             out.skipped++;
-            return;
-          }
-          // ITS RUN WAS DELETED: no fire can run it again under this id — the trigger fails now, with
-          // that error, instead of spending its attempts on a run that no longer runs.
-          if (end === 'erased') {
-            if (await commit({ ...state, attempts: state.attempts + 1, status: 'failed' }, 'failed')) {
-              await journal.put(FAIL(id), { error: String((e as any)?.message ?? e), at: now, erased: true });
-              out.failed++;
-            }
-            return;
-          }
-          if (end === 'deferred') {
-            if (await commit({ ...state, nextRunAt: now + retryMs }, 'run-busy-skip')) {
-              const prev = await journal.get<{ deferrals?: number }>(BUSY_SKIP(id));
-              await journal.put(BUSY_SKIP(id), {
-                error: String((e as any)?.message ?? e),
-                at: now,
-                runId,
-                deferrals: (prev?.deferrals ?? 0) + 1,
-              });
-              out.skipped++;
-            }
-            return;
-          }
-          const attempts = state.attempts + 1;
-          if (attempts >= def.maxAttempts) {
-            if (await commit({ ...state, attempts, status: 'failed' }, 'failed')) {
-              await journal.put(FAIL(id), { error: String((e as any)?.message ?? e), at: now });
-              out.failed++;
-            }
-          } else if (await commit({ ...state, attempts, nextRunAt: now + backoff(attempts) }, 'retry')) {
-            out.rescheduled++;
+            console.warn(`[scheduler] trigger ${id}: fire '${runId}' was not run - the budget guard refused it (${String((err as Error)?.message ?? err).split('\n')[0]}); asked again in ${retryMs} ms, no attempt spent.`);
           }
           return;
         }
-
-        if (result.suspended) {
-          // workflow suspended → the same runId should be resumed later (fireCount unchanged).
-          if (await commit({ ...state, nextRunAt: now + retryMs }, 'suspended')) out.rescheduled++;
-        } else if (def.kind === 'at') {
-          if (await commit({ ...state, status: 'done' }, 'done')) out.fired++;
-        } else {
-          const next: TriggerState = {
-            nextRunAt: state.resumeAt ?? slotAfter(def, slot),
-            attempts: 0,
-            fireCount: state.fireCount + 1,
-            status: 'pending',
-          };
-          if (await commit(next, 'reschedule')) out.fired++;
-        }
-      } finally {
-        // MUST run BEFORE release(): release() keeps the SAME fencing token (it only pushes `expires`
-        // into the past), so a heartbeat tick that survives this fire would find its own token still in
-        // the record and RESURRECT the lock it just released (expires: 0 → now+ttl) — blocking every
-        // later poll of the same runId (a suspended trigger's resume, most visibly). Pinned by test.
-        await grant.dispose();
-        // If the lock was genuinely taken over, release() is a no-op anyway (the fencing token no
-        // longer matches — run-lock.ts mkLock.release), so we never free somebody else's lock.
-        await lock.release();
       }
-    }, { journal, name: runId, what: `trigger '${id}' is firing`, ...(def.orgId !== undefined ? { scope: def.orgId } : {}) })
-      .finally(() => slots.inFlight.delete(id)));
+      let result: { suspended?: boolean; output?: unknown };
+      try {
+        // Inside this try on purpose: a trigger whose organization cannot be reached fails like any other fire —
+        // counted and retried — instead of running where it does not belong.
+        const target = def.orgId === undefined ? runner : opts.runnerForOrg?.(def.orgId);
+        if (!target) {
+          throw new Error(
+            `@gnldev/scheduler: trigger '${id}' belongs to organization '${def.orgId}', and this scheduler has no runnerForOrg — ` +
+            `it was NOT run on the organization-less runner, where that organization could not see it. Pass runnerForOrg to createScheduler/pollScheduler.`,
+          );
+        }
+        // The fire runs AS the trigger's recorded owner (ADR-0002): the caller was decided by the birth, from the
+        // trigger's row. The run exists (the birth wrote it); the runner continues it, whatever it is.
+        const caller = b.caller;
+        await claimRunOwner((def.orgId !== undefined ? withOrg(journal, def.orgId) : journal) as never, runId, caller, composerMark(runId));
+        result = await target.runWorkflow(def.name, def.input, { runId, caller, scheduledFor: slot, signal: grant.signal });
+      } catch (err) {
+        // WHETHER IT COUNTS (@gnldev/durable `attemptEndOf` — the one answer the queue gives too). Only when it
+        // answers 'attempt' is the upgrade question asked: a store that is not upgraded is released only when the
+        // scheduler's OWN store is the one that refused (ruling S2: its format check is asked); a QUESTION that fails spends
+        // nothing. When the own store serves, the refusal came from another store the workflow wrote to: an ordinary failed fire.
+        let end = attemptEndOf(err, runId);
+        const own = end === 'attempt' && isStoreUpgradeRefusal(err) ? await ownStoreFormatOf(journal, 'pollScheduler') : undefined;
+        const refusal: false | { answer: 'refuses' } | { answer: 'unknown'; error: unknown } = own === undefined || own.answer === 'serves' ? false : own;
+        const refusesWhy = `fire '${runId}' was not run - its store is not upgraded; it waits for \`gnl upgrade\` (nothing was written to the trigger).`;
+        if (refusal !== false) end = 'released';
+        // The fire's run waits on a person's answer to a call's OUTCOME question: as a run suspended on an approval —
+        // the trigger keeps its schedule and its attempts, and the same run id is fired again.
+        if (end === 'waits') {
+          if ((await commit(seen, { kind: 'suspended', at: { plusMs: retryMs } }, 'suspended')).kind === 'committed') out.rescheduled++;
+          return;
+        }
+        // RELEASED, not failed: this process drains ("another process continues it"), cannot judge other processes
+        // right now, or its own store refused. The entry is given back; the frozen slot and the run id are kept.
+        if (end === 'released') {
+          released = true;
+          if (refusal !== false) {
+            refusedByOwnStore = true;
+            noteRefused(id, held, refusal, refusesWhy);
+          }
+          await sched.releaseFire({ ref, token, entered: seen.fireEntries });
+          ended = true;
+          out.skipped++;
+          return;
+        }
+        // ITS RUN WAS DELETED (erased, or its id swept): no fire can run it again under this id — the fire ends as one
+        // whose run was deleted, and the calendar goes on.
+        if (end === 'erased' || end === 'swept') {
+          if ((await commit(seen, { kind: 'run-deleted' }, 'run-deleted')).kind === 'committed') {
+            out.rescheduled++;
+            console.warn(`[scheduler] trigger ${id}: fire '${runId}' cannot run - its run was ${end === 'erased' ? 'erased' : 'swept'}; the trigger goes on with its next occurrence.`);
+          }
+          return;
+        }
+        // DEFERRAL, not attempt: the run is already in flight elsewhere. No attempt is spent; the deferral is counted
+        // on the trigger (`TriggerInfo.deferrals`, a lifetime total).
+        if (end === 'deferred') {
+          if ((await commit(seen, { kind: 'busy-skip', at: { plusMs: retryMs } }, 'run-busy-skip')).kind === 'committed') out.skipped++;
+          return;
+        }
+        countRetry(await commit(seen, { kind: 'retry', error: String((err as Error)?.message ?? err), backoffMs: backoff(seen.attempts + 1), entered: true }, 'retry'));
+        return;
+      }
+      if (result.suspended) {
+        // workflow suspended → the same runId is continued later (fireCount unchanged).
+        if ((await commit(seen, { kind: 'suspended', at: { plusMs: retryMs } }, 'suspended')).kind === 'committed') out.rescheduled++;
+      } else if ((await commit(seen, { kind: 'completed' }, 'done')).kind === 'committed') {
+        out.fired++;
+      }
+    } finally {
+      // Served again (or ended any other way): the refusal period is over, and a later refusal is said again.
+      if (!refusedByOwnStore) slots.refused.delete(id);
+      // Its store answered (any ending but released): what this process said about it ends.
+      if (!released) slots.said.delete(id);
+      // Before the hold is given back: a renewal that survives the fire would find nothing to renew, but it must not run on.
+      await grant.dispose();
+      if (!ended) await sched.releaseFire({ ref, token }).catch(() => undefined);
+    }
   }
-  return fires;
 }
 
-/** THE ONE ANSWER to "does this trigger fire now" — read by the poller, and by nothing that writes. */
-function isDue(state: TriggerState, now: number): boolean {
-  // Time only. Whether the stored trigger CAN fire is asked first, of every pending trigger (pollScheduler).
-  return now >= state.nextRunAt;
+/**
+ * What is said, and shown, when the scheduler's own store cannot be asked whether it is upgraded (its mark cannot be read):
+ * the first line of the error that made the question fail, never `gnl upgrade` (nothing is known about the upgrade).
+ */
+function gateUnanswered(error: unknown): string {
+  const why = String((error as Error)?.message ?? error).split('\n')[0]!.trim();
+  return `its store could not be asked whether it is upgraded: ${why} - nothing was fired or spent; it is asked again later.`;
 }
 
 /** The reason, with the way out, for a stored definition that cannot fire. */
@@ -1119,24 +970,13 @@ function invalidDefinitionError(problem: string): string {
   return `the trigger definition cannot fire: ${problem}. Call scheduleWorkflow again with a valid spec for this id; it replaces the stored definition.`;
 }
 
-/** What the poller does with a valid trigger whose stored next time is not a number. */
+/** What the poller does with a valid trigger whose stored next time is not a number (no case left: see `PollOptions.onInvalidTime`). */
 export type InvalidTimePolicy = 'fail' | 'repair';
 
 function invalidTimePolicy(v: unknown, fn: string): InvalidTimePolicy {
   if (v === undefined) return 'fail';
   if (v === 'fail' || v === 'repair') return v;
   throw new TypeError(`@gnldev/scheduler: ${fn} — onInvalidTime must be 'fail' or 'repair', got ${JSON.stringify(v)}.`);
-}
-
-/**
- * The ONE way the poller fails a stored trigger it cannot fire: the state goes `failed` (through
- * writeTrigger, a CAS against the state read) and the reason, with the way out, is the trigger's
- * `lastError` in listTriggers and Studio. `false` when another poller changed the state first.
- */
-async function failTrigger(journal: Journal, id: string, def: TriggerDef, state: TriggerState, now: number, error: string): Promise<boolean> {
-  if (!(await writeTrigger(journal, id, def, { ...state, status: 'failed' }, state))) return false;
-  await journal.put(FAIL(id), { error, at: now });
-  return true;
 }
 
 /** Introspection view of a single trigger (for the Studio Scheduler view). */
@@ -1161,92 +1001,29 @@ export interface TriggerInfo {
   resourceId?: string;
   /** The organization this trigger works in. */
   orgId?: string;
-  /** Set when `moveTrigger` retired this trigger: the owned id that replaced it. */
-  movedTo?: string;
-  /** Last error if status='failed' (if any, from `sched:fail:<id>`). */
+  /** Last error if status='failed' (if any). The store's clock. */
   lastError?: string;
   lastErrorAt?: number;
   /**
-   * How many times this trigger was DEFERRED because the run was already in flight elsewhere
-   * (`sched:busy-skip:<id>`, lifetime total). Absent when it has never happened.
+   * How many times this trigger was DEFERRED because the run was already in flight elsewhere (lifetime total).
+   * Absent when it has never happened.
    *
    * On this list a deferred trigger is otherwise indistinguishable from a healthy one — 'pending',
-   * with a nextRunAt in the near future, forever. That is the shape of a trigger that has not run in
-   * a week and looks fine, so the count is here rather than only in the journal. Compare it against
-   * `fireCount`: a number that keeps climbing while fireCount does not is a trigger that is being
-   * refused, not one that is waiting.
+   * with a nextRunAt in the near future, forever. Compare it against `fireCount`: a number that keeps
+   * climbing while fireCount does not is a trigger that is being refused, not one that is waiting.
    */
   deferrals?: number;
   lastDeferralAt?: number;
 }
 
 /**
- * READ-ONLY trigger listing from the journal, WITHOUT needing a scheduler INSTANCE or a runner (for
- * Studio introspection). Reads the SAME `sched:def:`/`sched:state:` keys (+ `sched:fail:` for 'failed')
- * as `pollScheduler`; does NOT change any state, does not take a lock, does not run a workflow. Returns
- * results sorted alphabetically by id (stable list order).
+ * READ-ONLY trigger listing from the store, WITHOUT needing a scheduler INSTANCE or a runner (for Studio
+ * introspection): every trigger row not removed, fleet-wide. Does NOT change any state, does not hold a fire,
+ * does not run a workflow. Sorted by id (stable list order).
  */
 export async function listTriggers(journal: Journal): Promise<TriggerInfo[]> {
   journal = rootJournal(journal, 'listTriggers');
-  const defKeys = await journal.listKeys('sched:def:');
-  const out: TriggerInfo[] = [];
-  for (const dkey of defKeys) {
-    const id = dkey.slice('sched:def:'.length);
-    const def = await journal.get<TriggerDef>(DEF(id));
-    const state = await journal.get<TriggerState>(STATE(id));
-    if (!def) continue;
-    if (!state) {
-      // A definition whose state is gone (a too-wide purge or a retention sweep) does not fire, and was
-      // dropped here as a "partial record" — invisible in Studio too. Shown as failed, with the way out;
-      // nothing is written (see pollScheduler). An invalid one gets its own state from the poller.
-      const problem = definitionProblem(def);
-      out.push({
-        id, name: def.name, kind: def.kind, value: def.value, input: def.input,
-        nextRunAt: 0, attempts: 0, maxAttempts: def.maxAttempts, fireCount: 0, status: 'failed', misfire: misfireOf(def),
-        ...(def.tz !== undefined ? { tz: def.tz } : {}),
-        ...(def.resourceId !== undefined ? { resourceId: def.resourceId } : {}),
-        ...(def.orgId !== undefined ? { orgId: def.orgId } : {}),
-        lastError: problem !== undefined
-          ? invalidDefinitionError(problem)
-          : 'its state is missing (a too-wide purge or a retention sweep is the usual cause), so it does not fire. scheduleWorkflow for this id repairs it — a host that registers its triggers on boot does it on the next start.',
-      });
-      continue;
-    }
-    if (state.status === 'removed') continue; // unscheduled: gone, whatever records it left behind
-    const info: TriggerInfo = {
-      id,
-      name: def.name,
-      kind: def.kind,
-      value: def.value,
-      input: def.input,
-      nextRunAt: state.nextRunAt,
-      attempts: state.attempts,
-      maxAttempts: def.maxAttempts,
-      fireCount: state.fireCount,
-      status: state.status,
-      misfire: misfireOf(def),
-      ...(def.tz !== undefined ? { tz: def.tz } : {}),
-      ...(def.resourceId !== undefined ? { resourceId: def.resourceId } : {}),
-      ...(def.orgId !== undefined ? { orgId: def.orgId } : {}),
-      ...(state.movedTo !== undefined ? { movedTo: state.movedTo } : {}),
-    };
-    if (state.status === 'failed') {
-      const fail = await journal.get<{ error: string; at: number }>(FAIL(id));
-      if (fail) {
-        info.lastError = fail.error;
-        info.lastErrorAt = fail.at;
-      }
-    }
-    // Read on EVERY status, not just 'failed': a deferred trigger is 'pending' by definition, so
-    // gating this the way `lastError` is gated would hide it on exactly the rows that carry it.
-    const busy = await journal.get<{ at: number; deferrals?: number }>(BUSY_SKIP(id));
-    if (busy?.deferrals) {
-      info.deferrals = busy.deferrals;
-      info.lastDeferralAt = busy.at;
-    }
-    out.push(info);
-  }
-  return out.sort((a, b) => a.id.localeCompare(b.id));
+  return (await schedulerOf(journal, 'listTriggers').listTriggers()) as TriggerInfo[];
 }
 
 /** What `upgradeTriggers` did (or, with `dryRun`, would do). */
@@ -1257,55 +1034,39 @@ export interface UpgradeTriggersResult {
 }
 
 /**
- * THE MIGRATION for triggers stored by 0.16, which wrote `misfire: 'skip'` whether the caller named a
- * policy or not (it could not tell the two apart). Each becomes "none named": the record says "default"
- * and the trigger follows the default, `'latest'` — after an outage it fires the LATEST missed
- * occurrence, not the oldest as 'skip' did (`misfire: 'earliest'` is that policy now). The definition
- * and its state (which names the definition it was computed for) are rewritten as one unit. Idempotent:
- * a second run finds nothing. Run it once every 0.16 poller is gone: that poller reads a record without
- * a policy as one that cannot fire and fails the trigger. (This version's poller reads a stored 'skip'
- * as "none named" itself, so a trigger not yet migrated keeps firing.)
+ * B18 (plan A15, "upgrade a trigger", D:6206): the scheduler's part of the upgrade from 0.18, the step
+ * `legacy-triggers`, on the database the store is configured on: each 0.18 trigger (definition, state, failure and
+ * deferral records) into the store's `triggers` row, its fires into `trigger_fires`, a fire in flight's run held. A
+ * trigger 0.16 stored as `misfire: 'skip'` is carried as "none named" (the default, `'latest'`): those ids are the
+ * answer, as before. `dryRun` reads the 0.18 records and writes nothing. Takes the ROOT journal (an organization's
+ * journal or a person's view is refused). A store with nothing to upgrade answers none.
  */
 export async function upgradeTriggers(journal: Journal, opts: { dryRun?: boolean } = {}): Promise<UpgradeTriggersResult> {
   refuseUnknownNames('upgradeTriggers', opts, UPGRADE_TRIGGERS_OPTS_NAMES);
   journal = rootJournal(journal, 'upgradeTriggers');
   const dryRun = opts.dryRun === true;
-  const migrated: string[] = [];
-  for (const dkey of await journal.listKeys('sched:def:')) {
-    const id = dkey.slice('sched:def:'.length);
-    const stored = await journal.get<TriggerDef>(DEF(id));
-    if (stored === undefined || (stored.misfire as unknown) !== LEGACY_MISFIRE) continue;
-    migrated.push(id);
-    if (dryRun) continue;
-    const def = asSpecified(stored);
-    const state = await journal.get<TriggerState>(STATE(id));
-    if (state !== undefined) await writeTrigger(journal, id, def, state);
-    else await journal.put(DEF(id), def);
-  }
-  // Last: no 0.16 record is left, so the note a poller left for this (`noteLegacyMisfire`) goes.
-  if (!dryRun) await clearUpgradeDue(journal, MISFIRE_STEP);
-  return { dryRun, migrated: migrated.sort() };
+  const migrated = await upgradeTriggersOf(journal, 'upgradeTriggers', { dryRun, slotAfterCron: nextCronTime });
+  return { dryRun, migrated };
 }
 
+/** Hands the upgrade today's cron grid (a cron fire in flight with no frozen next occurrence): read by `@gnldev/durable`'s upgrade. */
+const UPGRADE_OPTIONS: unique symbol = Symbol.for('gnl.upgradeOptions') as never;
 
 /**
- * `upgradeTriggers` as an upgrade step: `registerUpgradeSteps(storage, [schedulerUpgrade])`. The step
- * is that function — pending/plan/run only report and run it, nothing is decided here.
- * `afterOlderGone`: a 0.16 poller treats the rewritten records as ones that cannot fire.
+ * The scheduler's step of the upgrade from 0.18, `legacy-triggers` ("upgrade a trigger"):
+ * `registerUpgradeSteps(storage, [schedulerUpgrade])`. The store's upgrade runs it in its place, with today's cron
+ * grid this step hands it; pending/plan/run only report and run it.
  */
 export const schedulerUpgrade: UpgradeStepFactory = (storage) => {
-  const journal = toJournal(storage);
-  const triggers = async (dryRun: boolean) => ({ triggers: (await upgradeTriggers(journal, { dryRun })).migrated });
-  const step: UpgradeStep = {
-    name: MISFIRE_STEP,
-    description: "rewrites the misfire 0.16 stored as 'skip' to \"the default\" (the latest missed occurrence fires, not the oldest)",
-    // It reads the triggers: asked only once the store is in this version's format (an earlier one's
-    // refuses the read), as the queue's step is.
-    requires: ['schema'],
-    afterOlderGone: true,
-    pending: async () => (await triggers(true)).triggers.length > 0,
-    plan: () => triggers(true),
-    run: () => triggers(false),
+  const name = 'legacy-triggers';
+  const rowOf = async (o: { dryRun?: boolean; only?: string[] }) => (await storage.upgrade!(o)).steps.find((s) => s.name === name);
+  const step: UpgradeStep & { [UPGRADE_OPTIONS]: object } = {
+    name,
+    description: "moves the scheduler's triggers and their fires into the store's tables (a trigger 0.16 stored as 'skip' follows the default)",
+    pending: async () => (await rowOf({ dryRun: true }))?.pending === true,
+    plan: async () => ({ triggers: (await upgradeTriggers(toJournal(storage), { dryRun: true })).migrated }),
+    run: async () => (await rowOf({ only: [name] }))?.detail ?? {},
+    [UPGRADE_OPTIONS]: { slotAfterCron: nextCronTime },
   };
   return step;
 };
@@ -1323,63 +1084,32 @@ export interface TriggerRef {
   orgId?: string;
 }
 
-/** What a transition does to a trigger: a new state, or an answer without a write. */
-type Decision = TriggerState | boolean;
-
-/**
- * Every operator transition, one way: read both halves, decide, write the state through `writeTrigger`
- * as a CAS against what was read. A lost CAS (a poller recorded a fire in between) re-reads and decides
- * again on the new state, so a transition never overwrites a fire it did not see — the fire counter in
- * particular never moves backwards, which would point a later fire at a finished run.
- */
-async function transitionTrigger(
-  journal: Journal,
-  fn: string,
-  ref: TriggerRef,
-  decide: (def: TriggerDef, state: TriggerState) => Decision,
-): Promise<{ id: string; def?: TriggerDef; state?: TriggerState; done: boolean }> {
-  journal = rootJournal(journal, fn);
+/** The store's key of a developer's trigger reference, checked as `scheduleWorkflow` checks it. */
+function refKey(fn: string, ref: TriggerRef): { id: string; key: StoreTriggerRef } {
   if (typeof ref?.id !== 'string' || ref.id === '') {
     throw new TypeError(`@gnldev/scheduler: ${fn} needs the trigger's id (a non-empty string) — the one scheduleWorkflow was given, or the workflow name.`);
   }
   const owner = triggerOwnerOf(ref);
   if (owner.orgId !== undefined) orgPrefix(owner.orgId);
-  const id = ownedName(ref.id, { resourceId: owner.resourceId, orgId: owner.orgId });
-  for (let tries = 0; tries < 8; tries++) {
-    const def = await journal.get<TriggerDef>(DEF(id));
-    const state = await journal.get<TriggerState>(STATE(id));
-    if (!def || !state) return { id, ...(def ? { def } : {}), done: false };
-    const next = decide(def, state);
-    if (typeof next === 'boolean') return { id, def, state, done: next };
-    if (await writeTrigger(journal, id, def, next, state)) return { id, def, state: next, done: true };
-  }
-  throw new Error(`@gnldev/scheduler: ${fn}('${id}') — the trigger's state changed on every one of 8 reads (a poller firing it in a tight loop?). Nothing was changed; call it again.`);
+  return { id: ownedName(ref.id, { resourceId: owner.resourceId, orgId: owner.orgId }), key: keyOf(owner, ref.id) };
 }
 
 /**
  * Removes a trigger: it never fires again and `listTriggers` no longer shows it. Returns `true` when it
  * was removed by this call, `false` when there was nothing to remove (no such trigger, or already removed).
  *
- * A fire already in flight finishes — the run is not aborted — and its result is not recorded: the
- * removal wins the state's CAS, so a late fire cannot bring the trigger back.
+ * A fire whose run was born is canceled with the removal (the run's cancel is the store's, in the same
+ * transaction); a fire in flight cannot write its result back, so a late fire cannot bring the trigger back.
  *
- * The record stays as a tombstone (`status: 'removed'`) rather than being deleted: deleting the two
- * halves is two writes, and a definition left without its state is what the next boot's
- * `scheduleWorkflow` repairs — the trigger would come back. Calling `scheduleWorkflow` for the id again
- * is a new trigger (any spec), with run ids the removed one never used. If your boot code registers the
- * trigger, remove that registration too, or the next boot schedules it again — which is what it says.
- * `triggerEraser` deletes a person's tombstones with the rest of their triggers.
+ * The row stays as a tombstone (`removed`): calling `scheduleWorkflow` for the id again is a new trigger
+ * (any spec), with run ids the removed one never used. If your boot code registers the trigger, remove that
+ * registration too, or the next boot schedules it again. `triggerEraser` deletes a person's rows with the
+ * rest of their triggers.
  */
 export async function unscheduleWorkflow(journal: Journal, ref: TriggerRef): Promise<boolean> {
-  const r = await transitionTrigger(journal, 'unscheduleWorkflow', ref, (_def, state) =>
-    state.status === 'removed' ? false : { ...state, status: 'removed' });
-  if (!r.done && r.def !== undefined && r.state === undefined) {
-    // A definition whose state was lost (a too-wide purge): invisible now, re-created by the next boot.
-    // Write the tombstone so it stays removed.
-    await writeTrigger(journal, r.id, r.def, { nextRunAt: 0, attempts: 0, fireCount: await fireCountAfterLoss(journal, r.id), status: 'removed' });
-    return true;
-  }
-  return r.done;
+  journal = rootJournal(journal, 'unscheduleWorkflow');
+  const { key } = refKey('unscheduleWorkflow', ref);
+  return (await schedulerOf(journal, 'unscheduleWorkflow').removeTrigger(key)).removed;
 }
 
 /**
@@ -1388,12 +1118,13 @@ export async function unscheduleWorkflow(journal: Journal, ref: TriggerRef): Pro
  * to pause: no such trigger, or one that is removed, `done` or `failed`.
  *
  * Re-registering the same spec on boot does not lift a pause, and neither does `ifExists: 'replace'`.
- * A fire already in flight finishes and is recorded under the pause (its counter advances, the
+ * A fire whose run was born finishes and is recorded under the pause (its counter advances, the
  * trigger stays paused), so resuming never runs that occurrence a second time.
  */
 export async function pauseTrigger(journal: Journal, ref: TriggerRef): Promise<boolean> {
-  return (await transitionTrigger(journal, 'pauseTrigger', ref, (_def, state) =>
-    state.status === 'paused' ? true : state.status !== 'pending' ? false : { ...state, status: 'paused' })).done;
+  journal = rootJournal(journal, 'pauseTrigger');
+  const { key } = refKey('pauseTrigger', ref);
+  return schedulerOf(journal, 'pauseTrigger').pauseTrigger(key);
 }
 
 /**
@@ -1407,19 +1138,28 @@ export async function pauseTrigger(journal: Journal, ref: TriggerRef): Promise<b
  * skipping its only occurrence would be deleting it.
  */
 export async function resumeTrigger(journal: Journal, ref: TriggerRef, now: number = Date.now()): Promise<boolean> {
-  return (await transitionTrigger(journal, 'resumeTrigger', ref, (def, state) => {
-    if (state.status === 'pending') return true;
-    if (state.status !== 'paused') return false;
-    return { ...state, status: 'pending', nextRunAt: resumedRunAt(def, state, now) };
-  })).done;
+  journal = rootJournal(journal, 'resumeTrigger');
+  const { id, key } = refKey('resumeTrigger', ref);
+  const sched = schedulerOf(journal, 'resumeTrigger');
+  // A fire committed under the pause moves `next_run_at`: the resume is decided again on the row as it is now.
+  for (let tries = 0; tries < 8; tries++) {
+    const row = await sched.readTrigger(key);
+    if (!row) return false;
+    if (row.status === 'pending') return true;
+    if (row.status !== 'paused') return false;
+    const a = await sched.resumeTrigger({ ...key, seen: row.seen, resumedAt: resumedRunAt(defOfRow(row), row.nextRunAtMs, now) });
+    if (a === 'resumed') return true;
+    if (a === 'not-paused') return (await sched.readTrigger(key))?.status === 'pending';
+  }
+  throw new Error(`@gnldev/scheduler: resumeTrigger('${id}') — the trigger's state changed on every one of 8 reads (a poller firing it in a tight loop?). Nothing was changed; call it again.`);
 }
 
 /** The first slot after `now` (see `resumeTrigger`) — the schedule's grid, never the missed slots. */
-function resumedRunAt(def: TriggerDef, state: TriggerState, now: number): number {
-  if (def.kind === 'at' || state.nextRunAt > now) return state.nextRunAt;
+function resumedRunAt(def: TriggerDef, nextRunAt: number, now: number): number {
+  if (def.kind === 'at' || nextRunAt > now) return nextRunAt;
   if (def.kind === 'every') {
     const interval = def.value as number;
-    return state.nextRunAt + interval * (Math.floor((now - state.nextRunAt) / interval) + 1);
+    return nextRunAt + interval * (Math.floor((now - nextRunAt) / interval) + 1);
   }
   return nextCronTime(def.value as string, now, def.tz);
 }
@@ -1433,12 +1173,12 @@ export interface Scheduler {
 /**
  * Scheduler that manages the poll loop (a self-rescheduling setTimeout chain) — the same pattern as
  * @gnldev/queue's createWorker. `backoff` (default OFF — timing is the scheduler's core contract, see the
- * trade-off below): IF ENABLED, when a poll fires NO triggers at all (`fired === 0`) the next poll
- * interval grows ×2 (cap: `maxPollMs ?? pollMs*32`) → prevents tens of thousands of empty queries per
- * second (poll storm) on an empty schedule table; the interval resets to `pollMs` once a trigger fires.
+ * trade-off below): IF ENABLED, when a poll fires NO triggers at all the next poll interval grows ×2 (cap:
+ * `maxPollMs ?? pollMs*32`) → prevents tens of thousands of empty queries per second on an empty schedule
+ * table; the interval resets to `pollMs` once a trigger fires.
  * Trade-off: `backoff: true` cuts idle poll load by ~32x but can delay a trigger that becomes due after
  * a quiet period by up to `maxPollMs` — for timing-critical use (e.g. minute-level cron) the default
- * should stay OFF; only enable it for deployments with many idle-poller instances that can tolerate delay.
+ * should stay OFF.
  */
 export function createScheduler(
   journal: Journal,
@@ -1448,13 +1188,15 @@ export function createScheduler(
   refuseUnknownNames('createScheduler', opts, CREATE_SCHEDULER_OPTS_NAMES);
   journal = rootJournal(journal, 'createScheduler');
   const onInvalidTime = invalidTimePolicy(opts.onInvalidTime, 'createScheduler');
+  // The store's port is resolved now: a journal with no port is refused here, not at the first tick.
+  schedulerOf(journal, 'createScheduler');
   const pollMs = opts.pollMs ?? 1000;
   const backoffOn = opts.backoff ?? false;
   const maxPollMs = opts.maxPollMs ?? pollMs * 32;
   const pollOpts: PollOptions = { owner: opts.owner, retryMs: opts.retryMs, budgetGuard: opts.budgetGuard, lockTtlMs: opts.lockTtlMs, runnerForOrg: opts.runnerForOrg, onInvalidTime };
   // ONE set of slots for this scheduler, across its ticks and its manual polls: the limit is per scheduler.
-  const slots = fireSlots(opts.concurrency, 'createScheduler');
-  const poll = async (now: number = Date.now()): Promise<PollResult> => {
+  const slots = fireSlots(opts.concurrency, 'createScheduler', pollMs);
+  const poll = async (now?: number): Promise<PollResult> => {
     const out: PollResult = { fired: 0, rescheduled: 0, failed: 0, skipped: 0 };
     const ended = await Promise.allSettled(await dispatchDue(journal, runner, now, pollOpts, slots, out));
     const failed = ended.find((e): e is PromiseRejectedResult => e.status === 'rejected');
@@ -1463,21 +1205,15 @@ export function createScheduler(
   };
   // A TICK DECIDES AND RETURNS: the fires it started run beside the loop (held — a drain waits for them),
   // so the next tick comes on time and a long fire does not hold up any other trigger. A fire's own
-  // journal error is logged as a tick's was; it never stops the loop.
+  // store error is logged as a tick's was; it never stops the loop. The calendar's clock is the store's.
   const tick = async (): Promise<boolean> => {
-    const fires = await dispatchDue(journal, runner, Date.now(), pollOpts, slots, { fired: 0, rescheduled: 0, failed: 0, skipped: 0 });
+    const fires = await dispatchDue(journal, runner, undefined, pollOpts, slots, { fired: 0, rescheduled: 0, failed: 0, skipped: 0 });
     for (const f of fires) f.catch((err) => console.warn('[scheduler] a fire failed outside the workflow (the trigger stays due):', err));
-    return fires.length > 0;
+    // A trigger in a refusal period counts as work owed: the loop's own idle backoff (`backoff: true`) does not grow
+    // on top of the trigger's gap, so after the upgrade it fires within one capped interval.
+    return fires.length > 0 || slots.refused.size > 0;
   };
-
-  // Phase 8.1: the tick/backoff/"polling" flag loop now lives in @gnldev/durable's shared createPollLoop
-  // (it used to be triplicated across queue/events/scheduler) — behavior is identical: pollScheduler only
-  // catches runWorkflow errors internally; the rest (journal I/O etc.) are logged and swallowed by
-  // createPollLoop (the chain doesn't die). While `fired === 0` and backoffOn, the interval grows ×2
-  // (cap maxPollMs); it resets to pollMs once something fires. Default backoff is OFF (see the comment
-  // above — timing-critical).
   const loop = createPollLoop(tick, { pollMs, backoff: backoffOn, maxPollMs });
-
   return {
     poll,
     start: loop.start,
@@ -1485,58 +1221,7 @@ export function createScheduler(
   };
 }
 
-// ─── Upgrades and erasure ──────────────────────────────────────────────────────────────────────
-
-/**
- * Give an existing SYSTEM trigger (an id written before triggers had owners) to an owner, without
- * doubling it.
- *
- * `scheduleWorkflow` stores an owned trigger under `ownedName(id, owner)`. A host that adds `orgId` (or
- * a user) to a spec it already scheduled gets a SECOND trigger on its next boot, and both fire. Call
- * this once per id during the upgrade, BEFORE the first boot with the new spec: the owned trigger gets
- * the old definition (plus the owner) and the old state — its next time, attempts and fire count — and
- * the old one is retired (`status: 'done'`, `movedTo`). The post-upgrade `scheduleWorkflow` then finds
- * the owned trigger and is a no-op.
- *
- * Returns the owned id, or `null` when there is no such trigger. Refuses an id that already has an owner.
- */
-export async function moveTrigger(
-  journal: Journal,
-  fromId: string,
-  to: Pick<ScheduleSpec, 'caller' | 'resourceId' | 'orgId'>,
-): Promise<string | null> {
-  refuseUnknownNames('moveTrigger', to, MOVE_TRIGGER_TO_NAMES);
-  journal = rootJournal(journal, 'moveTrigger');
-  const from = ownerOfName(fromId);
-  if (from.resourceId !== undefined || from.orgId !== undefined) {
-    throw new TypeError(`@gnldev/scheduler: moveTrigger('${fromId}') — that trigger already has an owner; only a system trigger is moved.`);
-  }
-  const owner = triggerOwnerOf(to);
-  if (owner.resourceId === undefined && owner.orgId === undefined) {
-    throw new TypeError('@gnldev/scheduler: moveTrigger needs an owner to move the trigger to (`caller`, `resourceId` or `orgId`).');
-  }
-  if (owner.orgId !== undefined) orgPrefix(owner.orgId);
-  const def = await journal.get<TriggerDef>(DEF(fromId));
-  const state = await journal.get<TriggerState>(STATE(fromId));
-  if (!def || !state) return null;
-  const toId = ownedName(fromId, { resourceId: owner.resourceId, orgId: owner.orgId });
-  // Both halves of the owned trigger, or neither: a move that stopped between them is finished by
-  // calling it again (a definition already there without its state is completed, not skipped).
-  const toDef = await journal.get<TriggerDef>(DEF(toId));
-  if (toDef === undefined || (await journal.get(STATE(toId))) === undefined) {
-    const { resourceId: _r, orgId: _o, ownerKind: _k, ...rest } = def;
-    // The run ids start over under the new id (`sched:<toId>:<n>`), so the count carries on without
-    // pointing a fire at a run the old id already completed.
-    const { movedTo: _m, of: _f, ...carried } = state;
-    await writeTrigger(journal, toId, toDef ?? ({ ...rest, ...owner } satisfies TriggerDef), carried);
-  }
-  if (state.status === 'pending') {
-    if (!(await writeTrigger(journal, fromId, def, { ...state, status: 'done', movedTo: toId }, state))) {
-      throw new Error(`@gnldev/scheduler: moveTrigger('${fromId}') — the trigger fired while it was being moved; stop the pollers and run it again.`);
-    }
-  }
-  return toId;
-}
+// ─── Erasure ───────────────────────────────────────────────────────────────────────────────────
 
 /** What `eraseSubject` and `purgeOrganization` (in `@gnldev/durable`) call to erase a person's, or a whole organization's, share of a package. */
 export interface SubjectEraser {
@@ -1546,33 +1231,34 @@ export interface SubjectEraser {
 }
 
 /**
- * Erase one person's triggers: definition (with its `input`), state, failure and skip records, and the
- * fire locks (`sched:<id>:<n>:fire:lock`, plus the fires' runs when the trigger has no organization).
- * Found by the id prefix the engine wrote (`ownedPrefix`), never by payload. The fires' runs in an
- * organization's journal carry the owner record, so `purgeResource` (called by `eraseSubject`) takes them.
- *
- * Refuses a journal that cannot `deletePrefix` rather than report a partial erasure as done. Handed an
- * organization (`{ orgId }`, by `purgeOrganization`), it erases every trigger owned under it, its members' too.
+ * Erase one person's triggers (THE TRIGGER BATCH of the store): their rows deleted in batches, each fire whose run
+ * was born and is not final canceled in the same transaction. The fires' runs go with the erasure's run batches.
+ * Handed an organization (`eraseOrganization`, by `purgeOrganization`), it erases every trigger of that
+ * organization, its members' too. A system trigger (no organization, no person) is never touched. Returns the rows deleted.
  */
 export function triggerEraser(journal: Journal): SubjectEraser {
   journal = rootJournal(journal, 'triggerEraser');
-  // One body for a person and an organization: what differs is the owner's prefix (`ownedPrefix`).
-  const eraseOwned = async (owner: { resourceId?: string; orgId?: string }): Promise<number> => {
-    const del = journal.deletePrefix.bind(journal);
-    const prefix = ownedPrefix(owner);
-    let n = 0;
-    for (const fam of ['sched:def:', 'sched:state:', 'sched:fail:', 'sched:budget-skip:', 'sched:busy-skip:', 'sched:']) {
-      n += await del.call(journal, `${fam}${prefix}`);
-    }
-    return n;
-  };
+  const sched = schedulerOf(journal, 'triggerEraser');
   return {
     name: 'triggers',
-    erase: (owner) => eraseOwned(owner),
-    eraseOrganization: (orgId) => eraseOwned({ orgId }),
+    erase: async (owner) => {
+      if (owner.orgId !== undefined) orgPrefix(owner.orgId);
+      return (await sched.eraseOwnerTriggers({ orgId: owner.orgId ?? '', subjectId: owner.resourceId, by: 'erasure' })).deleted;
+    },
+    eraseOrganization: async (orgId) => {
+      orgPrefix(orgId);
+      return (await sched.eraseOwnerTriggers({ orgId })).deleted;
+    },
   };
 }
 
-export async function scheduledForOf(ctx: { journal: Pick<Journal, 'get'>; runId: string }): Promise<number | undefined> {
-  return ctx.journal.get<number>(FIRE_AT(ctx.runId));
+/**
+ * The occurrence a fire's run is for (epoch ms), read from the fire's row (`trigger_fires`), or `undefined` when the
+ * run is not a fire. `journal` is the run's journal: the organization's view for an organization's fire.
+ */
+export async function scheduledForOf(ctx: { journal: object; runId: string }): Promise<number | undefined> {
+  // The organization of the run's journal: a view binds it; the root journal is the root scope `''`.
+  const orgId = orgScopeOf(ctx.journal) ?? orgStorageScopeOf(ctx.journal) ?? '';
+  return schedulerOf(ctx.journal, 'scheduledForOf').scheduledForOf({ runId: ctx.runId, orgId });
 }
+

@@ -80,10 +80,24 @@ describe.each(STORES)('an approval answers only the question it was asked — %s
     expect(q.__gnl_suspend?.kind).toBe('duplicate');
     expect(q.__gnl_suspend?.reason).toMatch(/has not finished/);
     expect(s.counter.executions).toBe(1);
+    // No answer is taken while the work the question named is running: A finishes first.
     s.finishA.open();
     expect(await a).toEqual({ paid: 1 });
-    // The human now answers the question that was actually about the repeat.
-    expect(await s.pay(s.ctxOf(runB, 'chat', { b1: true }), 'b1')).toEqual({ paid: 2 });
+    // The old approval named the first question, not the duplicate one: it answers nothing.
+    const again = await s.pay(s.ctxOf(runB, 'chat', { b1: true }), 'b1');
+    expect(again.__gnl_suspend?.kind).toBe('duplicate');
+    expect(again.__gnl_suspend?.toolCallId).toBe(q.__gnl_suspend?.toolCallId);
+    expect(s.counter.executions).toBe(1);
+    // The human answers the duplicate question by ITS own id. The work it named has completed since it was
+    // asked, so the situation changed: the call is asked again under a new id, and nothing runs yet.
+    const questionId = q.__gnl_suspend?.toolCallId as string;
+    expect(questionId).not.toBe('b1');
+    const reasked = await s.pay(s.ctxOf(runB, 'chat', { [questionId]: true }), 'b1');
+    expect(reasked.__gnl_suspend?.kind).toBe('duplicate');
+    expect(reasked.__gnl_suspend?.toolCallId).not.toBe(questionId);
+    expect(s.counter.executions).toBe(1);
+    // The question as it is open now names the completed work; approving THAT by its id runs the call.
+    expect(await s.pay(s.ctxOf(runB, 'chat', { [reasked.__gnl_suspend.toolCallId]: true }), 'b1')).toEqual({ paid: 2 });
     expect(s.counter.executions).toBe(2);
   });
 

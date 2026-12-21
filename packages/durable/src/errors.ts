@@ -110,22 +110,63 @@ export class RetryLimitExceededError extends Error {
   constructor(
     message: string,
     public readonly detail: { key: string; attempts: number; maxRetries: number },
+    /** The call's recorded final failure, when it has one (`cause`): what the last attempt answered. */
+    options?: { cause?: unknown },
   ) {
-    super(message);
+    super(message, options);
     this.name = 'RetryLimitExceededError';
   }
 }
 
 /**
- * A call reached its retry ceiling while its outcome is UNKNOWN: its last attempts started their body
- * and never reported, and the tool can still report what happened (a `recover()` hook, or `idempotent:
- * true` — the key it carried, so a late attempt's result stands). Not a failure: an attempt cut off from
- * the store can still be in its body and land the effect after this. The run waits (`waiting-outcome`)
- * and continues from the call's recorded result when one arrives — a late attempt's, a later recover()'s,
- * or an operator's (`gnl pending`). A `RetryLimitExceededError` too: no attempt is started again.
+ * Thrown BY A TOOL'S BODY to say "I did not run": nothing external was done (a request refused before it was
+ * sent, a precondition that failed). For a side-effecting tool this is the one failure that is NOT an
+ * unknown outcome: it reaches the model as a plain failure, nobody is asked whether its effect happened, and
+ * reading it again gives the same failure. Any other throw of a side-effecting body may have come after the
+ * effect, so the outcome ladder decides (recover(), `idempotent`, otherwise a person — OutcomeUnknownError).
+ */
+export class ToolDidNotRunError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'ToolDidNotRunError';
+  }
+}
+
+/**
+ * AN APPROVED CALL WHOSE DUPLICATE MARKER (or cross-channel id) KEPT MOVING UNDER IT (K12-39, K12-40 D2). An approval that stands
+ * for a twin the person was shown takes that twin's marker over before the body runs, by compare-and-set; a lost one reads the
+ * marker again and judges whoever holds it now. Each move needs another writer (another approved call, a renewal), so the
+ * re-reads are bounded; past `rounds` the call stops BEFORE its body, its claim given back. Nothing ran: the same call may be
+ * tried again, and is judged again against whoever holds the marker then. Not reachable under normal load.
+ */
+export class DuplicateMarkerContendedError extends Error {
+  readonly code = DRAIN_ERROR_CODES.DuplicateMarkerContendedError;
+  readonly detail: { toolName: string; record: 'duplicate marker' | 'cross-channel id'; rounds: number };
+  constructor(toolName: string, record: 'duplicate marker' | 'cross-channel id', rounds: number) {
+    super(`@gnldev/durable: the ${record} of '${toolName}' kept changing under this call (${rounds} re-reads) and could not be taken over — the call did not run`);
+    this.name = 'DuplicateMarkerContendedError';
+    this.detail = { toolName, record, rounds };
+  }
+}
+
+/**
+ * A call's outcome is UNKNOWN, and the run waits for it (`waiting-outcome`) — it is not failed. Two cases:
+ *
+ *  - THE OUTCOME QUESTION: a side-effecting call whose process died mid-body (a stale 'running' record),
+ *    or whose body threw (anything but ToolDidNotRunError; a tool time limit too), with no `recover()` that
+ *    answers and no `idempotent: true`. gnl cannot tell "died before the effect"
+ *    from "died after it", so a person answers — `declareInDoubtDone` / `declareInDoubtNotDone` (`gnl
+ *    pending`). An approval does not answer it. `attempts` is the attempt asked about.
+ *  - THE CEILING: the call reached `maxRetries` while its last attempts never reported, and the tool can
+ *    still report (a `recover()` hook, or `idempotent: true` — the key it carried, so a late attempt's
+ *    result stands). An attempt cut off from the store can still land the effect after this.
+ *
+ * Either way the run continues from the call's recorded result when one arrives — a late attempt's, a
+ * later recover()'s, or an operator's. A `RetryLimitExceededError` too: no attempt is started by it.
  */
 export class OutcomeUnknownError extends RetryLimitExceededError {
-  constructor(message: string, detail: { key: string; attempts: number; maxRetries: number }) {
+  /** `person`: the outcome question of a call whose process died mid-body — answered by a person, not by the tool. */
+  constructor(message: string, detail: { key: string; attempts: number; maxRetries: number; person?: true; toolCallId?: string; toolName?: string }) {
     super(message, detail);
     this.name = 'OutcomeUnknownError';
   }
@@ -271,6 +312,21 @@ export class AdoptionConflictError extends Error {
 }
 
 /**
+ * An operator's `adoptIntoOrg` (`gnl adopt-org`) refused because the root holds work in progress the adoption would
+ * split (design §7e, AD1; B14b): a person being erased, a live deletion intent, a thread being deleted or built (an
+ * erasure or a deletion must reach every row it started on), or a job, batch item, lease or slot that would stay at the
+ * root while its run moves (a later take would birth the run again at the root and run its calls twice). Nothing was
+ * written. `detail` names the first blocking row; finish (or cancel) that work, then adopt again.
+ */
+export class AdoptionBlockedError extends Error {
+  readonly code = 'adoption_blocked';
+  constructor(message: string, public readonly detail: { orgId: string; table: string; key: string; reason: string }) {
+    super(message);
+    this.name = 'AdoptionBlockedError';
+  }
+}
+
+/**
  * A conversation store that cannot be split by organization was handed to a deployment that serves
  * organizations — a `memory` OBJECT with no `forOrganization` (a hand-written `Memory`), one built over a
  * different storage than the config's, or a config with no `storage` to split.
@@ -390,12 +446,64 @@ export class RunUnfinishedError extends Error {
 }
 
 /**
- * FAZ-4 (critical profile, `tombstonePolicy: 'reject'`) — the runId was retention-swept
- * (`${runId}:swept` tombstone) and a late retry arrived AFTER the dedup window died with the run.
- * Re-running it silently would repeat the side effects the swept journal used to dedup; the critical
- * profile refuses instead. The REAL contract remains: retention window ≥ client retry horizon.
+ * A run whose record says it was born with limits, and whose limits cannot be read (the record is damaged, or
+ * written by something that is not this engine). The run is refused, never continued without them: a limit that
+ * cannot be stated is not a limit that can be held (decision K-2). Nothing was run and nothing was written;
+ * the record is the operator's to repair. It carries `code: 'run_limits_unreadable'` (500 in the wire map).
+ */
+export class RunLimitsUnreadableError extends Error {
+  readonly code = REQUEST_ERROR_CODES.runLimitsUnreadable;
+  constructor(
+    public readonly runId: string,
+    public readonly reason: string,
+  ) {
+    super(`@gnldev/durable: run '${runId}' was born with limits that cannot be read (${reason}) — it is not continued without them. Repair the run's limits (its \`run_details\` row in the store) or end the run.`);
+    this.name = 'RunLimitsUnreadableError';
+  }
+}
+
+/**
+ * A limit whose value is not a limit (a string, NaN, Infinity, zero, a negative number, a fraction where a count
+ * belongs), refused where it entered — before anything was written, so a run's record is exactly as it was
+ * (decision K-2, K2-12; limit-values.ts). The caller's request is wrong: 400 with `code: 'invalid_limits'`.
+ */
+export class InvalidLimitsError extends Error {
+  readonly code = REQUEST_ERROR_CODES.invalidLimits;
+  constructor(
+    public readonly where: string,
+    public readonly reason: string,
+  ) {
+    super(`@gnldev/durable: ${where}: ${reason}. A limit is a finite number above 0 (a count — maxToolCalls, maxSteps, loopDetection.maxRepeats — a whole number).`);
+    this.name = 'InvalidLimitsError';
+  }
+}
+
+/**
+ * A network run's record kept changing while a call's tightening of its limits was being written: the compare-and-set
+ * was refused 65 times in a row (registry.ts `heldNetworkLimits`). Nothing ran and the record keeps the limits it
+ * had. Transient — another process is writing the same record: 503 with `Retry-After`, the same request succeeds
+ * (decision K-2, K2-28).
+ */
+export class LimitsRecordContendedError extends Error {
+  readonly code = DRAIN_ERROR_CODES.LimitsRecordContendedError;
+  constructor(
+    public readonly runId: string,
+    public readonly attempts: number,
+  ) {
+    super(`@gnldev/durable: network run '${runId}': its record kept changing while its limits were being recorded (refused ${attempts} times) — nothing ran; retry the same request`);
+    this.name = 'LimitsRecordContendedError';
+  }
+}
+
+/**
+ * The runId was retention-swept (its digest-keyed tombstone, run-tombstone.ts) and a repeat arrived AFTER the
+ * dedup window died with the run. Re-running it silently would repeat the side effects the swept journal used
+ * to dedup, so every profile refuses (`tombstonePolicy: 'ignore'` runs a raw id once more, on purpose; an id
+ * derived from a workKey is new work under a new workKey). Retention should still outlast the client retry
+ * horizon: the tombstone refuses, it does not replay the answer.
  */
 export class RunSweptError extends Error {
+  readonly code = 'run_swept';
   constructor(
     message: string,
     /**
@@ -764,6 +872,7 @@ export const RESERVED_ID_ERROR_CODES = {
  */
 export const ADOPTION_ERROR_CODES = {
   AdoptionConflictError: 'adoption_conflict',
+  AdoptionBlockedError: 'adoption_blocked',
 } as const;
 
 /** A yes the answerer may not give (`ApprovalNotPermittedError`, approval-authority.ts): 403, on every door. */
@@ -782,6 +891,15 @@ export const REQUEST_ERROR_CODES = {
    * (`MemoryNotSplittableError`, org-storage.ts): 500 — the host's config needs `memoryFactory`.
    */
   memoryNotSplittable: 'memory_not_splittable',
+  /** The limits recorded with a run cannot be read (`RunLimitsUnreadableError`, recorded-protections.ts): 500 — the run's record is the operator's to repair. */
+  runLimitsUnreadable: 'run_limits_unreadable',
+  /** A limit whose value is not a limit (`InvalidLimitsError`, limit-values.ts): 400 — refused before anything is written. */
+  invalidLimits: 'invalid_limits',
+  /**
+   * A detached run's ending the store refused to record (run.ts `endingGated`, detached.ts): the run ends `failed` with
+   * this code instead of publishing an ending the store does not hold. 500 — the store's failure, not the caller's.
+   */
+  runEndingNotRecorded: 'run_ending_not_recorded',
 } as const;
 
 /**
@@ -805,7 +923,33 @@ export const DRAIN_ERROR_CODES = {
    * 503 with `Retry-After`, for the same reason as `draining`: the request is correct, ask again.
    */
   LivenessUnavailableError: 'liveness_unavailable',
+  /**
+   * An approved call whose duplicate marker (or cross-channel id) kept moving under it stopped before its body
+   * (`DuplicateMarkerContendedError`, K12-40 D2): nothing ran. 503 with `Retry-After`, for the same reason: ask again.
+   */
+  DuplicateMarkerContendedError: 'duplicate_marker_contended',
+  /**
+   * A network run's record kept changing while a call's tightening of its limits was being recorded
+   * (`LimitsRecordContendedError`, registry.ts `heldNetworkLimits`): 503 with `Retry-After`, the request is correct
+   * and another process is writing the same record; ask again.
+   */
+  LimitsRecordContendedError: 'limits_record_contended',
 } as const;
+
+/**
+ * A store an earlier release created, whose `run-tombstones` upgrade step has not run (`UpgradeRequiredError`,
+ * run-tombstone.ts): no run is born on it until an operator runs `gnl upgrade`. 503 — the request is correct and the
+ * store is not served YET, as for a draining process, but the way out is an operator's, not a retry's (no `Retry-After`).
+ */
+export const UPGRADE_ERROR_CODES = { UpgradeRequiredError: 'upgrade_required' } as const;
+
+export class UpgradeRequiredError extends Error {
+  readonly code = UPGRADE_ERROR_CODES.UpgradeRequiredError;
+  constructor(message: string) {
+    super(message);
+    this.name = 'UpgradeRequiredError';
+  }
+}
 
 /** Seconds a refused caller is told to wait before it asks again (another process answers by then). */
 const DRAINING_RETRY_AFTER_S = 1;
@@ -816,20 +960,29 @@ const DRAINING_RETRY_AFTER_S = 1;
  * `run()`/`stream()` for a call that came through a door — request-body.ts) or a reader's cursor that is
  * not one (`InvalidCursorError`) — 400, for what it
  * carried; or a process that is shutting down (`DrainingError`) or has lost its liveness session
- * (`LivenessUnavailableError`) — 503 and `Retry-After`, for where it arrived; or a deployment whose
+ * (`LivenessUnavailableError`) or found a network run's record contended while its limits were recorded (`LimitsRecordContendedError`) — 503 and `Retry-After`, for where it arrived; or a deployment whose
  * conversation store cannot be split by organization (`MemoryNotSplittableError`) — 500, because the
  * fix is the host's config, not the request. Name-matched like `blockedErrorCode`, so it reads an error from any copy of the package.
  * A door renders `body` with `status` and sets `headers`.
  */
 export function requestRefusal(err: unknown):
-  | { status: 400; body: { error: string; code: 'thread_id_reserved' | 'caller_system_message' | 'invalid_cursor'; detail?: { threadId: string } }; headers?: undefined }
+  | { status: 400; body: { error: string; code: 'thread_id_reserved' | 'caller_system_message' | 'invalid_cursor' | 'invalid_limits'; detail?: { threadId: string } }; headers?: undefined }
   | { status: 503; body: { error: string; code: (typeof DRAIN_ERROR_CODES)[keyof typeof DRAIN_ERROR_CODES] }; headers: { 'Retry-After': string } }
+  | { status: 503; body: { error: string; code: (typeof UPGRADE_ERROR_CODES)[keyof typeof UPGRADE_ERROR_CODES] }; headers?: undefined }
   | { status: 403; body: { error: string; code: (typeof APPROVAL_ERROR_CODES)[keyof typeof APPROVAL_ERROR_CODES]; detail?: unknown }; headers?: undefined }
   | { status: 500; body: { error: string; code: typeof REQUEST_ERROR_CODES.memoryNotSplittable }; headers?: undefined }
   | undefined {
   const e = err as { name?: unknown; message?: unknown; threadId?: unknown } | null | undefined;
   if (e?.name === 'MemoryNotSplittableError') return { status: 500, body: { error: MEMORY_NOT_SPLITTABLE_PUBLIC_MESSAGE, code: REQUEST_ERROR_CODES.memoryNotSplittable } };
-  if (e?.name === 'DrainingError' || e?.name === 'LivenessUnavailableError') {
+  if (e?.name === 'UpgradeRequiredError') return { status: 503, body: { error: String(e.message), code: UPGRADE_ERROR_CODES.UpgradeRequiredError } };
+  // The store itself is due an upgrade (0.18's tables, or a format older than this version reads): the same answer, as
+  // 0.18 gave it. A store written by a LATER version is not an upgrade's to fix: not answered here.
+  const format = err as { found?: unknown; expected?: unknown } | null | undefined;
+  if (e?.name === 'StoreUpgradeRequiredError'
+    || (e?.name === 'StoreFormatError' && typeof format?.expected === 'number' && (typeof format.found !== 'number' || format.found < format.expected))) {
+    return { status: 503, body: { error: String(e.message), code: UPGRADE_ERROR_CODES.UpgradeRequiredError } };
+  }
+  if (e?.name === 'DrainingError' || e?.name === 'LivenessUnavailableError' || e?.name === 'DuplicateMarkerContendedError' || e?.name === 'LimitsRecordContendedError') {
     const code = DRAIN_ERROR_CODES[e.name as keyof typeof DRAIN_ERROR_CODES];
     return { status: 503, body: { error: String(e.message), code }, headers: { 'Retry-After': String(DRAINING_RETRY_AFTER_S) } };
   }
@@ -838,6 +991,7 @@ export function requestRefusal(err: unknown):
     return { status: 403, body: { error: String(e.message), code: APPROVAL_ERROR_CODES.ApprovalNotPermittedError, detail: { toolCallId: d?.toolCallId, ...(d?.toolName !== undefined ? { toolName: d.toolName } : {}) } } };
   }
   if (e?.name === 'CallerSystemMessageError') return { status: 400, body: { error: String(e.message), code: REQUEST_ERROR_CODES.callerSystemMessage } };
+  if (e?.name === 'InvalidLimitsError') return { status: 400, body: { error: String(e.message), code: REQUEST_ERROR_CODES.invalidLimits } };
   if (e?.name === 'InvalidCursorError') return { status: 400, body: { error: String(e.message), code: REQUEST_ERROR_CODES.invalidCursor } };
   if (e?.name !== 'ReservedThreadIdError') return undefined;
   return {
@@ -1081,6 +1235,12 @@ const WIRE_STATUS_BY_CODE = {
   upstream_unavailable: 502,
   upstream_timeout: 504,
   run_unfinished: 502,
+  // a run's recorded limits cannot be read: it is not continued without them; the operator repairs the record
+  run_limits_unreadable: 500,
+  // a limit whose value is not a limit (a string, NaN, zero, a fraction of a count): refused before anything is written; fix the request
+  invalid_limits: 400,
+  // a run's ending the store refused to record: the run ends failed rather than publish an ending the store does not hold
+  run_ending_not_recorded: 500,
   // reserved id — the caller named what its scope may not name; change the id
   thread_id_reserved: 400,
   // request shape — the body is not a JSON object (readJsonObject); fix the request
@@ -1091,11 +1251,18 @@ const WIRE_STATUS_BY_CODE = {
   invalid_cursor: 400,
   // adoption — the organization already holds what the root would move onto; decide, then adopt again
   adoption_conflict: 409,
+  // adoption — the root holds work in progress the adoption would split; let it finish (or cancel it), then adopt again
+  adoption_blocked: 409,
   // misconfiguration — the deployment's conversation store cannot be split by organization; fix the config
   memory_not_splittable: 500,
   // drain — this process is shutting down; the same request succeeds on another one (Retry-After)
   draining: 503,
   liveness_unavailable: 503,
+  duplicate_marker_contended: 503,
+  // a network run's record kept changing while a tightening of its limits was recorded: transient, ask again (Retry-After)
+  limits_record_contended: 503,
+  // upgrade — the store was created by an earlier release and its upgrade step has not run; an operator runs `gnl upgrade`
+  upgrade_required: 503,
 } as const;
 /** A code with a pinned HTTP status. */
 export type WireErrorCode = keyof typeof WIRE_STATUS_BY_CODE;

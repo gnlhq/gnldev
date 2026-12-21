@@ -35,7 +35,10 @@ export async function resumeRunCore(
   const journal = getJournal(config, d);
   const { model, tools, guard, maxSteps } = await resolveAgentForResume(d, agentCfg, runId, journal);
   // The terminal's operator is staff: the one who may answer an approve question (and says so, instead of being read as nobody).
-  const result = await d.resumeRun(runId, { journal, model: model as any, tools, guard, stopWhen: stepCountIs(maxSteps), approvals: opts.approvals, caller: d.STAFF });
+  const result = await d.resumeRun(runId, { journal, model: model as any, tools, guard, stopWhen: stepCountIs(maxSteps), approvals: opts.approvals, caller: d.STAFF,
+    // The deployment's own limits, as every run of it gets them: the semantic layer's embedder is a closure the journal cannot freeze, so a
+    // resume that read only the frozen limits ran without it and an approval could not be checked against a twin in other words (K-12).
+    ...(config.limits ? { limits: config.limits as never } : {}) });
   return {
     runId,
     agent: agentName,
@@ -73,8 +76,14 @@ export const resumeCommand: Command = {
     }
     console.log(`${bold(runId)}  →  ${colorStatus(result.status)}  (agent: ${result.agent})`);
     if (result.text) console.log(`  ${result.text}`);
-    if (result.interrupts.length > 0) {
-      console.log(`  awaiting approval: ${result.interrupts.map((i) => `${i.toolName}[${i.toolCallId}]`).join(', ')}`);
+    // An OUTCOME question ("did this call's effect happen?") is not an approval: no `--approve` answers it, a person does in `gnl pending`.
+    const approvalsOpen = result.interrupts.filter((i) => !d.isOutcomeQuestion(i));
+    const outcomesOpen = result.interrupts.filter((i) => d.isOutcomeQuestion(i));
+    if (approvalsOpen.length > 0) {
+      console.log(`  awaiting approval: ${approvalsOpen.map((i) => `${i.toolName}[${i.toolCallId}]`).join(', ')}`);
+    }
+    if (outcomesOpen.length > 0) {
+      console.log(`  awaiting an answer (did it happen?): ${outcomesOpen.map((i) => `${i.toolName}[${i.toolCallId}]`).join(', ')} — gnl pending`);
     }
   },
 };

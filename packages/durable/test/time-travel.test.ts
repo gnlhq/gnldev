@@ -5,15 +5,20 @@ import { InMemoryJournal } from '../src/journal.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { runDurable, resumeRun } from '../src/run.js';
 import { mintCallId } from '../src/call-identity.js';
+import { frozenRequestOf } from '../src/run-identity.js';
 import { reconstructState, forkRun } from '../src/time-travel.js';
+import { seedModelStep, seedToolCall, readStepRecord, readToolEntry } from './store-seed.js';
+import { scopeOf } from '../src/store-scope.js';
+import { rowOf } from './store/admission/fixture.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 describe('M3 reconstructState', () => {
   it('step-by-step message + pending; seed is prepended', async () => {
     const j = new InMemoryJournal();
-    await j.put('r:model:0', { content: [{ type: 'tool-call', toolCallId: 'c1', toolName: 'pay', input: '{}' }], finishReason: 'tool-calls' });
-    await j.put('r:tool:c1', { status: 'succeeded', output: { paid: true } });
-    await j.put('r:model:1', { content: [{ type: 'text', text: 'done' }], finishReason: 'stop' });
+    // The run's two model steps and its call, written through the store (what the engine writes).
+    const epoch = await seedModelStep(j, 'r', { content: [{ type: 'tool-call', toolCallId: 'c1', toolName: 'pay', input: '{}' }], finishReason: 'tool-calls' }, { end: 'none' });
+    await seedToolCall(j, 'r', epoch, 'c1', { paid: true });
+    await seedModelStep(j, 'r', { content: [{ type: 'text', text: 'done' }], finishReason: 'stop' }, { step: 1, end: 'none' });
     const entries = await j.readRun('r');
 
     const s1 = reconstructState(entries, 1);
@@ -51,10 +56,14 @@ describe.each([
     // Fork at step 1: model:0 + tool are copied, model:1 is NOT copied.
     const fork = await forkRun(journal, 'r', 1, 'fork1');
     expect(fork).toMatchObject({ newRunId: 'fork1', copiedModel: 1, copiedTool: 1 });
-    expect(await journal.get('fork1:model:0')).toBeDefined();
-    expect(await journal.get(`fork1:tool:${mintCallId('call-c', 'r', 0, 0)}`)).toBeDefined();
-    expect(await journal.get('fork1:model:1')).toBeUndefined();
-    expect(await journal.get('fork1:input')).toBeDefined();
+    expect(await readStepRecord(journal, 'fork1', 0)).toBeDefined();
+    expect(await readToolEntry(journal, 'fork1', `fork1:tool:${mintCallId('call-c', 'r', 0, 0)}`)).toBeDefined();
+    expect(await readStepRecord(journal, 'fork1', 1)).toBeUndefined();
+    // The fork's frozen input is its run_details row on the store.
+    const sc = await scopeOf(journal, 'time-travel.test');
+    const frozen = await rowOf(sc.store, 'run_details', { org_id: sc.at.orgId ?? '', run_id: 'fork1' }, { input: 'json' });
+    expect(frozen?.input).toBeTruthy();
+    expect(await frozenRequestOf(journal, 'fork1')).toBeDefined(); // the fork's frozen request (the store's rows; no `:input` key)
 
     // Resume the fork with DIFFERENT step-1 logic → tail runs live (FORK, not SRC), charge replay (no increase).
     const forkModel = () =>

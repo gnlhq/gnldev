@@ -32,12 +32,6 @@ const BACKENDS: Array<[string, () => Promise<Storage>]> = [
     ends.push(() => { (storage as any).close?.(); rmSync(dir, { recursive: true, force: true }); });
     return storage;
   }],
-  ['Postgres (pg-mem)', async () => {
-    const { newDb } = fromDurable('pg-mem');
-    const { Pool } = newDb().adapters.createPg();
-    const { inMemoryLiveness } = await import('@gnldev/durable');
-    return Object.assign(new PostgresStorage({ pool: new Pool() }), { processLiveness: async () => inMemoryLiveness() }) as unknown as Storage;
-  }],
 ];
 if (PG_URL) BACKENDS.push(['Postgres (real)', async () => {
   const pg = fromDurable('pg');
@@ -95,19 +89,24 @@ describe.each(BACKENDS)('a job under an erased run id — %s', (_name, make) => 
   it('a job whose run is deleted before its next attempt ends failed as erased, with no further attempt', async () => {
     const s = await make();
     let calls = 0;
-    // The first attempt fails, and the person's runs are deleted before the retry (here: by that attempt,
-    // so every store sees the same order without a clock).
-    const r = rig(s, async () => { calls++; if (calls === 1) { await purgeResource(toJournal(s.runs), 'ayse'); throw new Error('transient'); } });
+    // The first attempt fails (a transient error) and waits out a short retry delay; the person's runs are deleted in
+    // that wait — between the attempts, not by the attempt itself (a run deleted while its attempt runs ends that
+    // attempt as erased).
+    const r = rig(s, async () => { calls++; throw new Error('transient'); }, 100);
     await enqueue(s.work!, 't', {}, { id: 'report:7', caller: ayse });
+    await r.worker.drain();
+    expect((await jobOf(s, 'report:7'))?.status, 'the job waits for its retry').toBe('pending');
+    expect(calls).toBe(1);
+    await purgeResource(toJournal(s.runs), 'ayse');
+    await new Promise((res) => setTimeout(res, 250));
     await r.worker.drain();
     const job = await jobOf(s, 'report:7');
     expect(calls).toBe(1);
     expect(job?.status).toBe('failed');
-    expect(job?.attempts).toBe(2);
-    // One report per attempt: the failure, then the deletion — which does not claim the run was running.
-    expect(r.errors).toHaveLength(2);
-    expect(r.errors[1]).toMatch(/deleted/);
-    expect(r.errors[1]).not.toMatch(/while it was running/);
+    // The deletion ends the job `failed` itself (the store's own step for a deleted run's job), before any retry: no
+    // attempt started after it, and nothing is reported about a run "running" that never ran again.
+    expect(job?.attempts).toBe(1);
+    expect(r.errors).toEqual(['transient']);
   });
 
   it('retryJob on a dead letter whose run was deleted is refused as erased; { newRun: true } still retries', async () => {

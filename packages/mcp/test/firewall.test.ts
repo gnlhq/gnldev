@@ -1,14 +1,30 @@
 // TASK W2 — mcpFirewall: allowlist/denylist, description pinning (tool-poisoning/rug-pull defense,
 // evidence in the journal) and maxCallsPerRun. With InMemoryJournal, does NOT require a real MCP
 // transport/SDK (Guard is a pure function — takes GuardCall, returns GuardDecision; called directly here).
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, argsHash, runKeys } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+// ONE copy of durable: the journal this file makes, the seeding helpers and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+vi.mock('@gnldev/durable/system-store', async () => await import('../../durable/src/system-store.js'));
+import { InMemoryJournal, argsHash } from '@gnldev/durable';
 import type { GuardCall } from '@gnldev/durable';
-import { mcpFirewall, composeGuards, mcpPinKey } from '../src/index.js';
+import { mcpFirewall, composeGuards } from '../src/index.js';
+import { systemOf, pinDigestOf } from '@gnldev/durable/system-store';
+import { seedRun } from '../../durable/test/store-seed.js';
+import { scopeOf } from '../../durable/src/store-scope.js';
 import type { McpToolSummary } from '../src/index.js';
 
 function summary(name: string, description: string, inputSchema: any = { type: 'object' }): McpToolSummary {
   return { name, description, inputSchema, descriptionHash: argsHash({ name, description, inputSchema }) };
+}
+
+/** A SUCCEEDED call of `toolName` on `runId`, written through the store's own tool-call operations (what the engine writes). */
+async function seedSucceeded(journal: object, runId: string, toolCallId: string, toolName: string): Promise<void> {
+  const epoch = await seedRun(journal, runId);
+  const s = await scopeOf(journal, 'firewall test');
+  const call = { callId: `c-${runId}-${toolCallId}`, toolCallId, toolName, callAddress: `${runId}:${toolName}:${toolCallId}`, argsHash: '0000000000000007', sideEffect: false };
+  const taken = await s.store.toolCalls.takeClaim({ ...s.at, runId, attemptEpoch: epoch, call, claimTtlMs: 60_000, holdId: `h-${call.callId}` } as never);
+  if (taken.outcome !== 'taken') throw new Error(`the claim was not taken: ${JSON.stringify(taken)}`);
+  await s.store.toolCalls.endCall({ ...s.at, runId, holder: taken.holder, ending: { state: 'succeeded', result: {} } } as never);
 }
 
 function call(toolName: string, runId = 'r1', toolCallId = 'c1'): GuardCall {
@@ -48,9 +64,9 @@ describe('mcpFirewall — description pinning (tool-poisoning/rug-pull)', () => 
     const d1 = await guard1(call('echo'));
     expect(d1).toEqual({ action: 'allow' });
 
-    // Pin written to the journal (first-seen hash).
-    const pinned = await journal.get<{ descriptionHash: string }>(mcpPinKey('srv', 'echo'));
-    expect(pinned?.descriptionHash).toBe(v1[0]!.descriptionHash);
+    // Pin written to the store (first-seen hash): the same description is a `match`, the standing value's first 16 hex is v1's hash.
+    const standsFor = async (tool: McpToolSummary) => (await systemOf(journal, 'test').pinTool({ server: 'srv', tool: tool.name, descriptionHash: pinDigestOf(tool) }));
+    expect(await standsFor(v1[0]!)).toEqual({ outcome: 'match', widened: false });
 
     // Called AGAIN with the same description → still allow (pin is not broken, nothing changed).
     const d2 = await guard1(call('echo'));
@@ -66,8 +82,8 @@ describe('mcpFirewall — description pinning (tool-poisoning/rug-pull)', () => 
     expect(d3.reason).toMatch(/poisoning/);
 
     // Pin did NOT change (still v1's hash) — a poisoned version can never take over the pin.
-    const pinnedAfter = await journal.get<{ descriptionHash: string }>(mcpPinKey('srv', 'echo'));
-    expect(pinnedAfter?.descriptionHash).toBe(v1[0]!.descriptionHash);
+    expect(await standsFor(v1[0]!)).toEqual({ outcome: 'match', widened: false });
+    expect(await standsFor(v2[0]!)).toEqual({ outcome: 'changed', pinned: v1[0]!.descriptionHash });
   });
 
   it('pin stays STABLE across resume/replay: same journal, second run makes the same decision', async () => {
@@ -107,8 +123,9 @@ describe('mcpFirewall — maxCallsPerRun', () => {
     const runId = 'r-max';
 
     // Seed 2 SUCCESSFUL 'search' calls into the journal (same shape as limits.ts's succeeded record).
-    await journal.put(runKeys.tool(runId, 'c1'), { status: 'succeeded', output: {}, toolName: 'search' });
-    await journal.put(runKeys.tool(runId, 'c2'), { status: 'succeeded', output: {}, toolName: 'search' });
+    await seedSucceeded(journal, runId, 'c1', 'search');
+    await seedSucceeded(journal, runId, 'c2', 'search');
+    expect((await journal.readRun(runId)).filter((e) => e.kind === 'tool'), 'setup: two tool rows exist').toHaveLength(2);
 
     const guard = mcpFirewall({ server: 's', journal, tools, maxCallsPerRun: 2 });
     const decision = await guard(call('search', runId, 'c3'));
@@ -123,7 +140,8 @@ describe('mcpFirewall — maxCallsPerRun', () => {
     const journal = new InMemoryJournal();
     const tools = [summary('search', 'searches'), summary('fetch', 'fetches')];
     const runId = 'r-scoped';
-    await journal.put(runKeys.tool(runId, 'c1'), { status: 'succeeded', output: {}, toolName: 'fetch' });
+    await seedSucceeded(journal, runId, 'c1', 'fetch');
+    expect((await journal.readRun(runId)).filter((e) => e.kind === 'tool'), 'setup: the fetch row exists').toHaveLength(1);
 
     const guard = mcpFirewall({ server: 's', journal, tools, maxCallsPerRun: 1 });
     expect(await guard(call('search', runId, 'c2'))).toEqual({ action: 'allow' });
@@ -134,8 +152,9 @@ describe('mcpFirewall — maxCallsPerRun', () => {
     const tools = [summary('search', 'searches')];
     const runId = 'r-noop';
     for (let i = 0; i < 10; i++) {
-      await journal.put(runKeys.tool(runId, `c${i}`), { status: 'succeeded', output: {}, toolName: 'search' });
+      await seedSucceeded(journal, runId, `c${i}`, 'search');
     }
+    expect((await journal.readRun(runId)).filter((e) => e.kind === 'tool'), 'setup: ten tool rows exist').toHaveLength(10);
     const guard = mcpFirewall({ server: 's', journal, tools });
     expect(await guard(call('search', runId, 'c99'))).toEqual({ action: 'allow' });
   });

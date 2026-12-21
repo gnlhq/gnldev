@@ -1,0 +1,117 @@
+{
+ "runId": "r018-sib-two-step",
+ "effects": [
+  {
+   "tool": "pay",
+   "n": 1
+  }
+ ],
+ "tables": {
+  "gnl_run_journal": [
+   {
+    "key": "r018-sib-two-step:outcome",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"running\",\"at\":1794656723395,\"attempt\":1794656723394}}",
+    "created_at": "1794656723395",
+    "owner": null,
+    "ord": "3"
+   },
+   {
+    "key": "r018-sib-two-step:input",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"at\":1794656723400,\"prompt\":\"pay and ship order A-1\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"2c508930ada05386\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794656723386",
+    "owner": null,
+    "ord": "2"
+   },
+   {
+    "key": "r018-sib-two-step:model:0",
+    "run_id": "r018-sib-two-step",
+    "kind": "model",
+    "suspended": false,
+    "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-pay.gnl-1ruvmay4-0-0\",\"toolName\":\"pay\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"outcome-unknown-sibling-two-step\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794656723426",
+    "owner": null,
+    "ord": "6"
+   },
+   {
+    "key": "r018-sib-two-step:proc:__gnl_model_claim:0",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794656723428,\"reqHash\":\"aa51d5223a3fe2b6\"}}",
+    "created_at": "1794656723424",
+    "owner": null,
+    "ord": "5"
+   },
+   {
+    "key": "r018-sib-two-step:tool:call-pay.gnl-1ruvmay4-0-0",
+    "run_id": "r018-sib-two-step",
+    "kind": "tool",
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"failed\",\"error\":\"Error: gateway 502 after the charge\",\"attempts\":1,\"sideEffect\":true,\"toolName\":\"pay\",\"idempotencyKey\":\"r018-sib-two-step:call-pay.gnl-1ruvmay4-0-0\",\"_v\":2}}",
+    "created_at": "1794656723436",
+    "owner": null,
+    "ord": "7"
+   },
+   {
+    "key": "r018-sib-two-step:proc:dup-pay-2668005b4cba7183",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"firstToolCallId\":\"call-pay.gnl-1ruvmay4-0-0\",\"firstRunId\":\"r018-sib-two-step\",\"at\":1794656723449,\"released\":true}}",
+    "created_at": "1794656723439",
+    "owner": null,
+    "ord": "8"
+   },
+   {
+    "key": "r018-sib-two-step:model:1",
+    "run_id": "r018-sib-two-step",
+    "kind": "model",
+    "suspended": false,
+    "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-ship.gnl-1ruvmay4-1-0\",\"toolName\":\"ship\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"outcome-unknown-sibling-two-step\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794656723454",
+    "owner": null,
+    "ord": "10"
+   },
+   {
+    "key": "r018-sib-two-step:proc:__gnl_model_claim:1",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794656723455,\"reqHash\":\"adb4c2e65bd619f9\"}}",
+    "created_at": "1794656723452",
+    "owner": null,
+    "ord": "9"
+   },
+   {
+    "key": "r018-sib-two-step:tool:call-ship.gnl-1ruvmay4-1-0",
+    "run_id": "r018-sib-two-step",
+    "kind": "tool",
+    "suspended": true,
+    "value": "{\"json\":{\"status\":\"suspended\",\"output\":{\"__gnl_suspend\":{\"toolCallId\":\"call-ship.gnl-1ruvmay4-1-0\",\"toolName\":\"ship\",\"args\":{\"order\":\"A-1\"},\"reason\":\"'ship' requires explicit confirmation before it runs.\",\"kind\":\"confirm\",\"needs\":\"confirm\"}},\"toolName\":\"ship\",\"idempotencyKey\":\"r018-sib-two-step:call-ship.gnl-1ruvmay4-1-0\",\"_v\":2}}",
+    "created_at": "1794656723457",
+    "owner": null,
+    "ord": "11"
+   }
+  ],
+  "gnl_runs": [
+   {
+    "run_id": "r018-sib-two-step",
+    "model_steps": 2,
+    "tool_calls": 2,
+    "suspended_count": 1,
+    "outcome": "running",
+    "status": "suspended",
+    "created_at": "1794656723391",
+    "updated_at": "1794656723458",
+    "thread_id": null,
+    "resource_id": ""
+   }
+  ]
+ }
+}

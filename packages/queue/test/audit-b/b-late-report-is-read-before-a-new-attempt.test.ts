@@ -1,6 +1,6 @@
-// Audit B (queue): a handler that finished after its worker lost the job is kept (`qlate`) — the job RAN.
+// Audit B (queue): a handler that finished after its worker lost the job is kept (the job is written `done`) — the job RAN.
 // The engine's sibling rule for a tool call (durable-tool.ts "A LATE REPORT FIRST") settles the call from
-// that evidence before the call is run again or given up. Here: once `qlate` exists, no new attempt may
+// that evidence before the call is run again or given up. Here: once the report is written, no new attempt may
 // start the handler again, and the job must not end `failed`.
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage } from '@gnldev/durable';
@@ -37,7 +37,8 @@ describe('a late report of a job that ran', () => {
       releaseFirst();
       await second;
       await sleep(50);
-      const lateKept = (await storage.work!.get('qlate:ran')) !== undefined;
+      // The late report is the job's `done` (a fact, written even though the second worker holds the job): read from the job.
+      const lateKept = (await listJobs(storage.work!)).find((j) => j.id === 'ran')?.status === 'done';
       // More workers poll the queue.
       for (let i = 0; i < 3; i++) { await createWorker(storage, handlers, { ttlMs: 60, heartbeat: false, maxAttempts: 3 }).runOnce(); await sleep(80); }
       const job = (await listJobs(storage.work!)).find((j) => j.id === 'ran');

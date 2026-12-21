@@ -40,13 +40,23 @@ import { z } from 'zod';
 import { InMemoryJournal } from '../src/journal.js';
 import { createGnl, sealRequestContext } from '../src/registry.js';
 import { derivedRunId } from '../src/hash.js';
-import { runKeys } from '../src/journal.js';
+import { runOwnerOf } from '../src/run-identity.js';
 import { readRunOutcome } from '../src/outcome.js';
 import { RunInputMismatchError, RunOwnerMismatchError, CALLER_CONFLICT_CODES } from '../src/errors.js';
 import { runDurable } from '../src/run.js';
+import { scopeOf } from '../src/store-scope.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 const text = (t = 'bitti') => createMockModel(async () => finalTextResult(t));
+
+/**
+ * The run's owner record as the store reads it (PL135: it was `<runId>:input`; now the `runs` row and its details,
+ * rebuilt field by field), `undefined` when the run has no `runs` row.
+ */
+const recordOf = async <T extends object = Record<string, unknown>>(journal: InMemoryJournal, runId: string): Promise<T | undefined> => {
+  const o = await runOwnerOf(journal, runId);
+  return o.state === 'owned' ? (o.record as T | undefined) : undefined;
+};
 
 /** A model that calls `charge` once and then answers — the shape that makes a duplicate VISIBLE. */
 function chargingModel() {
@@ -94,12 +104,14 @@ function countingWorkflow(counter: { n: number }) {
   return {
     build: () => [{ id: 'only' }],
     run: async (input: unknown, ctx: { runId: string; journal: InMemoryJournal }) => {
-      const key = `${ctx.runId}:wf:only`;
-      const existing = await ctx.journal.get(key);
-      if (existing !== undefined) return existing;
+      // The step's row on the store (`wf:only`), as `@gnldev/workflow` keeps it.
+      const sc = await scopeOf(ctx.journal, 'countingWorkflow');
+      const ref = { ...sc.at, runId: ctx.runId, stepKey: 'wf:only' } as never;
+      const existing = await sc.store.workflow.readStep(ref);
+      if (existing?.output !== undefined) return existing.output.value;
       counter.n++;
       const out = { done: true, input };
-      await ctx.journal.put(key, out);
+      await sc.store.workflow.writeStepOutput({ ...(ref as object), output: out } as never);
       return out;
     },
   };
@@ -122,7 +134,7 @@ describe('workKey — the gate (package #3)', () => {
 
     // …and the run it landed in is the one the formula names, carrying its declaration.
     const id = derivedRunId('agent:pay', 'resource', 'u-ayse', 'invoice-4471');
-    const input = await journal.get<Record<string, unknown>>(runKeys.input(id));
+    const input = await recordOf(journal, id);
     expect(input?.workKey).toBe('invoice-4471');
     expect(input?.workScope).toEqual({ kind: 'resource', value: 'u-ayse' });
     expect(input?.resourceId).toBe('u-ayse');
@@ -141,8 +153,8 @@ describe('workKey — the gate (package #3)', () => {
     const ayse = derivedRunId('agent:pay', 'resource', 'u-ayse', 'invoice-4471');
     const mehmet = derivedRunId('agent:pay', 'resource', 'u-mehmet', 'invoice-4471');
     expect(ayse).not.toBe(mehmet);
-    expect((await journal.get<Record<string, unknown>>(runKeys.input(ayse)))?.resourceId).toBe('u-ayse');
-    expect((await journal.get<Record<string, unknown>>(runKeys.input(mehmet)))?.resourceId).toBe('u-mehmet');
+    expect((await recordOf(journal, ayse))?.resourceId).toBe('u-ayse');
+    expect((await recordOf(journal, mehmet))?.resourceId).toBe('u-mehmet');
   });
 
   it('two agents, one workKey → two runs; and an AGENT and a WORKFLOW of the same name do not collide', async () => {
@@ -163,10 +175,10 @@ describe('workKey — the gate (package #3)', () => {
     expect(new Set([agentPay, agentRefund, wfPay]).size).toBe(3);
     expect(r.runId).toBe(wfPay);
     for (const id of [agentPay, agentRefund, wfPay]) {
-      expect(await journal.get(runKeys.input(id))).toBeDefined();
+      expect(await recordOf(journal, id)).toBeDefined();
     }
     // The workflow's own record carries the declaration too (the identity claim, not a frozen prompt).
-    const wfInput = await journal.get<Record<string, unknown>>(runKeys.input(wfPay));
+    const wfInput = await recordOf(journal, wfPay);
     expect(wfInput?.workKey).toBe('job-1');
     expect(wfInput?.workScope).toEqual({ kind: 'resource', value: 'u-ayse' });
     // …and a second call with the same workKey lands on the same run: the step is not re-run.
@@ -241,8 +253,8 @@ describe('workKey — the gate (package #3)', () => {
       prompt: 'x', workKey: 'invoice-4471', resourceId: 'u-mallory',
       context: sealRequestContext({}, { resourceId: 'u-ayse' }),
     });
-    expect(await journal.get(runKeys.input(derivedRunId('agent:pay', 'resource', 'u-ayse', 'invoice-4471')))).toBeDefined();
-    expect(await journal.get(runKeys.input(derivedRunId('agent:pay', 'resource', 'u-mallory', 'invoice-4471')))).toBeUndefined();
+    expect(await recordOf(journal, derivedRunId('agent:pay', 'resource', 'u-ayse', 'invoice-4471'))).toBeDefined();
+    expect(await recordOf(journal, derivedRunId('agent:pay', 'resource', 'u-mallory', 'invoice-4471'))).toBeUndefined();
   });
 
   it("'org' scope on an org-less installation uses the '~deployment' sentinel, and SAYS so in the record", async () => {
@@ -253,7 +265,7 @@ describe('workKey — the gate (package #3)', () => {
     });
     await gnl.run('nightly', { prompt: 'mutabakat', workKey: 'recon-2026-09-12', resourceId: 'u-ayse' });
     const id = derivedRunId('agent:nightly', 'org', '~deployment', 'recon-2026-09-12');
-    const input = await journal.get<Record<string, unknown>>(runKeys.input(id));
+    const input = await recordOf(journal, id);
     expect(input?.workScope).toEqual({ kind: 'org', value: '~deployment' });
   });
 
@@ -303,7 +315,7 @@ describe('workKey — the gate (package #3)', () => {
     await (await gnl.stream('talk', opts)).text;
     expect(calls.n).toBe(1);
     const id = derivedRunId('agent:talk', 'resource', 'u-ayse', 'brief-9');
-    expect((await journal.get<Record<string, unknown>>(runKeys.input(id)))?.workKey).toBe('brief-9');
+    expect((await recordOf(journal, id))?.workKey).toBe('brief-9');
   });
 
   it('runNetwork derives under the net: prefix and records the declaration', async () => {
@@ -316,7 +328,7 @@ describe('workKey — the gate (package #3)', () => {
     });
     await gnl.runNetwork('triage', { task: 'bak', workKey: 'ticket-7', resourceId: 'u-ayse' });
     const id = derivedRunId('net:triage', 'resource', 'u-ayse', 'ticket-7');
-    const input = await journal.get<Record<string, unknown>>(runKeys.input(id));
+    const input = await recordOf(journal, id);
     expect(input?.workKey).toBe('ticket-7');
     expect(input?.network).toBe('triage');
   });

@@ -6,22 +6,35 @@ import { stepCountIs } from 'ai';
 import { z } from 'zod';
 import { InMemoryJournal, runKeys } from '../src/journal.js';
 import { InMemoryStorage } from '../src/index.js';
-import { claimDupMarker, type DupMarker } from '../src/attempt.js';
+import { claimDupIn, type DupCell, type DupMarker } from '../src/attempt.js';
+import { scopeOf } from '../src/store-scope.js';
 import { mintCallId } from '../src/call-identity.js';
 import { nestedAgentRunId } from '../src/journal.js';
 import { resolveApprovals, runDurable } from '../src/run.js';
 import { forkRun } from '../src/time-travel.js';
 import { AmbiguousApprovalKeyError, callerConflictAnswer } from '../src/errors.js';
+import { askQuestion, answersOf } from './fixtures/question-seed.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 
 describe('S17/S18 — who may take over a dead attempt\'s marker', () => {
   const OLD = 1_000;
+  // The arbitration (`claimDupIn`) is one function over a marker cell (the store's side row in the engine); the rule under
+  // test is its own, so the cell here is a marker held in memory, the journal only the store's clock.
   const journalWith = async (marker: Partial<DupMarker>) => {
     const j = new InMemoryJournal();
-    await j.put('xthr:T:dup-x', { firstToolCallId: 'c', at: OLD, inFlight: true, ttlMs: 1_000, ...marker } as DupMarker);
-    return j;
+    const cell = { marker: { firstToolCallId: 'c', at: OLD, inFlight: true, ttlMs: 1_000, ...marker } as DupMarker };
+    return Object.assign(j, { cell });
+  };
+  const claimDupMarker = async (j: InMemoryJournal & { cell: { marker: DupMarker } }, _key: string, next: DupMarker & { firstRunId: string }, ttl: number, win: number | undefined, own: Parameters<typeof claimDupIn>[5]) => {
+    const cell: DupCell = {
+      get: async () => j.cell.marker,
+      insert: async () => false,
+      replace: async (_from, to) => { j.cell.marker = to; return true; },
+      asItsCallSays: async (raw) => ({ marker: raw }),
+    };
+    return claimDupIn(cell, j, next, ttl, win, own);
   };
   const next = (runId: string): DupMarker & { firstRunId: string } => ({ firstToolCallId: 'c', firstRunId: runId, at: Date.now(), inFlight: true, hold: 'new', proc: 'newp' });
 
@@ -54,8 +67,7 @@ describe('S17/S18 — who may take over a dead attempt\'s marker', () => {
     expect(got.cur?.firstRunId).toBe('A');
   });
   it('a LIVE marker is never taken over, and is not called stale', async () => {
-    const j = new InMemoryJournal();
-    await j.put('xthr:T:dup-x', { firstToolCallId: 'c', firstRunId: 'R', at: await j.now!(), inFlight: true, ttlMs: 60_000 } as DupMarker);
+    const j = await journalWith({ firstRunId: 'R', at: Date.now(), ttlMs: 60_000 });
     const got = await claimDupMarker(j, 'xthr:T:dup-x', next('R'), 30_000, undefined, undefined);
     expect(got.won).toBe(false);
     expect(got.stale).toBe(false);
@@ -85,14 +97,15 @@ describe('S19 — lengths', () => {
 });
 
 describe('S21 — approvals keyed by the provider\'s id', () => {
-  const pending = async (j: InMemoryJournal, runId: string, id: string, extra: object = {}) =>
-    j.put(runKeys.tool(runId, id), { status: 'suspended', output: { __gnl_suspend: { toolCallId: id, toolName: 'pay', args: {}, reason: 'q', kind: 'confirm', ...extra } } });
+  const pending = (j: InMemoryJournal, runId: string, id: string, extra: object = {}) =>
+    askQuestion(j, runId, id, { kind: 'confirm', toolName: 'pay', extra });
+  const answered = async (j: InMemoryJournal, runId: string) => (await answersOf(j, runId) as Array<{ id: string }>).map((a) => a.id);
   const A = mintCallId('call_0', 'r', 0, 0); const B = mintCallId('call_0', 'r', 1, 0);
 
   it('one open question carries the id → the answer is bound to it', async () => {
     const j = new InMemoryJournal(); await pending(j, 'r', A);
     expect(await resolveApprovals(j, 'r', { call_0: true })).toEqual({ [A]: true });
-    expect(await j.listKeys(runKeys.approval('r', ''))).toEqual([runKeys.approval('r', A)]);
+    expect(await answered(j, 'r')).toEqual([A]);
   });
   it('the GNL id itself is untouched; an id no open question carries is no answer: a yes for it is dropped (d25 step 1), a no is kept', async () => {
     const j = new InMemoryJournal(); await pending(j, 'r', A);
@@ -105,14 +118,17 @@ describe('S21 — approvals keyed by the provider\'s id', () => {
     const err: any = await resolveApprovals(j, 'r', { call_0: true }).catch((e) => e);
     expect(err).toBeInstanceOf(AmbiguousApprovalKeyError);
     expect(err.detail.candidates.sort()).toEqual([A, B].sort());
-    expect(await j.listKeys(runKeys.approval('r', ''))).toEqual([]);
+    expect(await answered(j, 'r')).toEqual([]);
     const ans = callerConflictAnswer(err)!;
     expect([ans.status, ans.code]).toEqual([409, 'approval_key_ambiguous']);
   });
   it('a sub-agent question (addressed <delegation>/<child>) is found by the provider ids of both hops', async () => {
     const j = new InMemoryJournal();
     const P = mintCallId('call_0', 'r', 0, 0); const C = mintCallId('call_0', 'agent:r:x', 0, 0);
-    await pending(j, 'r', P, { kind: 'nested', nested: { interrupts: [{ toolCallId: C }] } });
+    const child = 'agent:r:x';
+    // The delegating call's question is a proxy (kind `nested`) naming the child's run; the question itself is the child's.
+    await askQuestion(j, 'r', P, { kind: 'nested', toolName: 'agent', delegation: true, extra: { nested: { runId: child, interrupts: [{ toolCallId: C }] } } });
+    await askQuestion(j, child, C, { kind: 'confirm', toolName: 'pay', mint: true });
     expect(await resolveApprovals(j, 'r', { 'call_0/call_0': true })).toEqual({ [`${P}/${C}`]: true });
   });
 });
@@ -167,10 +183,14 @@ describe('X2 — a per-call record keyed by the call\'s id', () => {
       if (n >= 2) return finalTextResult('done');
       return { content: [{ type: 'tool-call', toolCallId: 'call_0', toolName: 'pay', input: JSON.stringify({ amount: n === 0 ? 5 : 7 }) }], finishReason: 'tool-calls', usage, warnings: [] };
     });
-    const tools = { pay: { description: 'pay', inputSchema: z.object({ amount: z.number() }), sideEffect: true, execute: async (a: any, o: any) => { await journal.put(runKeys.proc('x2', 'cost-' + o.toolCallId), { cents: a.amount }); return { ok: 1 }; } } };
+    const costNotes = new Map<string, number>();
+    const tools = { pay: { description: 'pay', inputSchema: z.object({ amount: z.number() }), sideEffect: true, execute: async (a: any, o: any) => { costNotes.set(o.toolCallId, a.amount); return { ok: 1 }; } } };
     await runDurable({ runId: 'x2', journal, model, tools, stopWhen: stepCountIs(6), prompt: 'p' } as any);
-    const notes = (await journal.listKeys(runKeys.proc('x2', 'cost-'))).sort();
+    const notes = [...costNotes.keys()].sort();
     expect(notes).toHaveLength(2);
-    expect(await Promise.all(notes.map((k) => journal.get<any>(k).then((v) => v.cents)))).toEqual([5, 7]);
+    expect(notes.map((k) => costNotes.get(k))).toEqual([5, 7]);
+    // …and they are the two calls the store holds for the run, under the same two ids.
+    const sc = await scopeOf(journal, 'test');
+    expect((await sc.store.toolCalls.listRunCalls({ ...sc.at, runId: 'x2' } as never)).map((r: { toolCallId: string }) => r.toolCallId).sort()).toEqual(notes);
   });
 });

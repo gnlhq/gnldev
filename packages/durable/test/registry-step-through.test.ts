@@ -3,6 +3,13 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { createGnl } from '../src/registry.js';
+import { scopeOf } from '../src/store-scope.js';
+
+// A step's output as the workflow engine writes it: the store's row of the run (first write wins, so a re-write is the same row).
+async function out(ctx: { runId: string; journal: any }, id: string, output: unknown) {
+  const s = await scopeOf(ctx.journal, 'step-through');
+  await s.store.workflow.writeStepOutput({ ...s.at, runId: ctx.runId, stepKey: `wf:${id}`, output });
+}
 
 function stubWorkflow(received: { opts: unknown[] }) {
   return {
@@ -11,11 +18,11 @@ function stubWorkflow(received: { opts: unknown[] }) {
     async runResumable(_input: unknown, ctx: { runId: string; journal: any }, opts?: { maxSteps?: number }) {
       received.opts.push(opts);
       if (opts?.maxSteps === 1) {
-        await ctx.journal.put(`${ctx.runId}:wf:a`, 'a-output'); // first step ran
+        await out(ctx, 'a', 'a-output'); // first step ran
         return { status: 'paused' as const, stepId: 'b', partial: 'a-output' };
       }
-      await ctx.journal.put(`${ctx.runId}:wf:a`, 'a-output');
-      await ctx.journal.put(`${ctx.runId}:wf:b`, 'b-output');
+      await out(ctx, 'a', 'a-output');
+      await out(ctx, 'b', 'b-output');
       return { status: 'completed' as const, output: 'b-output' };
     },
   };

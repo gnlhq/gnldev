@@ -10,10 +10,15 @@
 // promise depends on the ALS scope at call time. So a unit test with an unscoped reader passes, and
 // only an organization-scoped request fails. A guard checked against one object while the behaviour
 // depends on another.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { InMemoryJournal, withOrg } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
 import { PLATFORM_ADMIN_ROLE } from '@gnldev/auth';
 import { createStudioApi } from '../src/server.js';
+
+// ONE copy of durable: the journal this file makes, the helper that seeds it and the code under test that reads it
+// must share one store link, so `@gnldev/durable` is the source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const authProvider = {
   authenticate: (req: Request) => {
@@ -33,26 +38,20 @@ const AS = {
   ops: { authorization: 'Bearer ops' },
 };
 
-/** One run per organization, with different token counts so the numbers cannot be confused. */
+/**
+ * One run per organization, with different token counts so the numbers cannot be confused. Each is a run the store
+ * admitted and the engine's finish ended, so the counters `GET /metrics` reads are the ones that ending wrote.
+ */
 async function seeded() {
   const j = new InMemoryJournal();
   const put = async (org: string, run: string, tokens: number) => {
-    await j.put(`org:${org}:${run}:input`, { prompt: 'hi', at: 1 });
-    await j.put(`org:${org}:${run}:model:0`, {
-      content: [{ type: 'text', text: 'ok' }], finishReason: 'stop', modelId: 'm', at: 2,
-      usage: { inputTokens: { total: tokens }, outputTokens: { total: 0 } },
-    });
-    await j.put(`org:${org}:${run}:outcome`, { status: 'completed', at: 3 });
+    await seedModelStep(withOrg(j, org), run, {
+      content: [{ type: 'text', text: 'ok' }], finishReason: 'stop',
+      usage: { inputTokens: tokens, outputTokens: 0, totalTokens: tokens },
+    }, { spend: { inputTokens: tokens, outputTokens: 0 } });
   };
   await put('acme', 'r-acme', 1453);
   await put('globex', 'r-globex', 2754);
-  // MATERIALIZED COUNTERS, per organization. Without them `readMetricsSummary` returns `all:
-  // undefined`, the whole fast-path block is skipped, and the defective line is never reached — the
-  // response comes back `source: "scan"` and a reverted fix passes. Measured: an earlier version of
-  // this fixture seeded only raw run keys and the regression test could not fail.
-  for (const [org, tokens] of [['acme', 1453], ['globex', 2754]] as const) {
-    await j.incrBy!(`org:${org}:__metrics__:all`, { runs: 1, tokens, costUsdMicros: 0 });
-  }
   return j;
 }
 
@@ -135,32 +134,36 @@ describe('GET /metrics for an organization-scoped caller', () => {
  * site may treat any of them as always-present. That is safe only while every bridged method also
  * exists on the org-scoped view — and `countRunsByStatus` is deliberately absent from it.
  *
- * Measured across the whole bridged set against `withOrg(InMemoryJournal, 'acme')`: it is the ONLY
- * one missing. Every other bridge would delegate to a real method, so none can resolve to `undefined`
- * the way this one did. That is why there are no siblings — a fact, not a spot-check.
+ * It was the ONLY one missing from `withOrg(InMemoryJournal, 'acme')`; since then the view answers it too
+ * (counted by the store in the organization only), so the set of missing members is empty — a fact, not a spot-check.
  *
- * Asserted so it stays a fact. The day `withOrg` stops bridging a second capability, this fails and
+ * Asserted so it stays a fact. The day `withOrg` stops bridging a capability, this fails and
  * every call site that assumes always-present needs the same `Promise.resolve(...)` treatment.
  */
-describe('the org-scoped view is missing exactly one bridged capability', () => {
-  /** Exactly the set studio installs on its reader bridge (grepped from `typeof (rawReader as any).X`). */
-  const BRIDGED = ['countRunsByStatus', 'deletePrefix', 'get', 'getCounters', 'getMany',
-    'listKeys', 'listRunsPaged', 'put', 'putIfAbsent', 'listRuns', 'readRun', 'readRunStats',
-    'incrBy', 'putIfMatch', 'applyBatch', 'listStaleRuns'] as const;
+describe('the org-scoped view lacks no bridged capability', () => {
+  /**
+   * Exactly the set studio installs on its reader bridge (server.ts `const reader`: the members it installs after a
+   * `typeof (rawReader as any).X` check). The key-value members (get, put, listKeys, ...) left the journal with the port.
+   */
+  const BRIDGED = ['countRunsByStatus', 'listRunsPaged', 'listRunsChangedSince', 'listRuns', 'readRun',
+    'beginRun', 'incrBy', 'getCounters', 'now'] as const;
 
-  it('and it is countRunsByStatus', () => {
+  // CHANGELOG: "`withOrg(journal, o)` and `withOrgStorage(storage, o).runs` now answer `countRunsByStatus`, counted by
+  // the store in the organization only." So the one member the view used to lack is there: no bridged capability
+  // can resolve to `undefined` under an active organization, and the call sites' optional chaining is a spare guard.
+  it('so no bridged member can resolve to undefined under an organization', () => {
     const base = new InMemoryJournal() as unknown as Record<string, unknown>;
     const scoped = withOrg(new InMemoryJournal(), 'acme') as unknown as Record<string, unknown>;
 
     const missing = BRIDGED.filter((m) => typeof base[m] === 'function' && typeof scoped[m] !== 'function');
 
-    expect(BRIDGED.filter((m) => typeof base[m] === 'function').length,
-      'the base journal offers almost none of these — the comparison is vacuous').toBeGreaterThan(10);
+    expect(BRIDGED.filter((m) => typeof base[m] === 'function'),
+      'the base journal offers fewer of these than the bridge installs — the comparison is vacuous').toEqual([...BRIDGED]);
     expect(missing,
       'a SECOND bridged capability is absent from the org-scoped view. Every studio call site that '
       + 'checks `typeof rw.<method> === "function"` and then treats the result as a promise has the '
       + 'same defect as GET /metrics did — the check passes because the bridge carries the method, '
       + 'and the call resolves to undefined only under an active organization.')
-      .toEqual(['countRunsByStatus']);
+      .toEqual([]);
   });
 });

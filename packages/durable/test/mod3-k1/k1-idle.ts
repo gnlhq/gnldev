@@ -31,7 +31,7 @@ function classify(sql: string): string {
   if (/FROM pg_locks .*pid = pg_backend_pid\(\)/.test(s)) return 'liveness heartbeat (holdsOwn)';
   if (/pg_notify|LISTEN/.test(s)) return 'notify/listen';
   if (/FROM pg_locks/.test(s)) return 'liveness isAlive (other proc)';
-  if (/__exec__|exec/i.test(s) && /gnl_run_journal/.test(s)) return 'detached sweep (listKeys/getMany EXEC_PREFIX)';
+  if (/exec_status|holder_process_id/.test(s) && /gnl_runs/.test(s)) return 'detached sweep (readExecutions on the runs table)';
   if (/gnl_run_journal/.test(s)) return 'journal other: ' + s.slice(0, 90);
   return 'other: ' + s.slice(0, 90);
 }

@@ -2,6 +2,7 @@
 // compiler (@gnldev/options `optionNames`): an option added to a type and not here fails typecheck. A
 // name not listed is refused where the bag is read, naming the option it is closest to.
 import { refuseUnknownNames, optionNames } from '@gnldev/options';
+import { assertTombstoneTtl } from '@gnldev/durable';
 import { refuseBudgetLimitNames } from '@gnldev/durable';
 import type { StudioApiOptions } from './server.js';
 
@@ -13,7 +14,7 @@ export const CREATE_STUDIO_RUNNER_OPTS_NAMES = optionNames<NonNullable<Parameter
 export const BASIC_AUTH_NAMES = optionNames<NonNullable<Parameters<typeof import('./auth.js').basicAuth>[0]>>()(['user', 'pass']);
 type Bag<K extends keyof StudioApiOptions> = Exclude<NonNullable<StudioApiOptions[K]>, (...args: never[]) => unknown>;
 const ORG_NAMES = optionNames<Bag<'org'>>()(['resolve']);
-const RETENTION_NAMES = optionNames<Bag<'retention'>>()(['olderThanMs', 'keepSuspended', 'auditOlderThanMs', 'suspendedTtlMs', 'tombstones']);
+export const RETENTION_NAMES = optionNames<Bag<'retention'>>()(['olderThanMs', 'keepSuspended', 'auditOlderThanMs', 'suspendedTtlMs', 'tombstoneTtlMs']);
 const BUDGETS_NAMES = optionNames<Bag<'budgets'>>()(['default', 'perOrg']);
 const ALERTS_NAMES = optionNames<Bag<'alerts'>>()(['webhook', 'timeoutMs']);
 const EVAL_GATE_NAMES = optionNames<Bag<'evalGate'>>()(['datasetId', 'minAvg']);
@@ -24,6 +25,7 @@ const USER_ERASURE_NAMES = optionNames<Bag<'userErasure'>>()(['storage', 'eraser
 export function refuseStudioBagNames(where: string, o: StudioApiOptions): void {
   refuseUnknownNames(`${where}: org`, o.org, ORG_NAMES);
   refuseUnknownNames(`${where}: retention`, o.retention, RETENTION_NAMES);
+  assertTombstoneTtl(o.retention?.tombstoneTtlMs, `${where}: retention`);
   refuseUnknownNames(`${where}: budgets`, o.budgets, BUDGETS_NAMES);
   refuseBudgetLimitNames(`${where}: budgets.default`, o.budgets?.default);
   for (const [org, limit] of Object.entries(o.budgets?.perOrg ?? {})) refuseBudgetLimitNames(`${where}: budgets.perOrg.${org}`, limit);

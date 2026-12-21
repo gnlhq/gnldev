@@ -25,10 +25,10 @@ const base = () => ({ journal: new InMemoryJournal(), agents: {} });
 
 describe('a standalone door prints its protections', () => {
   for (const [name, build] of [
-    ['createChatRoute', (o: any) => createChatRoute(base() as any, o)],
-    ['createAguiRoute', (o: any) => createAguiRoute(base() as any, o)],
-    ['createMcpServer', (o: any) => createMcpServer({ journal: new InMemoryJournal(), tools: {}, ...o })],
-    ['createA2AServer', (o: any) => createA2AServer(base() as any, o)],
+    ['createChatRoute', (o: any) => createChatRoute(base() as any, { allowOpenAccess: true, ...o })],
+    ['createAguiRoute', (o: any) => createAguiRoute(base() as any, { allowOpenAccess: true, ...o })],
+    ['createMcpServer', (o: any) => createMcpServer({ journal: new InMemoryJournal(), tools: {}, allowOpenAccess: true, ...o })],
+    ['createA2AServer', (o: any) => createA2AServer(base() as any, { allowOpenAccess: true, ...o })],
   ] as const) {
     it(`${name}: printed once when built, naming the door — on stderr, nothing on stdout`, () => {
       quiet();
@@ -54,13 +54,13 @@ describe('the block claims only checks that run', () => {
   });
   it('an HTTP-only door carries no such row', () => {
     quiet();
-    createChatRoute(base() as any, {});
+    createChatRoute(base() as any, { allowOpenAccess: true });
     expect(printed()).not.toContain('not checked');
   });
   it('@gnldev/server prints its matrix to stderr too, nothing on stdout', async () => {
     const { createRestApi } = await import('../src/index.js');
     quiet();
-    createRestApi(base() as any);
+    createRestApi(base() as any, { allowOpenAccess: true });
     expect(printed()).toContain('protections');
     expect(out).not.toHaveBeenCalled();
     expect(stdout).not.toHaveBeenCalled();
