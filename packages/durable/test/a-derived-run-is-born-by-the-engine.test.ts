@@ -52,10 +52,15 @@ const tc1 = (parent: string) => mintCallId('tc1', parent, 0, 0);
 type Stranger = 'mallory' | 'anonymous';
 const strangerOpts = (s: Stranger, u: string) => (s === 'mallory' ? { caller: user(`mallory-${u}`) } : {});
 
+/** The runs the store holds whose id starts with `prefix` (a run's row is its existence; what it wrote lives under it). */
+const runsUnder = async (storage: any, prefix: string): Promise<string[]> => {
+  const page = await storage.runs.listRuns({ runIdPrefix: prefix, limit: 1000 });
+  return ((Array.isArray(page) ? page : page.items) as Array<{ runId: string }>).map((r) => r.runId);
+};
+/** Every entry the runs under `prefix` hold, as `<run>:<key>=<value>`, as the store reads them. */
 async function dump(storage: any, prefix: string): Promise<string> {
-  const keys: string[] = await storage.runs.listKeys(prefix);
   const out: string[] = [];
-  for (const k of keys) out.push(`${k}=${JSON.stringify(await storage.runs.get(k))}`);
+  for (const id of await runsUnder(storage, prefix)) for (const e of (await storage.runs.readRun(id)) as Array<{ key: string; value: unknown }>) out.push(`${e.key}=${JSON.stringify(e.value)}`);
   return out.join('\n');
 }
 const ownerLabel = async (storage: any, id: string) => {
@@ -165,12 +170,13 @@ describe.each(STORES)('a derived run is born by the engine, erasure, %s', (_n, m
       const parent = createMockModel(async ({ prompt }: any) => prompt.some((m: any) => m.role === 'tool') ? finalTextResult('done') : toolCallResult('agent_w', 'tc1', { task: 'x' }));
       const gnl: any = createGnl({ storage, agents: { parent: { model: parent, agents: ['w'] }, w: { model: worker } } } as any);
       await expect(gnl.run('w', { runId: child, prompt: 'MALLORY-SECRET', caller: user(`mallory-${u}`) })).rejects.toThrow(/composed by/);
-      expect(await storage.runs.listKeys(child)).toEqual([]);
+      expect(await runsUnder(storage, child)).toEqual([]);
       await gnl.run('parent', { runId: P, prompt: 'go', caller: user(alice) });
       expect(await ownerLabel(storage, child)).toBe(`user:${alice}`);
+      expect(await runsUnder(storage, child), 'precondition: alice\'s child is on the store before the purge').toContain(child);
       expect(await dump(storage, `${child}:`)).not.toContain('MALLORY-SECRET');
       if (how === 'purgeRun(P)') await purgeRun(storage.runs, P); else await eraseSubject(storage, alice);
-      expect(await storage.runs.listKeys(`${child}:`)).toEqual([]);
+      expect(await runsUnder(storage, `${child}:`)).toEqual([]);
     });
 
     it(`wf: — mallory cannot begin wf:P:tc1, so ${how} reaches alice's child only`, async () => {
@@ -180,11 +186,12 @@ describe.each(STORES)('a derived run is born by the engine, erasure, %s', (_n, m
       const parent = createMockModel(async ({ prompt }: any) => prompt.some((m: any) => m.role === 'tool') ? finalTextResult('done') : toolCallResult('workflow_w', 'tc1', { input: {} }));
       const gnl: any = createGnl({ storage, workflows: { w: wf }, agents: { parent: { model: parent, workflows: ['w'] } } } as any);
       await expect(gnl.runWorkflow('w', { who: 'MALLORY-SECRET' }, { runId: child, resourceId: `mallory-${u}`, caller: user(`mallory-${u}`) })).rejects.toThrow(/composed by/);
-      expect(await storage.runs.listKeys(child)).toEqual([]);
+      expect(await runsUnder(storage, child)).toEqual([]);
       await gnl.run('parent', { runId: P, prompt: 'go', caller: user(alice) });
       expect(await ownerLabel(storage, child)).toBe(`user:${alice}`);
+      expect(await runsUnder(storage, child), 'precondition: alice\'s child is on the store before the purge').toContain(child);
       if (how === 'purgeRun(P)') await purgeRun(storage.runs, P); else await eraseSubject(storage, alice);
-      expect(await storage.runs.listKeys(`${child}:`)).toEqual([]);
+      expect(await runsUnder(storage, `${child}:`)).toEqual([]);
     });
   }
 });
@@ -206,7 +213,7 @@ describe.each(STORES)('a derived run is born by the engine, net steps 0..N, %s',
       await expect(gnl.run('w', { runId: `net:${P}:${i}`, prompt: 'MALLORY-SECRET', caller: user(`mallory-${u}`) })).rejects.toThrow(/composed by/);
       await expect(gnl.run('w', { runId: `net:${P}:${i}`, prompt: 'MALLORY-SECRET' })).rejects.toThrow(/composed by/);
     }
-    expect(await storage.runs.listKeys(`net:${P}:`)).toEqual([]);
+    expect(await runsUnder(storage, `net:${P}:`)).toEqual([]);
     expect(workerTasks).toEqual([]);
     const r = await gnl.runNetwork('n', { runId: P, task: 'go', caller: user(alice) });
     expect(r.steps.map((s: any) => s.text)).toEqual(['echo ALICE-0', 'echo ALICE-1', 'echo ALICE-2']);
@@ -217,7 +224,7 @@ describe.each(STORES)('a derived run is born by the engine, net steps 0..N, %s',
     expect(again.text).toBe('echo ALICE-1');
     expect(workerTasks).toHaveLength(3);
     await eraseSubject(storage, alice);
-    expect(await storage.runs.listKeys(`net:${P}:`)).toEqual([]);
+    expect(await runsUnder(storage, `net:${P}:`)).toEqual([]);
   });
 });
 
@@ -259,6 +266,6 @@ describe('a derived run is born by the engine: the ways through', () => {
     const resumed = await resumeRun(fork.newRunId, { journal: storage.runs, model: worker, caller: user('alice') } as any);
     expect(resumed.text).toBe('w');
     await expect(forkRun(storage.runs, `agent:P:${tc1('P')}`, 0, 'agent:Q:tc9')).rejects.toThrow(/composed by/);
-    expect(await storage.runs.listKeys('agent:Q:')).toEqual([]);
+    expect(await runsUnder(storage, 'agent:Q:')).toEqual([]);
   });
 });

@@ -6,7 +6,7 @@ import { tool } from 'ai';
 import { InMemoryJournal } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { cancelAgentRun, agentRunCanceled, RunCanceledError } from '../src/cancel.js';
-import { claimRunOwner, STAFF } from '../src/run-identity.js';
+import { claimRunOwner, runOwnerOf, STAFF } from '../src/run-identity.js';
 import { RunNotFoundError } from '../src/errors.js';
 import { reconstructState } from '../src/time-travel.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
@@ -71,7 +71,8 @@ describe('cancel.ts — durable agent-run cancel', () => {
   it('a cancel of a run that does not exist is not found, and writes nothing — the id stays free to be begun', async () => {
     const journal = new InMemoryJournal();
     await expect(cancelAgentRun(journal, 'r-none', { reason: 'operator' })).rejects.toBeInstanceOf(RunNotFoundError);
-    expect(await journal.listKeys('r-none')).toEqual([]);
+    // Nothing was written: the run still has no row in the store (the run's existence is its `runs` row).
+    expect((await runOwnerOf(journal as never, 'r-none')).state).toBe('missing');
     const r = await runDurable({ runId: 'r-none', journal, model: textOnly('done') as any, prompt: 'x' });
     expect((r as any).text).toBe('done');
   });

@@ -79,7 +79,7 @@ export function fakeDbMcpClient(): McpClientLike {
  *
  * `allowOpenAccess` is set because this app is never bound to a socket in the demo — the triage agent
  * reaches it through `app.request` in-process (see below). A specialist that IS deployed gets an
- * `auth` provider instead, and `createRestApi` refuses to start without one under NODE_ENV=production
+ * `auth` provider instead: `createRestApi` refuses to start without one (or this option) in every environment,
  * precisely so that decision cannot be forgotten.
  */
 export async function buildSpecialist(storage: any, model: any) {

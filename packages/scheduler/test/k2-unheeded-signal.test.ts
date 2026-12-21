@@ -4,6 +4,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { InMemoryStorage, createGnl } from '@gnldev/durable';
 import { workflow, step } from '@gnldev/workflow';
 import { scheduleWorkflow, pollScheduler } from '../src/index.js';
+import { takeTheFireHold } from './k2-take-the-fire-hold.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 afterEach(() => vi.restoreAllMocks());
@@ -25,12 +26,10 @@ async function lostLock(obey: boolean) {
     return 'ok';
   }));
   const gnl = createGnl({ storage, workflows: { wf } } as any);
-  await scheduleWorkflow(j, { id: 'w', name: 'wf', at: 0 }, 0);
+  await scheduleWorkflow(j, { id: 'w', name: 'wf', at: Date.now() - 1 });
   const pA = pollScheduler(j, gnl as any, Date.now(), { owner: 'A', lockTtlMs: 300 });
   await until(() => entered === 1, 5_000);
-  const key = (await j.listKeys('')).find((k: string) => k.startsWith('sched:w:0:fire') && k.endsWith(':lock'));
-  const cur = await j.get(key);
-  await j.put(key, { ...cur, owner: 'B', token: 'not-yours', expires: 0 });
+  await takeTheFireHold(j, 'w');
   await pA;
   return unheeded(spy);
 }

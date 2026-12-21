@@ -1,24 +1,27 @@
 // The semantic gate's cross-tool and cross-thread filters rest on a claim about STORAGE, so the claim
-// is measured on storage rather than argued from the InMemory journal the rest of the semantic suite
-// uses. Two things are pinned here, and the first is the reason the second exists:
+// is measured on storage rather than argued from one journal. The semantic records of a call are the store's `sem` rows,
+// named by their columns (thread, tool, argument digest) and listed by equality on those columns (`listSemRows`): there
+// is no key prefix to widen any more (CHANGELOG: "A tool call's exactly-once records are read and written only through
+// the store"; the `xthr:<thread>:sem-…` journal keys are no longer read). What stays true, and is pinned here on each store:
 //
-//   1) `listKeys(prefix)` is a BYTE prefix on every adapter — nothing more and nothing less. It does
-//      NOT expand SQL LIKE wildcards ('_', '%') on SQLite/Postgres, nor glob metacharacters ('*', '[')
-//      anywhere. A threadId is frequently an id from somebody else's
-//      system, so a wildcard smuggled into one would otherwise read another tenant's keys.
-//   2) Exactly BECAUSE it is a plain byte prefix, `xthr:<threadId>:sem-<toolName>-` is AMBIGUOUS: the
-//      key is built from separators that threadIds and tool names may contain themselves. Every
-//      adapter returns tool 'order-cancel' when asked for the prefix of tool 'order'. That is correct
-//      prefix behavior and a wrong candidate set — which is why the cross-tool and cross-thread gates
-//      are enforced on the RECORD (semantic-dup.ts scanCandidates), never on the prefix.
+//   1) A thread's listing of a tool is exact: asking for tool "order" never returns tool "order-cancel", and a thread
+//      whose NAME contains another thread's name and a tool prefix ('a:sem-order-x') is never a candidate of 'a'. A
+//      thread id is frequently an id from somebody else's system, so a wildcard ('_', '%', '*') smuggled into one must
+//      never read another tenant's rows.
+//   2) The candidate scan (`findSemanticCandidate`) agrees: a cancellation is not a candidate for an order, another
+//      thread's record is not a candidate, and the same thread and tool's record IS (a positive control, so "none" is not
+//      only an empty store).
+// Stores: InMemory and Sqlite; with GNL_PG_URL a real Postgres, one fresh database per store.
 import { describe, it, expect } from 'vitest';
-import { newDb } from 'pg-mem';
-import { InMemoryStorage, toJournal } from '../src/index.js';
+import { InMemoryStorage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
-import { InMemoryJournal } from '../src/journal.js';
-import { findSemanticCandidate, writeSemRecord, extractSemFields, canonicalTextOf, semKey } from '../src/semantic-dup.js';
+import { scopeOf } from '../src/store-scope.js';
+import { findSemanticCandidate, extractSemFields, canonicalTextOf, semDraftOf } from '../src/semantic-dup.js';
 import type { SemPlan, SemanticIdentity } from '../src/semantic-dup.js';
+import { semDraftValues, semRowSource } from '../src/side-rows.js';
+import { seedRun, seedRunningCall } from './store-seed.js';
+import { freshPostgresDatabase } from './real-backends.js';
 
 const constEmbed = async (texts: string[]): Promise<number[][]> => texts.map(() => [1, 0, 0, 0]);
 const id: SemanticIdentity = { keys: ['sku'] };
@@ -32,94 +35,76 @@ function planOf(threadId: string, toolName: string, args: unknown, hash: string)
   };
 }
 
-const backends: [string, () => Promise<any>][] = [
-  ['InMemoryJournal', async () => new InMemoryJournal()],
-  ['InMemoryStorage', async () => toJournal(new InMemoryStorage().runs)],
-  ['PostgresStorage(pg-mem)', async () => {
-    const { Pool } = newDb().adapters.createPg();
-    const s = new PostgresStorage({ pool: new Pool() });
-    await (s as any).init?.();
-    return toJournal(s.runs);
-  }],
+const backends: [string, () => Promise<{ runs: any }>][] = [
+  ['InMemoryStorage', async () => new InMemoryStorage()],
+  ['SqliteStorage', async () => new SqliteStorage(':memory:')],
 ];
-try {
-  const probe = new SqliteStorage();
-  (probe as any).close?.();
-  backends.splice(2, 0, ['SqliteStorage', async () => {
-    const s = new SqliteStorage(':memory:');
-    await (s as any).init?.();
-    return toJournal(s.runs);
-  }]);
-} catch {
-  // node:sqlite unavailable (old Node / flag) → that row is skipped, and its absence is visible here
-  // rather than silently reducing the matrix.
+const PG_URL = process.env.GNL_PG_URL;
+if (PG_URL) {
+  backends.push(['REAL Postgres', async () => new PostgresStorage({ connectionString: await freshPostgresDatabase(PG_URL) })]);
 }
 
-// THE ROW THAT CAN ACTUALLY SETTLE THE CLAIM. Everything above runs against pg-mem, and the claim
-// under test is about what a REAL server does with '_' and '%' — which is precisely what a simulation
-// cannot answer: pg-mem implements its own SQL. If the adapter ever moved from a range scan to
-// `LIKE prefix || '%'`, only this row would notice.
-//
-// Gated on GNL_INTEGRATION=1 like the rest of the real-backend suite, so a plain `pnpm test` still
-// runs the matrix above and nothing here is silently skipped without the gate being visible.
-if (process.env.GNL_INTEGRATION === '1') {
-  const PG_URL = process.env.GNL_PG_URL ?? 'postgres://postgres:gnl@localhost:55432/gnl';
-  backends.push(['REAL Postgres', async () => {
-    const s = new PostgresStorage({ connectionString: PG_URL });
-    await (s as any).init?.();
-    return toJournal(s.runs);
-  }]);
+let n = 0;
+/** A run that holds a running call, and the semantic record of `plan` written for it through the store (provisional: its call's outcome is open). */
+async function writeSem(journal: object, plan: SemPlan): Promise<void> {
+  const runId = `sem-run-${++n}`;
+  const epoch = await seedRun(journal, runId, { threadId: plan.threadId });
+  await seedRunningCall(journal, runId, epoch, 'call-1', { toolName: plan.toolName });
+  const s = await scopeOf(journal, 'test');
+  const { draft } = await semDraftOf(plan);
+  const w = await s.store.toolCalls.writeSemProvisional({
+    ...s.at, runId, callId: `c-${runId}-call-1`, toolCallId: 'call-1', threadId: plan.threadId, toolName: plan.toolName, draft: semDraftValues(draft),
+  } as never);
+  expect(w, 'the semantic row was written').toBeTruthy();
 }
+const listed = async (journal: object, threadId: string, toolName: string): Promise<string[]> => {
+  const s = await scopeOf(journal, 'test');
+  return (await s.store.toolCalls.listSemRows({ ...s.at, threadId, toolName } as never)).map((r: any) => `${r.scopeId}|${r.toolName}`).sort();
+};
+const scan = async (journal: object, plan: SemPlan) => {
+  const s = await scopeOf(journal, 'test');
+  return (await findSemanticCandidate(journal as never, plan, undefined, undefined, semRowSource(s))).kind;
+};
 
 for (const [name, make] of backends) {
-  describe(`semantic key prefixes — ${name}`, () => {
-    it('the prefix is AMBIGUOUS: asking for tool "order" also returns tool "order-cancel"', async () => {
-      const j = await make();
-      await writeSemRecord(j, planOf('th', 'order-cancel', { sku: 'A' }, 'h1'), 'call-1');
-      await writeSemRecord(j, planOf('th', 'order', { sku: 'B' }, 'h2'), 'call-2');
-      const keys = await j.listKeys('xthr:th:sem-order-');
-      expect(keys).toContain(semKey('th', 'order-cancel', 'h1'));
-      expect(keys).toContain(semKey('th', 'order', 'h2'));
+  describe(`semantic records by thread and tool — ${name}`, () => {
+    it('the listing is EXACT: asking for tool "order" returns tool "order" only, never "order-cancel"', async () => {
+      const storage = await make();
+      const j = storage.runs;
+      await writeSem(j, planOf('th', 'order-cancel', { sku: 'A' }, '0000000000000001'));
+      await writeSem(j, planOf('th', 'order', { sku: 'B' }, '0000000000000002'));
+      expect(await listed(j, 'th', 'order-cancel')).toEqual(['th|order-cancel']);
+      expect(await listed(j, 'th', 'order')).toEqual(['th|order']);
     });
 
-    it('and the record-level filter closes it anyway: a cancellation is not a candidate for an order', async () => {
-      const j = await make();
-      await writeSemRecord(j, planOf('th', 'order-cancel', { sku: 'A' }, 'h1'), 'call-1');
-      expect((await findSemanticCandidate(j, planOf('th', 'order', { sku: 'A' }, 'h2'))).kind).toBe('none');
+    it('and the scan agrees: a cancellation is not a candidate for an order, the same tool is (positive control)', async () => {
+      const storage = await make();
+      const j = storage.runs;
+      await writeSem(j, planOf('th', 'order-cancel', { sku: 'A' }, '0000000000000001'));
+      expect(await scan(j, planOf('th', 'order', { sku: 'A' }, '0000000000000002'))).toBe('none');
+      await writeSem(j, planOf('th', 'order', { sku: 'A' }, '0000000000000003'));
+      expect(await scan(j, planOf('th', 'order', { sku: 'A' }, '0000000000000004'))).toBe('suspend');
     });
 
-    // The SECOND door onto the same ambiguity, and the one that crosses the tenancy boundary rather
-    // than the tool one. A thread literally named 'a:sem-order-x' writes to
-    // `xthr:a:sem-order-x:sem-order-<hash>`, which sits under thread 'a''s scan prefix
-    // `xthr:a:sem-order-`. The tool names MATCH here, so the cross-tool filter above cannot help:
-    // only the full-address check (`k !== semKey(plan.threadId, …)`) drops it.
-    //
-    // Added after an audit measured the gap: deleting that check left this file 15/15 green, because
-    // all three tests used a single thread. The source comment says "TWO checks, because neither
-    // implies the other" — and only one of the two was actually held.
-    it('cross-THREAD: a thread whose NAME contains the scan prefix is not a candidate', async () => {
-      const j = await make();
-      await writeSemRecord(j, planOf('a:sem-order-x', 'order', { sku: 'A' }, 'h1'), 'call-1');
-      // The prefix really does reach the other tenant's key — that is correct byte-prefix behavior…
-      expect(await j.listKeys('xthr:a:sem-order-')).toContain(semKey('a:sem-order-x', 'order', 'h1'));
-      // …and the record-level address check is what keeps it out of the candidate set.
-      expect((await findSemanticCandidate(j, planOf('a', 'order', { sku: 'A' }, 'h2'))).kind).toBe('none');
+    it('cross-THREAD: a thread whose NAME contains the other thread and a tool prefix is not a candidate', async () => {
+      const storage = await make();
+      const j = storage.runs;
+      await writeSem(j, planOf('a:sem-order-x', 'order', { sku: 'A' }, '0000000000000001'));
+      expect(await listed(j, 'a:sem-order-x', 'order')).toEqual(['a:sem-order-x|order']);
+      expect(await listed(j, 'a', 'order')).toEqual([]);
+      expect(await scan(j, planOf('a', 'order', { sku: 'A' }, '0000000000000002'))).toBe('none');
+      expect(await scan(j, planOf('a:sem-order-x', 'order', { sku: 'A' }, '0000000000000002'))).toBe('suspend');
     });
 
-    it('listKeys is a BYTE prefix: a glob metacharacter never widens it', async () => {
-      const j = await make();
-      await writeSemRecord(j, planOf('axb', 'tool', { sku: 'A' }, 'h1'), 'c1');
-      await writeSemRecord(j, planOf('a%b', 'tool', { sku: 'A' }, 'h2'), 'c2');
-      await writeSemRecord(j, planOf('a*b', 'tool', { sku: 'A' }, 'h3'), 'c3');
-      // No adapter builds a glob today, so this is a fence for one that would.
-      expect(await j.listKeys('xthr:a*b:sem-tool-')).toEqual([semKey('a*b', 'tool', 'h3')]);
-      // A REGRESSION FENCE, not a held fix, and it is worth saying which: '_' and '%' are LIKE
-      // wildcards, but no adapter builds a LIKE for this — SQLite and Postgres both use a RANGE
-      // (`key >= ? AND key < ?`). No mutation can turn these two red today. They exist so that a
-      // future rewrite to `LIKE prefix || '%'` fails here instead of quietly reading another
-      // tenant's keys.
-      expect(await j.listKeys('xthr:a_b:sem-tool-')).toEqual([]);
-      expect(await j.listKeys('xthr:a%b:sem-tool-')).toEqual([semKey('a%b', 'tool', 'h2')]);
+    it('a thread id is compared as is: a glob or LIKE metacharacter never widens it', async () => {
+      const storage = await make();
+      const j = storage.runs;
+      await writeSem(j, planOf('axb', 'tool', { sku: 'A' }, '0000000000000001'));
+      await writeSem(j, planOf('a%b', 'tool', { sku: 'A' }, '0000000000000002'));
+      await writeSem(j, planOf('a*b', 'tool', { sku: 'A' }, '0000000000000003'));
+      expect(await listed(j, 'a*b', 'tool')).toEqual(['a*b|tool']);
+      expect(await listed(j, 'a_b', 'tool')).toEqual([]);
+      expect(await listed(j, 'a%b', 'tool')).toEqual(['a%b|tool']);
     });
   });
 }

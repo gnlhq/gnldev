@@ -4,10 +4,9 @@ import { describe, it, expect } from 'vitest';
 import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
 import { createStudioApp } from '../../studio/src/server.js';
-import { InMemoryJournal } from '../src/journal.js';
-import { runDurable, resumeRun } from '../src/run.js';
+import { InMemoryJournal, runDurable, resumeRun } from '@gnldev/durable';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
-import type { Guard } from '../src/guard.js';
+import type { Guard } from '@gnldev/durable';
 import { call } from './call.js';
 
 function makeModel() {
@@ -43,6 +42,7 @@ describe('studio embed API', () => {
     expect(counter.charges).toBe(0);
 
     const app = createStudioApp({
+      allowOpenAccess: true,
       reader: journal,
       resume: async (runId, approvals) => {
         const r = await resumeRun(runId, { journal, model: makeModel(), tools: tools(), guard, approvals });

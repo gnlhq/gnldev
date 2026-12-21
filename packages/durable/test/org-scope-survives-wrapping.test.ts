@@ -18,7 +18,11 @@
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import { InMemoryJournal } from '../src/journal.js';
+import { InMemoryStorage } from '../src/in-memory-storage.js';
+import { toJournal } from '../src/storage.js';
 import { withOrg, orgScopeOf } from '../src/organization.js';
+import { runOwnerOf, user } from '../src/run-identity.js';
+import { seedRun, seedModelStep, modelRecord } from './store-seed.js';
 import { runDurable } from '../src/run.js';
 import { gnlTool } from '../src/types.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
@@ -31,7 +35,7 @@ describe('the org marker under wrapping', () => {
     const wrapped = { ...scoped };
     expect(orgScopeOf(wrapped), 'a spread copy forgot which org it belongs to').toBe('acme');
 
-    const logged = { ...scoped, put: (k: string, v: unknown) => scoped.put(k, v) };
+    const logged = { ...scoped, readRun: (id: string) => scoped.readRun(id) };
     expect(orgScopeOf(logged)).toBe('acme');
   });
 
@@ -57,13 +61,17 @@ describe('the org marker under wrapping', () => {
     // The consequence, asserted at the storage layer rather than through the marker.
     const base = new InMemoryJournal();
     const acme = withOrg(base, 'acme');
-    await acme.put('secret', { v: 1 });
+    await seedRun(acme, 'secret', { caller: user('u-acme') });
     const globex = withOrg(base, 'globex');
-    await globex.put('secret', { v: 2 });
+    await seedRun(globex, 'secret', { caller: user('u-globex') });
 
-    expect((await base.listKeys('')).sort()).toEqual(['org:acme:secret', 'org:globex:secret']);
-    expect(await acme.listKeys(''), 'acme can see a key that is not its own').toEqual(['secret']);
-    expect(await acme.get('org:globex:secret')).toBeUndefined();
+    const ownerOf = async (j: object, id: string) => { const o = await runOwnerOf(j as never, id); return o.state === 'owned' && o.owner.kind === 'user' ? o.owner.id : o.state; };
+    expect(await ownerOf(acme, 'secret'), 'each organization holds its own run of that id').toBe('u-acme');
+    expect(await ownerOf(globex, 'secret')).toBe('u-globex');
+    expect((await acme.listRunsPaged!({ limit: 50 })).items.map((r) => r.runId), 'acme can see a run that is not its own').toEqual(['secret']);
+    expect((await acme.listRunsPaged!({ limit: 50, resourceId: 'u-globex' })).items).toEqual([]);
+    expect(await ownerOf(acme, 'org:globex:secret'), 'acme reached globex\'s run through its prefix').toBe('missing');
+    expect(await acme.readRun('org:globex:secret')).toEqual([]);
   });
 
   it('does not end up inside a STORED record', async () => {
@@ -74,11 +82,12 @@ describe('the org marker under wrapping', () => {
     // persisted DATA. That is measured here, against what the store really holds.
     const base = new InMemoryJournal();
     const scoped = withOrg(base, 'acme');
-    await scoped.put('rec', { note: 'hello' });
+    await seedModelStep(scoped, 'rec', modelRecord(10, { note: 'hello' }));
 
-    const raw = await base.get('org:acme:rec');
-    expect(JSON.stringify(raw), 'the org marker reached a stored record').not.toContain('acme');
-    expect(Object.getOwnPropertySymbols(raw as object)).toEqual([]);
+    const entries = await scoped.readRun('rec');
+    expect(JSON.stringify(entries), 'the run holds the record it was given').toContain('hello');
+    expect(JSON.stringify(entries), 'the org marker reached a stored record').not.toContain('acme');
+    for (const e of entries) if (e.value !== null && typeof e.value === 'object') expect(Object.getOwnPropertySymbols(e.value)).toEqual([]);
     // And the wrapper itself still keeps it off the enumerable string keys a serialiser would walk.
     expect(Object.keys(scoped)).not.toContain('orgScope');
   });
@@ -103,9 +112,16 @@ describe('the org marker under wrapping', () => {
         : finalTextResult('done');
     });
 
-    const scoped = withOrg(new InMemoryJournal(), 'acme');
-    const wrapped = { ...scoped, put: (k: string, v: unknown) => scoped.put(k, v) } as never;
-    await runDurable({ runId: 'r1', journal: wrapped, model: model(), tools: { charge }, prompt: 'go' } as never);
+    // The journal the engine runs on is the store-made organization view (a hand-made wrapper has no store port and is
+    // refused by design); the marker surviving a wrapper is pinned by the spread test above.
+    const scoped = withOrg(toJournal(new InMemoryStorage()), 'acme');
+    // A spread copy carries no port, so the engine refuses it before anything runs (PL75d, store/link.ts): it
+    // can no longer reach a provider with a key that lost its organization.
+    const spread = { ...scoped, readRun: (id: string) => scoped.readRun(id) } as never;
+    await expect(runDurable({ runId: 'r0', journal: spread, model: model(), tools: { charge }, prompt: 'go' } as never))
+      .rejects.toMatchObject({ name: 'StorePortMissingError' });
+    expect(seen).toHaveLength(0);
+    await runDurable({ runId: 'r1', journal: scoped, model: model(), tools: { charge }, prompt: 'go' } as never);
 
     expect(seen).toHaveLength(1);
     expect(seen[0], 'the key handed to the provider lost its organization').toContain('org:acme:');

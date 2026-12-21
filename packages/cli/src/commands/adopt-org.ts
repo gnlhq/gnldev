@@ -8,7 +8,7 @@
 // Asking matters more here than in most commands, because the mistake is irreversible. Adopting into
 // a mistyped id moves every row under `org:<typo>:`, and running it again with the correct name fixes
 // NOTHING — those rows now carry a prefix, so they count as already-scoped and are skipped. Measured
-// end to end. `adoptIntoOrg` additionally refuses an id with no `__org__:<id>` registration record,
+// end to end. `adoptIntoOrg` additionally refuses an id the store has not registered (its `organizations` row),
 // which is the check that catches the typo while it is still correctable.
 import type { AdoptIntoOrgResult } from '@gnldev/durable';
 import type { Command } from './types.js';
@@ -38,6 +38,11 @@ export function renderAdoptResult(r: AdoptIntoOrgResult): string[] {
     // `schema_version`, the organization registry, the paid user store — and an operator running a
     // migration is entitled to see what it decided not to touch.
     out.push(dim(`  platform keys left at the root: ${r.skippedPlatformKeys.join(', ')}`));
+  }
+  if (r.resetPositions?.length) {
+    // The root's read positions not carried (the organization's own, if any, is unchanged): its consumers start
+    // from the head of the log and skip what is finished.
+    out.push(dim(`  read positions not carried: ${r.resetPositions.join(', ')}`));
   }
   return out;
 }

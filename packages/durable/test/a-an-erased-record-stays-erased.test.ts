@@ -13,6 +13,9 @@
 // also taken its cancel flag: a-an-erased-run-stays-erased.test.ts (the erasure fence).
 //
 // Postgres runs when GNL_PG_URL is set.
+import { scopeOf } from '../src/store-scope.js';
+import { hookCalls } from './fixtures/hook-writes.js';
+import { windowRowsHolding, windowScopesOnStore } from './store-window-rows.js';
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { stepCountIs } from 'ai';
 import { InMemoryStorage, cancelAgentRun, eraseSubject, subjectRuns, toJournal, type Storage } from '../src/index.js';
@@ -75,10 +78,38 @@ function holdingJournal(inner: Journal) {
   return { journal, arm: (m: (k: string) => boolean) => { armed = m; }, reached: reached.p, release: release.open, died: died.p };
 }
 
+/**
+ * The window's record read held open after it returned — the moment a worker has read it — and a worker that dies at its
+ * next model step once released (what it writes in between is exactly the answered call's own writes). The window's
+ * record is the store's row now: the hold is on `readWindow` of the scope, hooked in place on the journal's store.
+ */
+async function holdingWindow(inner: Journal, scope: { scopeKind: 'thread' | 'request'; scopeId: string }) {
+  let armed = false;
+  let released = false;
+  const reached = gate();
+  const release = gate();
+  const died = gate();
+  await hookCalls(inner, async (c, next) => {
+    if (released && /^steps\.(claim|answer)ModelStep$/.test(c.name)) { died.open(); return new Promise(() => {}); } // the process is gone
+    const key = (c.input as { key?: { scopeKind?: string; scopeId?: string; toolName?: string } } | undefined)?.key;
+    const out = await next();
+    if (armed && c.name === 'toolCalls.readWindow' && key?.scopeKind === scope.scopeKind && key.scopeId === scope.scopeId) { armed = false; reached.open(); await release.p; released = true; }
+    return out;
+  }, { scopeOf });
+  return { journal: inner, arm: () => { armed = true; }, reached: reached.p, release: release.open, died: died.p };
+}
+
 /** Every key whose key or value names the secret. */
 async function holding(journal: Journal, secret: string): Promise<string[]> {
   const out: string[] = [];
-  for (const k of await journal.listKeys!('')) if (k.includes(secret) || JSON.stringify(await journal.get(k) ?? null).includes(secret)) out.push(k);
+  // The runs' entries as the store reads them (`readRun`): an entry whose key or value names the secret.
+  const page = (await (journal as any).listRuns({ limit: 1000 })) as Array<{ runId: string }> | { items: Array<{ runId: string }> };
+  for (const r of Array.isArray(page) ? page : page.items) {
+    for (const e of (await (journal as any).readRun(r.runId)) as Array<{ key: string; value: unknown }>) {
+      if (e.key.includes(secret) || JSON.stringify(e.value ?? null).includes(secret)) out.push(e.key);
+    }
+  }
+  out.push(...(await windowRowsHolding(journal, secret)).map((w) => `window ${w}`));
   return out.sort();
 }
 
@@ -118,13 +149,10 @@ describe.each(STORES)('an erased record stays erased — %s', (_name, make) => {
       const before = executions;
 
       // Her second run: its worker is answered by the record and has just read it.
-      const h = holdingJournal(root);
-      // The record's key: the thread's window, or the request's (`xreq:<run>:args-…`).
-      const recordKey = (k: string) => k.startsWith(window === 'thread' ? `xthr:${thread}:args-` : `xreq:r2-${id}:args-`)
-        && !k.includes(':dup') && !k.includes(':sem') && !k.includes(':owner');
+      const h = await holdingWindow(root, window === 'thread' ? { scopeKind: 'thread', scopeId: thread } : { scopeKind: 'request', scopeId: `r2-${id}` });
       // On the thread window every call of this run is a repeat; on the run window the first call
       // executes, and the repeat is the next model step's call.
-      if (window === 'thread') h.arm(recordKey); else onRepeat = () => { onRepeat = undefined; h.arm(recordKey); };
+      if (window === 'thread') h.arm(); else onRepeat = () => { onRepeat = undefined; h.arm(); };
       const r2 = run(`r2-${id}`, h.journal, 'b').then((v) => v, (e) => e);
       await h.reached;
 
@@ -143,7 +171,7 @@ describe.each(STORES)('an erased record stays erased — %s', (_name, make) => {
       await Promise.race([h.died, r2]);
       expect(executions).toBe(window === 'thread' ? before : 1);
       // The record the call was answered by is not written back.
-      expect(await root.listKeys!(window === 'thread' ? `xthr:${thread}:` : `xreq:r2-${id}:`)).toEqual([]);
+      expect(await windowScopesOnStore(root, window === 'thread' ? { scopeKind: 'thread', scopeId: thread } : { scopeKind: 'request', scopeId: `r2-${id}` })).toEqual([]);
     });
   }
 }, 60_000);

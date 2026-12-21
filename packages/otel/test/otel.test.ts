@@ -6,7 +6,7 @@ import { InMemoryJournal, runDurable, getRunCost } from '@gnldev/durable';
 import { exportRun, traceIdFor } from '../src/index.js';
 
 // Avoid importing 'ai' (not a dep in the otel package): don't pass stopWhen → default stepCountIs(12).
-function mkModel(): any {
+function mkModel(opts: { crashAfterTool?: boolean } = {}): any {
   const usage = { inputTokens: 10, outputTokens: 5, totalTokens: 15 };
   return {
     specificationVersion: 'v2',
@@ -18,6 +18,7 @@ function mkModel(): any {
       if (done === 0) {
         return { content: [{ type: 'tool-call', toolCallId: 'call-c', toolName: 'pay', input: '{}' }], finishReason: 'tool-calls', usage, warnings: [], response: { modelId: 'gpt-test' } };
       }
+      if (opts.crashAfterTool) throw new Error('process died before the final model step');
       return { content: [{ type: 'text', text: 'ok' }], finishReason: 'stop', usage, warnings: [], response: { modelId: 'gpt-test' } };
     },
     doStream: async () => {
@@ -87,20 +88,22 @@ describe('Phase 10 exportRun', () => {
   });
 
   it('crash-proof: partial journal (no final model) → still a valid trace', async () => {
+    // A real run that dies after its first model step and its tool: the journal holds the completed prefix only.
     const j = new InMemoryJournal();
-    await j.put('p:model:0', { content: [{ type: 'tool-call', toolCallId: 'c', toolName: 'pay', input: '{}' }], finishReason: 'tool-calls', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, response: { modelId: 'm' } });
-    await j.put('p:tool:c', { status: 'succeeded', output: { ok: true } });
+    await runDurable({ runId: 'p', journal: j, model: mkModel({ crashAfterTool: true }), tools: { pay: { execute: async () => ({ paid: true }) } }, prompt: 'x' }).catch(() => undefined);
     const exporter = new InMemorySpanExporter();
     const { spans } = await exportRun(j, 'p', { exporter });
+    const names = exporter.getFinishedSpans().map((s) => s.name);
+    expect(names.filter((n) => n === 'llm.generate')).toHaveLength(1); // the first step only: there is no final model step
+    expect(names).toContain('tool.execute');
     expect(spans).toBe(3); // root + 2 (completed prefix)
     expect(exporter.getFinishedSpans().length).toBe(3);
   });
 
   it('timing wired: root span duration > 0 for entries with a ts difference', async () => {
     const j = new InMemoryJournal();
-    await j.put('t:model:0', { content: [], finishReason: 'stop', usage: {} });
-    await new Promise((r) => setTimeout(r, 5));
-    await j.put('t:model:1', { content: [], finishReason: 'stop', usage: {} });
+    // The tool takes a few milliseconds, so the model step before it and the one after it are stamped apart.
+    await runDurable({ runId: 't', journal: j, model: mkModel(), tools: { pay: { execute: async () => { await new Promise((r) => setTimeout(r, 15)); return { paid: true }; } } }, prompt: 'x' });
     const exporter = new InMemorySpanExporter();
     await exportRun(j, 't', { exporter });
     const root = exporter.getFinishedSpans().find((s) => s.name === 'agent.run')!;

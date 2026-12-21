@@ -1,0 +1,1544 @@
+[
+ {
+  "function": "server/src/index.ts#<route container>",
+  "kind": "route-sites",
+  "package": "B1,B15,B2,B6,B8",
+  "why": "12 scan sites inside the route container, the scan names no route; packages listing routes of the file: B1, B15, B2, B6, B8"
+ },
+ {
+  "function": "studio/src/server.ts#<route container>",
+  "kind": "route-sites",
+  "package": "B11,B15,B2,B8",
+  "why": "96 scan sites inside the route container, the scan names no route; packages listing routes of the file: B11, B15, B2, B8"
+ },
+ {
+  "function": "auth-ee/src/store/staff/ops.ts#createUser",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (emailKeyOf), in no list"
+ },
+ {
+  "function": "channels/src/telegram.ts#decide",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (workKeyOf), in no list"
+ },
+ {
+  "function": "channels/src/telegram.ts#handle",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (workKeyOf), in no list"
+ },
+ {
+  "function": "channels/src/telegram.ts#runAndAnswer",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (workKeyOf), in no list"
+ },
+ {
+  "function": "client/src/index.ts#GnlClient.stream",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (replayKey), in no list"
+ },
+ {
+  "function": "durable/src/adoption.ts#<module>",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (execScopePrefix), in no list"
+ },
+ {
+  "function": "durable/src/call-row.ts#readRecordAt",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get), in no list"
+ },
+ {
+  "function": "durable/src/call-standing.ts#sameWork",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (semKey, xidKey), in no list"
+ },
+ {
+  "function": "durable/src/call-standing.ts#willRunAgain",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "durable/src/contract/storage.ts#portOf",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (storePortKey), in no list"
+ },
+ {
+  "function": "durable/src/contract/storage.ts#requireCapability",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (storePortKey), in no list"
+ },
+ {
+  "function": "durable/src/cost.ts#toTraceSpans",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "durable/src/journal.ts#RunRowChanges.noteDelete",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (runRecordKey), in no list"
+ },
+ {
+  "function": "durable/src/journal.ts#listRunsArray",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listRuns), in no list"
+ },
+ {
+  "function": "durable/src/journal.ts#listRunsWhere",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listRunsPaged), in no list"
+ },
+ {
+  "function": "durable/src/journal.ts#runRelationsOf",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (runRecordKey), in no list"
+ },
+ {
+  "function": "durable/src/liveness.ts#journalNow",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (now), in no list"
+ },
+ {
+  "function": "durable/src/memory-layout.ts#align",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (rowKey), in no list"
+ },
+ {
+  "function": "durable/src/model.ts#planJournalRun",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "durable/src/model.ts#planOrganization",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (orgPrefix), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#listRuns",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listRuns), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#orgSpaceSql",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (orgPrefix), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.applyBatch",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (applyBatch), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.deletePrefix",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (deletePrefix), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.get",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.getCounters",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (getCounters), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.getMany",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (getMany), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.incrBy",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (incrBy), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.listKeys",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listKeys), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.listOwnerRecords",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listOwnerRecords), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.listStaleRuns",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listStaleRuns), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.now",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (now), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.put",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (put), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.putIfAbsent",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (putIfAbsent), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.putIfMatch",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (putIfMatch), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.readRange",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRange), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#out.readRun",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "durable/src/organization.ts#walkRunPages",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listRunsPaged), in no list"
+ },
+ {
+  "function": "durable/src/process-liveness.ts#isAlive",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (procLockKey), in no list"
+ },
+ {
+  "function": "durable/src/process-liveness.ts#open",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (procLockKey), in no list"
+ },
+ {
+  "function": "durable/src/ready-hold.ts#reclaimReady",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (deferReady, heldReady), in no list"
+ },
+ {
+  "function": "durable/src/ready-hold.ts#takeReadyHeld",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (takeReady), in no list"
+ },
+ {
+  "function": "durable/src/retention.ts#purgeCrossRunClaims",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (orgPrefix), in no list"
+ },
+ {
+  "function": "durable/src/retention.ts#purgeResourceOnStore",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listThreads), in no list"
+ },
+ {
+  "function": "durable/src/retention.ts#sweepScopesOf",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (orgPrefix), in no list"
+ },
+ {
+  "function": "durable/src/run-tombstone.ts#journalTombstoneKeys",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get, listKeys, readRange), in no list"
+ },
+ {
+  "function": "durable/src/run-tombstone.ts#value",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get), in no list"
+ },
+ {
+  "function": "durable/src/run.ts#completionThread",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (producedHalfKey, userHalfKey), in no list"
+ },
+ {
+  "function": "durable/src/run.ts#inheritThreadTaint",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (getWorkingMemory), in no list"
+ },
+ {
+  "function": "durable/src/run.ts#prepareMemoryContext",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (getMessages, getWorkingMemory), in no list"
+ },
+ {
+  "function": "durable/src/run.ts#recordAnswer",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (runKeys.tool), in no list"
+ },
+ {
+  "function": "durable/src/run.ts#recordOf",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (runKeys.tool), in no list"
+ },
+ {
+  "function": "durable/src/run.ts#writeAheadOnStore",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (userHalfKey), in no list"
+ },
+ {
+  "function": "durable/src/side-rows.ts#list",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (semKey), in no list"
+ },
+ {
+  "function": "durable/src/side-rows.ts#rowXidAsItsCallSays",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (xidKey), in no list"
+ },
+ {
+  "function": "durable/src/side-rows.ts#xidRowCell",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (xidKey), in no list"
+ },
+ {
+  "function": "durable/src/storage.ts#j.applyBatch",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (applyBatch), in no list"
+ },
+ {
+  "function": "durable/src/storage.ts#j.deletePrefix",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (deletePrefix), in no list"
+ },
+ {
+  "function": "durable/src/storage.ts#j.get",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get), in no list"
+ },
+ {
+  "function": "durable/src/storage.ts#j.getCounters",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (getCounters), in no list"
+ },
+ {
+  "function": "durable/src/storage.ts#j.incrBy",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (incrBy), in no list"
+ },
+ {
+  "function": "durable/src/storage.ts#j.listKeys",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listKeys), in no list"
+ },
+ {
+  "function": "durable/src/storage.ts#j.listRuns",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listRuns), in no list"
+ },
+ {
+  "function": "durable/src/storage.ts#j.listRunsPaged",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listRuns), in no list"
+ },
+ {
+  "function": "durable/src/storage.ts#j.now",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (now), in no list"
+ },
+ {
+  "function": "durable/src/storage.ts#j.put",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (put), in no list"
+ },
+ {
+  "function": "durable/src/storage.ts#j.putIfAbsent",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (putIfAbsent), in no list"
+ },
+ {
+  "function": "durable/src/storage.ts#j.putIfMatch",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (putIfMatch), in no list"
+ },
+ {
+  "function": "durable/src/storage.ts#j.readRun",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "durable/src/store-run-view.ts#entries",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "durable/src/store-run-view.ts#journalIdOf",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (orgPrefix), in no list"
+ },
+ {
+  "function": "durable/src/store-run-view.ts#runPageWithStore",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listRuns), in no list"
+ },
+ {
+  "function": "durable/src/store-run-view.ts#runTarget",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (orgPrefix), in no list"
+ },
+ {
+  "function": "durable/src/store-run-view.ts#withStoreEntries",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "durable/src/store/admission/ops.ts#listRuns",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listRuns), in no list"
+ },
+ {
+  "function": "durable/src/store/cancel/paths.ts#cascadeOne",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/cancel/paths.ts#eraseRunsPath",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/cancel/paths.ts#purgePath",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/cancel/paths.ts#remove",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/cancel/paths.ts#removeOne",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/cancel/paths.ts#runTreePath",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/cancel/paths.ts#settledView",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/events/mongo.ts#acknowledge",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (rowKey), in no list"
+ },
+ {
+  "function": "durable/src/store/events/mongo.ts#fail",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (rowKey), in no list"
+ },
+ {
+  "function": "durable/src/store/events/mongo.ts#giveBack",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (rowKey), in no list"
+ },
+ {
+  "function": "durable/src/store/events/mongo.ts#readTaken",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (rowKey), in no list"
+ },
+ {
+  "function": "durable/src/store/events/mongo.ts#renew",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (rowKey), in no list"
+ },
+ {
+  "function": "durable/src/store/events/mongo.ts#take",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (rowKey), in no list"
+ },
+ {
+  "function": "durable/src/store/keys.ts#resolveKeyRing",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/lineage/ops.ts#rolloverRun",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "durable/src/store/memory/mongo-builders.ts#builderAnswer",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (builderLateKey), in no list"
+ },
+ {
+  "function": "durable/src/store/memory/ops.ts#ops.putObservations",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (putObservations), in no list"
+ },
+ {
+  "function": "durable/src/store/memory/sql-builders.ts#builderAnswer",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (builderLateKey), in no list"
+ },
+ {
+  "function": "durable/src/store/messages/ops.ts#append",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (append), in no list"
+ },
+ {
+  "function": "durable/src/store/messages/ops.ts#retractBatch",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (retractBatch), in no list"
+ },
+ {
+  "function": "durable/src/store/metrics/mongo.ts#countScores",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (agentKey), in no list"
+ },
+ {
+  "function": "durable/src/store/metrics/ops.ts#readDailyScores",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (gateKey), in no list"
+ },
+ {
+  "function": "durable/src/store/metrics/ops.ts#readDailyStats",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (gateKey), in no list"
+ },
+ {
+  "function": "durable/src/store/metrics/rules.ts#endingCount",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (agentKey), in no list"
+ },
+ {
+  "function": "durable/src/store/metrics/rules.ts#scoreValues",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (agentKey), in no list"
+ },
+ {
+  "function": "durable/src/store/metrics/sql.ts#countScores",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (agentKey), in no list"
+ },
+ {
+  "function": "durable/src/store/queue/ops.ts#birthBatchItem",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (gateItemKey), in no list"
+ },
+ {
+  "function": "durable/src/store/queue/ops.ts#enqueueJob",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (gateOwnerKey), in no list"
+ },
+ {
+  "function": "durable/src/store/queue/ops.ts#keyOf",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (gateOwnerKey), in no list"
+ },
+ {
+  "function": "durable/src/store/queue/ops.ts#moveJob",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (gateOwnerKey), in no list"
+ },
+ {
+  "function": "durable/src/store/queue/ops.ts#planBatch",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (gateItemKey), in no list"
+ },
+ {
+  "function": "durable/src/store/queue/ops.ts#purgeBatch",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (gateItemKey), in no list"
+ },
+ {
+  "function": "durable/src/store/queue/ops.ts#reportBatch",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (gateItemKey), in no list"
+ },
+ {
+  "function": "durable/src/store/reads/metrics-ops.ts#readMetricsCounter",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (getCounters), in no list"
+ },
+ {
+  "function": "durable/src/store/reads/mongo.ts#executions",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (awaitsKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/reads/mongo.ts#pending",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (awaitsKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/reads/ops.ts#readRun",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "durable/src/store/reads/pending-ops.ts#callOf",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "durable/src/store/reads/records-ops.ts#readRunSeed",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "durable/src/store/reads/sql.ts#executions",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (awaitsKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/reads/sql.ts#pending",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (awaitsKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/records/ops.ts#decided",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/records/ops.ts#networkRecord",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (networkStepKey), in no list"
+ },
+ {
+  "function": "durable/src/store/records/ops.ts#readIncidents",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (list), in no list"
+ },
+ {
+  "function": "durable/src/store/records/ops.ts#readNetworkRecord",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (networkStepKey, read), in no list"
+ },
+ {
+  "function": "durable/src/store/records/ops.ts#readProcessorReports",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (list), in no list"
+ },
+ {
+  "function": "durable/src/store/records/ops.ts#readScoreMemos",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (list), in no list"
+ },
+ {
+  "function": "durable/src/store/records/ops.ts#recordNetworkVeto",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (networkStepKey), in no list"
+ },
+ {
+  "function": "durable/src/store/records/ops.ts#scoreMemo",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/scheduler/ops.ts#eraseOwnerTriggers",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (gateOwnerKey), in no list"
+ },
+ {
+  "function": "durable/src/store/scheduler/ops.ts#listTriggers",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (list), in no list"
+ },
+ {
+  "function": "durable/src/store/scheduler/ops.ts#readTrigger",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/scheduler/ops.ts#refIn",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (gateOwnerKey), in no list"
+ },
+ {
+  "function": "durable/src/store/scheduler/ops.ts#registerTrigger",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (gateOwnerKey, read), in no list"
+ },
+ {
+  "function": "durable/src/store/scheduler/ops.ts#removeTrigger",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/scheduler/paths.ts#birthPath",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "durable/src/store/scheduler/paths.ts#entryPath",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/scheduler/paths.ts#pausePath",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/scheduler/paths.ts#resumePath",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (read), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/mongo.ts#adopt",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/mongo.ts#answer",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/mongo.ts#answerFilter",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/mongo.ts#bareIfAbsent",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/mongo.ts#charge",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/mongo.ts#claim",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/mongo.ts#lateIn",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (modelStepKey), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/mongo.ts#readRun",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (toolEntryKey), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/mongo.ts#readStep",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/mongo.ts#renew",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/mongo.ts#settle",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/mongo.ts#stepIn",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/mongo.ts#stepKeyOf",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (modelStepKey), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/ops.ts#readRun",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/sql.ts#adopt",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (modelStepKey), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/sql.ts#answer",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (modelStepKey), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/sql.ts#charge",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (modelStepKey), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/sql.ts#claim",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (modelStepKey, stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/sql.ts#insertBareStepIn",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/sql.ts#lateIn",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (modelStepKey), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/sql.ts#partial",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (modelStepKey), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/sql.ts#readRun",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (toolEntryKey), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/sql.ts#readStep",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (modelStepKey), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/sql.ts#renew",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (modelStepKey, stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/sql.ts#settle",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (modelStepKey, stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/sql.ts#stepIn",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/steps/sql.ts#stepKeyOf",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (modelStepKey), in no list"
+ },
+ {
+  "function": "durable/src/store/tool-calls/side-ops.ts#commitSemProvisional",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (semKey), in no list"
+ },
+ {
+  "function": "durable/src/store/tool-calls/side-ops.ts#removeSemProvisional",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (semKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/calls.ts#planRunCalls",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (bareKey, scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/events.ts#moveLegacyEvents",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (markerKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/journal-log.ts#readJournalLogDated",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/metrics.ts#carryCounters",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/metrics.ts#carryMarks",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/metrics.ts#carryUsage",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/metrics.ts#runMarks",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (agentKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/pins-ledger.ts#hasLegacyPins",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/pins-ledger.ts#moveLegacyIdemLedger",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/pins-ledger.ts#moveLegacyMcpPins",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/request-totals.ts#moveLegacyRequestTotals",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/runs.ts#insertMongo",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (modelStepKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/runs.ts#insertSql",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (modelStepKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/runs.ts#planRun",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/runs.ts#rootOf",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/settings.ts#moveLegacyAgents",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/settings.ts#singleDocuments",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/threads.ts#placeOfThread",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/threads.ts#scoped",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/triggers.ts#fireAt",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/triggers.ts#moveLegacyTriggers",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/windows.ts#moveLegacyWindows",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/workflow.ts#<module>",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (runRecordPrefix), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/workflow.ts#planWorkflow",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/working-memory.ts#hasCurrent",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/upgrade/working-memory.ts#placeOf",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (scopedKey), in no list"
+ },
+ {
+  "function": "durable/src/store/workflow/ops.ts#listRuns",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (list), in no list"
+ },
+ {
+  "function": "durable/src/store/workflow/ops.ts#markFallback",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/store/workflow/ops.ts#ref",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (stepKeyOf), in no list"
+ },
+ {
+  "function": "durable/src/subject-view.ts#getMessages",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (getMessages), in no list"
+ },
+ {
+  "function": "durable/src/subject-view.ts#own",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listThreads), in no list"
+ },
+ {
+  "function": "durable/src/subject-view.ts#withSubjectMemory",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (getWorkingMemory), in no list"
+ },
+ {
+  "function": "evals/src/trajectory.ts#scoreTrajectory",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "experiment/src/attribution.ts#v",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (coalitionKey), in no list"
+ },
+ {
+  "function": "lab/src/best-form.ts#bestForm",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (coalitionKey), in no list"
+ },
+ {
+  "function": "lab/src/explain-run.ts#explainRun",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (coalitionKey), in no list"
+ },
+ {
+  "function": "lab/src/explain-run.ts#half",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (coalitionKey), in no list"
+ },
+ {
+  "function": "lab/src/word-shares.ts#shapleyVariance",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (coalitionKey), in no list"
+ },
+ {
+  "function": "lab/src/word-shares.ts#wordShares",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (coalitionKey), in no list"
+ },
+ {
+  "function": "memory/src/message-list.ts#MessageList.bySource",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get), in no list"
+ },
+ {
+  "function": "memory/src/message-list.ts#MessageList.toModelMessages",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get), in no list"
+ },
+ {
+  "function": "memory/src/observational.ts#execute",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (recall), in no list"
+ },
+ {
+  "function": "otel/src/index.ts#exportRun",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "rag/src/chroma-vector-store.ts#filterClauses",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (metaKey), in no list"
+ },
+ {
+  "function": "rag/src/chroma-vector-store.ts#toMeta",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (metaKey), in no list"
+ },
+ {
+  "function": "rag/src/ingest.ts#ingestDocuments",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (partitionKey), in no list"
+ },
+ {
+  "function": "rag/src/qdrant-vector-store.ts#QdrantVectorStore.delete",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (metaKey), in no list"
+ },
+ {
+  "function": "rag/src/qdrant-vector-store.ts#QdrantVectorStore.query",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (metaKey), in no list"
+ },
+ {
+  "function": "rag/src/qdrant-vector-store.ts#toPayload",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (metaKey), in no list"
+ },
+ {
+  "function": "rag/src/search-vector-store.ts#filterClauses",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (metaKey), in no list"
+ },
+ {
+  "function": "rag/src/search-vector-store.ts#toDoc",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (metaKey), in no list"
+ },
+ {
+  "function": "rag/src/search-vector-store.ts#valueTerm",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (metaKey), in no list"
+ },
+ {
+  "function": "rag/src/weaviate-vector-store.ts#filterClauses",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (metaKey), in no list"
+ },
+ {
+  "function": "rag/src/weaviate-vector-store.ts#toProps",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (metaKey), in no list"
+ },
+ {
+  "function": "server/src/index.ts#probeReady",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get), in no list"
+ },
+ {
+  "function": "studio-ui/src/views/Lab.tsx#Capsule",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (answerKey), in no list"
+ },
+ {
+  "function": "studio-ui/src/views/Lab.tsx#play",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (answerKey), in no list"
+ },
+ {
+  "function": "studio-ui/src/views/Playground.tsx#doDelete",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (deleteThread), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#delete",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (put), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#deleteOrganization",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (list), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#feed",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listRuns), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#get",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#getMany",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (getMany), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#keepLabExperiment",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (labExperimentPrefix, put), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#list",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get, list, listKeys), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#listOrganizations",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get, getCounters, listRuns), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#listRunsPaged",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listRunsPaged), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#makeAgentStore",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (deletePrefix, get, listKeys, put), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#managedOverrides",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#orgExists",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listRunsPaged, orgPrefix), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#put",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (put), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#readCheapEventsSignal",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listRunsPaged), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#reader.listRuns",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listRuns), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#reader.readRun",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (readRun), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#runManaged",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get, runRecordKey), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#runVisible",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (get), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#set",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (put), in no list"
+ },
+ {
+  "function": "studio/src/server.ts#suspendedRuns",
+  "kind": "unlisted",
+  "package": "",
+  "why": "selected by the static scan (listRuns, listRunsPaged), in no list"
+ },
+ {
+  "function": "auth-ee/src/license.ts#?",
+  "kind": "vague",
+  "package": "B10",
+  "why": "B10: \"the seat count's store reads and writes\" (license.ts), no names"
+ },
+ {
+  "function": "durable/src/contract/storage.ts#?",
+  "kind": "vague",
+  "package": "B11",
+  "why": "B11: \"the MetaStore implementations' calls (:719)\" (contract/storage.ts), no names"
+ },
+ {
+  "function": "durable/src/contract/storage.ts#?",
+  "kind": "vague",
+  "package": "B12",
+  "why": "B12: \"the MemoryStore port's implementations (:196)\" (contract/storage.ts), no names"
+ },
+ {
+  "function": "durable/src/journal.ts#?",
+  "kind": "vague",
+  "package": "B15",
+  "why": "B15: \"the run listings :921-1023\" (journal.ts), no names beyond runPages, isRunRecorded, asReaderJournal"
+ },
+ {
+  "function": "durable/src/model.ts#?",
+  "kind": "vague",
+  "package": "B11",
+  "why": "B11: \"the person record keys' callers (:473-488, IN2)\" (model.ts), no names"
+ },
+ {
+  "function": "durable/src/organization.ts#?",
+  "kind": "vague",
+  "package": "B2",
+  "why": "B2: \"the registration functions of :85-321\" (organization.ts), no names"
+ },
+ {
+  "function": "otel/src/index.ts#?",
+  "kind": "vague",
+  "package": "B15",
+  "why": "B15: \"otel/src: its metrics export\" (otel), no names"
+ },
+ {
+  "function": "server/src/index.ts#?",
+  "kind": "vague",
+  "package": "B11",
+  "why": "B11: \"the audit line (:1461)\" (server/index.ts), no name"
+ },
+ {
+  "function": "studio/src/server.ts#?",
+  "kind": "vague",
+  "package": "B11",
+  "why": "B11: \"the suggestion endpoints\" (studio/server.ts), no names"
+ },
+ {
+  "function": "studio/src/server.ts#?",
+  "kind": "vague",
+  "package": "B14",
+  "why": "B14: \"the lines around a person's deletion\" (studio/server.ts), no names"
+ },
+ {
+  "function": "studio/src/server.ts#?",
+  "kind": "vague",
+  "package": "B15",
+  "why": "B15: \"the live feed\" (studio/server.ts), no name"
+ },
+ {
+  "function": "studio/src/server.ts#?",
+  "kind": "vague",
+  "package": "B16",
+  "why": "B16: \"the lab routes and studioApiApp/.../runs/:id/score\" (studio/server.ts), no names"
+ },
+ {
+  "function": "studio/src/server.ts#?",
+  "kind": "vague",
+  "package": "B2",
+  "why": "B2: \"the budget alert\", \"the workflow store /workflows and the agent store routes\" (studio/server.ts), no names"
+ },
+ {
+  "function": "studio/src/server.ts#?",
+  "kind": "vague",
+  "package": "B9",
+  "why": "B9: \"the scheduler view's routes\" (studio/server.ts), no names"
+ }
+]

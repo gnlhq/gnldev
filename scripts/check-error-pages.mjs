@@ -52,6 +52,7 @@ const SOURCES = [
     REQUEST_ERROR_CODES: (cls) => `request shape (${cls})`,
     ADOPTION_ERROR_CODES: (cls) => `adoption (${cls})`,
     DRAIN_ERROR_CODES: (cls) => `drain (${cls})`,
+    UPGRADE_ERROR_CODES: (cls) => `upgrade (${cls})`,
     APPROVAL_ERROR_CODES: (cls) => `approval authority (${cls})`,
     VISIBILITY_ERROR_CODES: (cls) => `visibility (${cls})`,
   } },

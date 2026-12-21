@@ -12,22 +12,23 @@
 //     r-a1f  a fork of r-a1;  r-a1n  its rollover (both on t-a)
 //     messages, thread working memory, observations, an observation vector, om:/mem:/sem: journal state
 //   person ayse, no thread: r-a3 (with its own sub-agent child)
-//   ayse's person-keyed records (lesson:res:, xid:res:), her working memory, her document, her owned job
+//   ayse's person-keyed records (her lesson row, xid:res:), her working memory, her document, her owned job
 //   person bob, thread t-b: r-b1, his document and job — what an erasure of ayse must not touch
 //   root only: a platform meta key and an ordinary one (what adoptIntoOrg must and must not move)
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { newDb, DataType } from 'pg-mem';
 import pg from 'pg';
 import { z } from 'zod';
 import {
-  InMemoryStorage, createGnl, user, withOrgStorage, toJournal, forkRun, rolloverRun, gnlTool, ownedPrefix, semanticLogKey, memKey,
-  workingMemoryScope, VECTOR_ALL_PARTITIONS, ORG_RECORD_PRE, type Storage, inMemoryLiveness,
+  InMemoryStorage, createGnl, user, withOrgStorage, toJournal, forkRun, rolloverRun, gnlTool, ownedPrefix,
+  workingMemoryScope, VECTOR_ALL_PARTITIONS, type Storage,
 } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { PostgresStorage } from '@gnldev/durable/postgres';
 import { memoryPreset } from '../src/index.js';
+import { registerOrganizationOnStore } from '@gnldev/durable';
+import { convOf, lessonsOnStore, putLessonOnStore } from './store-rows.js';
 
 (globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
 const usage = { inputTokens: { total: 1, text: 1 }, outputTokens: { total: 1, text: 1, reasoning: undefined }, totalTokens: 2 };
@@ -76,7 +77,7 @@ export function scopeOf(storage: Storage, org?: string) {
 
 /** The world in one scope (root, or an organization's view). Same ids in both. */
 export async function world(storage: Storage, org?: string): Promise<void> {
-  if (org) await toJournal(storage.runs).put(`${ORG_RECORD_PRE}${org}`, { id: org });
+  if (org) await registerOrganizationOnStore(toJournal(storage.runs), org);
   else { await storage.meta!.set('__eeuser__:u1', 'platform'); await storage.meta!.set('app-setting', 'data'); }
   const { view, memory, gnl, journal: J } = scopeOf(storage, org);
   const ayse = user('ayse', org);
@@ -87,18 +88,15 @@ export async function world(storage: Storage, org?: string): Promise<void> {
   await rolloverRun(J as any, 'r-a1', { newRunId: 'r-a1n' } as any);
   await gnl.run('main', { runId: 'r-a3', prompt: 'SUB no thread', caller: ayse }); // thread-less, with a child
   await gnl.run('main', { runId: 'r-b1', prompt: 'hi', threadId: 't-b', caller: user('bob', org) });
-  // Memory-side state of t-a.
-  await view.memory!.setWorkingMemory(workingMemoryScope.thread('t-a'), { wm: 'AYSE-THREAD-WM' });
-  await view.memory!.setWorkingMemory(workingMemoryScope.resource('ayse'), { wm: 'AYSE-RES-WM' });
-  await view.memory!.putObservations('t-a', [{ id: 'o1', text: 'AYSE-OBS', fromSeq: 0, toSeq: 1 } as any]);
-  await memory.indexObservationVector('t-a', 0, 1, { id: 'o1', text: 'AYSE-OBS-VEC', fromSeq: 0, toSeq: 1, threadId: 't-a' });
-  await J.put('om:t-a:observedSeq', 1);
-  await J.put('om:t-a:proc:observe:0', { text: 'AYSE-OBSERVER-OUTPUT' });
-  await J.put(memKey('t-a', 'working'), { wm: 'AYSE-BASIC' }); // a journal-kept (BasicMemory) leaf beside it
-  await J.put(semanticLogKey('t-a'), { log: 'AYSE-SEM' });
+  // Memory-side state of t-a, written through the store (the rows AgentMemory keeps): thread working memory, a person's
+  // working memory, one observation committed over [1, 2] (it moves the thread's observed position with it).
+  const c = await convOf(view);
+  await c.memory.setWorkingMemory({ ...c.at, key: workingMemoryScope.thread('t-a'), data: { wm: 'AYSE-THREAD-WM' } });
+  await c.memory.setWorkingMemory({ ...c.at, key: workingMemoryScope.resource('ayse'), data: { wm: 'AYSE-RES-WM' } });
+  await c.memory.commitObservation({ ...c.at, threadId: 't-a', n: 0, fromSeq: 1, toSeq: 2, text: 'AYSE-OBS', sourceSeqs: [1, 2] });
+  await memory.indexObservationVector('t-a', 0, 1, { id: 'obs-0', text: 'AYSE-OBS-VEC', fromSeq: 1, toSeq: 2, threadId: 't-a' });
   // Person-keyed families.
-  await J.put('lesson:res:ayse:L1', { text: 'AYSE-LESSON' });
-  await J.put('xid:res:ayse:pay:0123456789abcdef', { toolName: 'pay' });
+  await putLessonOnStore(view, 'ayse', 'L1', { text: 'AYSE-LESSON' }); // her lesson: a `person_records` row of the store
   // Documents and owned work.
   await view.vectors!.upsert([{ id: 'doc-a', text: 'AYSE-DOC', embedding: [1, 0, 0], owner: 'ayse' }, { id: 'doc-b', text: 'BOB-DOC', embedding: [1, 0, 0], owner: 'bob' }]);
   await storage.work!.append('jobs', { job: 'AYSE-JOB' }, `${ownedPrefix({ resourceId: 'ayse', ...(org ? { orgId: org } : {}) })}j1`);
@@ -111,7 +109,7 @@ export async function bothWorlds(storage: Storage): Promise<void> {
   await world(storage, 'acme');
 }
 
-export interface Backend { name: string; storage: Storage; raw: () => Promise<string[]> }
+export interface Backend { name: string; storage: Storage }
 const THREADS = ['t-a', 't-b', 'org:acme:t-a', 'org:acme:t-b', 'org:acme2:t-a', 'org:acme2:t-b'];
 const PEOPLE = ['ayse', 'bob', 'org:acme:ayse', 'org:acme:bob', 'org:acme2:ayse', 'org:acme2:bob'];
 const scoped = (k: string, f: (rest: string) => string) => { const m = /^(org:[^:]+:)(.*)$/.exec(k); return m ? `${m[1]}${f(m[2]!)}` : f(k); };
@@ -125,8 +123,6 @@ export async function dump(b: Backend): Promise<string[]> {
   const s = b.storage;
   const J: any = toJournal(s.runs);
   const out: string[] = [];
-  // Counter rows: InMemory's listKeys reports them, the SQL adapters' does not (gnl_counters) — compared as rows below.
-  for (const k of await J.listKeys('')) if (!/^(org:[^:]+:)?(__metrics__:|__usage__)/.test(k)) out.push(`j ${k}`);
   let cursor: string | undefined;
   do {
     const p = await J.listRunsPaged({ limit: 500, ...(cursor ? { cursor } : {}) });
@@ -134,68 +130,60 @@ export async function dump(b: Backend): Promise<string[]> {
     for (const r of p.items) out.push(`run ${r.runId} ${r.status} thread=${r.threadId ?? '-'} person=${r.resourceId ?? '-'} entries=${(await J.readRun(r.runId)).length}`);
     cursor = p.nextCursor;
   } while (cursor);
-  for (const t of THREADS) {
-    if (await s.memory!.getThread(t)) out.push(`thread ${t}`);
-    // Presence, not count: pg-mem's message count differs from the real stores' for the same world.
-    if ((await s.memory!.getMessages(t, { limit: 1000 })).items.length) out.push(`messages ${t}`);
-    if ((await s.memory!.getObservations(t)).length) out.push(`observations ${t}`);
-    const wmKey = scoped(t, workingMemoryScope.thread);
-    if ((await s.memory!.getWorkingMemory(wmKey)) !== undefined) out.push(`wm ${wmKey}`);
-  }
-  for (const p of PEOPLE) {
-    const wmKey = scoped(p, workingMemoryScope.resource);
-    if ((await s.memory!.getWorkingMemory(wmKey)) !== undefined) out.push(`wm ${wmKey}`);
+  // The conversation rows are the STORE's, read per scope (the root's, and each organization's view); named from the
+  // root's vantage (`org:acme:t-a`), as the legacy memory port named them.
+  for (const [org, p] of [['', ''], ['acme', 'org:acme:'], ['acme2', 'org:acme2:']] as const) {
+    const c = await convOf(org ? withOrgStorage(s, org) : s);
+    for (const t of ['t-a', 't-b']) {
+      if (await c.memory.getThread({ ...c.at, threadId: t })) out.push(`thread ${p}${t}`);
+      // Presence, not count: the stores' message counts differ for the same world.
+      if ((await c.messages.readMessages({ ...c.at, threadId: t })).length) out.push(`messages ${p}${t}`);
+      if ((await c.memory.getObservations({ ...c.at, threadId: t })).length) out.push(`observations ${p}${t}`);
+      if ((await c.memory.getWorkingMemory({ ...c.at, key: workingMemoryScope.thread(t) })) !== undefined) out.push(`wm ${p}${workingMemoryScope.thread(t)}`);
+    }
+    for (const person of ['ayse', 'bob']) {
+      if ((await c.memory.getWorkingMemory({ ...c.at, key: workingMemoryScope.resource(person) })) !== undefined) out.push(`wm ${p}${workingMemoryScope.resource(person)}`);
+    }
+    for (const l of await lessonsOnStore(org ? withOrgStorage(s, org) : s)) out.push(`lesson ${p}${l}`);
+    if (org) {
+      for (const t of await c.memory.listAllThreads({ ...c.at })) out.push(`view ${org} lists thread ${t.id}`);
+      for (const t of ['t-a', 't-b']) if ((await c.messages.readMessages({ ...c.at, threadId: t })).length) out.push(`view ${org} reads messages ${t}`);
+    }
   }
   for (const v of await s.vectors!.query([1, 0, 0], 1000, { [VECTOR_ALL_PARTITIONS]: true } as any)) out.push(`vec ${v.id} ${v.text}`);
   for (const ns of ['jobs', 'org:acme:jobs', 'org:acme2:jobs']) for (const r of (await s.work!.list(ns, { limit: 1000 })).items) out.push(`work ${ns} ${r.id}`);
-  for (const org of ['acme', 'acme2']) {
-    const v = withOrgStorage(s, org).memory!;
-    for (const t of (await v.listThreads({ limit: 1000 })).items) out.push(`view ${org} lists thread ${t.id}`);
-    for (const t of ['t-a', 't-b']) if ((await v.getMessages(t, { limit: 1000 })).items.length) out.push(`view ${org} reads messages ${t}`);
-  }
-  out.push(...(await b.raw()));
+  out.push(...(await storeRows(s)));
   return [...new Set(out)].sort();
 }
 
-/** Every row of every store table, in one format for all stores (identities only). */
-function sqlRaw(all: (sql: string) => Promise<any[]>): () => Promise<string[]> {
-  return async () => {
-    const out: string[] = [];
-    for (const r of await all('SELECT run_id, thread_id, resource_id, status FROM gnl_runs')) out.push(`row runs ${r.run_id} ${r.status} t=${r.thread_id ?? 'NULL'} p=${r.resource_id ?? 'NULL'}`);
-    for (const r of await all('SELECT DISTINCT key FROM gnl_counters')) out.push(`row counters ${r.key}`);
-    for (const r of await all('SELECT id, resource_id, deleted_at FROM gnl_threads')) out.push(`row threads ${r.id} id=${r.id} p=${r.resource_id} ${r.deleted_at == null ? 'live' : 'deleted'}`);
-    for (const r of await all('SELECT DISTINCT thread_id FROM gnl_messages')) out.push(`row messages ${r.thread_id}`);
-    for (const r of await all('SELECT scope_id FROM gnl_working_memory')) out.push(`row wm ${r.scope_id}`);
-    for (const r of await all('SELECT thread_id FROM gnl_observations')) out.push(`row obs ${r.thread_id}`);
-    for (const r of await all('SELECT DISTINCT thread_id FROM gnl_message_batches')) out.push(`row batches ${r.thread_id}`);
-    for (const r of await all('SELECT id, namespace FROM gnl_vectors')) out.push(`row vectors ${r.id} ns=${r.namespace ?? 'NULL'}`);
-    for (const r of await all('SELECT ns, id FROM gnl_work_log')) out.push(`row worklog ${r.ns} ${r.id}`);
-    for (const r of await all('SELECT key FROM gnl_work_kv')) out.push(`row workkv ${r.key}`);
-    for (const r of await all('SELECT k FROM gnl_meta')) if (r.k !== 'schema_version') out.push(`row meta ${r.k}`);
-    return out;
-  };
-}
-/** The same rows out of InMemoryStorage's maps. Its runs have no table: the `run` lines are its rows. */
-function memRaw(s: InMemoryStorage): () => Promise<string[]> {
-  return async () => {
-    const m = s.memory as any, j = (s.runs as any).journal, v = s.vectors as any, w = s.work as any;
-    const out: string[] = [];
-    for (const k of (j.counters as Map<string, unknown>).keys()) out.push(`row counters ${k}`);
-    for (const [k, t] of m.threads as Map<string, any>) out.push(`row threads ${k} id=${t.id} p=${t.resourceId} ${t.deletedAt ? 'deleted' : 'live'}`);
-    for (const [k, rows] of m.messages as Map<string, any[]>) if (rows.length) out.push(`row messages ${k}`);
-    for (const k of (m.wm as Map<string, unknown>).keys()) out.push(`row wm ${k}`);
-    for (const [k, o] of m.obs as Map<string, any[]>) if (o.length) out.push(`row obs ${k}`);
-    for (const [k, bs] of m.batches as Map<string, Map<string, unknown>>) if (bs.size) out.push(`row batches ${k}`);
-    for (const it of (v.byId as Map<string, any>).values()) out.push(`row vectors ${it.id} ns=${it.namespace ?? 'NULL'}`);
-    for (const [ns, recs] of w.logs as Map<string, any[]>) for (const r of recs) out.push(`row worklog ${ns} ${r.id}`);
-    for (const k of (w.kv as Map<string, unknown>).keys()) out.push(`row workkv ${k}`);
-    for (const k of ((s.meta as any).m as Map<string, unknown>).keys()) out.push(`row meta ${k}`);
-    return out;
-  };
+/**
+ * Every row of every store table, in one format for all stores: the row's IDENTITY columns only (ids, keys, kinds, states, sequence
+ * numbers; no values, times, digests or the per-store random ids), `row <table> col=val …`, null columns left out. The tables that
+ * hold aggregates or per-store secrets (counters, usage, tombstones, store facts) are not identities; P10 reads the counters itself.
+ */
+const SKIP_TABLES = /^gnl_(meta|store_facts|org_usage|daily_stats|org_run_counts|request_totals|run_tombstones|organizations|subjects|work_record_seq)$/;
+const IDENTITY_COL = /^(org_id|id|[a-z_]+_id|[a-z_]*_key|kind|namespace|ns|seq|status|state|scope_kind|role|level|n|tool_name|agent|owner_kind|[a-z]+_kind|question_no|day)$/;
+const NOT_IDENTITY = /^(answered_hold_id|key_id|erasure_id|erased_by|tool_call_id|question_id|call_id|holder_[a-z_]+|[a-z_]*hash[a-z_]*|vector_state|owner_backfilled|owner_underivable|owner_assigned|parent_call_id|batch_key|record_key_hash)$/;
+export async function storeRows(storage: Storage): Promise<string[]> {
+  const { scopeOf: scopeOfStore } = await import('../../durable/dist/store-scope.js');
+  const { engineOf } = await import('../../durable/dist/store/port.js');
+  const sc: any = await scopeOfStore(toJournal(storage.runs), 'test');
+  const e: any = engineOf(sc.store);
+  let tables: string[];
+  try { tables = (await e.query("SELECT name FROM sqlite_master WHERE type='table'", [])).rows.map((r: any) => String(r.name)); }
+  catch { tables = (await e.query('SELECT table_name AS name FROM information_schema.tables WHERE table_schema = current_schema()', [])).rows.map((r: any) => String(r.name)); }
+  const out: string[] = [];
+  for (const t of tables.filter((n) => n.startsWith('gnl_') && !SKIP_TABLES.test(n)).sort()) {
+    for (const r of (await e.query(`SELECT * FROM ${t}`, [])).rows as Array<Record<string, unknown>>) {
+      const cols = Object.keys(r).filter((c) => IDENTITY_COL.test(c) && !NOT_IDENTITY.test(c) && !(c === 'seq' && t === 'gnl_work_records') && r[c] !== null && r[c] !== undefined);
+      out.push(`row ${t} ${cols.map((c) => `${c}=${typeof r[c] === 'bigint' ? String(r[c]) : r[c]}`).join(' ')}`);
+    }
+  }
+  return out;
 }
 
-/** A dump compared across stores: `row runs` lines exist only where runs have a table. */
-export const portable = (d: string[]): string[] => d.filter((x) => !x.startsWith('row runs '));
+/** A dump compared across stores: every store is SQL now, so the rows are the same everywhere. */
+export const portable = (d: string[]): string[] => d;
 
 const ends: Array<() => Promise<void> | void> = [];
 /** Drops every database and file the backends made. Call from `afterAll`. */
@@ -207,35 +195,18 @@ export async function closeBackends(): Promise<void> {
 let pgAdmin: pg.Client | undefined;
 let seq = 0;
 export const PG_URL = process.env.GNL_PG_URL;
-export const KINDS = ['InMemory', 'Sqlite', 'pg-mem', ...(PG_URL ? ['Postgres'] : [])] as const;
+export const KINDS = ['InMemory', 'Sqlite', ...(PG_URL ? ['Postgres'] : [])] as const;
 
 export async function makeBackend(kind: string): Promise<Backend> {
   if (kind === 'InMemory') {
     const s = new InMemoryStorage();
-    return { name: kind, storage: s, raw: memRaw(s) };
+    return { name: kind, storage: s };
   }
   if (kind === 'Sqlite') {
     const dir = mkdtempSync(join(tmpdir(), 'gnl-dependents-'));
     const s = new SqliteStorage(join(dir, 'w.db'));
     ends.push(async () => { await s.close?.(); rmSync(dir, { recursive: true, force: true }); });
-    const db = (s as any).db;
-    return { name: kind, storage: s as unknown as Storage, raw: sqlRaw(async (q) => db.prepare(q).all()) };
-  }
-  if (kind === 'pg-mem') {
-    // pg-mem has no advisory locks, so PostgresStorage withdraws its memory port there; a no-op lock
-    // gives it back (as memory-partition-edges.test.ts does) — one test process, nothing to serialise.
-    const db = newDb();
-    db.public.registerFunction({ name: 'pg_advisory_xact_lock', args: [DataType.integer, DataType.integer], returns: DataType.integer, implementation: () => 0 });
-    const { Pool } = db.adapters.createPg();
-    const pool = new Pool();
-    const s = new PostgresStorage({ pool } as never);
-    await s.init();
-    // pg-mem is a database only this process reaches, and its pool does not say where it connects: its
-    // liveness is this process's (in-memory), as a store with none of its own would be told to take.
-    (s as any).processLiveness = async () => inMemoryLiveness();
-    (s as any).advisoryLocks = true;
-    (s as any).capabilities.memory = 'full';
-    return { name: kind, storage: s as unknown as Storage, raw: sqlRaw(async (q) => (await pool.query(q)).rows) };
+    return { name: kind, storage: s as unknown as Storage };
   }
   // Real Postgres: a database of its own (cpc_ prefix), dropped by closeBackends.
   if (!pgAdmin) { pgAdmin = new pg.Client({ connectionString: PG_URL }); await pgAdmin.connect(); }
@@ -247,5 +218,5 @@ export async function makeBackend(kind: string): Promise<Backend> {
   const s = new PostgresStorage({ pool });
   await s.init();
   ends.push(async () => { await s.close?.().catch(() => {}); await pgAdmin?.query(`DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`); });
-  return { name: kind, storage: s as unknown as Storage, raw: sqlRaw(async (q) => (await pool.query(q)).rows) };
+  return { name: kind, storage: s as unknown as Storage };
 }

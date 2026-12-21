@@ -4,6 +4,8 @@
 // `runKeys.tool` (toolCallId-keyed) form → an args-keyed record never cleared `pending` (a resolved
 // tool looked "pending forever") and forkRun never copied it (fork loses exactly-once for that tool).
 // Uses the SAME harness/mock-model pattern as time-travel.test.ts / args-idempotency.test.ts.
+import { scopeOf } from '../src/store-scope.js';
+import { requestWindow, windowOnStore } from './store-window-rows.js';
 import { describe, it, expect } from 'vitest';
 import { stepCountIs } from 'ai';
 import { InMemoryJournal } from '../src/journal.js';
@@ -12,6 +14,7 @@ import { runDurable, resumeRun } from '../src/run.js';
 import { reconstructState, forkRun } from '../src/time-travel.js';
 import { argsHash } from '../src/hash.js';
 import { mintCallId } from '../src/call-identity.js';
+import { readStepRecord, seedModelStep, seedToolCall } from './store-seed.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 const usage = { inputTokens: 10, outputTokens: 5, totalTokens: 15 };
@@ -174,10 +177,13 @@ describe.each([
     // The record is the REQUEST's (`xreq:<runId>:args-…`, journal.ts runKeys.toolRequest); the run keeps a
     // mirror under its own toolCallId. A fork is a request of its own: it gets its own window record,
     // and its mirror points there.
-    expect(await journal.get(`xreq:fork-args-1:args-charge-${hash}`)).toBeDefined();
-    expect((await journal.get(`fork-args-1:tool:${mintCallId('call-c', 'ra', 0, 0)}`))?.mirrorOf).toBe(`xreq:fork-args-1:args-charge-${hash}`);
-    expect(await journal.get('fork-args-1:model:0')).toBeDefined();
-    expect(await journal.get('fork-args-1:model:1')).toBeUndefined();
+    const window = requestWindow('fork-args-1', 'charge', hash);
+    expect(await windowOnStore(journal, window)).toBeDefined();
+    const sc = await scopeOf(journal, 'test');
+    const mirror = (await sc.store.toolCalls.listRunCalls({ ...sc.at, runId: 'fork-args-1' } as never) as any[]).find((r) => r.toolCallId === mintCallId('call-c', 'ra', 0, 0));
+    expect(mirror?.source).toEqual(window);
+    expect(await readStepRecord(journal, 'fork-args-1', 0)).toBeDefined();
+    expect(await readStepRecord(journal, 'fork-args-1', 1)).toBeUndefined();
 
     const forkModel = () =>
       createMockModel(async ({ prompt }: any) =>
@@ -192,9 +198,9 @@ describe.each([
 describe('reconstructState — call mode (default), no regression', () => {
   it('behaves identically to the pre-fix contract: pending keyed by the real toolCallId', async () => {
     const j = new InMemoryJournal();
-    await j.put('rc:model:0', { content: [{ type: 'tool-call', toolCallId: 'c1', toolName: 'pay', input: '{}' }], finishReason: 'tool-calls' });
-    await j.put('rc:tool:c1', { status: 'succeeded', output: { paid: true } });
-    await j.put('rc:model:1', { content: [{ type: 'text', text: 'done' }], finishReason: 'stop' });
+    const epoch = await seedModelStep(j, 'rc', { content: [{ type: 'tool-call', toolCallId: 'c1', toolName: 'pay', input: '{}' }], finishReason: 'tool-calls' }, { step: 0, end: 'none' });
+    await seedToolCall(j, 'rc', epoch, 'c1', { paid: true });
+    await seedModelStep(j, 'rc', { content: [{ type: 'text', text: 'done' }], finishReason: 'stop' }, { step: 1, end: 'none' });
     const entries = await j.readRun('rc');
 
     const s1 = reconstructState(entries, 1);

@@ -23,7 +23,7 @@ const readUIMessages = (chatAdapter as any).readUIMessages as (journal: unknown,
 const textOf = (m: any) => (m?.parts ?? []).filter((p: any) => p.type === 'text').map((p: any) => p.text).join('');
 
 async function chatTurn(journal: InMemoryJournal, chatId: string, msgId: string, text: string) {
-  const app = createChatRoute({ journal, agents: { chat: { model: answering(`re: ${text}`) } } } as any, { identify: () => ({ userId: 'u1' }) as any, allowedHosts: ['localhost'] } as any);
+  const app = createChatRoute({ journal, agents: { chat: { model: answering(`re: ${text}`) } } } as any, { allowOpenAccess: true, identify: () => ({ userId: 'u1' }) as any, allowedHosts: ['localhost'] } as any);
   const res = await app.request('http://localhost/agents/chat/chat', { method: 'POST', headers: { 'content-type': 'application/json', host: 'localhost' }, body: JSON.stringify({ id: chatId, messages: [{ id: msgId, role: 'user', parts: [{ type: 'text', text }] }] }) });
   await res.text();
   expect(res.status).toBe(200);

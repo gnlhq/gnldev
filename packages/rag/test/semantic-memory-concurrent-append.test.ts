@@ -2,11 +2,11 @@
 //
 // `append` loaded the thread's log, awaited one `embed` per message, then wrote the log back — so
 // every turn racing on the thread read the same log and the last write won. Measured before the fix:
-// 10 concurrent appends kept 1. The write now goes through @gnldev/durable's `appendToJournalLog` (a
-// per-key queue plus compare-and-set), and embedding happens BEFORE it, outside the serialised part.
+// 10 concurrent appends kept 1. The write is now the store's `messages.append` (one transaction under the
+// thread's lock), and embedding happens BEFORE it, outside the serialised part.
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal, type Journal } from '@gnldev/durable';
-import { SqliteStorage } from '../../durable/src/sqlite-storage.js';
+import { SqliteStorage } from '@gnldev/durable/sqlite'; // the same module copy as the memory's own `@gnldev/durable`
 import { SemanticMemory } from '../src/semantic-memory.js';
 
 /** An embed that yields, the way a network embedding call does. */

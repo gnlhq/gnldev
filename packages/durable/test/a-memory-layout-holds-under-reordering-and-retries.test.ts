@@ -1,8 +1,9 @@
 // The layout under a processor that reorders, drops or rewrites rows, and under resume and fork: the
 // anchors it aligns on, the positions it calls ambiguous, the working memory span it will not claim,
 // and the attempt token that ties the layout to the input it describes.
+import { frozenRequestOf, runOwnerOf } from '../src/run-identity.js';
 import { describe, it, expect, vi, beforeAll } from 'vitest';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
 import type { Memory } from '../src/memory.js';
 import { BasicMemory } from '../src/memory.js';
 import type { MemoryContextRecord } from '../src/run.js';
@@ -13,8 +14,10 @@ import { createMockModel, finalTextResult } from './mock.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 const reply = () => createMockModel(async () => finalTextResult('reply'));
-const memctx = (j: any, id: string) => j.get(runKeys.memoryContext(id)) as Promise<MemoryContextRecord>;
-const input = (j: any, id: string) => j.get(runKeys.input(id)) as Promise<{ messages: any[]; system?: string; turn?: any }>;
+// The `:memctx` provenance is the run's `run_details.memory_layout`, frozen with its input: read through the store.
+const memctx = async (j: any, id: string) => (await frozenRequestOf(j, id))?.memoryLayout as MemoryContextRecord;
+// The `:input` record is the run's frozen input and owner on the store, rebuilt as the record the engine reads (`runOwnerOf(...).record`).
+const input = async (j: any, id: string) => ((await runOwnerOf(j, id)) as any).record as { messages: any[]; system?: string; turn?: any };
 const text = (m: any) => (typeof m?.content === 'string' ? m.content : '');
 // Diagnostics, printed with GNL_TEST_VERBOSE=1.
 const log = (...a: unknown[]) => void (process.env.GNL_TEST_VERBOSE && process.stdout.write(`AUDIT ${a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ')}\n`));

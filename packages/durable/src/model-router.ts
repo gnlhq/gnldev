@@ -1,8 +1,8 @@
 // Model router: converts a 'provider/model' string into an AI SDK model (lazy import → no provider lock-in).
 // + withModelFallback: a multi-model chain — the winner is written to the journal via CAS → DETERMINISTIC
 // fallback (resume and subsequent steps stick to the same model; in most model-fallback implementations the decision isn't persistent).
-import { claim, runKeys } from './journal.js';
 import type { Journal } from './journal.js';
+import { scopeOf } from './store-scope.js';
 import { withUpstreamModel } from './errors.js';
 
 /**
@@ -210,29 +210,35 @@ export interface FallbackCandidate {
 
 /**
  * Deterministic model fallback: tries the candidates in order; the spec of the FIRST SUCCESSFUL call is
- * written to `<runId>:cfg:model` via CAS → the same run's subsequent steps and resumes (even after a
+ * the run's recorded model choice (the store's "record the model choice": `run_details.model_config`, first
+ * wins; 0.18 kept it as `<runId>:cfg:model`) → the same run's subsequent steps and resumes (even after a
  * transient failure clears) use the SAME model. withDurableModel wraps AROUND this: on replay the
  * response from the journal is returned, the fallback logic never runs at all.
+ *
+ * The choice is kept in the run's `run_details` row, which its admission writes: a run with no such row (one that
+ * was never admitted, only born by a primitive's first write) records nothing, and each new wrapper of it tries the
+ * candidates in order again (the design's "0 rows writes nothing and is not an error").
  */
 export function withModelFallback(candidates: FallbackCandidate[], journal: Journal, runId: string): any {
   if (candidates.length === 0) throw new Error('withModelFallback: at least one candidate is required');
   if (candidates.length === 1) return candidates[0]!.model;
-  const key = runKeys.cfgModel(runId);
+  const specs = candidates.map((c) => c.spec);
   let sticky: number | null = null;
 
   const order = async (): Promise<number[]> => {
     if (sticky != null) return [sticky];
-    const rec = await journal.get<{ spec: string }>(key);
-    if (rec) {
-      const i = candidates.findIndex((c) => c.spec === rec.spec);
-      if (i >= 0) { sticky = i; return [i]; } // frozen choice: only the winner is tried
-    }
+    const s = await scopeOf(journal, 'withModelFallback');
+    // The stored spec when it names a candidate, else undefined (a value that names none is ignored, as before).
+    const spec = await s.store.admission.readModelChoice({ ...s.at, runId, candidates: specs });
+    if (spec !== undefined) { const i = specs.indexOf(spec); sticky = i; return [i]; } // frozen choice: only the winner is tried
     return candidates.map((_, i) => i);
   };
   const record = async (i: number): Promise<void> => {
     if (sticky === i) return;
     sticky = i;
-    await claim(journal, key, { spec: candidates[i]!.spec }); // first winner; doesn't touch if already present (CAS)
+    const s = await scopeOf(journal, 'withModelFallback');
+    // First winner; a choice already recorded is not touched.
+    await s.store.admission.recordModelChoice({ ...s.at, runId, spec: specs[i]!, candidates: specs });
   };
   /**
    * Reshapes the call's tool schemas for the candidate about to be tried. Installed by run.ts when

@@ -6,7 +6,7 @@
 //   env:  DN_TOOL_MS (tool body), DN_CLAIM_TTL, DN_SIGNAL=notify, DN_RECOVER=1, DN_CONFIRM=1,
 //         DN_WORDS, DN_GAP_MS, DN_BASELINE=1 (no process liveness: today's claim-by-age), DN_SWEEP_MS,
 //         DN_IDEMPOTENT=1 (the tool declares a repeat harmless: the crash ladder may run it again),
-//         DN_FAIL_EXEC_DELETE=n (the first n execution-record deletions fail),
+//         DN_FAIL_EXEC_DELETE=n (the first n execution-record clears fail),
 //         DN_WINDOW=thread|cross-run + DN_THREAD=<id> (the call keyed by its order in that window),
 //         DN_WORKKEY=1 (the request's `runId` is a workKey: the run's id is derived, `run1_`, and a takeover
 //         continues it as the registry's does — no input of its own, run.ts CONTINUES_RECORDED_INPUT)
@@ -26,7 +26,9 @@ import { PostgresStorage } from '../../src/postgres-storage.js';
 import { MysqlStorage } from '../../src/mysql-storage.js';
 import { MongoStorage } from '../../src/mongo-storage.js';
 import { LibsqlStorage } from '../../src/libsql-storage.js';
-import { EXEC_PREFIX } from '../../src/exec-record.js';
+import { hookCalls } from './hook-writes.js';
+import { scopeOf } from '../../src/store-scope.js';
+import { execRunIds } from './exec-store.js';
 import { CONTINUES_RECORDED_INPUT } from '../../src/run.js';
 import { streamingModel } from '../detached/models.js';
 
@@ -54,16 +56,19 @@ if (kind === 'postgres') {
   });
 }
 const journal = storage.runs as unknown as Journal;
-// DN_FAIL_EXEC_DELETE=n: the store refuses the first n deletions of an execution record (the ending
-// write of a finished run) — a dropped connection at the moment a holder gives its record back.
+// DN_FAIL_EXEC_DELETE=n: the store refuses the first n clears of an execution record (the ending's last write
+// of a finished run, `endings.finishEnding`) — a dropped connection at the moment a holder gives its record back.
 let execDeleteFailures = Number(env.DN_FAIL_EXEC_DELETE ?? 0);
 if (execDeleteFailures > 0) {
-  const del = journal.deletePrefix.bind(journal);
-  journal.deletePrefix = async (prefix: string) => {
-    if (prefix.startsWith(EXEC_PREFIX) && execDeleteFailures > 0) { execDeleteFailures--; throw new Error('injected: the store refuses the write'); }
-    return del(prefix);
-  };
+  await hookCalls(journal, async (call, next) => {
+    if (call.name === 'endings.finishEnding' && execDeleteFailures > 0) { execDeleteFailures--; throw new Error('injected: the store refuses the write'); }
+    return next();
+  }, { scopeOf: async (g, w) => scopeOf(g, w) });
 }
+
+// The store is open (its schema checked) before this node says "ready": a test that waits for ready never waits on a
+// first statement, and a node's boot never lands inside a freeze the test places later.
+await (storage as any).init?.();
 
 let liveness: ProcessLiveness | undefined;
 let signal: RunSignal | undefined;
@@ -215,10 +220,8 @@ const server = createServer(async (req, res) => {
       res.writeHead(200).end('{}');
       return;
     }
-    if (req.method === 'GET' && url.pathname === '/keys') {
-      res.writeHead(200).end(JSON.stringify(await (journal as any).listKeys(url.searchParams.get('prefix') ?? '')));
-      return;
-    }
+    // The runs that have an executor record on the store (what `/keys?prefix=__exec__:` listed on a journal key).
+    if (req.method === 'GET' && url.pathname === '/execs') { res.writeHead(200).end(JSON.stringify(await execRunIds(journal))); return; }
     if (req.method === 'GET' && url.pathname === '/pending') { res.writeHead(200).end(JSON.stringify(await runs!.pending(Number(url.searchParams.get('quiet') ?? 1000)))); return; }
     if (req.method === 'GET' && url.pathname === '/stats') { res.writeHead(200).end(JSON.stringify({ ...runs?.stats, store: counters.statements, liveness: (liveness as any)?.statements, livenessId: liveness?.id })); return; }
     res.writeHead(404).end();

@@ -2,7 +2,7 @@
 // is where a background tool's task and continuation are run), a conversation store over the storage's
 // own message table, and a small HTTP door in front of it.
 //
-//   argv: <kind sqlite|postgres> <db path | url> <readyFile> <effectsFile>
+//   argv: <kind sqlite|postgres> <db path | url> <readyFile> <effectsFile>   (or DF_STORE, below)
 //   env:  DF_TASK_MS   how long the background tool's body takes
 //         DF_RECOVER=1 the tool answers the crash ladder from the effects file (recover())
 //         DF_KILL      where this process SIGKILLs itself, once per store (the first process to get there):
@@ -13,7 +13,7 @@
 //         DF_FAULT     wake-error: the first store write of the wake fails, once per store (`.faulted`)
 //                      task-call: every write of a task's call record fails (the call never runs; `.taskfault`)
 //         DF_CONT_FAIL=once the first model call of a continuation fails, once per store (`.contfailed`)
-//         DF_TASK_ALIGN=1 every body ends on a whole second (tasks started together end on one tick)
+//         DF_TASK_ALIGN=1 every body ends on a whole second (tasks started together end on one tick, shared through `.align`)
 //         DF_TASK_GATE=<file> the body ends only once that file exists (the test decides when, not a clock)
 //         DF_WAKE_DELAY=<toolCallId>:<ms> that call's wake writes its first record late (once)
 //         DF_CONT_MS   gap between the words of a continuation's answer (default 1 ms)
@@ -22,52 +22,149 @@
 // A prompt `twin <topic>` calls the background tool twice in one step (call-1, call-2): two tasks that
 // end together, and so two wakes of one thread at once.
 //
-// Files beside the effects file: `.started` (a body began), `.calls` (every model call: pid, kind, text),
+// Files beside the effects file: `.started` (a body began), `.body` (pid, ms, start|end, topic of each body), `.trace` (DF_TRACE=1:
+// pid, ms, store call, run of every write of a task or a continuation), `.stall` (DF_TRACE=1: every store call, reads included, start
+// and end with its duration; every 250 ms the pool's state and the event loop's delay), `.calls` (every model call: pid, kind, text),
 // `.killed` (the one self-kill happened).
 import { createServer } from 'node:http';
 import { appendFileSync, readFileSync, existsSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { writeReady } from './write-ready.js';
 import { tool } from 'ai';
 import { z } from 'zod';
 import { armFixtureWatchdog } from './watchdog.js';
-import { createGnl, gnlTool, STAFF, eraseSubject, purgeThread, purgeRun, readRunOutcome, asReaderJournal, type Journal, type Memory } from '../../src/index.js';
+import { createGnl, gnlTool, STAFF, eraseSubject, purgeThread, purgeRun, listRunsArray, readRunOutcome, asReaderJournal, type Journal, type Memory } from '../../src/index.js';
+import { scopeOf } from '../../src/store-scope.js';
 import { SqliteStorage } from '../../src/sqlite-storage.js';
 import { PostgresStorage } from '../../src/postgres-storage.js';
+import { MysqlStorage } from '../../src/mysql-storage.js';
+import { MongoStorage } from '../../src/mongo-storage.js';
 
 armFixtureWatchdog(Number(process.env.DF_DEADLINE_MS ?? 120_000));
 
 const [kind, where, readyFile, effectsFile] = process.argv.slice(2) as [string, string, string, string];
 const env = process.env;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const storage: any = kind === 'sqlite' ? new SqliteStorage(where) : new PostgresStorage({ connectionString: where });
-if (kind === 'postgres') storage.pool?.on?.('error', () => {});
+// DF_STORE (JSON, in the environment: a server's URL never on the command line) names any bundled store, as the
+// store layer's legs give it: `{ kind: sqlite, path }` or `{ kind: postgres | mysql | mariadb | mongodb, connectionString, database? }`.
+const named = env.DF_STORE ? JSON.parse(env.DF_STORE) as { kind: string; path?: string; connectionString?: string; database?: string } : undefined;
+
+// DF_TRACE=1 (stall diagnostics, `.stall`): the store's connection pool is not exposed by its engine, so the pools the drivers create
+// are caught as they are used (pg: the pool's `connect`, which `query` goes through; mysql2: `createPool`) and sampled below.
+const stallFile = `${effectsFile}.stall`;
+const stallLine = (kind: string, text: string): void => { try { appendFileSync(stallFile, `${process.pid} ${Date.now()} ${kind} ${text}\n`); } catch { /* a trace line never fails the process */ } };
+const seenPools = new Set<{ driver: 'pg' | 'mysql2'; pool: any }>();
+if (env.DF_TRACE) {
+  try {
+    const req = createRequire(import.meta.url);
+    const k = named?.kind ?? kind;
+    if (k === 'postgres') {
+      const proto = req('pg').Pool.prototype;
+      const connect = proto.connect;
+      proto.connect = function (this: unknown, ...a: unknown[]) { if (![...seenPools].some((x) => x.pool === this)) seenPools.add({ driver: 'pg', pool: this }); return connect.apply(this, a); };
+    } else if (k === 'mysql' || k === 'mariadb') {
+      const mod = req('mysql2/promise');
+      const createPool = mod.createPool;
+      mod.createPool = (...a: unknown[]) => { const p = createPool.apply(mod, a); seenPools.add({ driver: 'mysql2', pool: p }); return p; };
+    }
+  } catch (e) { stallLine('note', `pool capture failed: ${String((e as Error)?.message ?? e).replace(/\s+/g, ' ')}`); }
+}
+const storage: any = named
+  ? named.kind === 'sqlite' ? new SqliteStorage(named.path!)
+    : named.kind === 'postgres' ? new PostgresStorage({ connectionString: named.connectionString! })
+    : named.kind === 'mysql' || named.kind === 'mariadb' ? new MysqlStorage({ connectionString: named.connectionString! })
+    : new MongoStorage({ connectionString: named.connectionString!, ...(named.database ? { database: named.database } : {}) })
+  : kind === 'sqlite' ? new SqliteStorage(where) : new PostgresStorage({ connectionString: where });
+if (kind === 'postgres' || named?.kind === 'postgres') storage.pool?.on?.('error', () => {});
 const journal = storage.runs as unknown as Journal;
 
-// The wake of a task writes first under its continuation's id (`cont:…`): the point where a store error
-// or a kill lands between the task's end and the agent's wake.
+// The faults and kills sit on the STORE's operations (the engine reaches the store through them; the journal's own
+// members carry none of its writes any more). Every write of a run whose id starts with `cont:` (a continuation, the
+// wake of a task) is the point where a store error or a kill lands between the task's end and the agent's wake; the
+// call record of a task (a `takeClaim` under a `task:` run) is where `task-call` fails. Reads are not hooked.
 const slowed = new Set<string>();
-for (const m of ['put', 'putIfAbsent', 'putIfMatch'] as const) {
-  const orig = (journal as any)[m]?.bind(journal);
-  if (!orig) continue;
-  (journal as any)[m] = async (key: string, ...rest: unknown[]) => {
-    if (env.DF_FAULT === 'task-call' && typeof key === 'string' && /^task:.*:tool:/.test(decodeURIComponent(key))) {
-      appendFileSync(`${effectsFile}.taskfault`, `${process.pid} ${Date.now()} ${decodeURIComponent(key)}\n`);
-      throw new Error('store refuses the call record (injected)');
-    }
-    if (typeof key === 'string' && decodeURIComponent(key).includes('cont:')) {
-      if (env.DF_TRACE) appendFileSync(`${effectsFile}.trace`, `${Date.now()} ${m} ${decodeURIComponent(key)}\n`);
-      killPoint('before-wake');
-      // DF_WAKE_DELAY=<toolCallId>:<ms>: that call's wake is slow to write (once) — a slow store between a
-      // wake's look at the thread and its continuation's birth.
-      const [slowCall, slowMs] = (env.DF_WAKE_DELAY ?? '').split(':');
-      if (slowCall && decodeURIComponent(key).includes(`:${slowCall}`) && !slowed.has(slowCall)) { slowed.add(slowCall); await sleep(Number(slowMs)); }
-      if (env.DF_FAULT === 'wake-error' && !existsSync(`${effectsFile}.faulted`)) {
-        writeFileSync(`${effectsFile}.faulted`, `${process.pid} ${decodeURIComponent(key)}\n`);
-        throw new Error('store unavailable (injected)');
+const READ_OP = /^(read|get|list|find|is|has|peek|count|exists|load|scan|check|fetch|query|lookup|ping|close)/i;
+const { store: hookedStore } = await scopeOf(journal, 'deferred-node');
+for (const domain of Object.keys(hookedStore) as Array<keyof typeof hookedStore>) {
+  if (domain === 'reads' || domain === 'keys' || domain === 'schema') continue;
+  const ops = hookedStore[domain] as unknown as Record<string, unknown>;
+  if (!ops || typeof ops !== 'object') continue;
+  for (const name of Object.keys(ops)) {
+    const real = ops[name];
+    if (typeof real !== 'function' || READ_OP.test(name)) continue;
+    ops[name] = async (...a: unknown[]) => {
+      const runId = String((a[0] as { runId?: unknown } | undefined)?.runId ?? '');
+      if (env.DF_FAULT === 'task-call' && domain === 'toolCalls' && name === 'takeClaim' && runId.startsWith('task:')) {
+        appendFileSync(`${effectsFile}.taskfault`, `${process.pid} ${Date.now()} ${runId}\n`);
+        throw new Error('store refuses the call record (injected)');
       }
+      // DF_TRACE=1: every write of a `task:` or `cont:` run, one line (`.trace`: pid, ms, store call, run).
+      if (env.DF_TRACE && (runId.startsWith('cont:') || runId.startsWith('task:'))) appendFileSync(`${effectsFile}.trace`, `${process.pid} ${Date.now()} ${String(domain)}.${name} ${runId}\n`);
+      if (runId.startsWith('cont:')) {
+        killPoint('before-wake');
+        // DF_WAKE_DELAY=<toolCallId>:<ms>: that call's wake is slow to write (once) — a slow store between a
+        // wake's look at the thread and its continuation's birth.
+        const [slowCall, slowMs] = (env.DF_WAKE_DELAY ?? '').split(':');
+        if (slowCall && runId.includes(`:${slowCall}`) && !slowed.has(slowCall)) { slowed.add(slowCall); await sleep(Number(slowMs)); }
+        if (env.DF_FAULT === 'wake-error' && !existsSync(`${effectsFile}.faulted`)) {
+          writeFileSync(`${effectsFile}.faulted`, `${process.pid} ${runId}\n`);
+          throw new Error('store unavailable (injected)');
+        }
+      }
+      return (real as (...x: unknown[]) => unknown).apply(ops, a);
+    };
+  }
+}
+
+// DF_TRACE=1: every store call of every domain (reads included, any run id), one line at its start and one at its end with the
+// duration (`.stall`: pid, ms, start|end, W|R, store call, run id or `-`, [duration]). Outermost, so an injected delay counts in it.
+if (env.DF_TRACE) {
+  for (const domain of Object.keys(hookedStore) as Array<keyof typeof hookedStore>) {
+    const ops = hookedStore[domain] as unknown as Record<string, unknown>;
+    if (!ops || typeof ops !== 'object') continue;
+    for (const name of Object.keys(ops)) {
+      const real = ops[name];
+      if (typeof real !== 'function') continue;
+      const rw = READ_OP.test(name) ? 'R' : 'W';
+      const wrapped = function (this: unknown, ...a: unknown[]) {
+        const first = a[0] as { runId?: unknown } | undefined;
+        const runId = first && typeof first === 'object' && first.runId !== undefined ? String(first.runId) : '-';
+        const t = Date.now();
+        stallLine('start', `${rw} ${String(domain)}.${name} ${runId}`);
+        const end = (err?: unknown) => stallLine('end', `${rw} ${String(domain)}.${name} ${runId} ${Date.now() - t}ms${err ? ` error:${String((err as Error)?.message ?? err).replace(/\s+/g, ' ').slice(0, 80)}` : ''}`);
+        let r: unknown;
+        try { r = (real as (...x: unknown[]) => unknown).apply(ops, a); } catch (e) { end(e); throw e; }
+        if (r && typeof (r as Promise<unknown>).then === 'function') return (r as Promise<unknown>).then((v) => { end(); return v; }, (e) => { end(e); throw e; });
+        end();
+        return r;
+      };
+      try { ops[name] = wrapped; } catch { /* a frozen member stays untraced */ }
     }
-    return orig(key, ...rest);
-  };
+  }
+  // Every 250 ms: the pool's state (pg: total/idle/waiting; mysql2: all/free connections and queue length) and the event loop's delay
+  // (max and mean since the last sample, and this timer's own drift).
+  const histogram = monitorEventLoopDelay({ resolution: 10 });
+  histogram.enable();
+  let expected = Date.now() + 250;
+  let announced = false;
+  setInterval(() => {
+    const now = Date.now();
+    stallLine('loop', `max=${(histogram.max / 1e6).toFixed(0)}ms mean=${(histogram.mean / 1e6).toFixed(1)}ms drift=${now - expected}ms`);
+    histogram.reset();
+    expected = now + 250;
+    if (!seenPools.size) {
+      if (!announced) { announced = true; stallLine('note', `no pool to sample: ${(named?.kind ?? kind) === 'postgres' || (named?.kind ?? kind).startsWith('my') ? 'the driver has not created or used one yet (will print when it has)' : `the ${named?.kind ?? kind} store has no connection pool`}`); }
+      return;
+    }
+    announced = true;
+    seenPools.forEach(({ driver, pool }, i) => {
+      try {
+        if (driver === 'pg') stallLine('pool', `#${i} pg total=${pool.totalCount} idle=${pool.idleCount} waiting=${pool.waitingCount} max=${pool.options?.max}`);
+        else { const p = pool.pool; stallLine('pool', `#${i} mysql2 all=${p._allConnections?.length} free=${p._freeConnections?.length} queue=${p._connectionQueue?.length} limit=${p.config?.connectionLimit}`); }
+      } catch (e) { stallLine('note', `pool state unreadable: ${String((e as Error)?.message ?? e)}`); }
+    });
+  }, 250).unref();
 }
 
 /** Kills this process here — once per store: the first process that reaches the point. */
@@ -161,17 +258,34 @@ const model: any = {
   },
 };
 
+/**
+ * DF_TASK_ALIGN=1: the first body picks the whole-second tick it ends on and writes it to `.align`; a body started together with it
+ * (the target is still at least ms / 2 ahead of its own start) ends on the SAME tick, otherwise it picks a new one. Without the file each
+ * body rounded on its own, so two bodies started a few ms apart could land a whole second apart.
+ */
+function alignedTarget(ms: number): number {
+  const now = Date.now();
+  const file = `${effectsFile}.align`;
+  const shared = existsSync(file) ? Number(readFileSync(file, 'utf8')) : 0;
+  if (shared - now >= ms / 2) return shared;
+  const target = Math.ceil((now + ms) / 1000) * 1000;
+  writeFileSync(file, String(target));
+  return target;
+}
+
 /** The background tool: a long side effect — one line in the effects file per execution. */
 const research = gnlTool(tool({
   description: 'deep research, takes a while',
   inputSchema: z.object({ topic: z.string() }),
   execute: async ({ topic }: { topic: string }, opts: any) => {
     appendFileSync(`${effectsFile}.started`, `${process.pid} ${topic}\n`);
+    appendFileSync(`${effectsFile}.body`, `${process.pid} ${Date.now()} start ${topic}\n`);
     // DF_TASK_ALIGN=1: every body ends on the same second boundary (two tasks end on one timer tick).
     const ms = Number(env.DF_TASK_MS ?? 300);
-    if (env.DF_TASK_GATE) while (!existsSync(env.DF_TASK_GATE)) await sleep(20);
-    else await sleep(env.DF_TASK_ALIGN === '1' ? Math.ceil((Date.now() + ms) / 1000) * 1000 - Date.now() : ms);
+    if (env.DF_TASK_GATE) { for (let i = 0; i < 1500 && !existsSync(env.DF_TASK_GATE); i++) await sleep(20); }
+    else await sleep(env.DF_TASK_ALIGN === '1' ? alignedTarget(ms) - Date.now() : ms);
     appendFileSync(effectsFile, `${process.pid} ${opts?.idempotencyKey ?? topic}\n`);
+    appendFileSync(`${effectsFile}.body`, `${process.pid} ${Date.now()} end ${topic}\n`);
     killPoint('body-end');
     return `report on ${topic}`;
   },
@@ -232,7 +346,22 @@ const server = createServer(async (req, res) => {
       return json(res, 200, {});
     }
     if (req.method === 'GET' && url.pathname === '/keys') {
-      return json(res, 200, await (journal as any).listKeys(url.searchParams.get('prefix') ?? ''));
+      // What the store holds, as names (the old key list): each run id and `<runId>:<key>` of its records (`readRun`),
+      // each thread `thread:<id>` and each of its messages `thread:<id>:message:<seq>`; filtered by the prefix.
+      const prefix = url.searchParams.get('prefix') ?? '';
+      const { store, at } = await scopeOf(journal, 'deferred-node keys');
+      const names: string[] = [];
+      for (const r of await listRunsArray(journal as any)) {
+        names.push(r.runId);
+        for (const row of await (journal as any).readRun(r.runId)) names.push(String(row.key));
+      }
+      for (const t of await store.memory.listAllThreads({ ...at } as any)) {
+        const id = String((t as any).id ?? (t as any).threadId);
+        names.push(`thread:${id}`);
+        const page = await storage.memory.getMessages(id, { limit: 500 });
+        page.items.forEach((_m: unknown, i: number) => names.push(`thread:${id}:message:${i + 1}`));
+      }
+      return json(res, 200, [...new Set(names)].filter((k) => k.startsWith(prefix)).sort());
     }
     res.writeHead(404).end();
   } catch (e: any) {

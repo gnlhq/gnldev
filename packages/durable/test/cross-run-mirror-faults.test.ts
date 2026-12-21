@@ -1,56 +1,70 @@
-// The shadow record is a CONVENIENCE. It must never be able to cost correctness.
+// The call's pointer on the run is NOT a convenience the engine may lose quietly.
 //
-// `mirrorUnderRun` gives a cross-run tool step a copy under the run's own prefix, so the run has a
-// timeline and the operator has something to click. It is written from `writeToolTerminal`, which runs
-// inside the try that wraps the tool body — and that try's catch records `{status:'failed'}`.
+// A cross-run tool step is pointed at from its run (`pointWindow`) before the window row's claim, so the run reads as
+// busy while the call executes and the operator has something to click. The pointer, the window row's insert and the
+// run's mirror of it are ONE transaction of the store: the pointer guards erasure (an erased run takes no pointer), so a
+// failing pointer write THROWS. It is never swallowed, and "the window record is there but the run's copy is lost"
+// cannot occur: either the call is pointed, claimed and recorded whole, or nothing of it exists.
 //
-// So an unguarded mirror write turned an infrastructure blip into a double charge. Measured with one
-// injected put rejection on the mirror key: the authoritative record went from `succeeded` to
-// `failed`, and the next approved attempt ran the side effect a SECOND time. Without an approval the
-// other outcome is quieter and worse — the cross-run claim is poisoned globally and permanently, and
-// the remedy the refusal names (releaseFailedClaim, "once you have established the side effect did
-// not happen") cannot be used, because it did happen.
-//
-// Failure classes this covers are ordinary for the backends this framework targets: a Postgres
-// connection reset, a statement timeout, ENOSPC.
+// What these cells hold, for a store write that fails (a Postgres connection reset, a statement timeout, ENOSPC):
+//   - the failure surfaces to the caller (the model is handed the tool's error; the effect did NOT run),
+//   - nothing half-written remains: no window row, no call row, no claim poisoned (nothing to release), and
+//   - the next attempt runs the effect exactly once; a replay of a recorded charge never re-charges and never touches
+//     the authoritative record.
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { z } from 'zod';
 import { InMemoryJournal } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { withIdempotency } from '../src/idempotent-tools.js';
 import { gnlTool } from '../src/types.js';
+import { scopeOf } from '../src/store-scope.js';
+import { hookCalls } from './fixtures/hook-writes.js';
+import { windowScopesOnStore, windowOnStore } from './store-window-rows.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
-/** Fails the FIRST mirror write only — a transient blip, not a broken backend. */
-class OnceHostileJournal extends InMemoryJournal {
-  mirrorAttempts = 0;
-  private failing = true;
-  override async put(key: string, value: unknown): Promise<void> {
-    if (/:tool:/.test(key) && !key.startsWith('xrun:')) {
-      this.mirrorAttempts++;
-      if (this.failing) { this.failing = false; throw new Error('ECONNRESET: journal write failed'); }
+/**
+ * The pointer write (`pointWindow`, the store write that places the call under its run) is the one that fails; the window
+ * row's claim is a different write. `failing: 'once'` is a transient blip on the first pointer write, `'always'` a backend
+ * that refuses every one, `'after-first'` one whose first pointer write lands and every later one fails.
+ */
+async function hostileJournal(failing: 'once' | 'always' | 'after-first', op = 'toolCalls.pointWindow') {
+  const journal = new InMemoryJournal();
+  const state = { mirrorAttempts: 0 };
+  let armed = true;
+  await hookCalls(journal, (call, next) => {
+    if (call.name === op) {
+      state.mirrorAttempts++;
+      if (failing === 'always' || (failing === 'once' && armed) || (failing === 'after-first' && state.mirrorAttempts > 1)) { armed = false; throw new Error('ECONNRESET: journal write failed'); }
     }
-    return super.put(key, value);
-  }
+    return next();
+  }, { scopeOf });
+  return Object.defineProperty(journal, 'mirrorAttempts', { get: () => state.mirrorAttempts }) as InMemoryJournal & { readonly mirrorAttempts: number };
 }
 
-/** A journal whose writes to the RUN-SCOPED mirror key fail, while every other write succeeds. */
-class MirrorHostileJournal extends InMemoryJournal {
-  mirrorAttempts = 0;
-  override async put(key: string, value: unknown): Promise<void> {
-    if (/:tool:/.test(key) && !key.startsWith('xrun:')) {
-      this.mirrorAttempts++;
-      throw new Error('ECONNRESET: journal write failed');
+/** The window row of a call: its scope and tool come from the store's listing, its digest from the run's pointer rows. */
+async function windowRecord(journal: InMemoryJournal, scope: { scopeKind: 'request' | 'thread' | 'org'; scopeId: string; toolName: string }) {
+  const s = await scopeOf(journal, 'test');
+  for (const runId of ['r1', 'r2']) {
+    for (const r of await s.store.toolCalls.listRunCalls({ ...s.at, runId } as never)) {
+      if (r.source && r.source.scopeKind === scope.scopeKind && r.source.toolName === scope.toolName) return windowOnStore(journal, r.source);
     }
-    return super.put(key, value);
   }
+  return undefined;
 }
 
+/** What the model was handed as the tool's result (the error text when the call failed), per model built. */
+const told: string[] = [];
 const model = (toolCallId: string) =>
-  createMockModel(async ({ prompt }: never) =>
-    countToolResults(prompt as never) === 0
-      ? toolCallResult('charge', toolCallId, { orderId: 'o-1' })
-      : finalTextResult('done'));
+  createMockModel(async ({ prompt }: never) => {
+    if (countToolResults(prompt as never) === 0) return toolCallResult('charge', toolCallId, { orderId: 'o-1' });
+    told.push(JSON.stringify((prompt as unknown as Array<{ role: string; content: unknown }>).filter((m) => m.role === 'tool')));
+    return finalTextResult('done');
+  });
+/** The calls of a run as the store lists them, and the number of window rows: what a failed attempt must not leave behind. */
+async function leftBehind(journal: InMemoryJournal, runId: string) {
+  const s = await scopeOf(journal, 'test');
+  return { calls: (await s.store.toolCalls.listRunCalls({ ...s.at, runId } as never)).length, windows: (await windowScopesOnStore(journal, {})).length };
+}
 
 const chargeTool = (onExec: () => void) => gnlTool({
   description: 'charge',
@@ -60,87 +74,85 @@ const chargeTool = (onExec: () => void) => gnlTool({
   execute: async () => { onExec(); return { charged: 100 }; },
 } as never);
 
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(() => { vi.restoreAllMocks(); told.length = 0; });
 
-describe('a failing mirror write', () => {
-  it('does not bury a charge that succeeded, and does not let the next attempt charge again', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const journal = new MirrorHostileJournal();
+describe('a failing pointer write', () => {
+  it('surfaces and leaves nothing half-written: no charge, no orphan row, and the next attempt charges once', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const journal = await hostileJournal('once');
     let executed = 0;
     const charge = chargeTool(() => { executed++; });
 
     await runDurable({ runId: 'r1', journal, model: model('call-1'), tools: { charge }, prompt: 'go' } as never);
-    expect(journal.mirrorAttempts, 'the mirror was never attempted — this test proves nothing').toBeGreaterThan(0);
+    expect(journal.mirrorAttempts, 'the pointer was never attempted — this test proves nothing').toBe(1);
+    expect(told.join(' '), 'the failure did not surface to the caller').toMatch(/ECONNRESET/);
+    expect(executed, 'the effect ran although its pointer was lost').toBe(0);
+    expect(await leftBehind(journal, 'r1'), 'a failed pointer left a call row or a window row behind').toEqual({ calls: 0, windows: 0 });
 
-    const authoritative = (await journal.listKeys('')).find((k) => k.startsWith('xrun:'))!;
-    const record = await journal.get(authoritative) as { status?: string };
-    expect(record?.status, 'a failed CONVENIENCE write buried a charge that had already gone through').toBe('succeeded');
-
-    // The retry the operator would run. It must replay, not re-charge.
+    // The retry the operator would run: nothing was poisoned, so the effect runs, once.
     await runDurable({ runId: 'r2', journal, model: model('call-2'), tools: { charge }, prompt: 'go' } as never);
+    expect(executed, 'the next attempt did not run the effect once').toBe(1);
+    const [authoritative] = await windowScopesOnStore(journal, { scopeKind: 'org', toolName: 'charge' });
+    expect((await windowRecord(journal, authoritative!))?.state).toBe('succeeded');
+    await runDurable({ runId: 'r3', journal, model: model('call-3'), tools: { charge }, prompt: 'go' } as never);
     expect(executed, 'the side effect ran a second time').toBe(1);
-
-    expect(warn.mock.calls.flat().join(' '), 'the lost timeline entry was swallowed silently').toMatch(/could not mirror/);
   });
 
-  it('does not fail a pure dedup replay, which has nothing to lose', async () => {
-    // A replay executes nothing. Letting a bookkeeping write take the run down with it converts a
-    // successful no-op into a run failure.
+  it('does not fail a pure dedup replay, which needs no pointer and has nothing to lose', async () => {
+    // A replay executes nothing and writes nothing under its run: it is answered from the window row's record. A store
+    // that now refuses pointer writes cannot take a successful no-op down, and cannot cause a second charge.
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const journal = new MirrorHostileJournal();
+    const journal = await hostileJournal('after-first');
     let executed = 0;
     const charge = chargeTool(() => { executed++; });
 
     await runDurable({ runId: 'r1', journal, model: model('call-1'), tools: { charge }, prompt: 'go' } as never);
+    expect(executed).toBe(1);
     const second = await runDurable({ runId: 'r2', journal, model: model('call-2'), tools: { charge }, prompt: 'go' } as never);
 
-    expect((second as { text?: string }).text, 'a dedup replay failed because a shadow copy could not be written').toBe('done');
-    expect(executed).toBe(1);
+    expect((second as { text?: string }).text, 'a dedup replay failed because of a pointer write').toBe('done');
+    expect(told.join(' '), 'the replay was handed an error instead of the earlier result').not.toMatch(/ECONNRESET/);
+    expect(executed, 'the replay charged again').toBe(1);
   });
 
-  it('leaves the authoritative record alone — the run is correct without its own copy', async () => {
+  it('leaves the authoritative record alone — a later run under a failing pointer write does not touch it', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const journal = new MirrorHostileJournal();
+    const journal = await hostileJournal('after-first');
     const charge = chargeTool(() => {});
     await runDurable({ runId: 'r1', journal, model: model('call-1'), tools: { charge }, prompt: 'go' } as never);
+    await runDurable({ runId: 'r2', journal, model: model('call-2'), tools: { charge }, prompt: 'go' } as never);
 
-    const authoritative = (await journal.listKeys('')).find((k) => k.startsWith('xrun:'))!;
-    const record = await journal.get(authoritative) as { status?: string; output?: unknown };
-    expect(record?.status).toBe('succeeded');
-    expect(record?.output).toEqual({ charged: 100 });
+    const [authoritative] = await windowScopesOnStore(journal, { scopeKind: 'org', toolName: 'charge' });
+    expect(authoritative, 'the window row was never written').toBeTruthy();
+    const record = await windowRecord(journal, authoritative!);
+    expect(record?.state).toBe('succeeded');
+    expect(record?.result).toEqual({ charged: 100 });
   });
 
-  it('is repaired on the next replay, instead of being permanently absent', async () => {
-    // Best-effort is only half of it. The mirror was also effectively write-once: two early returns —
-    // "this id is already in the list" and the suspend branch's "only when the id differs" — meant a
-    // single transient failure was never retried.
-    //
-    // Measured on a run suspended for approval, one injected ECONNRESET: the run had NO tool record,
-    // listRuns reported it `running` with 0 tool calls, Studio's inbox had nothing to click, and a
-    // later replay did not retry — attempts stayed at 1. The claim then sat `suspended` forever and
-    // `releaseFailedClaim` refused it ("its claim is 'suspended', not 'failed'"), which is exactly the
-    // "poisoned globally and permanently, and the remedy cannot be used" outcome best-effort was meant
-    // to avoid. Losing the inbox entry has to be temporary, or it is the same bug wearing a warning.
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const journal = new OnceHostileJournal();
+  it('is not permanent: a question whose write failed is recorded whole, and visible, on the next attempt', async () => {
+    // A lost pointer must not leave the run invisible forever, nor a claim poisoned (a suspended or running claim that
+    // `releaseFailedClaim` refuses). Measured before: one transient failure on a run waiting for approval left the run
+    // `running` with no tool record, Studio's inbox empty, and the claim stuck. Now the failed attempt leaves NOTHING, so
+    // the next attempt of the same run writes the pointer with the claim and the question, whole.
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    // The question a guard asks is written with the window row (`decideWindow`), the pointer and the row in one transaction.
+    const journal = await hostileJournal('once', 'toolCalls.decideWindow');
     const guard = async () => ({ action: 'require-approval' as const, reason: 'big' });
     const charge = chargeTool(() => {});
 
     await runDurable({ runId: 'r1', journal, model: model('call-1'), tools: { charge }, guard, prompt: 'go' } as never);
-    expect(journal.mirrorAttempts, 'the mirror was never attempted — this test proves nothing').toBe(1);
-    expect((await journal.readRun('r1')).some((e) => e.kind === 'tool'),
-      'the failed write left a record behind — the fixture is wrong').toBe(false);
+    expect(journal.mirrorAttempts, 'the write was never attempted — this test proves nothing').toBe(1);
+    expect(await leftBehind(journal, 'r1'), 'the failed write left a row behind — a claim nobody can release').toEqual({ calls: 0, windows: 0 });
 
-    // The next time anything replays this run, the shadow must come back.
+    // The next time anything replays this run, the call is pointed and recorded.
     await runDurable({ runId: 'r1', journal, model: model('call-1'), tools: { charge }, guard, prompt: 'go' } as never);
 
     const step = (await journal.readRun('r1')).find((e) => e.kind === 'tool');
-    expect(step, 'the shadow was never retried — the run stays invisible to the approvals inbox forever').toBeTruthy();
+    expect(step, 'the call was never recorded — the run stays invisible to the approvals inbox forever').toBeTruthy();
     expect((step?.value as { status?: string })?.status).toBe('suspended');
     const runs = await journal.listRuns();
     expect(runs.find((r) => r.runId === 'r1')?.status,
       'a run waiting for approval still reports itself as running').toBe('suspended');
-    expect(warn.mock.calls.flat().join(' ')).toMatch(/could not mirror/);
   });
 
   it('does not turn a withIdempotency dedup HIT into a journal write', async () => {
@@ -165,7 +177,8 @@ describe('a failing mirror write', () => {
     for (let i = 0; i < 25; i++) await call(`c${i}`);
 
     expect(executed, 'the claim did not dedup').toBe(1);
-    const keys = await journal.listKeys('');
-    expect(keys.filter((k) => k.includes(':tool:')), 'each dedup hit wrote a shadow record').toEqual([]);
+    const sc = await scopeOf(journal, 'test');
+    expect(await sc.store.toolCalls.listRunCalls({ ...sc.at, runId: 'ambient' } as never).catch(() => []), 'each dedup hit wrote a shadow record').toEqual([]);
+    expect(await windowScopesOnStore(journal, { scopeKind: 'org', toolName: 'charge' }), 'one window row, however many hits').toHaveLength(1);
   });
 });

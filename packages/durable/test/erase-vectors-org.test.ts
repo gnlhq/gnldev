@@ -95,10 +95,11 @@ describe('eraseSubject without orgId erases documents outside every organization
     const legacy: Pick<VectorStore, 'delete'> = { delete: (w) => storage.vectors!.delete!({ ...(w.owner !== undefined ? { owner: w.owner } : {}) }) };
     await expect(eraseSubject(withVectors(storage, legacy), 'bob')).rejects.toThrow(/outsideOrganizations/);
     expect(await left()).toHaveLength(4);
-    // The same kind of adapter still serves an organization's erasure: that path carries a namespace —
-    // and the organization's grant, which an adapter in front of the root store passes on.
+    // CHANGELOG: "`withOrgStorage` is the store bound to the organization; a hand-made storage is refused." An organization's
+    // erasure needs the organization's view of the storage, and a storage with another vector store swapped in is a hand-made
+    // object: it is refused loudly, before anything is deleted (an adapter that serves an organization is the store's own).
     const nsAware: Pick<VectorStore, 'delete'> = { delete: (w) => storage.vectors!.delete!({ owner: w.owner!, namespace: w.namespace!, [VECTOR_PARTITION]: w[VECTOR_PARTITION] }) };
-    await eraseSubject(withVectors(storage, nsAware), 'bob', { orgId: 'acme' });
-    expect(await left()).toEqual(['DOC-root-bob', 'org:acme:DOC-acme-cem', 'org:globex:DOC-globex-bob']);
+    await expect(eraseSubject(withVectors(storage, nsAware), 'bob', { orgId: 'acme' })).rejects.toThrow(/hand-made object/);
+    expect(await left()).toHaveLength(4);
   });
 });

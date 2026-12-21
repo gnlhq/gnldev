@@ -10,18 +10,20 @@
 //  - an id holding SQL LIKE or glob metacharacters (`%`, `_`, `*`, `?`, `[`, `\`) is a literal
 //    prefix: its neighbour that a wildcard would match survives.
 //
-// Stores: durable InMemory, SQLite, Postgres (pg-mem); with GNL_MYSQL_URL / GNL_MARIADB_URL a MySQL /
+// Stores: durable InMemory, SQLite; with GNL_MYSQL_URL / GNL_MARIADB_URL a MySQL /
 // MariaDB server, with GNL_MONGO_URL a MongoDB replica set (real-backends.ts). With GNL_PG_URL also a real Postgres (the
 // real-backend gate, `pnpm check:real`, sets it).
 import { describe, it, expect, afterAll, beforeAll, vi } from 'vitest';
-import { newDb } from 'pg-mem';
 import pg from 'pg';
+// B13: the events package reads the store link of what it is given, so the storages must come from the same copy of
+// `@gnldev/durable` it imports (the package), not from this package's `src` (a second copy has its own resolver).
 import {
-  InMemoryStorage, BasicMemory, composite, createGnl, scopeConfigToOrg, eraseSubject, toJournal, withOrgStorage, workingMemoryScope,
+  InMemoryStorage, BasicMemory, createGnl, scopeConfigToOrg, eraseSubject, toJournal, withOrgStorage, workingMemoryScope,
   type Storage, type Journal, inMemoryLiveness,
-} from '../src/index.js';
-import { SqliteStorage } from '../src/sqlite-storage.js';
-import { PostgresStorage } from '../src/postgres-storage.js';
+} from '@gnldev/durable';
+import { SqliteStorage } from '@gnldev/durable/sqlite';
+import { eventsRowsOf } from '@gnldev/durable/events-store';
+import { PostgresStorage } from '@gnldev/durable/postgres';
 import { indexDocuments } from '../../rag/src/index.js';
 import { enqueue, createWorker, jobEraser } from '../../queue/src/index.js';
 import { listAllJobs as listJobs } from '../../queue/test/fixtures/k5-list-all.js';
@@ -30,7 +32,8 @@ import { scheduleWorkflow, pollScheduler, listTriggers, triggerEraser } from '..
 import { workflow, step } from '../../workflow/src/index.js';
 import { AgentMemory } from '../../memory/src/index.js';
 import { createMockModel, finalTextResult } from './mock.js';
-import { mysqlStores, mongoStores } from './real-backends.js';
+import { mysqlStores, mongoStores } from './real-backends-dist.js';
+import { storeRows, mongoDocsOf } from './store-rows-dist.js';
 
 const PG_URL = process.env.GNL_PG_URL;
 
@@ -40,34 +43,23 @@ beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); vi.spy
 const ends: Array<() => Promise<void>> = [];
 afterAll(async () => { for (const e of ends.reverse()) await e(); });
 
-/** A store under test, and every record its work store holds, raw — the payloads, not a listing. */
-type Backend = { storage: Storage; rawWork: () => Promise<string[]> };
+/** A store under test. Its rows, raw, are read by `storeRows` (every table, work records included). */
+type Backend = { storage: Storage };
 
 let seq = 0;
 const BACKENDS: Array<[string, () => Promise<Backend>]> = [
   ['InMemory', async () => {
     const storage = new InMemoryStorage();
-    const w = storage.work as unknown as { logs: Map<string, Array<{ id: string; payload: unknown }>>; kv: Map<string, unknown> };
     return {
       storage,
-      rawWork: async () => [
-        ...[...w.logs].flatMap(([ns, log]) => log.map((r) => `${ns}|${r.id}|${JSON.stringify(r.payload)}`)),
-        ...[...w.kv].map(([k, v]) => `${k}|${JSON.stringify(v)}`),
-      ],
     };
   }],
   ['SQLite', async () => {
     const storage = new SqliteStorage(':memory:'); // an in-memory database is one process: its own liveness is in-memory
-    const db = (storage as unknown as { db: { prepare(s: string): { all(): Array<Record<string, string>> } } }).db;
     return {
       storage,
-      rawWork: async () => [
-        ...db.prepare('SELECT ns, id, payload FROM gnl_work_log').all().map((r) => `${r.ns}|${r.id}|${r.payload}`),
-        ...db.prepare('SELECT key, value FROM gnl_work_kv').all().map((r) => `${r.key}|${r.value}`),
-      ],
     };
   }],
-  ['Postgres (pg-mem)', async () => pgBackend(new (newDb().adapters.createPg().Pool)())],
 ];
 if (PG_URL) {
   BACKENDS.push(['Postgres (real)', async () => {
@@ -83,19 +75,14 @@ if (PG_URL) {
   }]);
 }
 
-// One process reaches these stores (pg-mem is in this process; the others are reached by this test alone): this
-// process's in-memory identity is the truth, given to each store, and a pg-mem pool cannot make a session.
+// One process reaches these stores (the server is reached by this test alone): this process's in-memory identity is the
+// truth, given to each store.
 for (const [name, make] of mysqlStores(' (real)', { liveness: inMemoryLiveness() })) {
   BACKENDS.push([name, async () => {
     const storage = await make();
     ends.push(() => storage.close());
-    const rows = async (sql: string) => (await storage.pool.query(sql))[0] as Array<Record<string, string>>;
     return {
       storage,
-      rawWork: async () => [
-        ...(await rows('SELECT ns, id, payload FROM gnl_work_log')).map((r) => `${r.ns}|${r.id}|${r.payload}`),
-        ...(await rows('SELECT `key`, value FROM gnl_work_kv')).map((r) => `${r.key}|${r.value}`),
-      ],
     };
   }]);
 }
@@ -104,13 +91,8 @@ for (const [name, make] of mongoStores(' (real)', { liveness: inMemoryLiveness()
   BACKENDS.push([name, async () => {
     const storage = await make();
     ends.push(() => storage.close());
-    const docs = async (coll: string) => (await storage.db.collection(coll).find({}).toArray()) as Array<Record<string, string>>;
     return {
       storage,
-      rawWork: async () => [
-        ...(await docs('gnl_work_log')).map((r) => `${r.ns}|${r.id}|${r.payload}`),
-        ...(await docs('gnl_work_kv')).map((r) => `${r._id}|${r.v}`),
-      ],
     };
   }]);
 }
@@ -119,10 +101,6 @@ async function pgBackend(pool: pg.Pool): Promise<Backend> {
   const storage = new PostgresStorage({ pool, liveness: inMemoryLiveness() });
   return {
     storage,
-    rawWork: async () => [
-      ...(await pool.query('SELECT ns, id, payload FROM gnl_work_log')).rows.map((r) => `${r.ns}|${r.id}|${r.payload}`),
-      ...(await pool.query('SELECT key, value FROM gnl_work_kv')).rows.map((r) => `${r.key}|${r.value}`),
-    ],
   };
 }
 
@@ -169,12 +147,10 @@ async function world(b: Backend, people: Person[]) {
   return { root, work };
 }
 
-/** Everything the store holds, as text: the journal (every organization), jobs, events, documents, triggers, raw work records. */
+/** Everything the store holds, as text: every table of it (every organization), jobs, events, documents, triggers, raw work records. */
 async function dump(b: Backend, people: Person[]): Promise<string> {
   const { storage } = b;
   const root = toJournal(storage.runs);
-  const keys = await storage.runs.listKeys!('');
-  const journal = await Promise.all(keys.map(async (k) => `${k}=${JSON.stringify(await storage.runs.get(k))}`));
   const jobs = (await listJobs(storage.work!)).map((j) => JSON.stringify(j));
   const events: string[] = [];
   await createConsumer(storage.work!, 'audit', (p) => { events.push(`EVT|${(p as { note: string }).note}`); }, { name: `probe-${seq++}` }).poll();
@@ -183,9 +159,36 @@ async function dump(b: Backend, people: Person[]): Promise<string> {
     const v = (org ? withOrgStorage(storage, org) : storage).vectors!;
     docs.push(...(await v.query([1, 0], 100)).map((m) => m.text));
   }
+  // The conversation rows (a thread's messages, a job run's prompt) are the store's, not the journal's: read them through
+  // the memory of each partition, as the store holds them.
+  const conversation: string[] = [];
+  for (const org of new Set(people.map((p) => p.orgId))) {
+    try {
+      const reader = new AgentMemory({ storage: org ? withOrgStorage(storage, org) : storage, recentN: 1000 });
+      for (const t of await reader.listAllThreads()) conversation.push(`${t.id}|${t.resourceId}|${t.title ?? ''}`, JSON.stringify(await reader.getMessages(t.id)));
+    } catch (e) { if (!/does not support the 'memory' store/.test(String((e as Error).message))) throw e; } // a store with no memory capability keeps no conversation to read
+  }
   const triggers = (await listTriggers(root)).map((t) => `${t.id}:${JSON.stringify(t.input)}`);
-  const raw = await b.rawWork();
-  return [...journal, ...jobs, ...events, ...docs, ...triggers, ...raw].join('\n');
+  // B13: the events' own rows now live in the store's events tables (the old work-log keys are no longer written): the
+  // events and the dead-letter error text are read from there, as the raw work records were.
+  const eventRows = (await eventsOf(storage)).map((r) => `evt|${r.topic}|${r.event_id}|${r.payload}`);
+  const deadRows = (await deadDeliveriesOf(storage)).map((r) => `evtdead|${r.consumer}|${r.seq}|${r.dead_error}`);
+  // Every table of the store itself, as the storage holds it: a job run's frozen input is on `run_details`, a thread's messages on `messages`, and so on.
+  const tables = await storeRows(storage);
+  return [...jobs, ...events, ...conversation, ...docs, ...triggers, ...eventRows, ...deadRows, ...tables].join('\n');
+}
+
+/** The events' rows, SQL or MongoDB: the store's own `events` table / collection (the Mongo read goes through the engine, as `storeRows` does). */
+const asText = (v: unknown): unknown => (v !== null && typeof v === 'object' && !Buffer.isBuffer(v) ? JSON.stringify(v) : Buffer.isBuffer(v) ? v.toString('utf8') : v);
+async function eventsOf(storage: Storage): Promise<Array<Record<string, any>>> {
+  const docs = await mongoDocsOf(storage, 'events');
+  if (!docs) return eventsRowsOf(storage.work, 'SELECT topic, event_id, payload FROM @events');
+  return docs.map((d) => ({ topic: d.topic, event_id: d.event_id, payload: asText(d.payload) }));
+}
+async function deadDeliveriesOf(storage: Storage): Promise<Array<Record<string, any>>> {
+  const docs = await mongoDocsOf(storage, 'event_deliveries');
+  if (!docs) return eventsRowsOf(storage.work, 'SELECT consumer, seq, dead_error FROM @event_deliveries WHERE dead_error IS NOT NULL');
+  return docs.filter((d) => d.dead_error !== null && d.dead_error !== undefined).map((d) => ({ consumer: d.consumer, seq: Number(d.seq), dead_error: d.dead_error }));
 }
 
 /** Which kinds of record survive, per person — the comparable answer. */
@@ -257,9 +260,8 @@ describe.each(BACKENDS)('eraseSubject on %s', (name, make) => {
     (results[name] ??= {}).lone = after;
   });
 
-  // Its own ceiling: on pg-mem (a SQL engine in JavaScript) this one test takes ~19s ALONE, against the
-  // suite's 30s — measured timing out in full parallel runs on a loaded machine while passing on its own.
-  // Same reasoning as the root vitest.config's testTimeout: a contention timeout is a false red.
+  // Its own ceiling: seeding sixteen people through every door is slow on a loaded machine (a contention timeout
+  // is a false red; same reasoning as the root vitest.config's testTimeout).
   it('an id with LIKE or glob metacharacters is a literal prefix: each target goes, each lookalike stays', { timeout: 120_000 }, async () => {
     const b = await make();
     const people = [...LITERAL_TARGETS, ...LITERAL_NEIGHBOURS];
@@ -282,21 +284,23 @@ describe.each(BACKENDS)('eraseSubject on %s', (name, make) => {
     // `pre:~o~acme:bob:1` CONTAINS the prefix after a colon: a store that matched "ends in" or "contains"
     // rather than "starts with" would take it.
     const ids = ['~o~acme:bob:1', '~o~acme:bob:2', '~o~acme:bob:evil:1', '~o~acme:bob%25:1', 'x~o~acme:bob:1', 'pre:~o~acme:bob:1', 'sys-1'];
-    for (const ns of ['qjob', 'evt:audit', 'org:acme:qjob']) for (const id of ids) await work.append(ns, { id }, id);
-    // A KV key spelled like an owned id is not a log record: deleteIdPrefix leaves it.
-    await work.put('~o~acme:bob:kv', 1);
+    // The root's records and the organization's own rows (a handle's organization is its partition, not a `org:<id>:` prefix of
+    // the namespace): one `deleteIdPrefix` of a handle takes that handle's partition and no other.
+    const acme = withOrgStorage(storage, 'acme').work!;
+    const handles: Array<[string, typeof work, string[]]> = [['root', work, ['qjob', 'evt:audit']], ['acme', acme, ['qjob']]];
+    for (const [, h, nss] of handles) for (const ns of nss) for (const id of ids) await h.append(ns, { id }, id);
+    const idsOf = async (h: typeof work, ns: string) => (await h.list(ns, { limit: 100 })).items.map((r) => r.id).sort();
+    for (const [who, h, nss] of handles) for (const ns of nss) expect(await idsOf(h, ns), `${who} ${ns} seeded`).toEqual([...ids].sort());
     const n = await work.deleteIdPrefix!('~o~acme:bob:');
+    const nAcme = await acme.deleteIdPrefix!('~o~acme:bob:');
     const left: Record<string, string[]> = {};
-    for (const ns of ['qjob', 'evt:audit', 'org:acme:qjob']) left[ns] = (await work.list(ns, { limit: 100 })).items.map((r) => r.id).sort();
+    for (const [who, h, nss] of handles) for (const ns of nss) left[`${who}:${ns}`] = await idsOf(h, ns);
     const expected = ['sys-1', 'x~o~acme:bob:1', 'pre:~o~acme:bob:1', '~o~acme:bob%25:1'].sort();
-    expect({ n, left, kv: await work.get('~o~acme:bob:kv') }).toEqual({ n: 9, left: { qjob: expected, 'evt:audit': expected, 'org:acme:qjob': expected }, kv: 1 });
+    expect({ n, nAcme, left }).toEqual({ n: 6, nAcme: 3, left: { 'root:qjob': expected, 'root:evt:audit': expected, 'acme:qjob': expected } });
     // A prefix that matches nothing deletes nothing.
     expect(await work.deleteIdPrefix!('~o~acme:nobody:')).toBe(0);
-    (results[name] ??= {}).primitive = { n, left };
+    (results[name] ??= {}).primitive = { n, nAcme, left };
   });
-  // pg-mem cannot run WorkStore.append as one statement (no data-modifying CTE), so every append of
-  // the seeding takes a transaction there — measured ~7s → ~30s for the LIKE/glob scenario on pg-mem
-  // alone. Real Postgres runs the one statement. A ceiling for the emulator, not a slower store.
 }, 120_000);
 
 // ── Scenario 4: what AgentMemory keeps (M-1/M-2 of the 0.7.0 release panel) ──────────────────────
@@ -305,22 +309,18 @@ describe.each(BACKENDS)('eraseSubject on %s', (name, make) => {
 // with nothing but the storage: no store is listed, so none can be forgotten. Measured before: the
 // person's working memory survived every erasure, and without `memory` so did every thread.
 //
-// And what the final 0.7.0 panel measured left behind on f9dd23ad: working memory 0.6.0 wrote
-// (`res:<id>` for the person, the thread's bare id — `LEGRES`, `LEGTHR`), and observational memory's
-// vectors (`OMVEC`), written with no owner and so outside every erasure.
-const MEM_KINDS = ['MEMTHREAD', 'WMRES', 'WMTHR', 'OM', 'LEGRES', 'LEGTHR', 'OMVEC'] as const;
+// And observational memory's vectors (`OMVEC`), written with no owner and so outside every erasure.
+// (0.6.0's working memory under `res:<id>` / the bare thread id is no longer writable: the store refuses those keys.)
+const MEM_KINDS = ['MEMTHREAD', 'WMRES', 'WMTHR', 'OM', 'OMVEC'] as const;
 const MEM_TARGETS: Person[] = [{ who: 'ayse' }, { who: 'bob', orgId: 'acme' }];
 const MEM_NEIGHBOURS: Person[] = [{ who: 'ayse', orgId: 'acme' }, { who: 'ayse:x' }, { who: 'bob' }, { who: 'bob', orgId: 'globex' }, { who: 'bob%' , orgId: 'acme' }];
 const memThread = (i: number) => `mt-${i}`;
 
-/**
- * A store that withdraws its memory port after `init` (pg-mem: no `pg_advisory_xact_lock`) gets one
- * from another store, as its own refusal tells a deployment to. Real Postgres keeps its own.
- */
+/** The store, initialised, with the memory port AgentMemory keeps its rows through. */
 async function withMemoryPort(b: Backend): Promise<Backend> {
   await b.storage.init?.();
-  if (b.storage.capabilities.memory !== 'none') return b;
-  return { ...b, storage: composite({ default: b.storage, overrides: { memory: new InMemoryStorage() } }) };
+  expect(b.storage.capabilities.memory, 'the store has a memory port').not.toBe('none');
+  return b;
 }
 
 async function memoryWorld(b: Backend, people: Person[]) {
@@ -331,9 +331,6 @@ async function memoryWorld(b: Backend, people: Person[]) {
     const omVectors = { store: view.vectors!, embed: async (texts: string[]) => texts.map(() => [1, 0]) };
     const mem = new AgentMemory({ storage: view, workingMemory: { scope: 'resource' }, observationalMemory: { enabled: true, observerModel: observer, observation: { messageThreshold: 3 }, omVectors } });
     const t = memThread(i);
-    // Where 0.6.0 kept working memory: `res:<id>` and the bare thread id (the view adds `org:<id>:`).
-    await view.memory!.setWorkingMemory(`res:${p.who}`, { v: `LEGRES|${tag}|` });
-    await view.memory!.setWorkingMemory(t, { v: `LEGTHR|${tag}|` });
     await mem.createThread({ id: t, resourceId: p.who });
     for (let n = 0; n < 4; n++) await mem.append(t, [{ role: 'user', content: `MEMTHREAD|${tag}| ${n}` }]);
     await mem.compact(t);
@@ -342,19 +339,19 @@ async function memoryWorld(b: Backend, people: Person[]) {
   }
 }
 
-/** The journal (every organization), and every person's threads, messages and working memory, as text. */
+/** Every person's threads, messages and working memory, as text. */
 async function memoryDump(b: Backend, people: Person[]): Promise<string> {
-  const keys = await b.storage.runs.listKeys!('');
-  const out = await Promise.all(keys.map(async (k) => `${k}=${JSON.stringify(await b.storage.runs.get(k))}`));
+  const out: string[] = [];
   for (const [i, p] of people.entries()) {
     const m = (p.orgId ? withOrgStorage(b.storage, p.orgId) : b.storage).memory!;
     out.push(JSON.stringify((await m.getMessages(memThread(i), { limit: 100 })).items.map((r) => r.message)));
     out.push(JSON.stringify(await m.getObservations(memThread(i))));
     out.push(JSON.stringify(await m.getWorkingMemory(workingMemoryScope.resource(p.who)) ?? null));
     out.push(JSON.stringify(await m.getWorkingMemory(workingMemoryScope.thread(memThread(i))) ?? null));
-    out.push(JSON.stringify(await m.getWorkingMemory(`res:${p.who}`) ?? null));
-    out.push(JSON.stringify(await m.getWorkingMemory(memThread(i)) ?? null));
   }
+  // Every table of the store (threads, messages, working memory, observations …): what AgentMemory kept, read raw. The vectors
+  // table is read below as the observation vectors, which are told apart from the observations by their kind.
+  out.push(...(await storeRows(b.storage, ['vectors', 'gnl_vectors'])));
   // Observation vectors, from every partition: the observer's `OM|…|` text, read back as `OMVEC|…|`.
   for (const org of new Set(people.map((p) => p.orgId))) {
     const v = (org ? withOrgStorage(b.storage, org) : b.storage).vectors!;
@@ -387,8 +384,8 @@ describe.each(BACKENDS)('eraseSubject(storage) and AgentMemory on %s', (name, ma
     const after = memSurvivors(await memoryDump(b, people), people);
     for (const p of MEM_TARGETS) expect(after[tagOf(p)], `erased ${tagOf(p)}`).toEqual([]);
     for (const p of MEM_NEIGHBOURS) expect(after[tagOf(p)], `kept ${tagOf(p)}`).toEqual([...MEM_KINDS]);
-    // Working memory: the 0.7 record and the 0.6 one.
-    for (const r of reports) expect({ threads: r.memoryThreads, wm: r.workingMemory, unreached: r.unreachedThreads }).toEqual({ threads: 1, wm: 2, unreached: [] });
+    // Working memory: the person's own and the thread's.
+    for (const r of reports) expect({ threads: r.memoryThreads, wm: r.workingMemory, unreached: r.unreachedThreads }).toEqual({ threads: 1, wm: 1, unreached: [] });
     (results[name] ??= {}).memory = after;
   });
 });

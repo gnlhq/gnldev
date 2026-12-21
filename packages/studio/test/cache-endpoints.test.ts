@@ -26,14 +26,14 @@ const post = (app: any, path: string, body: unknown = {}, headers: Record<string
 describe('GET /cache/stats', () => {
   it('returns the host\'s stats() if cache is given', async () => {
     const cache = fakeCache({ hits: 8, misses: 2, hitRate: 0.8, size: 5 });
-    const app = createStudioApi({ reader: new InMemoryJournal(), cache });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), cache });
     const res = await call(app, '/cache/stats');
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ hits: 8, misses: 2, hitRate: 0.8, size: 5 });
   });
 
   it('returns zero counters if cache is not given (not 500)', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const res = await call(app, '/cache/stats');
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ hits: 0, misses: 0, hitRate: 0, size: 0 });
@@ -47,17 +47,17 @@ describe('GET /cache/stats', () => {
   });
 
   it('capabilities.cache is true only if cache is given (cacheManage is true if invalidate is implemented)', async () => {
-    const withCache = createStudioApi({ reader: new InMemoryJournal(), cache: fakeCache({ hits: 0, misses: 0, hitRate: 0, size: 0 }) });
+    const withCache = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), cache: fakeCache({ hits: 0, misses: 0, hitRate: 0, size: 0 }) });
     const capsWith = await (await call(withCache, '/capabilities')).json();
     expect(capsWith.cache).toBe(true);
     expect(capsWith.cacheManage).toBe(true);
 
-    const noCache = createStudioApi({ reader: new InMemoryJournal() });
+    const noCache = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const capsWithout = await (await call(noCache, '/capabilities')).json();
     expect(capsWithout.cache).toBe(false);
     expect(capsWithout.cacheManage).toBe(false);
 
-    const statsOnly = createStudioApi({ reader: new InMemoryJournal(), cache: { stats: () => ({ hits: 0, misses: 0, hitRate: 0, size: 0 }) } });
+    const statsOnly = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), cache: { stats: () => ({ hits: 0, misses: 0, hitRate: 0, size: 0 }) } });
     const capsStatsOnly = await (await call(statsOnly, '/capabilities')).json();
     expect(capsStatsOnly.cache).toBe(true);
     expect(capsStatsOnly.cacheManage).toBe(false); // invalidate not implemented → button hidden
@@ -67,7 +67,7 @@ describe('GET /cache/stats', () => {
 describe('POST /cache/invalidate', () => {
   it('when called with a key, invalidates only that key, lands in audit', async () => {
     const cache = fakeCache({ hits: 0, misses: 0, hitRate: 0, size: 0 });
-    const app = createStudioApi({ reader: new InMemoryJournal(), cache });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), cache });
     const res = await post(app, '/cache/invalidate', { key: 'embeds:refund' }, { 'x-gnl-actor': 'ops@acme.co' });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, deleted: 1 });
@@ -80,7 +80,7 @@ describe('POST /cache/invalidate', () => {
 
   it('invalidates everything (best-effort) if no key is given, audit target is \'*\'', async () => {
     const cache = fakeCache({ hits: 0, misses: 0, hitRate: 0, size: 0 });
-    const app = createStudioApi({ reader: new InMemoryJournal(), cache });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), cache });
     const res = await post(app, '/cache/invalidate', {});
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, deleted: 3 });
@@ -99,13 +99,13 @@ describe('POST /cache/invalidate', () => {
   });
 
   it('501 if cache.invalidate is not implemented (stats only)', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal(), cache: { stats: () => ({ hits: 0, misses: 0, hitRate: 0, size: 0 }) } });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), cache: { stats: () => ({ hits: 0, misses: 0, hitRate: 0, size: 0 }) } });
     const res = await post(app, '/cache/invalidate', {});
     expect(res.status).toBe(501);
   });
 
   it('501 also if cache is not given at all (feature check comes AFTER the write permission check)', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const res = await post(app, '/cache/invalidate', {});
     expect(res.status).toBe(501);
   });

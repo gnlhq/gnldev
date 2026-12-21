@@ -9,6 +9,13 @@ import { hidingView } from './journal-view.js';
 import { decodeRunCursor, encodeRunCursor, encodeChangeCursor, type ChangePosition } from './run-cursor.js';
 import type { Journal, JournalBatch, JournalReader, JournalEntry, RunChange, RunSummary } from './journal.js';
 import { withBirth, beginRunIn } from './run-identity.js';
+import { ORG_KEY_PREFIX, orgPrefix } from './contract/organization.js';
+import { linkMarkOf, linkOrgJournal, linkRootView } from './bundled-store.js';
+import { scopeOf } from './store-scope.js';
+import { countRunsWithStore, countRunsByStatusWithStore, runChangesWithStore, runPageWithStore, withStoreEntries, withStoreStats } from './store-run-view.js';
+import { storeGetCounters, storeIncrBy } from './store-handles.js';
+import { madeKindOf } from './store/link.js';
+export { ORG_KEY_PREFIX, orgPrefix } from './contract/organization.js';
 
 /** An organization-prefixed key. orgId must not contain ':' (it would break the key schema). */
 /**
@@ -23,21 +30,20 @@ import { withBirth, beginRunIn } from './run-identity.js';
  * Shared rather than repeated per adapter: three copies of this list is three chances to add the next
  * engine-level key to two of them.
  */
-export const ENGINE_META_KEYS: readonly string[] = ['schema_version'];
+export const ENGINE_META_KEYS: readonly string[] = ['schema_version', 'run_tombstones_current'];
 
 /**
  * Reserved `__…__` keys that ARE an organization's data and so may be adopted — measured, not assumed.
  *
  * On a live multi-organization deployment these are the only reserved keys ever seen written under an
  * `org:<id>:` prefix. Everything else in the reserved space is platform-level and must stay at the
- * root: `__org__` (registration records), `__agent_registry__` (is this code-agent allowed to serve at
+ * root: `__agent_registry__` (is this code-agent allowed to serve at
  * all), `__eeuser__`/`__eetoken__`/`__eeaudit__` (the paid user store), `__budget__` (set BY the
  * operator, keyed by organization id already), `__policy__` and `__pricing__` (platform-admin
  * endpoints).
  *
- * Moving any of those would not be a cosmetic mistake: `__org__:acme` becoming
- * `org:acme:__org__:acme` makes `requireRegistration` reject every organization, and the token rows
- * becoming org-scoped means nobody can authenticate at all.
+ * Moving any of those would not be a cosmetic mistake: the token rows becoming org-scoped means nobody
+ * can authenticate at all. (An organization's registration is the store's `organizations` row, not a key.)
  *
  * An ALLOW list rather than a deny list, deliberately. A reserved key added later and forgotten here
  * stays where it is — the operator still sees it and nothing breaks — where a forgotten DENY entry
@@ -64,24 +70,28 @@ export const ADOPTABLE_RESERVED_PREFIXES: readonly string[] = [
   // The fences of runs deleted in the root (erasure-fence.ts): adopted with the runs' scope, so a
   // deleted run id stays refused where its work now runs.
   '__run_erased__:',
+  // The tombstones of swept runs (run-tombstone.ts), in the same way: the run is adopted with its scope,
+  // and so is the refusal that keeps its id from running again.
+  '__run_swept__:',
 ];
 
 /**
- * Organization registration record prefix. `@gnldev/studio`'s `POST /organizations` writes
- * `__org__:<id>`; a `null` value is a deletion tombstone.
- *
- * Declared here because `adoptIntoOrg` reads it and both server and studio already had their own copy
- * of the literal.
+ * Every organization registered in the store `journal` belongs to: its `organizations` row with `registered_at` set
+ * (Studio's `POST /organizations`, `registerOrganizationOnStore`), not purged. Through the root's port every
+ * organization; through an organization's view its own. A journal with no store port is refused by name.
  */
-export const ORG_RECORD_PRE = '__org__:';
+export async function registeredOrganizations(journal: unknown): Promise<string[]> {
+  const s = await scopeOf(journal, 'registeredOrganizations');
+  return (await s.store.owners.listOrganizations({ via: s.at.via })).filter((o) => o.registeredAt !== undefined).map((o) => o.orgId);
+}
 
-/** Every organization registered in a store (an `__org__:<id>` record that is not a tombstone). */
-export async function registeredOrganizations(read: { listKeys(prefix: string): Promise<string[]>; get<T = unknown>(key: string): Promise<T | undefined> }): Promise<string[]> {
-  const out: string[] = [];
-  for (const key of await read.listKeys(ORG_RECORD_PRE)) {
-    if ((await read.get(key)) != null) out.push(key.slice(ORG_RECORD_PRE.length));
-  }
-  return out;
+/**
+ * Whether `orgId` is registered in the store `journal` belongs to (its `organizations` row has `registered_at`; a
+ * deleted organization's is cleared by its purge). Read through the root's port.
+ */
+export async function isOrganizationRegistered(journal: unknown, orgId: string): Promise<boolean> {
+  const s = await scopeOf(journal, 'isOrganizationRegistered');
+  return s.store.owners.isOrganizationRegistered({ via: s.at.via, ...(s.at.orgId !== undefined ? { orgId } : {}) });
 }
 
 /**
@@ -98,16 +108,17 @@ export async function registeredOrganizations(read: { listKeys(prefix: string): 
  * required rather than assumed.
  *
  * `allowUnregistered` exists for the deployment that has no registration path at all (no studio, no
- * `__org__` writer). It is a deliberate opt-out, not a default.
+ * `registerOrganizationOnStore` caller). It is a deliberate opt-out, not a default.
+ *
+ * `journal`: the root journal (or storage handle) of the store; the registration is its `organizations` row.
  */
 export async function assertOrgRegistered(
-  read: { get<T = unknown>(key: string): Promise<T | undefined> },
+  journal: unknown,
   orgId: string,
   allowUnregistered?: boolean,
 ): Promise<void> {
   if (allowUnregistered) return;
-  const rec = await read.get(ORG_RECORD_PRE + orgId);
-  if (rec != null) return;
+  if (await isOrganizationRegistered(journal, orgId)) return;
   throw new Error(
     `@gnldev/durable: organization '${orgId}' is not registered, so adopting into it would move every row `
     + `under 'org:${orgId}:' where nothing reads them — and a second run with the right name would not `
@@ -122,16 +133,6 @@ export function isPlatformKey(key: string): boolean {
   if (!key.startsWith('__')) return false;                       // ordinary data — adoptable
   return !ADOPTABLE_RESERVED_PREFIXES.some((p) => key.startsWith(p));
 }
-
-/**
- * Where every organization's rows live in the root store: `org:<id>:…`. The ONE spelling of the
- * reserved space — `orgPrefix` builds an organization's key under it, `isOrganizationKey` and
- * `orgSpaceSql` ask whether a key is in it. Read through those, never restated: eight restatements
- * (`startsWith('org:')`, `LIKE 'org:%'`, two local constants) had drifted by the time they were
- * counted — SQLite's `LIKE` ignores case, so its adopt treated a root key `ORG:x` as already scoped and
- * never moved it.
- */
-export const ORG_KEY_PREFIX = 'org:';
 
 /**
  * Whether `id` — a journal key, a run id, a thread id, a work namespace — is in the organizations'
@@ -153,61 +154,6 @@ export function parseOrganizationKey(id: string): { orgId: string; rest: string 
   const end = id.indexOf(':', ORG_KEY_PREFIX.length);
   if (end <= ORG_KEY_PREFIX.length) return undefined;
   return { orgId: id.slice(ORG_KEY_PREFIX.length, end), rest: id.slice(end + 1) };
-}
-
-/**
- * The SQL twin of `isOrganizationKey` (and of `id.startsWith(orgPrefix(orgId))` with `orgId`): a
- * condition on column `col` for the two SQL adapters. `ph()` renders the next placeholder in the
- * adapter's syntax (`?` or `$k`); `params` fill them in order. `outside: true` negates it.
- *
- * NOT `LIKE`: an organization id may hold `_` or `%`, and SQLite's `LIKE` ignores case. And the
- * length is counted in CHARACTERS (code points), which is what SQL `substring` counts on SQLite and
- * Postgres — not `prefix.length`, which counts UTF-16 code units: for an id outside the BMP (`🚀team`)
- * that compared one character too many and the organization listed NOTHING of its own (measured on
- * SQLite and Postgres). Bound rather than measured by the database because pg-mem has no `length()`.
- * @internal — SQL builder shared by the storage adapters.
- */
-export function orgSpaceSql(col: string, ph: () => string, opts: { orgId?: string; outside?: boolean } = {}): { cond: string; params: unknown[] } {
-  return prefixSql(col, opts.orgId === undefined ? ORG_KEY_PREFIX : orgPrefix(opts.orgId), ph, opts.outside === true);
-}
-
-/**
- * `col` starts (or, with `negate`, does not start) with the bound `prefix` — characters, compared exactly.
- *
- * What a "character" is, is the database's: a UTF8 Postgres and SQLite count code points, a SQL_ASCII
- * Postgres (`initdb --locale=C` with no encoding) counts bytes — there `é` is two. A length counted one
- * way only made the prefix of a non-ASCII organization (`café`) match NOTHING on the other: the
- * organization listed none of its threads and deleting it left its memory rows (measured on Postgres 15,
- * SQL_ASCII). So a prefix whose two lengths differ is compared at both: each comparison is exact (a
- * substring of N characters equals the prefix only if the value starts with it), and the one whose N is
- * not the database's own can never match. pg-mem has no `length()` to ask the database instead.
- */
-export function prefixSql(col: string, prefix: string, ph: () => string, negate = false): { cond: string; params: unknown[] } {
-  const chars = Array.from(prefix).length;
-  const bytes = new TextEncoder().encode(prefix).length;
-  const at = (len: number): { cond: string; params: unknown[] } => {
-    const n = ph();
-    const p = ph();
-    return { cond: `substring(${col}, 1, ${n}) = ${p}`, params: [len, prefix] };
-  };
-  const a = at(chars);
-  const b = bytes === chars ? undefined : at(bytes);
-  const starts = b ? `(${a.cond} OR ${b.cond})` : a.cond;
-  return { cond: negate ? `NOT ${starts}` : starts, params: b ? [...a.params, ...b.params] : a.params };
-}
-
-/**
- * The key prefix for an organization, and the single place an organization id is validated.
- *
- * EXPORTED so `withOrgStorage` shares this guard rather than computing its own prefix. Six ports
- * each deriving `` `org:${id}:` `` inline is six places the empty-string check can be forgotten, and
- * `''` produces `org::` — one shared partition that every organization writes into and none notices.
- */
-export function orgPrefix(orgId: string): string {
-  if (!orgId || orgId.includes(':')) {
-    throw new Error(`@gnldev/durable: invalid orgId '${orgId}' — must be non-empty and must not contain ':'`);
-  }
-  return `${ORG_KEY_PREFIX}${orgId}:`;
 }
 
 /**
@@ -362,22 +308,13 @@ export function withOrg(scopedFrom: Journal, orgId: string): Journal & Partial<J
   // The organization's view keeps every guarantee of the store it scopes (each key prefixed), so an
   // organization's run is as exactly-once, as lockable and as erasable as a root one.
   assertJournalGuarantees(journal, 'withOrg');
+  // K34: the view holds no key method (no `get`/`put`/`putIfAbsent`/`listKeys`/`deletePrefix`/`putIfMatch`/
+  // `applyBatch`): only the clock, the developer's counters and the reads, each the store's bound to the organization
+  // over a linked store (below).
   const out: Journal & Partial<JournalReader> = {
-    get: <T = unknown>(key: string) => journal.get<T>(prefix + key),
-    put: (key: string, value: unknown) => journal.put(prefix + key, value),
-    putIfAbsent: (key, value) => journal.putIfAbsent(prefix + key, value),
-    listKeys: async (p, opts) => (await journal.listKeys(prefix + p, opts)).map((k) => k.slice(prefix.length)),
-    deletePrefix: (p) => journal.deletePrefix(prefix + p), // an organization can only delete its own scope
-    putIfMatch: (key, expected, value) => journal.putIfMatch(prefix + key, expected, value),
     now: () => journal.now(), // time is not an organization's: no prefix
     incrBy: (key, fields) => journal.incrBy(prefix + key, fields),
     getCounters: (key) => journal.getCounters(prefix + key),
-    // Every key inside the batch is prefixed the way put()/incrBy() prefix their own.
-    applyBatch: (batch: JournalBatch) => journal.applyBatch({
-      ...(batch.claim ? { claim: { key: prefix + batch.claim.key, value: batch.claim.value } } : {}),
-      ...(batch.incrs ? { incrs: batch.incrs.map((i) => ({ key: prefix + i.key, fields: i.fields })) } : {}),
-      ...(batch.puts ? { puts: batch.puts.map((p) => ({ key: prefix + p.key, value: p.value })) } : {}),
-    }),
   };
   // Enumerable, deliberately — and this used to be `enumerable: false` on the reasoning that a marker
   // for in-process code "must not appear in a spread, a JSON round-trip, or a key listing". Two of
@@ -392,40 +329,16 @@ export function withOrg(scopedFrom: Journal, orgId: string): Journal & Partial<J
   // Carrying it through a spread cannot produce the opposite mistake: re-wrapping with withOrg
   // defines its own value over the copy, so a journal never keeps a stale org.
   Object.defineProperty(out, ORG_SCOPE, { value: orgId, enumerable: true, configurable: true });
+  linkOrgJournal(out, journal, orgId); // B2: the organization's journal carries the store's port bound to the organization
   // Same enumerability, same reason: a wrapper built by spreading this object must keep both markers or
   // it silently becomes a journal that cannot answer where its global documents live.
   Object.defineProperty(out, ORG_PARENT, { value: journal, enumerable: true, configurable: true });
-  if (journal.readRange) {
-    out.readRange = async <T>(p: string, opts: { after?: string; limit: number; desc?: boolean }) =>
-      (await journal.readRange!<T>(prefix + p, { ...opts, ...(opts.after !== undefined ? { after: prefix + opts.after } : {}) })).map(([k, v]) => [k.slice(prefix.length), v] as [string, T]);
-  }
-  // The person's owner records in THIS organization: the prefix goes down to the store, so another
-  // organization's record naming the same id — somebody else — is never read.
-  if (journal.listOwnerRecords) {
-    out.listOwnerRecords = async (rid, opts) =>
-      (await journal.listOwnerRecords!(rid, { prefix: prefix + (opts?.prefix ?? '') })).map((k) => k.slice(prefix.length));
-  }
-  // P1.6b: batch point-read — keys prefixed the same way get() prefixes a single key; order preserved (contract).
-  if (journal.getMany) {
-    out.getMany = (keys: string[]) => journal.getMany!(keys.map((k) => prefix + k));
-  }
   // P1.6b: `countRunsByStatus` is DELIBERATELY NOT bridged here (unlike every other optional capability
   // above) — it's an ENGINE-LEVEL aggregate over the WHOLE underlying store (e.g. SQL `GROUP BY` on
   // `gnl_runs`), with NO per-organization filter parameter to push the `org:<id>:` prefix into. Bridging
   // it naively would leak EVERY organization's counts into this one's view (a real cross-organization data
   // leak) — so it's left undefined; callers (studio's /metrics) fall back to the already org-safe
   // `listRuns`-based count.
-  // H8b (stale run scan): the underlying result physically comes back as `org:<orgId>:<runId>`
-  // (parseJournalKey counts the ENTIRE prefixed key as the runId — see the run_id column in
-  // sqlite/postgres-storage.ts). ONLY the ones belonging to THIS organization are FILTERED and the
-  // prefix is STRIPPED before returning — the same isolation pattern as readRun/listRuns (other
-  // organizations' runs don't leak).
-  if (journal.listStaleRuns) {
-    out.listStaleRuns = async (cutoffTs, opts) =>
-      (await journal.listStaleRuns!(cutoffTs, opts))
-        .filter((runId) => runId.startsWith(prefix))
-        .map((runId) => runId.slice(prefix.length));
-  }
   const reader = journal as unknown as Partial<JournalReader>;
   if (typeof reader.readRun === 'function') {
     out.readRun = async (runId: string): Promise<JournalEntry[]> =>
@@ -467,6 +380,21 @@ export function withOrg(scopedFrom: Journal, orgId: string): Journal & Partial<J
   // organization — returned as-is. If not bridged, retention/budget's stats path would silently disappear in the org view.
   if (typeof reader.readRunStats === 'function') {
     out.readRunStats = (runId: string) => reader.readRunStats!.call(journal, prefix + runId);
+  }
+  // B18 (6.12 K23): over a linked store the kept members are THE STORE BOUND TO THE ORGANIZATION (the port
+  // `linkOrgJournal` gave `out`, `org_id = :o` on every operation): the reads, the counts (`countRunsByStatus`
+  // too: the store counts this organization's rows only), the change feed and the developer's counters. No
+  // `org:<id>:` key reaches the store, so no other organization's row can be read or counted through this view.
+  if (madeKindOf(out) !== undefined) {
+    out.readRun = (runId: string) => withStoreEntries(out, runId, []);
+    out.readRunStats = (runId: string) => withStoreStats(out, runId, { entries: 0, bytes: 0 });
+    out.listRunsPaged = (q) => runPageWithStore(out, q);
+    out.listRuns = async (): Promise<RunSummary[]> => listRunsArray({ listRuns: (q) => runPageWithStore(out, q as never) });
+    out.countRuns = (q) => countRunsWithStore(out, q);
+    out.countRunsByStatus = () => countRunsByStatusWithStore(out);
+    out.listRunsChangedSince = (cursor, opts) => runChangesWithStore(out, cursor, opts);
+    out.incrBy = (key, fields) => storeIncrBy(out, key, fields);
+    out.getCounters = (key) => storeGetCounters(out, key);
   }
   return withBirth(out);
 }
@@ -519,7 +447,7 @@ export function withRootScope<J extends Partial<Journal> & Partial<JournalReader
   const view: J = hidingView(journal, {
     hides: hidden,
     hidesPrefix: hidden,
-    marks: { [ROOT_SCOPE_OF]: journal, beginRun: (runId: string, ctx?: Parameters<typeof beginRunIn>[2]) => beginRunIn(view as unknown as Journal, runId, ctx) },
+    marks: { [ROOT_SCOPE_OF]: journal, ...linkMarkOf(journal), beginRun: (runId: string, ctx?: Parameters<typeof beginRunIn>[2]) => beginRunIn(view as unknown as Journal, runId, ctx) },
     runs: {
       readRun: j.readRun && (async (runId: string) => (hidden(runId) ? [] : j.readRun!(runId))),
       readRunStats: j.readRunStats && (async (runId: string) => (hidden(runId) ? { entries: 0, bytes: 0 } : j.readRunStats!(runId))),
@@ -528,72 +456,18 @@ export function withRootScope<J extends Partial<Journal> & Partial<JournalReader
           .filter((r) => !hidden(r.runId))),
       listRunsPaged: j.listRunsPaged
         && ((q?: Parameters<NonNullable<JournalReader['listRunsPaged']>>[0]) => walkRunPages(j, journal, q, (r) => (hidden(r.runId) ? undefined : r))),
-      listStaleRuns: j.listStaleRuns && (async (cutoffTs: number, o?: { includeSuspended?: boolean }) =>
-        (await j.listStaleRuns!(cutoffTs, o)).filter((runId) => !hidden(runId))),
-      // The root's runs are every run less the organizations' range: two counts over the run id's index,
-      // never a listing. A prefix inside the organizations' space counts nothing; one the space starts
-      // with (`'o'`, `''`) holds all of it and subtracts it; any other prefix is disjoint from it.
-      countRuns: j.countRuns && (async (q?: { runIdPrefix?: string }) => {
-        const p = q?.runIdPrefix ?? '';
-        if (hidden(p)) return 0;
-        const all = await j.countRuns!.call(journal, q);
-        return ORG_KEY_PREFIX.startsWith(p) ? all - (await j.countRuns!.call(journal, { runIdPrefix: ORG_KEY_PREFIX })) : all;
-      }),
-      // Walked like `listRunsPaged`: every organization's changes in the window are read and dropped, so
-      // the cost follows how much the whole store is changing — a window of seconds, not its size.
+      // THE ROOT'S COUNTS AND FEED ARE THE STORE'S ROOT SCOPE (ADR-0001: the root view hides organizations): read
+      // through this view's own port, bound to the root (`org_id = ''`, linkRootView), so no organization's run is
+      // counted or fed, whatever the journal's keys say. A prefix inside the organizations' space names nothing here.
+      // A source with no store port is refused there (StorePortMissingError), as every store read through it is.
+      countRuns: j.countRuns && (async (q?: { runIdPrefix?: string }) => (hidden(q?.runIdPrefix ?? '') ? 0 : countRunsWithStore(view, q))),
       listRunsChangedSince: j.listRunsChangedSince
-        && ((cursor?: string, o?: Parameters<NonNullable<JournalReader['listRunsChangedSince']>>[1]) => walkChangePages(j, journal, cursor, o, (r) => (hidden(r.runId) ? undefined : r))),
-      // Counted by the store only while no organization holds a row: then the store's count IS the
-      // root's. Once one does, `undefined` — the store's aggregate takes no filter — and a caller falls
-      // back to `listRuns`, as under `withOrg`. One indexed probe, so a single-tenant deployment keeps
-      // the cheap count. A reader that cannot list keys cannot be probed, and keeps its count: a number,
-      // never a row, and the push-down paging that depends on it (Studio's `GET /runs?limit=`).
-      countRunsByStatus: j.countRunsByStatus && (async () => {
-        if (typeof j.listKeys === 'function' && (await j.listKeys(ORG_KEY_PREFIX, { limit: 1 })).length > 0) return undefined;
-        return j.countRunsByStatus!();
-      }),
+        && (async (cursor?: string, o?: Parameters<NonNullable<JournalReader['listRunsChangedSince']>>[1]) =>
+          (hidden(o?.runIdPrefix ?? '') ? { items: [] } : runChangesWithStore(view, cursor, o))),
+      countRunsByStatus: j.countRunsByStatus && (() => countRunsByStatusWithStore(view)),
     },
   });
+  linkRootView(view, journal); // B2: the root's view carries the store's port bound to the root ('')
   return view;
 }
 
-/**
- * The exclusive upper bound of a prefix range, for a store that orders strings by BYTES.
- *
- * Every prefix scan here is `key >= prefix AND key < bound`. The bound used to be `prefix + U+FFFF`,
- * on the assumption that U+FFFF sorts above anything that can follow the prefix. In UTF-16 (what JS
- * string comparison uses) it does — an astral character is a surrogate pair starting at U+D800, which
- * is below U+FFFF. In UTF-8, which is what SQLite and Postgres actually compare, it does NOT: U+FFFF
- * encodes as EF BF BF and any astral character starts with F0 or higher.
- *
- * Measured on SQLite, three keys under `org:acme:` where one run id begins with an emoji:
- *   listKeys('org:acme:')   → 2 of 3
- *   deletePrefix('org:acme:') → deleted 2, returned 2, and the third key was still there
- *
- * So an organization purge or a GDPR erasure reported success while leaving rows behind, for run ids
- * that are perfectly legal — the same silent, "succeeded" shape as the collation bug, reached through
- * a different door.
- *
- * Incrementing the prefix's last code point is exact rather than a taller sentinel: no suffix can sort
- * at or above it, because any key that did would no longer start with the prefix.
- */
-export function prefixUpperBound(prefix: string): string | undefined {
-  // An empty prefix means EVERY key, so there is no upper bound to compute — and returning '' was a
-  // regression: `key < ''` is never true, so `listKeys('')` returned nothing and `deletePrefix('')`
-  // deleted nothing while reporting 0. Measured on SQLite: 0 of 2 keys. That is the same silent-success
-  // shape this function exists to remove, reintroduced at the one input that means "all of it".
-  // `undefined` forces the caller to omit the upper bound rather than compare against a sentinel.
-  if (!prefix) return undefined;
-  const cps = Array.from(prefix);
-  const last = cps.pop()!;
-  let next = last.codePointAt(0)! + 1;
-  // Lone surrogates are not valid scalar values and do not survive a UTF-8 round trip.
-  if (next >= 0xD800 && next <= 0xDFFF) next = 0xE000;
-  if (next > 0x10FFFF) {
-    // The prefix ends at the highest code point there is, so nothing can be incremented. Fall back to
-    // appending the maximum character: the range is then everything from `prefix` up to
-    // `prefix + U+10FFFF`, which covers every suffix except one that begins with U+10FFFF itself.
-    return prefix + '\u{10FFFF}';
-  }
-  return cps.join('') + String.fromCodePoint(next);
-}

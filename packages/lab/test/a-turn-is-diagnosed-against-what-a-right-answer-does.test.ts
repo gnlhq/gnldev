@@ -2,11 +2,14 @@
 // then fresh plays of each candidate changed in the capsule beside the turn unchanged, and a verdict by
 // rules written before any play. Every model here is createMockModel; no tool runs (the lab's copies
 // throw), and the run's records are only read.
-import { describe, it, expect } from 'vitest';
-import { runKeys } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
 import { createMockModel } from '../../durable/test/mock.js';
+import { rewriteMemoryLayout } from '../../durable/test/run-details-tamper.js';
 import { windowMemory, agentModel, recordThread, call, final, text, trap, toolResults, usage } from './thread-fixtures.js';
 import { threadPlan, diagnoseTurn, studioLab } from '../src/index.js';
+
+// ONE copy of durable: the journal this file makes, the tamper helper and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const SHOP = 'You are a shop agent.';
 const lastUser = (o: any) => JSON.stringify((o.prompt as any[]).filter((m) => m.role === 'user').at(-1) ?? '');
@@ -117,9 +120,7 @@ describe('a turn is diagnosed against what a right answer does', () => {
     };
     const memory = windowMemory(2);
     const { journal, ids } = await recordThread(['My address is Ankara.', 'I like tea.', 'Ship my order.'], { memory, model: agentModel(ships), system: SHOP });
-    const rec: any = await journal.get(runKeys.memoryContext(ids[2]!));
-    const { layout: _l, systemSpans: _s, ...legacy } = rec;
-    await journal.put(runKeys.memoryContext(ids[2]!), legacy);
+    await rewriteMemoryLayout(journal, ids[2]!, ({ layout: _l, systemSpans: _s, ...legacy }) => legacy);
     const plan = await threadPlan({ journal, threadId: 't' });
     const t3 = plan.turns[2]!;
     expect(t3.layout).toMatchObject({ status: 'absent', reason: 'no-layout' });

@@ -1,6 +1,7 @@
 // Per-run cost ceiling + runaway protection. `limits` is OPT-IN — if not given, the old behavior
 // is preserved EXACTLY. The count is computed deterministically from the step records in the journal (see limits.ts) →
 // on overflow the journal stays CONSISTENT (no half-step) and the limit can be raised and the SAME runId resumed.
+import { readToolEntry, readStepRecord } from './store-seed.js';
 import { describe, it, expect } from 'vitest';
 import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
@@ -48,9 +49,9 @@ describe('Run limits (cost ceiling + loop detection + fan-out inheritance)', () 
     // Journal consistent: step 0's tool ACTUALLY ran (succeeded), step 1's tool never ran BECAUSE OF
     // the overflow (the model step was journaled but generateText was never invoked).
     expect(calls).toEqual(['run']);
-    expect(await journal.get(`r1:tool:${mintCallId('call-1', 'r1', 0, 0)}`)).toMatchObject({ status: 'succeeded' });
-    expect(await journal.get(`r1:tool:${mintCallId('call-2', 'r1', 1, 0)}`)).toBeUndefined();
-    expect(await journal.get('r1:model:1')).toBeDefined(); // step is not HALF-written, it's FULLY written
+    expect(await readToolEntry(journal, 'r1', `r1:tool:${mintCallId('call-1', 'r1', 0, 0)}`)).toMatchObject({ status: 'succeeded' });
+    expect(await readToolEntry(journal, 'r1', `r1:tool:${mintCallId('call-2', 'r1', 1, 0)}`)).toBeUndefined();
+    expect(await readStepRecord(journal, 'r1', 1)).toBeDefined(); // step is not HALF-written, it's FULLY written
 
     try {
       await runDurable({
@@ -124,7 +125,7 @@ describe('Run limits (cost ceiling + loop detection + fan-out inheritance)', () 
     ).rejects.toBeInstanceOf(RunLimitExceededError);
     // Only 2 calls (the limit) ACTUALLY ran; the 3rd call was blocked WITHOUT BEING EXECUTED (prospective gate).
     expect(realRuns).toBe(2);
-    expect(await journal.get(`r3:tool:${mintCallId('call-3', 'r3', 2, 0)}`)).toBeUndefined();
+    expect(await readToolEntry(journal, 'r3', `r3:tool:${mintCallId('call-3', 'r3', 2, 0)}`)).toBeUndefined();
   });
 
   it('loop detection: once the same tool + same argsHash runs maxRepeats times in a row, the NEXT call is blocked WITHOUT being executed', async () => {
@@ -154,7 +155,7 @@ describe('Run limits (cost ceiling + loop detection + fan-out inheritance)', () 
 
     // Ran EXACTLY 3 times for real; the 4th attempt was blocked without ever touching the journal.
     expect(realRuns).toBe(3);
-    expect(await journal.get(`r4:tool:${mintCallId('call-4', 'r4', 3, 0)}`)).toBeUndefined();
+    expect(await readToolEntry(journal, 'r4', `r4:tool:${mintCallId('call-4', 'r4', 3, 0)}`)).toBeUndefined();
 
     try {
       await runDurable({

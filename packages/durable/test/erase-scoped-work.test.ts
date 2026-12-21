@@ -5,8 +5,9 @@
 // report an erasure that did nothing. It is refused — naming the remedy, as `emit` and `enqueue` do for
 // the same handed-in store.
 import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, withOrgStorage, toJournal, eraseSubject } from '../src/index.js';
+import { InMemoryStorage, withOrgStorage, toJournal, eraseSubject } from '@gnldev/durable';
 import { enqueue, jobEraser } from '../../queue/src/index.js';
+import { listAllJobs } from '../../queue/test/fixtures/k5-list-all.js';
 import { emit, eventEraser } from '../../events/src/index.js';
 
 const REMEDY = /root storage/;
@@ -18,15 +19,22 @@ async function world() {
   return { storage, acme: withOrgStorage(storage, 'acme') };
 }
 
-describe('an organization-scoped work store is refused by every erasure, with the remedy', () => {
+describe('an organization-scoped work store is refused by eraseSubject and eventEraser, with the remedy', () => {
   it('eraseSubject', async () => {
     const { storage, acme } = await world();
     await expect(eraseSubject(acme, 'ayse', { orgId: 'acme' })).rejects.toThrow(REMEDY);
   });
 
-  it('jobEraser', async () => {
-    const { acme } = await world();
-    await expect(jobEraser(acme).erase({ resourceId: 'ayse', orgId: 'acme' })).rejects.toThrow(REMEDY);
+  // CHANGELOG: "`jobEraser` accepts an organization's storage ... the erasure runs and stays in that organization (it cannot
+  // reach the root's or another organization's jobs). `eraseSubject` and `eventEraser` still take the root storage with `{ orgId }`."
+  it('jobEraser accepts it, and its erasure stays in that organization', async () => {
+    const { storage, acme } = await world();
+    await enqueue(storage.work!, 'j', { note: 'JOB-ayse-globex' }, { resourceId: 'ayse', orgId: 'globex' });
+    await enqueue(storage.work!, 'j', { note: 'JOB-ayse-root' }, { resourceId: 'ayse' });
+    const jobsOf = async () => (await listAllJobs(storage.work!)).filter((j) => j.resourceId === 'ayse').length;
+    expect(await jobsOf(), 'her jobs exist in acme, globex and the root').toBe(3);
+    await jobEraser(acme).erase({ resourceId: 'ayse', orgId: 'acme' });
+    expect(await jobsOf(), 'only acme\'s job went').toBe(2);
   });
 
   it('eventEraser', async () => {

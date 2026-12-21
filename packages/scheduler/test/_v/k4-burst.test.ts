@@ -32,7 +32,7 @@ async function once(rep: number, withLong: boolean) {
   const admin = new pg.Client(BASE); await admin.connect();
   await admin.query(`CREATE SCHEMA ${schema}`);
   const storage = new PostgresStorage({ connectionString: `${BASE}?options=-c%20search_path%3D${schema}` });
-  await storage.runs.get('warm');
+  await storage.runs.getCounters('warm');
   const j = toJournal(storage.runs) as any;
   const t0 = Date.now();
   let inFlight = 0, maxInFlight = 0, longDone = 0;
@@ -42,12 +42,12 @@ async function once(rep: number, withLong: boolean) {
       const start = Date.now();
       inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
       try {
-        await storage.runs.put(`burst:${o!.runId}:start`, start);
+        await storage.runs.incrBy(`burst:${o!.runId}`, { start: 1 });
         if (name === 'short') {
           const slot = (o as any)?.scheduledFor ?? (await (sched as any).scheduledForOf({ journal: j, runId: o!.runId }));
           short.push({ start, slot });
         } else await sleep(LONG_MS);
-        await storage.runs.put(`burst:${o!.runId}:end`, Date.now());
+        await storage.runs.incrBy(`burst:${o!.runId}`, { end: 1 });
         if (name !== 'short') longDone++;
       } finally { inFlight--; }
       return { runId: o!.runId! };

@@ -14,7 +14,7 @@ const fixture = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'd25-t
 const live: Node[] = []; const stores: Store[] = [];
 afterEach(async () => { await Promise.all(live.splice(0).map(stopNode)); stores.splice(0).forEach((s) => s.drop()); });
 const node = async (s: Store, env: Record<string, string>) => { const n = await startNode(s, env, fixture); live.push(n); return n; };
-const outcome = async (n: Node, runId: string) => (await (await fetch(n.url(`/outcome?runId=${encodeURIComponent(runId)}`))).json()) as { status?: string } | null;
+const outcome = async (n: Node, runId: string, org?: string) => (await (await fetch(n.url(`/outcome?runId=${encodeURIComponent(runId)}${org ? `&org=${encodeURIComponent(org)}` : ''}`))).json()) as { status?: string } | null;
 const lines = (s: Store, name: string) => linesOf(`${s.effects}.${name}`).map((l) => { const i = l.indexOf(' '); return { pid: Number(l.slice(0, i)), v: JSON.parse(l.slice(i + 1)) }; });
 
 async function takeover(who = 'ayse', org = 'org-1') {
@@ -24,7 +24,10 @@ async function takeover(who = 'ayse', org = 'org-1') {
   const b = await node(s, env);
   await post(a, '/run', { runId: 'tk1', who, org }).catch(() => undefined);
   await waitFor(() => linesOf(`${s.effects}.killed`).length > 0, 20_000, 'the kill of A');
-  await waitFor(async () => (await outcome(b, 'tk1'))?.status === 'completed', 30_000, 'B to finish the run');
+  // Owner decision A: a run started on ROOT storage by a caller with an orgId is born in that organization's scope, so the
+  // successor finishes it there, and the root scope never held it.
+  await waitFor(async () => (await outcome(b, 'tk1', org))?.status === 'completed', 30_000, 'B to finish the run');
+  expect(await outcome(b, 'tk1'), 'the run is born in the organization\'s scope: the root scope has no outcome for it').toBeNull();
   const killedPid = a.pid;
   return { s, a, b, killedPid, by: (name: string) => lines(s, name).filter((l) => l.pid !== killedPid).map((l) => l.v) };
 }

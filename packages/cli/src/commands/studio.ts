@@ -54,6 +54,10 @@ export const studioCommand: Command = {
       gnl: studio.createStudioRunner(gnl, { ...config, journal: storage ? storage.runs : config.journal }, { toJsonSchema: studioAi.aiToolSchema }),
       ...(gnl.memory ? { memory: gnl.memory } : {}),
       auth: provider,
+      // `resolveBind` above refused a network bind with no auth unless `--allow-open-network`; what reaches
+      // here with no provider is loopback or that explicit choice, which is the open access `gnl studio`
+      // has always served (and warns about) — now named, as every door names it.
+      allowOpenAccess: !provider,
     });
     serve({ fetch: app.fetch, port, hostname: bind.hostname }, (info: { port: number }) => {
       console.log(`gnl studio → http://${bind.displayHost}:${info.port}   (Playground, auth: ${bind.authModeLabel})`);

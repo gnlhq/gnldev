@@ -8,6 +8,7 @@
 // The shapes below are what real adapters send when the body closes, measured over a local server with
 // real SSE (@ai-sdk/openai 4.0.46 and 4.0.109, @ai-sdk/anthropic 4.0.71 and 4.0.97,
 // @ai-sdk/openai-compatible 3.0.62, @ai-sdk/openai 2.0.140). No provider package is needed to replay them.
+import { readStepClaim, readStepRecord, readToolEntry } from './store-seed.js';
 import { describe, it, expect, vi, beforeAll } from 'vitest';
 import { tool, wrapLanguageModel, jsonSchema } from 'ai';
 import { mintCallId } from '../src/call-identity.js';
@@ -52,7 +53,7 @@ async function drive(args: Record<string, unknown>) {
   return { errors, text: out };
 }
 
-const claimOf = (journal: any, runId: string) => journal.get(runKeys.proc(runId, '__gnl_model_claim:0'));
+const claimOf = (journal: any, runId: string) => readStepClaim(journal, runId, 0);
 
 describe('a cut stream ends run_unfinished, and the same runId answers', () => {
   const cuts: Array<[string, unknown[]]> = [
@@ -69,7 +70,7 @@ describe('a cut stream ends run_unfinished, and the same runId answers', () => {
     const first = await drive({ runId, journal, model, prompt: 'hi' });
     expect(first.errors[0]).toBeInstanceOf(RunUnfinishedError);
     expect(first.errors[0].code).toBe('run_unfinished');
-    expect(await journal.get(runKeys.model(runId, 0)), 'half an answer is not the step').toBeUndefined();
+    expect(await readStepRecord(journal, runId, 0), 'half an answer is not the step').toBeUndefined();
     expect((await claimOf(journal, runId))?.status).toBe('failed');
 
     const second = await drive({ runId, journal, model, prompt: 'hi' });
@@ -117,7 +118,7 @@ describe('a cut stream ends run_unfinished, and the same runId answers', () => {
     const model = scripted([{ parts: [...text('half'), { type: 'error', error: overloaded }] }, { parts: whole }]);
     const first = await drive({ runId: 'carried', journal, model, prompt: 'hi' });
     expect(first.errors).toEqual([overloaded]);
-    expect(await journal.get(runKeys.model('carried', 0))).toBeUndefined();
+    expect(await readStepRecord(journal, 'carried', 0)).toBeUndefined();
     expect((await drive({ runId: 'carried', journal, model, prompt: 'hi' })).text).toBe('whole answer');
   });
 });
@@ -137,7 +138,7 @@ describe('an ending is left alone', () => {
     const first = await drive({ runId: 'end', journal, model, prompt: 'hi' });
     expect(first.errors).toEqual([]);
     expect(first.text).toBe('the answer');
-    expect((await journal.get<{ partial?: boolean; parts?: unknown[] }>(runKeys.model('end', 0)))?.parts).toBeDefined();
+    expect((await readStepRecord(journal, 'end', 0))?.parts).toBeDefined();
     expect((await claimOf(journal, 'end'))?.status).toBe('succeeded');
     await drive({ runId: 'end', journal, model, prompt: 'hi' });
     expect(model.calls, 'a recorded answer replays').toBe(1);
@@ -156,7 +157,7 @@ describe('an ending is left alone', () => {
     };
     const { errors } = await drive({ runId: 'abort', journal, model, prompt: 'hi', abortSignal: controller.signal }).catch((e) => ({ errors: [e] }));
     expect(errors.some((e: unknown) => e instanceof RunUnfinishedError)).toBe(false);
-    expect(await journal.get(runKeys.model('abort', 0)), 'nor is it an answer').toBeUndefined();
+    expect(await readStepRecord(journal, 'abort', 0), 'nor is it an answer').toBeUndefined();
   });
 });
 
@@ -212,13 +213,13 @@ describe('a step cut after its tool call', () => {
     const first = await drive(args);
     expect(first.errors[0]).toBeInstanceOf(RunUnfinishedError);
     expect(counter.runs, 'a cut step runs no tool').toBe(0);
-    expect((await journal.get<{ partial?: boolean }>(runKeys.model('tc', 0)))?.partial, 'the write-ahead copy stays').toBe(true);
+    expect((await readStepRecord(journal, 'tc', 0))?.partial, 'the write-ahead copy stays').toBe(true);
 
     const second = await drive(args);
     expect(second.errors).toEqual([]);
     expect(second.text).toBe('whole answer');
     expect(counter.runs).toBe(1);
-    expect(await journal.get(runKeys.tool('tc', mintCallId('call-A', 'tc', 0, 0)))).toMatchObject({ status: 'succeeded' });
+    expect(await readToolEntry(journal, 'tc', runKeys.tool('tc', mintCallId('call-A', 'tc', 0, 0)))).toMatchObject({ status: 'succeeded' });
     expect(model.calls, 'the cut call, then the step after the tool').toBe(2);
   });
 

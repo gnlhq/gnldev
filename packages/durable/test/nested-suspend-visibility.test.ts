@@ -16,6 +16,8 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal, nestedAgentRunId } from '../src/journal.js';
 import { createGnl } from '../src/registry.js';
+import { scopeOf } from '../src/store-scope.js';
+import { readToolEntry } from './store-seed.js';
 import { derivedRunId } from '../src/hash.js';
 import { RunInputMismatchError } from '../src/errors.js';
 import { mintCallId } from '../src/call-identity.js';
@@ -71,7 +73,7 @@ describe('alt ajanın askısı görünür', () => {
     expect(r.interrupts.length, 'ebeveyn askıya girmedi — soru insana hiç ulaşmadı').toBeGreaterThan(0);
     // Çocuğun koşumu da gerçekten askıda (ikisi tutarlı olmalı, biri diğerini gizlememeli).
     const id = idsOf('ns-1');
-    expect((await journal.get<{ status?: string }>(`${id.childRun}:tool:${id.child}`))?.status).toBe('suspended');
+    expect((await readToolEntry(journal, id.childRun, `${id.childRun}:tool:${id.child}`))?.status).toBe('suspended');
   });
 
   it('soru SORANIN kimliğiyle yüzeye çıkar — ebeveynin vekil id\'siyle değil', async () => {
@@ -104,7 +106,7 @@ describe('alt ajanın askısı görünür', () => {
     const r2 = await setup(journal, counter).run('ana', { runId: 'ns-3', prompt: 'devret', approvals: { [asked]: true } } as never);
     expect(r2.interrupts.length, 'onaydan sonra hâlâ askıda').toBe(0);
     const id = idsOf('ns-3');
-    expect((await journal.get<{ status?: string }>(`${id.childRun}:tool:${id.child}`))?.status).toBe('succeeded');
+    expect((await readToolEntry(journal, id.childRun, `${id.childRun}:tool:${id.child}`))?.status).toBe('succeeded');
     expect(counter.n).toBe(1);
   });
 
@@ -120,9 +122,11 @@ describe('alt ajanın askısı görünür', () => {
     expect(r2.interrupts[0]!.toolCallId).toBe(idsOf('ns-5').asked);
     expect(counter.n, 'vekil onayı yan etkiyi çalıştırdı').toBe(0);
     const id5 = idsOf('ns-5');
-    expect((await journal.get<{ status?: string }>(`${id5.childRun}:tool:${id5.child}`))?.status).toBe('suspended');
+    expect((await readToolEntry(journal, id5.childRun, `${id5.childRun}:tool:${id5.child}`))?.status).toBe('suspended');
     // Sahte iz yazılmadı: vekile verilen cevap bir "bilerek tekrar" kararı değildir.
-    expect(await journal.listKeys(`ns-5:proc:override-`)).toEqual([]);
+    // A call-mode call's override mark is its row's (`tool_calls.override`): none on the proxy's row.
+    const s5 = await scopeOf(journal, 'test');
+    expect((await s5.store.toolCalls.readCallOf({ ...s5.at, runId: 'ns-5', toolCallId: id5.parent }))?.override).toBeUndefined();
   });
 
   it('EBEVEYNİN vekil kimliğine verilen RET yok sayılır — çocuk yetim kalmaz', async () => {
@@ -134,7 +138,7 @@ describe('alt ajanın askısı görünür', () => {
     const r2 = await setup(journal, counter).run('ana', { runId: 'ns-6', prompt: 'devret', approvals: { [idsOf('ns-6').parent]: false } } as never);
     expect(r2.interrupts.length, 'vekil reddi soruyu yuttu').toBeGreaterThan(0);
     expect(r2.interrupts[0]!.toolCallId).toBe(idsOf('ns-6').asked);
-    expect((await journal.get<{ status?: string }>(`ns-6:tool:${idsOf('ns-6').parent}`))?.status)
+    expect((await readToolEntry(journal, 'ns-6', `ns-6:tool:${idsOf('ns-6').parent}`))?.status)
       .toBe('suspended'); // 'denied' DEĞİL — vekile verilen ret ebeveyni kapatmaz
     expect(counter.n).toBe(0);
   });
@@ -147,10 +151,10 @@ describe('alt ajanın askısı görünür', () => {
     const r2 = await setup(journal, counter).run('ana', { runId: 'ns-7', prompt: 'devret', approvals: { [asked]: false } } as never);
     expect(counter.n, 'reddedilen iş yine de koştu').toBe(0);
     const id = idsOf('ns-7');
-    expect((await journal.get<{ status?: string }>(`${id.childRun}:tool:${id.child}`))?.status).toBe('denied');
+    expect((await readToolEntry(journal, id.childRun, `${id.childRun}:tool:${id.child}`))?.status).toBe('denied');
     // Ret de bir cevaptır: ebeveyn serbest kalır ve çocuğun nihai sözünü alır.
     expect(r2.interrupts.length, 'ret sonrası ebeveyn hâlâ askıda — koşum hiç bitmiyor').toBe(0);
-    expect((await journal.get<{ status?: string }>(`ns-7:tool:${id.parent}`))?.status).toBe('succeeded');
+    expect((await readToolEntry(journal, 'ns-7', `ns-7:tool:${id.parent}`))?.status).toBe('succeeded');
   });
 
   it('ebeveynin onay haritası çocuğa OLDUĞU GİBİ inmez — aynı adlı id sızmaz', async () => {
@@ -165,7 +169,7 @@ describe('alt ajanın askısı görünür', () => {
     expect(counter.n, 'ebeveynin alakasız onayı çocuğun kapısını açtı').toBe(0);
     expect(r.interrupts.length, 'çocuk soru sormadan onaylandı').toBeGreaterThan(0);
     const id = idsOf('ns-8', 'call_0');
-    expect((await journal.get<{ status?: string }>(`${id.childRun}:tool:${id.child}`))?.status).toBe('suspended');
+    expect((await readToolEntry(journal, id.childRun, `${id.childRun}:tool:${id.child}`))?.status).toBe('suspended');
   });
 
   it('askı YOKKEN davranış değişmez — sentinel uydurulmaz', async () => {
@@ -224,7 +228,7 @@ describe('iç içe askı: onayın re-POST\'u büyümüş gövdeyle', () => {
     expect(r2.interrupts.length, 'onaydan sonra hâlâ askıda').toBe(0);
     expect(counter.n, 'yan etki hiç çalışmadı — onay reddedilmiş').toBe(1);
     const id = idsOf(parentRunId);
-    expect((await journal.get<{ status?: string }>(`${id.childRun}:tool:${id.child}`))?.status).toBe('succeeded');
+    expect((await readToolEntry(journal, id.childRun, `${id.childRun}:tool:${id.child}`))?.status).toBe('succeeded');
   });
 
   it('UYDURMA bir id büyümüş gövdeyi geçirmez — kaçış izi ister, alan varlığını değil', async () => {

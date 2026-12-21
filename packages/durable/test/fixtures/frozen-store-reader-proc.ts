@@ -11,7 +11,7 @@ try {
   let out: unknown;
   if (job === 'pending') out = await pendingWork(storage.runs);
   else if (job === 'upgrade-list') out = await storage.upgrade({ dryRun: true });
-  else if (job === 'read') out = { input: await storage.runs.get('r-frozen:input'), runs: ((l: any) => (Array.isArray(l) ? l : l.items))(await storage.runs.listRuns()).map((r: any) => r.runId) };
+  else if (job === 'read') out = { runs: ((l: any) => (Array.isArray(l) ? l : l.items))(await storage.runs.listRuns()).map((r: any) => r.runId) };
   else throw new Error(`unknown job ${job}`);
   const done = Date.now() - t0;
   await storage.close();

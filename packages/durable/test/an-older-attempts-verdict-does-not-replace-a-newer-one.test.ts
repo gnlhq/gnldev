@@ -8,10 +8,12 @@
 // Each verdict now carries the instant its attempt began, on the same clock; an older attempt's
 // verdict never replaces a newer attempt's record. Postgres runs when GNL_PG_URL is set.
 import { describe, it, expect, afterAll } from 'vitest';
-import { InMemoryStorage, runDurable, streamDurable, readRunOutcome, recordRunOutcome, type Storage } from '../src/index.js';
+import { InMemoryStorage, runDurable, streamDurable, readRunOutcome, type Storage } from '../src/index.js';
+import { completeRunOnStore, failRunOnStore } from '../src/outcome.js';
+import { scopeOf } from '../src/store-scope.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
-import { claimRunOwner, STAFF } from '../src/run-identity.js';
+import { admitIn, STAFF } from '../src/run-identity.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
 const ends: Array<() => Promise<unknown>> = [];
@@ -35,22 +37,15 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const status = async (s: Storage, runId: string) => (await readRunOutcome(s.runs as never, runId))?.status;
 const unauthorized = () => Object.assign(new Error('401 Unauthorized'), { name: 'AI_APICallError', statusCode: 401, isRetryable: false });
 
-/** Worker A's view of the store: once A has failed, its outcome write waits until `release` opens (a slow write, a stall).
+/** Worker A's write of its failure: once A has failed, the store's "fail" waits until `release` opens (a slow write, a stall).
  *  `failed` opens when A's model call has thrown: B starts only after it, so A is the older attempt even on a slow machine. */
-function slowAfterFailure(journal: object, release: Promise<void>) {
+async function slowAfterFailure(journal: object, release: Promise<void>) {
   const failed = gate();
   const state = { failed: false, fail: () => { state.failed = true; failed.open(); }, hasFailed: failed.p };
-  const view = new Proxy(journal, {
-    get(t: any, k) {
-      const v = Reflect.get(t, k, t);
-      if (typeof v !== 'function') return v;
-      return async (...a: any[]) => {
-        if (state.failed && (k === 'now' || (typeof a[0] === 'string' && a[0].endsWith(':outcome')))) await release;
-        return v.apply(t, a);
-      };
-    },
-  });
-  return { view, state };
+  const { store } = await scopeOf(journal, 'slowAfterFailure');
+  const real = store.steps.failRun.bind(store.steps);
+  store.steps.failRun = (async (i: never) => { await release; return real(i); }) as typeof store.steps.failRun;
+  return { view: journal, state };
 }
 
 describe.each(STORES)('an older attempt\'s verdict does not replace a newer one, %s', (_n, make) => {
@@ -58,7 +53,7 @@ describe.each(STORES)('an older attempt\'s verdict does not replace a newer one,
     const s = await make();
     const runId = `v1-${unique()}`;
     const bDone = gate();
-    const a = slowAfterFailure(s.runs, bDone.p);
+    const a = await slowAfterFailure(s.runs, bDone.p);
     const aRun = runDurable({ runId, journal: a.view, model: createMockModel(async () => { a.state.fail(); throw unauthorized(); }), prompt: 'x', maxRetries: 0 } as never).catch((e: Error) => e);
     await a.state.hasFailed;
     await sleep(200);
@@ -73,7 +68,7 @@ describe.each(STORES)('an older attempt\'s verdict does not replace a newer one,
     const s = await make();
     const runId = `v2-${unique()}`;
     const aWrites = gate(); const bMayFinish = gate();
-    const a = slowAfterFailure(s.runs, aWrites.p);
+    const a = await slowAfterFailure(s.runs, aWrites.p);
     const aRun = runDurable({ runId, journal: a.view, model: createMockModel(async () => { a.state.fail(); throw unauthorized(); }), prompt: 'x', maxRetries: 0 } as never).catch((e: Error) => e);
     await a.state.hasFailed;
     await sleep(200);
@@ -93,7 +88,7 @@ describe.each(STORES)('an older attempt\'s verdict does not replace a newer one,
     const s = await make();
     const runId = `v3-${unique()}`;
     const bDone = gate();
-    const a = slowAfterFailure(s.runs, bDone.p);
+    const a = await slowAfterFailure(s.runs, bDone.p);
     const aStream = await streamDurable({ runId, journal: a.view, model: createMockModel(async () => { a.state.fail(); throw unauthorized(); }), prompt: 'x', maxRetries: 0 } as never);
     const aRead = (async () => { try { for await (const _ of aStream.fullStream) { /* drain */ } } catch { /* the failure */ } })();
     await a.state.hasFailed;
@@ -105,15 +100,19 @@ describe.each(STORES)('an older attempt\'s verdict does not replace a newer one,
     expect(await status(s, runId)).toBe('completed');
   });
 
-  it('control: a newer attempt that fails replaces an older completion; an older completion does not replace a newer failure', async () => {
+  it('control: an older attempt\'s late completion does not replace a newer attempt\'s failure', async () => {
     const s = await make();
     const runId = `v4-${unique()}`;
     const j = s.runs as never;
-    await claimRunOwner(j, runId, STAFF);
-    await recordRunOutcome(j, runId, { status: 'completed', at: 1_000, attempt: 1_000 } as never);
-    await recordRunOutcome(j, runId, { status: 'failed', at: 3_000, attempt: 2_000, error: 'x' } as never);
+    // Attempt 1 (epoch 1) is admitted and has not ended; the run is entered again (attempt 2, epoch 2) before it does.
+    const first = (await admitIn(j, { runId, caller: STAFF, kind: 'agent', newRun: true })).attemptEpoch;
+    const second = (await admitIn(j, { runId, caller: STAFF, kind: 'agent' })).attemptEpoch;
+    expect(second).toBeGreaterThan(first);
+    // The newer attempt fails: the run's ending is 'failed'.
+    expect(await failRunOnStore(j, runId, second, new Error('x'))).toBe('failed');
     expect(await status(s, runId)).toBe('failed');
-    await recordRunOutcome(j, runId, { status: 'completed', at: 4_000, attempt: 1_500 } as never);
+    // The older attempt's completion arrives late: it does not replace the newer failure.
+    expect(await completeRunOnStore(j, runId, first)).toBe('stale');
     expect(await status(s, runId), 'the completion belongs to an older attempt').toBe('failed');
   });
 

@@ -1,10 +1,9 @@
 // gnl sweep [--older-than 30d] [--include-suspended] [--yes] — retention sweep (sweepRuns): permanently
 // deletes runs whose last activity is older than the threshold. SAFE BY DEFAULT: without --yes/--force
-// this only PREVIEWS what would be deleted (dry-run), it never mutates. `sweepRuns` itself has no
-// dry-run mode, so the preview mirrors its exact staleness predicate (age + keepSuspended) read-only
-// via listRuns/readRun/summarizeRun — the SAME primitives sweepRuns uses internally — but always takes
-// the plain scan path (not the storage-specific listStaleRuns fast path sweepRuns may use for the real
-// delete); that's a deliberate simplicity/portability trade-off for a preview, not a correctness gap.
+// this only PREVIEWS what would be deleted (dry-run), it never mutates. The preview is the store's own
+// read of the sweep's selection (`previewSweepRuns`: the same picks, the same judgement of each run, the
+// same closure under delegated descendants), so it lists exactly the runs `sweepRuns` with the same
+// options would delete; a run that changes in between is judged again by the real sweep.
 import type * as Durable from '@gnldev/durable';
 import type { SweepResult } from '@gnldev/durable';
 import type { Command } from './types.js';
@@ -21,35 +20,11 @@ export interface SweepOptionsCli {
   now?: number;
 }
 
-export interface SweepPreview {
-  scanned: number;
-  wouldPurge: { runId: string; status: string; lastActivity: number }[];
-  keptSuspended: number;
-  keptNoTs: number;
-}
+export type SweepPreview = Durable.SweepPreview;
 
 export async function previewSweepCore(config: GnlDevConfig, d: typeof Durable, opts: SweepOptionsCli): Promise<SweepPreview> {
   const journal = getJournal(config, d);
-  const now = opts.now ?? Date.now();
-  const listed = await journal.listRuns();
-  const preview: SweepPreview = { scanned: 0, wouldPurge: [], keptSuspended: 0, keptNoTs: 0 };
-  for (const r of listed) {
-    preview.scanned++;
-    const entries = await journal.readRun(r.runId);
-    const summary = d.summarizeRun(r.runId, entries);
-    if (opts.keepSuspended && summary.status === 'suspended') {
-      preview.keptSuspended++;
-      continue;
-    }
-    const stamps = entries.map((e) => e.ts).filter((t): t is number => t != null);
-    if (stamps.length === 0) {
-      preview.keptNoTs++;
-      continue;
-    }
-    const lastActivity = Math.max(...stamps);
-    if (now - lastActivity > opts.olderThanMs) preview.wouldPurge.push({ runId: r.runId, status: summary.status, lastActivity });
-  }
-  return preview;
+  return d.previewSweepRuns(journal, { olderThanMs: opts.olderThanMs, keepSuspended: opts.keepSuspended, ...(opts.now !== undefined ? { now: opts.now } : {}) });
 }
 
 export async function sweepRunsCore(config: GnlDevConfig, d: typeof Durable, opts: SweepOptionsCli): Promise<SweepResult> {

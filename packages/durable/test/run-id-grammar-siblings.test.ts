@@ -2,48 +2,48 @@
 // reached a neighbour run. These are the run-keyed families OUTSIDE `<id>:` and the listings INSIDE it
 // that had the same open boundary: each one a run `x` reaching a run whose id extends `x`.
 import { describe, it, expect } from 'vitest';
-import { purgeRun, stampFormat, readIdemLedger, recordIdemConflict, runKeys } from '../src/index.js';
+import { purgeRun, readIdemLedger, recordIdemConflict } from '../src/index.js';
 import { hasRunningClaim } from '../src/model.js';
 import { STORES, unique } from './audit-r2/stores.js';
-
-const input = (who: string) => stampFormat({ at: 1, prompt: 'p', resourceId: who });
+import { user } from '../src/run-identity.js';
+import { seedModelStep, seedRun, seedRunningCall, readStepRecord } from './store-seed.js';
+import { requestWindow, seedSucceededWindow, windowOnStore } from './store-window-rows.js';
 
 describe.each(STORES)('a run reaches only its own run-keyed families — %s', (_n, make) => {
   it("purging x leaves the request window of a run named 'x:args-…'", async () => {
     const s = await make(); const j = s.runs as any; const x = `x${unique()}`; const n = `${x}:args-z`;
-    await j.put(runKeys.input(x), input('alice'));
-    await j.put(runKeys.toolRequest(x, 'pay', 'h1'), { status: 'done', output: 'alice' });
-    await j.put(runKeys.input(n), input('mallory'));
-    await j.put(runKeys.toolRequest(n, 'pay', 'h2'), { status: 'done', output: 'mallory' });
+    await seedRun(j, x, { caller: user('alice') });
+    await seedSucceededWindow(j, requestWindow(x, 'pay', 'a1a1a1a1a1a1a1a1'), 'alice', { runId: x });
+    await seedRun(j, n, { caller: user('mallory') });
+    await seedSucceededWindow(j, requestWindow(n, 'pay', 'b2b2b2b2b2b2b2b2'), 'mallory', { runId: n });
+    expect((await windowOnStore(j, requestWindow(x, 'pay', 'a1a1a1a1a1a1a1a1')))?.result).toBe('alice'); // the window is there before the purge
     await purgeRun(j, x);
     expect({
-      own: await j.get(runKeys.toolRequest(x, 'pay', 'h1')),
-      neighbour: await j.get(runKeys.toolRequest(n, 'pay', 'h2')),
-    }).toEqual({ own: undefined, neighbour: { status: 'done', output: 'mallory' } });
+      own: (await windowOnStore(j, requestWindow(x, 'pay', 'a1a1a1a1a1a1a1a1')))?.result,
+      neighbour: (await windowOnStore(j, requestWindow(n, 'pay', 'b2b2b2b2b2b2b2b2')))?.result,
+    }).toEqual({ own: undefined, neighbour: 'mallory' });
   });
 
   it("purging x leaves the network sub-runs of a run named 'x:5'", async () => {
     const s = await make(); const j = s.runs as any; const x = `x${unique()}`; const n = `${x}:5`;
-    await j.put(runKeys.input(x), input('alice'));
-    await j.put(`${x}:net:route:0`, { v: { agent: 'a', task: 't' } });
-    await j.put(runKeys.input(`net:${x}:0`), input('alice'));
-    await j.put(runKeys.input(n), input('mallory'));
-    await j.put(`${n}:net:route:0`, { v: { agent: 'a', task: 't' } });
-    await j.put(runKeys.input(`net:${n}:0`), input('mallory'));
-    await j.put(runKeys.model(`net:${n}:0`, 0), { content: [] });
+    // Each run and its network sub-run are on the store (a sub-run names its parent run).
+    await seedModelStep(j, x, { content: [] }, { caller: user('alice'), end: 'open' });
+    await seedModelStep(j, `net:${x}:0`, { content: [] }, { caller: user('alice'), parentRunId: x, mint: true });
+    await seedModelStep(j, n, { content: [] }, { caller: user('mallory'), end: 'open' });
+    await seedModelStep(j, `net:${n}:0`, { content: [] }, { caller: user('mallory'), parentRunId: n, mint: true });
     await purgeRun(j, x);
     expect({
-      ownChild: await j.get(runKeys.input(`net:${x}:0`)),
-      neighbourChild: (await j.get(runKeys.input(`net:${n}:0`)))?.resourceId,
-      neighbourChildStep: await j.get(runKeys.model(`net:${n}:0`, 0)),
-    }).toEqual({ ownChild: undefined, neighbourChild: 'mallory', neighbourChildStep: { content: [] } });
+      ownChild: (await j.readRun(`net:${x}:0`)).length > 0,
+      neighbourChild: (await j.readRun(`net:${n}:0`)).length > 0,
+      neighbourChildStep: await readStepRecord(j, `net:${n}:0`),
+    }).toEqual({ ownChild: false, neighbourChild: true, neighbourChildStep: { content: [] } });
   });
 
   it("x is not in flight because a run named 'x:y' has a running call", async () => {
     const s = await make(); const j = s.runs as any; const x = `x${unique()}`;
-    await j.put(runKeys.input(x), input('alice'));
-    await j.put(runKeys.input(`${x}:y`), input('mallory'));
-    await j.put(runKeys.tool(`${x}:y`, 'c1'), { status: 'running' });
+    await seedRun(j, x, { caller: user('alice') });
+    // The neighbour's call is running on the store (its claim taken, never ended); x has no claim of its own.
+    await seedRunningCall(j, `${x}:y`, await seedRun(j, `${x}:y`, { caller: user('mallory') }), 'c1');
     expect({ x: await hasRunningClaim(j, x), neighbour: await hasRunningClaim(j, `${x}:y`) }).toEqual({ x: false, neighbour: true });
   });
 

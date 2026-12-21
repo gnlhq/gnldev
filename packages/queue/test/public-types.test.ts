@@ -132,7 +132,7 @@ export { a, b, c, s, callerOption, worker, eraser, byEraser };
 // Nothing a user touches is `any`. The handler's payload is `any` by design (JobHandler), so it is
 // not in this list; everything the queue itself hands the handler or returns to the caller is.
 const NOTHING_IS_ANY = `
-import type { enqueue, enqueueMany, createWorker, jobEraser, listJobs, listAllJobs, retryJob, moveJob, moveLegacyJob, queueUpgrade, JobCtx, JobHandler, EnqueueOptions, EnqueueManyJob, ListAllJobsOptions, Worker, JobStatus } from '@gnldev/queue';
+import type { enqueue, enqueueMany, createWorker, jobEraser, listJobs, listAllJobs, retryJob, moveJob, queueUpgrade, JobCtx, JobHandler, EnqueueOptions, EnqueueManyJob, ListAllJobsOptions, Worker, JobStatus } from '@gnldev/queue';
 import type { UpgradeStep, UpgradeStepFactory } from '@gnldev/durable';
 ${HELPERS}
 const ctx: IsAny<JobCtx> = false;
@@ -159,12 +159,11 @@ const many: IsAny<Awaited<ReturnType<typeof enqueueMany>>> = false;
 const manyJob: IsAny<EnqueueManyJob['options']> = false;
 const allJobs: IsAny<Awaited<ReturnType<typeof listAllJobs>>['items'][number]> = false;
 const allOpts: IsAny<ListAllJobsOptions['cursor']> = false;
-const legacy: IsAny<Awaited<ReturnType<typeof moveLegacyJob>>> = false;
 // The queue's upgrade steps are durable's public UpgradeStep, not a copy of its shape.
 const upgradeFactory: IsAny<typeof queueUpgrade> = false;
 const isDurableFactory: typeof queueUpgrade extends UpgradeStepFactory ? true : false = true;
 const stepOf: ReturnType<typeof queueUpgrade> extends UpgradeStep | readonly UpgradeStep[] ? true : false = true;
-export { ctx, handlerCtx, caller, runArgs, runResult, journal, storage, ctxEnqueue, enqueueOptionsCaller, enqueueReturn, enqueueWork, workerStorage, workerHandlers, worker, eraser, eraserArg, jobs, jobStatus, retry, move, many, manyJob, allJobs, allOpts, legacy, upgradeFactory, isDurableFactory, stepOf };
+export { ctx, handlerCtx, caller, runArgs, runResult, journal, storage, ctxEnqueue, enqueueOptionsCaller, enqueueReturn, enqueueWork, workerStorage, workerHandlers, worker, eraser, eraserArg, jobs, jobStatus, retry, move, many, manyJob, allJobs, allOpts, upgradeFactory, isDurableFactory, stepOf };
 `;
 
 describe('@gnldev/queue enqueue, createWorker and jobEraser', () => {

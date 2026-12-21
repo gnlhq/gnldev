@@ -8,106 +8,85 @@
 // So an emoji in a run id put the key outside its own prefix range. Measured before the fix, three
 // keys under `org:acme:`:
 //
-//   listKeys('org:acme:')     → 2 of 3
-//   deletePrefix('org:acme:') → returned 2, and the third key was still readable afterwards
+//   a key listing by prefix → 2 of 3
 //
-// A GDPR erasure and an organization purge both answered "done" and left data. Same silent-success
+// A listing by prefix answered "done" and left a key out. Same silent-success
 // shape as the collation bug, through a different door — and invisible in memory, because
-// InMemoryJournal compares in UTF-16 where the old bound happened to work.
+// JS compares in UTF-16 where the old bound happened to work.
+// 0.18's key listing (`listKeys` / `deletePrefix`) is gone with the key-value port; the store still scans a key range
+// (an extension record's `keyPrefix`, the facts' prefix) with `prefixEnd`, and these tests pin that bound and that scan.
 //
-// The bound is now the prefix with its last code point incremented, which is exact: a key sorting at
-// or above it cannot start with the prefix.
+//
+// The bound is the prefix with its last code unit incremented, which is exact: a key sorting at or above it
+// cannot start with the prefix.
 import { describe, it, expect } from 'vitest';
-import { SqliteStorage } from '../src/sqlite-storage.js';
-import { prefixUpperBound } from '../src/organization.js';
+import { prefixEnd } from '../src/store/schema/types.js';
+import { eachLeg } from './store/owners/fixture.js';
 
 /** A key that begins with an astral character right after the prefix. */
 const EMOJI = 'org:acme:\u{1F600}emoji:model:0';
 
-describe('prefixUpperBound', () => {
-  it('increments the last code point rather than appending a sentinel', () => {
-    expect(prefixUpperBound('org:acme:')).toBe('org:acme;'); // ':' 0x3A → ';' 0x3B
-    expect(prefixUpperBound('a')).toBe('b');
+describe('prefixEnd', () => {
+  it('increments the last code unit rather than appending a sentinel', () => {
+    expect(prefixEnd('org:acme:')).toBe('org:acme;'); // ':' 0x3A → ';' 0x3B
+    expect(prefixEnd('a')).toBe('b');
   });
 
   it('bounds above every astral suffix in UTF-8 byte order', () => {
-    const bound = prefixUpperBound('org:acme:');
+    const bound = prefixEnd('org:acme:');
     const bytes = (s: string) => Buffer.from(s, 'utf8');
     // The property that matters, stated in the encoding the database actually compares.
     expect(Buffer.compare(bytes(EMOJI), bytes(bound)) < 0, 'the emoji key must sort below the bound').toBe(true);
     // ...which the old sentinel did not satisfy.
-    expect(Buffer.compare(bytes(EMOJI), bytes('org:acme:￿')) < 0).toBe(false);
+    expect(Buffer.compare(bytes(EMOJI), bytes('org:acme:\uFFFF')) < 0).toBe(false);
   });
 
-  it('handles a prefix whose last code point is itself astral', () => {
-    expect(prefixUpperBound('x\u{1F600}')).toBe('x\u{1F601}');
+  it('handles a prefix whose last character is itself astral', () => {
+    expect(prefixEnd('x\u{1F600}')).toBe('x\u{1F601}');
   });
 
-  it('an empty prefix has NO bound, and says so', () => {
-    // Returning '' here was a regression, and a bad one: `key < ''` is never true, so on SQLite and
-    // Postgres `listKeys('')` returned 0 of 2 keys and `deletePrefix('')` deleted nothing while
-    // reporting success — the exact silent-success shape this whole helper exists to remove, at the one
-    // input that means "all of it". `undefined` makes the caller omit the bound instead of comparing
-    // against a sentinel that cannot exist.
-    expect(prefixUpperBound('')).toBeUndefined();
+  it('an empty prefix has NO bound: it is refused, not turned into one that matches nothing', () => {
+    // `key < ''` is never true: a bound for the empty prefix would list 0 of N keys and report success. The store's
+    // reads omit the bound for "every key" (`listRecords` with no `keyPrefix`, below) and prefixEnd refuses the rest.
+    expect(() => prefixEnd('')).toThrow(TypeError);
   });
 });
 
-describe('SQLite prefix scans over astral keys', () => {
+eachLeg('range scans over astral keys', (leg, it) => {
   const seed = async () => {
-    const s = new SqliteStorage(':memory:');
-    await s.init();
-    const j = s.runs;
-    await j.put('org:acme:normal:model:0', { a: 1 });
-    await j.put(EMOJI, { a: 2 });
-    await j.put('org:acme:zzz:model:0', { a: 3 });
-    // A neighbour whose id merely starts with the same characters — it must NOT be swept, which is
-    // the failure an over-wide bound would produce while fixing the under-wide one.
-    await j.put('org:acmeX:neighbour:model:0', { a: 4 });
-    return j;
+    const s = await (await leg.fresh()).open();
+    const put = (key: string, v: number) => s.owners.putRecord({ orgId: 'o', namespace: 'astral', key, value: { v } });
+    await put('org:acme:normal:model:0', 1);
+    await put(EMOJI, 2);
+    await put('org:acme:zzz:model:0', 3);
+    // A neighbour whose id merely starts with the same characters: it must NOT be listed, which is the failure an
+    // over-wide bound would produce while fixing the under-wide one.
+    await put('org:acmeX:neighbour:model:0', 4);
+    return s;
   };
+  const keys = async (s: Awaited<ReturnType<typeof seed>>, keyPrefix?: string) =>
+    (await s.owners.listRecords({ orgId: 'o', namespace: 'astral', ...(keyPrefix === undefined ? {} : { keyPrefix }) })).map((r) => r.key).sort();
 
-  it('listKeys returns the astral key too', async () => {
-    const j = await seed();
-    expect((await j.listKeys('org:acme:')).sort()).toEqual(
-      ['org:acme:normal:model:0', 'org:acme:zzz:model:0', EMOJI].sort(),
-    );
+  it('a key range lists the astral key too, and stops at the prefix boundary', async () => {
+    const s = await seed();
+    expect(await keys(s, 'org:acme:')).toEqual(['org:acme:normal:model:0', 'org:acme:zzz:model:0', EMOJI].sort());
   });
 
-  it('deletePrefix really deletes it, and stops at the prefix boundary', async () => {
-    const j = await seed();
-    expect(await j.deletePrefix('org:acme:'), 'the count reported to a GDPR caller').toBe(3);
-    expect(await j.get(EMOJI), 'an erasure reported success and left this row').toBeUndefined();
-    expect(await j.get('org:acme:normal:model:0')).toBeUndefined();
-    expect(await j.get('org:acmeX:neighbour:model:0'), 'a neighbouring org was swept').toBeDefined();
-  });
-});
-
-describe('the empty prefix means EVERY key', () => {
-  const seeded = async () => {
-    const s = new SqliteStorage(':memory:');
-    await s.init();
-    const j = s.runs;
-    await j.put('a:model:0', { x: 1 });
-    await j.put('b:model:0', { x: 2 });
-    await j.put('org:acme:c:model:0', { x: 3 });
-    return j;
-  };
-
-  it('listKeys("") returns everything', async () => {
-    const j = await seeded();
-    expect((await j.listKeys('')).length, 'an empty prefix matched nothing').toBe(3);
+  it('a prefix ending in an astral character lists what follows it, and not its neighbour', async () => {
+    const s = await (await leg.fresh()).open();
+    const put = (key: string) => s.owners.putRecord({ orgId: 'o', namespace: 'astral', key, value: { v: 1 } });
+    await put('x\u{1F600}:a');
+    await put('x\u{1F601}:b');
+    expect(await keys(s, 'x\u{1F600}')).toEqual(['x\u{1F600}:a']);
   });
 
-  it('deletePrefix("") deletes everything and reports the real count', async () => {
-    const j = await seeded();
-    expect(await j.deletePrefix(''), 'a full purge reported a count it did not delete').toBe(3);
-    expect(await j.listKeys('')).toEqual([]);
+  it('no prefix means EVERY key', async () => {
+    const s = await seed();
+    expect((await keys(s)).length, 'an empty prefix matched nothing').toBe(4);
   });
 
-  it('a non-empty prefix is still bounded — the fix did not make every scan unbounded', async () => {
-    const j = await seeded();
-    expect(await j.deletePrefix('org:')).toBe(1);
-    expect((await j.listKeys('')).length, 'the bounded delete took more than its prefix').toBe(2);
+  it('a prefix is still bounded: the fix did not make every scan unbounded', async () => {
+    const s = await seed();
+    expect((await keys(s, 'org:acmeX:')).length).toBe(1);
   });
 });

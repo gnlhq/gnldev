@@ -49,14 +49,15 @@ describe('the generated app resolves auth rather than mounting an open admin sur
 describe('generated credentials are not values anyone can look up', () => {
   // `admin-dev` shipped in this package's published source, so every project scaffolded with it had
   // the same admin token — and `bind.ts` treats exactly those literals as "no auth at all".
-  it('the auth recipe writes a per-project random token, not a fixed literal', () => {
-    // Generated twice: a fixed literal would come out identical, a per-project secret must not.
+  it('the auth recipe carries no credential at all: it reads GNL_ADMIN_TOKEN, with no default in any environment', () => {
+    // K-8: the value lives in the project's git-ignored `.env` (written by `gnl init` / `gnl add auth`, a different
+    // random one per project — see k8-scaffolded-project-starts.test.ts), never in source. A default that depended on
+    // NODE_ENV would reopen the hole this file exists to keep shut.
     const a = recipeContents(RECIPES.auth);
-    const b = recipeContents(RECIPES.auth);
-    expect(a, 'precondition: the auth recipe produces a credential').toContain('token: credential(');
+    expect(a, 'precondition: the auth recipe reads the credential from the environment').toContain("required('GNL_ADMIN_TOKEN')");
     expect(a, 'a published literal is a public credential').not.toContain('admin-dev');
     expect(a).not.toContain('viewer-dev');
-    expect(a, 'two projects must not share an admin token').not.toBe(b);
+    expect(a, 'no value in source, and no NODE_ENV rule').not.toMatch(/process\.env\.NODE_ENV|devFallback/);
   });
 });
 

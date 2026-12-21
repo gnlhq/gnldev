@@ -60,7 +60,7 @@ describe('a request body that names its own organization', () => {
   // nothing was there to overwrite the body's copy. This is the default configuration.
   it('does not reach a dynamic agent on a deployment with no organizations (run)', async () => {
     const seen: Record<string, unknown>[] = [];
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: capturingAgent(seen) } } as never);
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: capturingAgent(seen) } } as never, { allowOpenAccess: true });
 
     const res = await post(api, '/agents/a/run', { runId: 'r1', prompt: 'hi', context: { org: 'victim', role: 'admin' } });
 
@@ -73,7 +73,7 @@ describe('a request body that names its own organization', () => {
 
   it('does not reach a dynamic agent on the stream endpoint either', async () => {
     const seen: Record<string, unknown>[] = [];
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: capturingAgent(seen) } } as never);
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: capturingAgent(seen) } } as never, { allowOpenAccess: true });
 
     const res = await post(api, '/agents/a/stream', { runId: 'r2', prompt: 'hi', context: { org: 'victim' } });
     await res.text(); // drain, so the run completes before the assertions
@@ -88,7 +88,7 @@ describe('a request body that names its own organization', () => {
     const seen: Record<string, unknown>[] = [];
     const api = createRestApi(
       { journal: new InMemoryJournal(), agents: { a: capturingAgent(seen) } } as never,
-      { org: {} } as never,
+      { allowOpenAccess: true, org: {} } as never,
     );
 
     await post(api, '/agents/a/run', { runId: 'r3', prompt: 'hi', context: { org: 'victim' } }, { 'x-gnl-org': 'acme' });
@@ -103,7 +103,7 @@ describe('a request body that names its own organization', () => {
     const seen: Record<string, unknown>[] = [];
     const api = createRestApi(
       { journal: new InMemoryJournal(), agents: { a: capturingAgent(seen) } } as never,
-      { org: {} } as never,
+      { allowOpenAccess: true, org: {} } as never,
     );
 
     await post(api, '/agents/a/run', { runId: 'r4', prompt: 'hi' }, { 'x-gnl-org': 'acme' });
@@ -117,12 +117,15 @@ describe('/agents/:name/resume', () => {
   const authed = () => asEndUsers(roleAuth({ admin: { token: 'adm', user: 'alice', orgId: 'acme' } }), ['alice']);
 
   /**
-   * A run whose journaled input exists, which is all `resume` needs to start work. The key carries
-   * the organization prefix because the resume route reads through the org-scoped journal.
+   * A run of Alice's that exists on the store with its frozen input, which is all `resume` needs to start work: started through
+   * the same door by the engine (a second api over the same journal whose context sightings are discarded), so the run's rows are
+   * the ones a real run writes and the sightings the test reads are only the resume's.
    */
   async function seedInput(journal: InMemoryJournal, runId: string): Promise<void> {
     // Alice's run: the resume below is Alice resuming her own work (an ownerless one is staff's).
-    await journal.put(`org:acme:${runId}:input`, { _v: 2, prompt: 'hi', resourceId: 'alice' });
+    const seeder = createRestApi({ journal, agents: { a: capturingAgent([]) } } as never, { auth: authed(), org: {} } as never);
+    const res = await post(seeder, '/agents/a/run', { runId, prompt: 'hi' }, { authorization: 'Bearer adm' });
+    expect(res.status, await res.text()).toBe(200);
   }
 
   // Pre-change this path built `s.orgId ? { org: s.orgId } : undefined` by hand, so a dynamic
@@ -187,7 +190,7 @@ describe('a single-tenant deployment', () => {
       };
     })();
 
-    const api = createRestApi({ journal: new InMemoryJournal(), memory, agents: { a: capturingAgent(seen) } } as never);
+    const api = createRestApi({ journal: new InMemoryJournal(), memory, agents: { a: capturingAgent(seen) } } as never, { allowOpenAccess: true });
     const first = await post(api, '/agents/a/run', { runId: 'r9', threadId: 't1', prompt: 'remember this', context: { locale: 'tr' } });
     const second = await post(api, '/agents/a/run', { runId: 'r10', threadId: 't1', prompt: 'and now?' });
 
