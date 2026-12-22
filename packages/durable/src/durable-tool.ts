@@ -2652,9 +2652,8 @@ export function durableTool<T extends AnyTool>(tool: T, ctx: DurableCtx, toolNam
       // "did not run" (a person's answer, or recover()'s "not done": its next attempt is a first call again, K-12 A6).
       const semGateApplies = !!semPlan && approved !== true
         && (record === undefined || (doubtFormOf(record) !== undefined && answeredNotDone(record)) || (record.status === 'failed' && record.didNotRun === true));
-      const semSeen = new Set<string>(); // the records the gate's scan saw: the race check below reads only what appeared since
       if (semGateApplies && semPlan) {
-        const verdict = await semScan(semPlan, dupCfg.ttlMs, { seenOut: semSeen });
+        const verdict = await semScan(semPlan, dupCfg.ttlMs);
 
         // FAZ A — the deterministic question. UNTOUCHED from v1 except for `origin`: identity
         // equality and the rule ladder both land here, and both are certain enough to ask about.
@@ -3950,8 +3949,24 @@ export function durableTool<T extends AnyTool>(tool: T, ctx: DurableCtx, toolNam
         // is written, the gate's own scan is made again: of the two, the one that started later (its record's date, then
         // its arguments' digest) finds the other's record and is asked; the other runs. The attempt is given back — its body
         // never started — and its record goes with it. Only where the gate itself ran: an approved call is past it.
+        // The later one is asked only if ITS check read this one's record: one still at its check is waited out (semantic-dup
+        // ScanScope) — committed, this one is asked; removed, this one goes on. The wait is bounded by the claim's TTL, past
+        // which that attempt is asked about; after a wait this attempt passes the drain and claim checks above again.
         if (mine && semGateApplies && semPlan) {
-          const again = await semScan(semPlan, dupCfg.ttlMs, { me: { at: mine.at, argsHash: hash }, skip: semSeen });
+          const me = { at: mine.at, argsHash: hash };
+          let again = await semScan(semPlan, dupCfg.ttlMs, { me });
+          if (again.kind === 'none' && again.undecided) {
+            const until = performance.now() + claimTtl;
+            for (let poll = POLL_MIN_MS; again.kind === 'none' && again.undecided;) {
+              const left = until - performance.now();
+              if (left <= 0) { again = await semScan(semPlan, dupCfg.ttlMs, { me, undecided: 'ask' }); break; }
+              await sleep(Math.min(poll, left));
+              poll = Math.min(poll * 2, POLL_MAX_MS);
+              again = await semScan(semPlan, dupCfg.ttlMs, { me });
+            }
+            if (isDraining()) throw new RunDrainedError(ctx.runId);
+            await attempt.assertHeld();
+          }
           if (again.kind === 'suspend') {
             const sentinel = await semanticQuestionOf(again, semPlan);
             await removeSemMine(planned.sem);

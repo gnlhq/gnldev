@@ -514,6 +514,8 @@ export type SemVerdict =
       droppedByRule?: number;
       /** FAZ-7: the residue, best-scoring first. Empty/absent when nothing reached gray. */
       gray?: GrayCandidate[];
+      /** The race check (`me`): a later attempt still at its own check would be the twin — read again once it ends (ScanScope). */
+      undecided?: true;
     }
   | {
       kind: 'suspend';
@@ -536,16 +538,22 @@ export type SemVerdict =
 /**
  * `me`: the scan is made by a call whose own provisional record is already written (the race check, durable-tool): of two
  * calls that started together and passed the gate both, the one that started later — by the date of its record, then
- * its arguments' digest — is the one asked; an attempt that has not finished and started after `me` is no candidate
- * (it meets this one's record and is asked itself). Finished work is a candidate whenever it started.
+ * its arguments' digest — is the one asked. Finished work is a candidate whenever it started.
+ *
+ * AN ATTEMPT STILL AT ITS OWN CHECK that started after `me` (a provisional record not yet `committed`, its holder live) is
+ * not asked about now: it is the one to be asked, but only if its own check reads `me`'s record — and that is not known
+ * here. Its check may have read the thread before `me`'s record was written (the order of the dates is not the order in
+ * which the records became readable: two writes in one millisecond, or on Postgres a write that becomes readable after a
+ * later-dated one), and then it found nothing and goes on to its body. So such a record is reported `undecided`, and the
+ * caller reads again once that check has ended: committed — it goes on to its body, and `me` is asked; removed — it was
+ * asked, and `me` goes on. `undecided: 'ask'` (the wait is over): it is a candidate like any other. One whose attempt is
+ * over without passing its check (asked, given back) has no body on its way: no candidate. One whose holder is not live
+ * never ends its check: a candidate (its call may yet be taken over past every gate).
  */
 export interface ScanScope {
   me?: { at: number; argsHash: string };
-  /** The records an earlier scan of the same call already saw: this scan reads only what appeared since (the race check). */
-  skip?: ReadonlySet<string>;
-  /** Filled with the keys this scan listed, for a later scan's `skip` — except a record of a call settled as not run, which
-   *  may move to a new attempt before the later scan (K12-20) and is read again. */
-  seenOut?: Set<string>;
+  /** A later attempt still at its own check: reported as `undecided` ('wait', the default) or a candidate ('ask'). */
+  undecided?: 'wait' | 'ask';
   /** Records that are not candidates for this scan (the twin a question already named: an approval looks for any other, K12-28). */
   except?: (rec: SemDupRecord) => boolean;
 }
@@ -581,15 +589,15 @@ export interface SemSource {
 }
 
 async function scanCandidates(journal: Journal, plan: SemPlan, ttlMs: number | undefined, opts: ScanScope | undefined, source: SemSource): Promise<SemVerdict> {
-  const listed = (await source.list(plan).catch(() => [] as string[]))
+  // Every record is read, whatever an earlier scan of the same call saw: a record is judged by what it says at this read
+  // (the record at a key can be another attempt's since, K12-20; a read that failed judged nothing).
+  const keys = (await source.list(plan).catch(() => [] as string[]))
     .filter((k) => k !== semKey(plan.threadId, plan.toolName, plan.argsHash));
-  if (opts?.seenOut) for (const k of listed) opts.seenOut.add(k);
-  const keys = opts?.skip ? listed.filter((k) => !opts.skip!.has(k)) : listed;
   if (keys.length === 0) return { kind: 'none' };
 
   const nowMs = journal.now ? await journal.now() : Date.now();
   let droppedStamp = 0;
-  const candidates: Array<{ rec: SemDupRecord; state: 'completed' | 'in-flight' }> = [];
+  const candidates: Array<{ rec: SemDupRecord; state: 'completed' | 'in-flight'; undecided?: true }> = [];
   for (const k of keys) {
     const rec = await source.get(k);
     if (!rec || rec.v !== 1) continue;
@@ -629,15 +637,21 @@ async function scanCandidates(journal: Journal, plan: SemPlan, ttlMs: number | u
     const ref = { ...(rec.callKey ? { key: rec.callKey } : {}), ...(rec.firstRunId ? { runId: rec.firstRunId } : {}), toolCallId: rec.firstToolCallId, work: { kind: 'sem' as const, key: k, toolName: rec.toolName, argsHash: rec.argsHash } };
     const reading = await readCallStanding(journal, ref);
     const { standing } = reading;
-    if (standing === 'not-run') { opts?.seenOut?.delete(k); await source.drop(k, rec); continue; }
+    if (standing === 'not-run') { await source.drop(k, rec); continue; }
     if (standing === 'open' || standing === 'live') {
       // Answered "it did not run" and its run attempts it again: removed (it has no in-flight form) — the new attempt writes it again (AD3, AB2, K-12 A2).
-      if (reading.answeredNotRun) { opts?.seenOut?.delete(k); await source.afterNotRun(k, rec, reading, ref); continue; }
+      if (reading.answeredNotRun) { await source.afterNotRun(k, rec, reading, ref); continue; }
       // A plain failure (a body that said it did not run): settled, nobody is asked — not a candidate. Its own attempt removed the record when it failed.
-      if (reading.rec?.status === 'failed' && doubtFormOf(reading.rec) === undefined) { opts?.seenOut?.delete(k); continue; }
+      if (reading.rec?.status === 'failed' && doubtFormOf(reading.rec) === undefined) continue;
       // An attempt that has passed its own check (`committed`) is on its way to its body: it is asked about whatever its date.
-      // One that has not is another call at the same gate: of the two, the later dated is asked.
-      if (opts?.me && rec.committed !== true && !(rec.at < opts.me.at || (rec.at === opts.me.at && rec.argsHash < opts.me.argsHash))) continue;
+      // One dated after `me` that has not passed its check is the one to be asked if its check reads `me` (ScanScope): its
+      // attempt over without passing it (asked, given back) is no body on its way — no candidate; still at it, undecided until
+      // its check ends; its holder not live, a candidate.
+      const later = opts?.me !== undefined && !(rec.at < opts.me.at || (rec.at === opts.me.at && rec.argsHash < opts.me.argsHash));
+      if (later && rec.provisional === true && rec.committed !== true) {
+        if (reading.rec?.status !== 'running') continue;
+        if (standing === 'live' && opts?.undecided !== 'ask') { candidates.push({ rec, state: 'in-flight', undecided: true }); continue; }
+      }
       candidates.push({ rec, state: 'in-flight' });
       continue;
     }
@@ -653,7 +667,7 @@ async function scanCandidates(journal: Journal, plan: SemPlan, ttlMs: number | u
   const minSim = plan.cfg.minSimilarity ?? 0.6;
   const topK = plan.cfg.topK ?? 3;
   const scored = candidates
-    .map(({ rec, state }) => ({ rec, state, score: cosine(embedded.vec!, decodeVec(rec.vecB64!)) }))
+    .map(({ rec, state, undecided }) => ({ rec, state, undecided, score: cosine(embedded.vec!, decodeVec(rec.vecB64!)) }))
     .filter((c) => c.score >= minSim)
     .sort((a, b) => b.score - a.score)
     .slice(0, topK);
@@ -669,7 +683,9 @@ async function scanCandidates(journal: Journal, plan: SemPlan, ttlMs: number | u
   let droppedDiscriminator = 0;
   let droppedByRule = 0;
   const gray: GrayCandidate[] = [];
-  for (const { rec, state, score } of scored) {
+  // A later attempt still at its own check that would be the question's twin: `me` is asked only if a finished check says so.
+  let undecided = false;
+  for (const { rec, state, score, undecided: atItsCheck } of scored) {
     const discKeys = plan.id.discriminatorFields ?? [];
     if (discKeys.some((k) => (rec.discriminators[k] ?? '') !== (plan.fields.discriminators[k] ?? ''))) {
       // Negation gate — deterministic and final: a declared discriminator difference is the tool
@@ -678,14 +694,16 @@ async function scanCandidates(journal: Journal, plan: SemPlan, ttlMs: number | u
       continue;
     }
     const idEqual = plan.id.keys.every((k) => (rec.identity[k] ?? '') === (plan.fields.identity[k] ?? ''));
+    if (idEqual && atItsCheck) { undecided = true; continue; }
     if (idEqual) {
       const amountsDiffer = (plan.id.amountFields ?? []).filter((k) => rec.amounts[k] !== plan.fields.amounts[k]);
       return { kind: 'suspend', score, firstToolCallId: rec.firstToolCallId, ...(rec.firstRunId ? { firstRunId: rec.firstRunId } : {}), ...(rec.callKey ? { callKey: rec.callKey } : {}), priorHash: rec.argsHash, priorCanonical: rec.canonical, amountsDiffer, origin: 'identity', state };
     }
     // Score alone still never suspends. What follows is deterministic structure, not similarity.
-    if (!rules) { droppedIdentity++; gray.push({ rec, score, trace: [], state }); continue; }
+    if (!rules) { droppedIdentity++; if (!atItsCheck) gray.push({ rec, score, trace: [], state }); continue; }
     const ladder = runRuleLadder(plan.id.keys, rec.identity, plan.fields.identity, rules);
     if (ladder.kind === 'separate') { droppedByRule++; continue; }
+    if (ladder.kind === 'match' && atItsCheck) { undecided = true; continue; }
     if (ladder.kind === 'match') {
       const amountsDiffer = (plan.id.amountFields ?? []).filter((k) => rec.amounts[k] !== plan.fields.amounts[k]);
       return {
@@ -694,10 +712,11 @@ async function scanCandidates(journal: Journal, plan: SemPlan, ttlMs: number | u
       };
     }
     droppedIdentity++;
-    gray.push({ rec, score, trace: ladder.trace, state });
+    if (!atItsCheck) gray.push({ rec, score, trace: ladder.trace, state });
   }
   return {
     kind: 'none',
+    ...(undecided ? { undecided } : {}),
     ...(droppedIdentity ? { droppedIdentity } : {}),
     ...(droppedStamp ? { droppedStamp } : {}),
     ...(droppedDiscriminator ? { droppedDiscriminator } : {}),

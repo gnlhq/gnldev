@@ -1734,6 +1734,8 @@ store upgraded or replaced under a running process is read by its next process. 
 
 ### Fixed
 
+- **Two semantically same calls started together no longer both run.** When the second record became readable only after the other call's check had read the thread (a same-millisecond tie, or on Postgres an earlier-dated write that became readable last), each call skipped the other and both bodies ran; a call now waits for a later attempt still at its check to pass it or be asked, and its race check reads every record again.
+
 - **An answer is no longer dropped when the run's row is held for a moment (Postgres, MySQL).** An answer that met a
   run row another transaction held for a moment was dropped and the question asked again. Now it waits for the row and,
   past the bound, is refused as `RunBusyError` to retry.
@@ -4385,6 +4387,8 @@ whose call may still report is never declared failed before it has (`waiting-out
 - **Two processes opening one Sqlite file through two hard links did not see each other alive.** The
   liveness lock directory is now keyed by the file's device and inode (`.<dev>-<ino>.gnl-procs` beside
   the real file), and the first opener creates the file so every opener reads one identity.
+  A new project's `.gitignore` ignores it; in an existing one, replace a `*.db.procs/` line (or add one)
+  with `.*.gnl-procs/`.
 - **A cancel stopped only the requests this server instance held** — a run executing in another
   process (another worker, a takeover) ran on to `completed`, every token billed, and the cancel
   answered `200 ok`. The executor now obeys the cancel record itself: read before each event it writes

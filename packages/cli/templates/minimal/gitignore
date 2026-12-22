@@ -8,4 +8,6 @@ dist
 !.env.example
 *.db
 *.db-*
+# A Sqlite store's process lock files, beside the database file
+.*.gnl-procs/
 .DS_Store
