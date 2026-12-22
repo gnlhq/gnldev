@@ -35,10 +35,10 @@ describe('gnl init --host', () => {
     expect(existsSync(join(dir, 'src/server.ts'))).toBe(true);
 
     const server = readFileSync(join(dir, 'src/server.ts'), 'utf8');
-    expect(server).toContain("from './app.js'");
+    expect(server).toContain("import('./app.js')"); // loaded dynamically so a refusal to start exits cleanly (K-8)
 
     const p = pkg(dir);
-    expect(p.scripts.start).toBe('tsx src/server.ts');
+    expect(p.scripts.start).toBe('tsx --env-file-if-exists=.env src/server.ts'); // loads the project's .env (K-8): tsx alone does not
     for (const dep of Object.keys(HOSTS.find((h) => h.id === id)!.deps ?? {})) {
       expect(p.dependencies[dep], `${id} needs ${dep}`).toBeTruthy();
     }

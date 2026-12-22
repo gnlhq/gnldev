@@ -17,6 +17,8 @@ import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MongoStorage } from '../src/mongo-storage.js';
+import { admitIn, STAFF } from '../src/run-identity.js';
+import { scopeOf } from '../src/store-scope.js';
 
 const URL_ = process.env.GNL_MONGO_URL;
 const here = dirname(fileURLToPath(import.meta.url));
@@ -30,10 +32,25 @@ function limitedUrl(): string {
   const u = new URL(URL_!);
   u.username = user;
   u.password = 'gnl';
+  // The user is created in `admin` (below), so the URL authenticates against `admin`, not the URL's own database.
+  u.searchParams.set('authSource', 'admin');
   return u.toString();
 }
 
-/** A process that writes `key`'s document in a transaction, says so, and is killed before it commits. */
+/**
+ * The store's own write on one document, today: a score's memo is one `gnl_steps` document of a run (`proc:eval:q`);
+ * a later basis overwrites it (the same update every record's overwrite makes). `MEMO` is that document's key.
+ */
+const MEMO = (runId: string) => ({ org_id: '', owner_kind: 'run', owner_id: runId, step_key: 'proc:eval:q' });
+async function memo(s: MongoStorage, runId: string, basis: string, v: unknown): Promise<unknown> {
+  const sc = await scopeOf(s, 'memo');
+  return sc.store.records.scoreMemo({ ...sc.at, runId, scorer: 'q', basis, compute: async () => v } as never);
+}
+async function newRun(s: MongoStorage, runId: string): Promise<void> {
+  await admitIn(s, { runId, caller: STAFF, kind: 'agent', newRun: true } as never);
+}
+
+/** A process that writes `key`'s memo document in a transaction, says so, and is killed before it commits. */
 async function killedInsideATransaction(url: string, key: string): Promise<void> {
   const code = `
     const { MongoClient } = require('mongodb');
@@ -41,7 +58,7 @@ async function killedInsideATransaction(url: string, key: string): Promise<void>
       const c = new MongoClient(process.argv[1]); await c.connect();
       const s = c.startSession();
       s.startTransaction(${JSON.stringify(TX)});
-      await c.db(process.argv[2]).collection('gnl_run_journal').updateOne({ _id: process.argv[3] }, { $set: { held: true } }, { session: s });
+      await c.db(process.argv[2]).collection('gnl_steps').updateOne({ org_id: '', owner_kind: 'run', owner_id: process.argv[3], step_key: 'proc:eval:q' }, { $set: { held: true } }, { session: s });
       console.log('HOLDING');
       await new Promise(() => {});
     })();`;
@@ -77,34 +94,36 @@ describe.skipIf(!URL_)('a transaction nobody is left to finish — mongo', () =>
   describe.each([['the superuser', () => URL_!], ['readWrite + clusterMonitor', limitedUrl]])('as %s', (_who, url) => {
     it('a dead holder does not hold the write, and the write lands', async () => {
       const s = await store(url());
-      const key = `dead-${Math.random().toString(36).slice(2, 8)}:tool:c1`;
-      await s.runs.put(key, { n: 1 });
+      const key = `dead-${Math.random().toString(36).slice(2, 8)}`;
+      await newRun(s, key);
+      await memo(s, key, 'b1', { n: 1 });
       await killedInsideATransaction(url(), key);
       const t0 = Date.now();
-      await s.runs.put(key, { n: 2 });
+      await memo(s, key, 'b2', { n: 2 });
       expect(Date.now() - t0).toBeLessThan(15_000);
-      expect(await s.runs.get(key)).toEqual({ n: 2 });
+      expect(await memo(s, key, 'b2', 'not computed: the memo of this basis is stored')).toEqual({ n: 2 });
     }, 90_000);
 
     it('a live holder keeps its transaction through a write that conflicts with it past the look', async () => {
       const s = await store(url());
-      const key = `live-${Math.random().toString(36).slice(2, 8)}:tool:c1`;
-      await s.runs.put(key, { n: 1 });
+      const key = `live-${Math.random().toString(36).slice(2, 8)}`;
+      await newRun(s, key);
+      await memo(s, key, 'b1', { n: 1 });
       const holder = new MongoClient(url());
       ends.push(() => holder.close());
       await holder.connect();
       const session = holder.startSession();
       session.startTransaction(TX);
-      await holder.db(database).collection('gnl_run_journal').updateOne({ _id: key }, { $set: { held: true } }, { session });
+      await holder.db(database).collection('gnl_steps').updateOne(MEMO(key), { $set: { held: true } }, { session });
       const t0 = Date.now();
-      const write = s.runs.put(key, { n: 2 });
+      const write = memo(s, key, 'b2', { n: 2 });
       await sleep(2_500);
       await session.commitTransaction();
       await session.endSession();
       await write;
       expect(Date.now() - t0).toBeGreaterThanOrEqual(2_500);
-      expect((await holder.db(database).collection('gnl_run_journal').findOne({ _id: key }))?.held).toBe(true);
-      expect(await s.runs.get(key)).toEqual({ n: 2 });
+      expect((await holder.db(database).collection('gnl_steps').findOne(MEMO(key)))?.held).toBe(true);
+      expect(await memo(s, key, 'b2', 'not computed: the memo of this basis is stored')).toEqual({ n: 2 });
     }, 90_000);
   });
 });

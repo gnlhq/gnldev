@@ -3,6 +3,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { InMemoryStorage } from '@gnldev/durable';
 import { emit, createConsumer } from '../src/index.js';
+import { takeHoldElsewhere } from './_store-view.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 afterEach(() => vi.restoreAllMocks());
@@ -21,9 +22,7 @@ async function lostHold(obey: boolean) {
   }, { name: 'A', retryDelayMs: 0, leaseMs: 90 });
   const running = c.poll();
   await sleep(20);
-  const key = 'evtatt:t:A:p';
-  const cur = await work.get<any>(key);
-  await work.put(key, { ...cur, n: cur.n + 1, nextAt: Date.now() + 10_000 });
+  await takeHoldElsewhere(work, 't', 'A');
   await running;
   return unheeded(spy);
 }

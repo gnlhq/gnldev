@@ -10,7 +10,7 @@
  * replay reads the same answer). Measured before this kit: of ten stores that each break one of these,
  * the exported kit caught one.
  *
- * Same shape as `journalConformance`: the caller's `describe`/`it`, `node:assert`, a fresh store per
+ * Same shape as `storageConformance`: the caller's `describe`/`it`, `node:assert`, a fresh store per
  * scenario from `make` — the store itself, or `{ vectors, close }` when it holds a connection.
  *
  * ```ts
@@ -31,7 +31,7 @@ export interface VectorStoreConformanceOptions {
   timeout?: number;
   /**
    * `false` only for a test double that cannot isolate two concurrent writers (pg-mem): the race in VS5 is
-   * then not run. Same meaning as `journalConformance`'s `exactClaim`. Default `true`.
+   * then not run. Default `true`.
    */
   exactClaim?: boolean;
 }

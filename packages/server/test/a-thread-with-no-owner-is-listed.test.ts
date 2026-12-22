@@ -4,7 +4,7 @@
 // thread list showed none of them (measured, 3 of 3 paths: 2 messages, 0 threads listed).
 //
 // The entry carries resourceId '' (the column is NOT NULL), and '' names nobody: ownership, the per-user
-// list and a clone read it exactly as they read "no entry".
+// list and a clone read it exactly as they read "no entry": a clone of such a thread is owned by nobody too.
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage, createGnl, STAFF, type Storage } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
@@ -75,9 +75,11 @@ describe.each(engines)('a thread with no owner is listed (%s)', (_n, make) => {
     expect(await memory.listThreads({ resourceId: 'u2' })).toEqual([]);
   });
 
-  it('a clone of an ownerless thread gets the owner it got before the entry existed', async () => {
+  it('a clone of an ownerless thread is owned by nobody', async () => {
     const { memory, gnl } = setup();
     await gnl.run('a', { runId: 'r1', threadId: 't1', prompt: 'hello' } as any);
-    expect((await memory.cloneThread('t1', { newThreadId: 't2' })).resourceId).toBe('default');
+    expect((await memory.cloneThread('t1', { newThreadId: 't2' })).resourceId).toBe('');
+    for (const resourceId of ['u1', '', 'default']) expect((await memory.listThreads({ resourceId })).map((t) => t.id)).not.toContain('t2');
+    expect(await listed(memory)).toContain('t2:');
   });
 });

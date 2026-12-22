@@ -16,7 +16,7 @@ import { jsonSchema } from 'ai';
 import { slackChannel } from '../src/index.js';
 
 // Call ids are GNL ids (`c1.gnl-<run>-<step>-<n>`, the provider's id is the prefix): an approval row is found by the provider's id.
-const isApprovalOf = (key: string, providerId: string): boolean => key.includes(':approval:') && providerIdOf(key.slice(key.lastIndexOf(':approval:') + ':approval:'.length)) === providerId;
+import { answersForCall } from './answers-of.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 
@@ -65,9 +65,9 @@ const click = (actionId: string, value: string, userId: string) =>
 const buttons = (post: any) => post.blocks.filter((b: any) => b.type === 'actions').flatMap((b: any) => b.elements);
 
 async function approvalRecord(storage: InMemoryStorage): Promise<Record<string, unknown>> {
-  const keys = (await storage.runs.listKeys('')).filter((k) => isApprovalOf(k, 'c1'));
-  expect(keys, 'exactly one approval row').toHaveLength(1);
-  return (await storage.runs.get(keys[0]!)) as Record<string, unknown>;
+  const rows = await answersForCall(storage.runs as never, 'c1', providerIdOf);
+  expect(rows, 'exactly one recorded answer').toHaveLength(1);
+  return rows[0] as unknown as Record<string, unknown>;
 }
 
 describe('Slack: the approval record names who clicked', () => {

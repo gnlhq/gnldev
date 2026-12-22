@@ -8,6 +8,7 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { runNetwork } from '../src/network.js';
+import { scopeOf } from '../src/store-scope.js';
 import { createGnl } from '../src/registry.js';
 import { runOwnerOf, user, UNKNOWN } from '../src/run-identity.js';
 import { createMockModel, finalTextResult } from './mock.js';
@@ -18,9 +19,19 @@ const label = async (j: InMemoryJournal, id: string) => {
   const o = await runOwnerOf(j, id);
   return o.state === 'owned' ? `${o.owner.kind}${o.owner.kind === 'user' ? `:${o.owner.id}` : ''}${o.recorded ? '' : ' (not recorded)'} ${o.kind}` : o.state;
 };
+/** Everything the store holds of the run: its owner row, its entries, and the network's route/step/veto records. */
 async function snapshot(j: InMemoryJournal, runId: string): Promise<Record<string, string>> {
-  const out: Record<string, string> = {};
-  for (const k of await j.listKeys(`${runId}:`)) out[k] = JSON.stringify(await j.get(k));
+  const sc = await scopeOf(j, 'test');
+  const out: Record<string, string> = { owner: JSON.stringify(await runOwnerOf(j, runId)) };
+  for (const e of await j.readRun(runId)) out[`entry:${e.key}`] = JSON.stringify(e.value);
+  const keys = [
+    ...[0, 1, 'final' as const].map((iteration) => ({ kind: 'route' as const, iteration })),
+    ...[0, 1].flatMap((iteration) => [{ kind: 'step' as const, iteration }, { kind: 'veto' as const, iteration }]),
+  ];
+  for (const key of keys) {
+    const r = await sc.store.records.readNetworkRecord({ ...sc.at, runId, key });
+    if (r !== undefined) out[`net:${key.kind}:${key.iteration}`] = JSON.stringify(r);
+  }
   return out;
 }
 
@@ -41,6 +52,7 @@ describe('runNetwork (the exported primitive) records its owner', () => {
     const j = new InMemoryJournal();
     await runNetwork({ runId: 'n3', journal: j, routerModel: router(), agents, task: 'SECRET', caller: user('ayse') });
     const before = await snapshot(j, 'n3');
+    expect(Object.keys(before), 'the run holds its owner row and the router decision before the refusal').toEqual(expect.arrayContaining(['owner', 'net:route:0']));
     await expect(runNetwork({ runId: 'n3', journal: j, routerModel: router(), agents, task: 'x', caller: user('mallory') })).rejects.toThrow(/different subject/);
     expect(await snapshot(j, 'n3')).toEqual(before);
   });
@@ -55,7 +67,7 @@ describe('runNetwork (the exported primitive) records its owner', () => {
   it('an empty agent list is refused before anything is written', async () => {
     const j = new InMemoryJournal();
     await expect(runNetwork({ runId: 'n5', journal: j, routerModel: router(), agents: {}, task: 'x', caller: UNKNOWN })).rejects.toThrow(/at least one agent/);
-    expect(await j.listKeys('n5:')).toEqual([]);
+    expect(await snapshot(j, 'n5'), 'the run has no row at all').toEqual({ owner: JSON.stringify({ state: 'missing' }) });
   });
 });
 
@@ -65,6 +77,8 @@ describe('gnl.runNetwork keeps its one admission', () => {
     const gnl = createGnl({ journal: j, agents: { a: { model: createMockModel(async () => finalTextResult('x')) } }, networks: { n: { router: router(), agents: ['a'] } } } as never);
     await gnl.runNetwork('n', { runId: 'g1', task: 'x', caller: user('ayse') });
     expect(await label(j, 'g1')).toBe('user:ayse network');
-    expect(await j.get('g1:input')).toMatchObject({ network: 'n', resourceId: 'ayse' });
+    // PL135: the record is the store's `runs` row, rebuilt (it was `<runId>:input`).
+    const owned = await runOwnerOf(j, 'g1');
+    expect(owned.state === 'owned' ? owned.record : undefined).toMatchObject({ network: 'n', resourceId: 'ayse' });
   });
 });

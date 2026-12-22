@@ -1,12 +1,31 @@
 // Workflow what-if fork: the first `upto` steps' journal output is copied to a new runId;
 // composite sub-keys (foreach[i], loop#k) travel with their owning step; lands in audit.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, claimRunOwner, runOwnerOf, user, STAFF } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, claimRunOwner, runOwnerOf, listWorkflowStepRows, user, STAFF } from '@gnldev/durable';
+import { scopeOf } from '../../durable/src/store-scope.js';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
 
+// ONE copy of durable: the journal this file makes, the store reads below and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
+// A workflow step's output lives in the store's workflow rows (CHANGELOG: no journal is read or written by key, K34):
+// a step is written (claimed, then answered) and read back through the store's workflow domain. `id` may be a
+// composite sub-key (`collect[0]`).
+async function putStep(journal: object, runId: string, id: string, output: unknown) {
+  const s = await scopeOf(journal, 'workflow-fork test');
+  const ref = { ...s.at, runId, stepKey: `wf:${id}` };
+  expect(await s.store.workflow.claimStep({ ...ref, claimTtlMs: 60_000 } as never)).toEqual({ outcome: 'claimed' });
+  expect(await s.store.workflow.writeStepOutput({ ...ref, output } as never)).toEqual({ outcome: 'written' });
+}
+async function stepOutput(journal: object, runId: string, id: string): Promise<unknown> {
+  const s = await scopeOf(journal, 'workflow-fork test');
+  return ((await s.store.workflow.readStep({ ...s.at, runId, stepKey: `wf:${id}` } as never)) as { output?: { value: unknown } } | undefined)?.output?.value;
+}
+
 function appWith(journal: InMemoryJournal) {
   return createStudioApi({
+    allowOpenAccess: true,
     reader: journal,
     gnl: {
       listAgents: () => [],
@@ -19,10 +38,11 @@ function appWith(journal: InMemoryJournal) {
 describe('workflow what-if fork', () => {
   it('upto=2: the first two steps (+composite sub-keys) are copied, the rest are not', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('run-1:wf:validate', { ok: true });
-    await journal.put('run-1:wf:collect', { items: 3 });
-    await journal.put('run-1:wf:collect[0]', { item: 'a' }); // composite sub-key
-    await journal.put('run-1:wf:approve', { approved: true }); // OUTSIDE upto — must NOT be copied
+    await claimRunOwner(journal, 'run-1', STAFF, { workflow: 'order' }); // the source run is born (with its owner) on the store
+    await putStep(journal, 'run-1', 'validate', { ok: true });
+    await putStep(journal, 'run-1', 'collect', { items: 3 });
+    await putStep(journal, 'run-1', 'collect[0]', { item: 'a' }); // composite sub-key
+    await putStep(journal, 'run-1', 'approve', { approved: true }); // OUTSIDE upto — must NOT be copied
     const app = appWith(journal);
 
     const res = await call(app, '/workflows/order/runs/run-1/fork', {
@@ -34,12 +54,12 @@ describe('workflow what-if fork', () => {
     const body = await res.json();
     expect(body).toMatchObject({ ok: true, newRunId: 'run-1-whatif', copied: 3, keptSteps: ['validate', 'collect'] });
 
-    expect(await journal.get('run-1-whatif:wf:validate')).toEqual({ ok: true });
-    expect(await journal.get('run-1-whatif:wf:collect')).toEqual({ items: 3 });
-    expect(await journal.get('run-1-whatif:wf:collect[0]')).toEqual({ item: 'a' });
-    expect(await journal.get('run-1-whatif:wf:approve')).toBeUndefined(); // everything after the chosen step will re-run
+    expect(await stepOutput(journal, 'run-1-whatif', 'validate')).toEqual({ ok: true });
+    expect(await stepOutput(journal, 'run-1-whatif', 'collect')).toEqual({ items: 3 });
+    expect(await stepOutput(journal, 'run-1-whatif', 'collect[0]')).toEqual({ item: 'a' });
+    expect(await stepOutput(journal, 'run-1-whatif', 'approve')).toBeUndefined(); // everything after the chosen step will re-run
     // the source run is untouched
-    expect(await journal.get('run-1:wf:approve')).toEqual({ approved: true });
+    expect(await stepOutput(journal, 'run-1', 'approve')).toEqual({ approved: true });
 
     // an audit record landed
     const audit = await (await call(app, '/audit?action=fork')).json();
@@ -48,9 +68,11 @@ describe('workflow what-if fork', () => {
 
   it('unknown workflow 404; similarly-prefixed step names don\'t get mixed up (a vs ab)', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('r:wf:a', 1);
-    await journal.put('r:wf:ab', 2); // NOT a sub-key of step 'a' — a separate step
+    await claimRunOwner(journal, 'r', STAFF, { workflow: 'w' }); // the source run is born (with its owner) on the store
+    await putStep(journal, 'r', 'a', 1);
+    await putStep(journal, 'r', 'ab', 2); // NOT a sub-key of step 'a' — a separate step
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: journal,
       gnl: { listAgents: () => [], run: async () => ({}), listWorkflows: () => [{ name: 'w', steps: [{ id: 'a' }, { id: 'ab' }] }] },
     });
@@ -61,8 +83,8 @@ describe('workflow what-if fork', () => {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ upto: 1, newRunId: 'r2' }),
     })).json();
     expect(res.copied).toBe(1); // only 'a'; 'ab' is outside upto and was NOT mixed up by the prefix
-    expect(await journal.get('r2:wf:a')).toBe(1);
-    expect(await journal.get('r2:wf:ab')).toBeUndefined();
+    expect(await stepOutput(journal, 'r2', 'a')).toBe(1);
+    expect(await stepOutput(journal, 'r2', 'ab')).toBeUndefined();
   });
 });
 
@@ -76,9 +98,9 @@ describe('workflow what-if fork: the owner comes with it', () => {
   it('a fork of Ayşe\'s run is Ayşe\'s; a fork of a staff run is staff\'s', async () => {
     const journal = new InMemoryJournal();
     await claimRunOwner(journal, 'mine', user('u-ayse'), { workflow: 'order' });
-    await journal.put('mine:wf:validate', { ok: true });
+    await putStep(journal, 'mine', 'validate', { ok: true });
     await claimRunOwner(journal, 'ops', STAFF, { workflow: 'order' });
-    await journal.put('ops:wf:validate', { ok: true });
+    await putStep(journal, 'ops', 'validate', { ok: true });
     const app = appWith(journal);
     expect((await fork(app, 'mine', 'mine-f')).status).toBe(200);
     expect((await fork(app, 'ops', 'ops-f')).status).toBe(200);
@@ -90,6 +112,7 @@ describe('workflow what-if fork: the owner comes with it', () => {
     const journal = new InMemoryJournal();
     const res = await fork(appWith(journal), 'ghost', 'ghost-f');
     expect(res.status).toBe(404);
-    expect(await journal.listKeys('ghost-f')).toEqual([]);
+    expect(await runOwnerOf(journal, 'ghost-f'), 'no run was born').toMatchObject({ state: 'missing' });
+    expect(await listWorkflowStepRows(journal, 'ghost-f'), 'no step was copied').toEqual([]);
   });
 });

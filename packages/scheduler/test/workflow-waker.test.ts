@@ -5,13 +5,28 @@
 // for cron/interval/at triggers.
 import { describe, it, expect, vi } from 'vitest';
 import { InMemoryJournal } from '@gnldev/durable';
-import { workflow, step, sleep, waitFor, type JournalLike, type WorkflowRunStatus } from '@gnldev/workflow';
+import { workflow, step, sleep, waitFor, getWorkflowRunStatus, type WorkflowRunStatus } from '@gnldev/workflow';
 import { createWorkflowWaker } from '../src/index.js';
+import { scopeOf } from '../../durable/dist/store-scope.js';
+
+// A sleep is judged by the wall clock when its step runs, a wake by the store's: the first use of a store creates its tables (about a
+// second), so a store is warmed up before a deadline is set, and a deadline is set from `Date.now()` AFTER it.
+const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+async function warm(journal: InMemoryJournal): Promise<void> {
+  await workflow<Record<string, never>>().then(step('warm', async () => 1)).runResumable({}, { runId: 'warm', journal });
+}
+/** A run suspended on a time wait that is already due (its deadline `after` ms ago is not stageable: it passes in real time). */
+async function dueRun(journal: InMemoryJournal, runId: string, wait = 60): Promise<void> {
+  const wf = workflow<Record<string, never>>().then(sleep('wake', Date.now() + wait)).then(step('after', async () => ({ done: true })));
+  expect(await wf.runResumable({}, { runId, journal })).toMatchObject({ status: 'suspended' });
+  await sleepMs(wait + 40);
+}
 
 describe('@gnldev/scheduler — createWorkflowWaker', () => {
   it('time-based sleep: NOT resumed before untilMs, resumed once it passes', async () => {
     const journal = new InMemoryJournal();
-    const untilMs = Date.now() + 150;
+    await warm(journal);
+    const untilMs = Date.now() + 600;
     const wf = workflow<Record<string, never>>()
       .then(sleep('wake', untilMs))
       .then(step('after', async () => ({ done: true })));
@@ -30,10 +45,11 @@ describe('@gnldev/scheduler — createWorkflowWaker', () => {
 
     // Not due yet — resume must NOT be called.
     const before = await waker.tick();
-    expect(before).toEqual({ resumed: 0, skipped: 1, busy: 0, errored: 0 });
+    // CHANGELOG: "`skipped` now counts only due waits whose run had moved on by the time it was held (runs not due are not picked at all)."
+    expect(before).toEqual({ resumed: 0, skipped: 0, busy: 0, errored: 0 });
     expect(resumeCalls).toEqual([]);
 
-    await new Promise((r) => setTimeout(r, 200)); // real clock — past untilMs now
+    await new Promise((r) => setTimeout(r, Math.max(0, untilMs - Date.now()) + 60)); // real clock — past untilMs now
 
     const after = await waker.tick();
     expect(after).toEqual({ resumed: 1, skipped: 0, busy: 0, errored: 0 });
@@ -46,6 +62,7 @@ describe('@gnldev/scheduler — createWorkflowWaker', () => {
 
   it('evented (waitFor): skipped by default, resumed only with wakeEvented: true', async () => {
     const journal = new InMemoryJournal();
+    await warm(journal);
     let ready = false;
     const wf = workflow<Record<string, never>>()
       // No delay when not ready: a resume() that re-suspends within the same millisecond is at a new
@@ -54,7 +71,7 @@ describe('@gnldev/scheduler — createWorkflowWaker', () => {
       .then(step('after', async (v) => v));
 
     await wf.runResumable({}, { runId: 'r2', journal });
-    const status = await journal.get<WorkflowRunStatus>('wfrun:r2');
+    const status = await getWorkflowRunStatus(journal, 'r2');
     expect(status).toMatchObject({ status: 'suspended', waitId: 'ev', reason: { kind: 'event' } });
 
     let resumeCalls = 0;
@@ -66,7 +83,8 @@ describe('@gnldev/scheduler — createWorkflowWaker', () => {
       },
     });
     const r1 = await defaultWaker.tick();
-    expect(r1).toEqual({ resumed: 0, skipped: 1, busy: 0, errored: 0 });
+    // An event wait is picked only with `wakeEvented` (CHANGELOG: "runs not due are not picked at all"): nothing is skipped, nothing resumed.
+    expect(r1).toEqual({ resumed: 0, skipped: 0, busy: 0, errored: 0 });
     expect(resumeCalls).toBe(0); // no readiness signal → left alone by default
 
     const eventedWaker = createWorkflowWaker({
@@ -85,18 +103,13 @@ describe('@gnldev/scheduler — createWorkflowWaker', () => {
     const r3 = await eventedWaker.tick();
     expect(r3).toEqual({ resumed: 1, skipped: 0, busy: 0, errored: 0 });
     expect(resumeCalls).toBe(2);
-    expect((await journal.get<WorkflowRunStatus>('wfrun:r2'))!.status).toBe('completed');
+    expect((await getWorkflowRunStatus(journal, 'r2'))!.status).toBe('completed');
   });
 
-  it('double-instance tick with a shared (CAS-capable) journal: resume is called exactly once (wake ticket)', async () => {
+  it('double-instance tick with a shared store: resume is called exactly once (wake hold)', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('wfrun:r3', {
-      runId: 'r3',
-      status: 'suspended',
-      stepId: 'wake',
-      reason: { kind: 'time', untilMs: 0 },
-      updatedAt: 42,
-    } satisfies WorkflowRunStatus);
+    await warm(journal);
+    await dueRun(journal, 'r3'); // suspended on a time wait that is due
 
     let resumeCalls = 0;
     const makeWaker = () =>
@@ -110,45 +123,44 @@ describe('@gnldev/scheduler — createWorkflowWaker', () => {
     const wakerB = makeWaker();
 
     const [ra, rb] = await Promise.all([wakerA.tick(), wakerB.tick()]);
-    expect(ra.resumed + rb.resumed).toBe(1); // exactly one instance won the ticket
+    expect(ra.resumed + rb.resumed).toBe(1); // exactly one instance won the hold
     expect(resumeCalls).toBe(1);
   });
 
-  it('correctness does NOT depend on the ticket: even if it fails to dedupe, both resume() calls converge on the SAME journaled outcome', async () => {
-    // Real journal — the WORKFLOW's own step-level CAS (putIfAbsent) is fully intact here; only the
-    // WAKER's ticket bookkeeping is deliberately defeated below (worst case: no protection at all).
+  it('correctness does NOT depend on the hold: even if it fails to dedupe, both resume() calls converge on the SAME journaled outcome', async () => {
+    // Real store — the WORKFLOW's own step-level CAS is fully intact here; only the WAKER's hold bookkeeping is deliberately defeated
+    // below (worst case: no protection at all): the store's `waker` hold is always "taken".
     const inner = new InMemoryJournal();
+    await warm(inner);
     let computeCount = 0;
-    const untilMs = Date.now() + 60;
+    const untilMs = Date.now() + 300;
     const wf = workflow<Record<string, never>>()
       .then(sleep('wake', untilMs))
       .then(step('after', async () => { computeCount++; return { seq: computeCount }; }));
     const ctx = { runId: 'race1', journal: inner };
     expect(await wf.runResumable({}, ctx)).toMatchObject({ status: 'suspended' });
 
-    await new Promise((r) => setTimeout(r, 80)); // now due
+    await new Promise((r) => setTimeout(r, Math.max(0, untilMs - Date.now()) + 60)); // now due
 
-    // A journal whose ticket keys ALWAYS look absent (worst-case: no CAS protection whatsoever —
-    // stronger than merely "no putIfAbsent", since even the get+put fallback's narrow race window
-    // wouldn't normally guarantee a double-claim on every run; this forces it deterministically).
-    const noTicketProtection: JournalLike = Object.assign(Object.create(inner), {
-      get: async (k: string) => (k.startsWith('wfwake:') ? undefined : inner.get(k)),
-      putIfAbsent: async (k: string, v: unknown) => (k.startsWith('wfwake:') ? true : inner.putIfAbsent(k, v)),
-    });
+    const admission = (await scopeOf(inner, 'test')).store.admission as any;
+    const take = admission.takeHold.bind(admission);
+    let defeated = 0;
+    admission.takeHold = async (i: { kind?: string }) => { if (i.kind === 'waker') { defeated++; return 'taken'; } return take(i); };
     const results: unknown[] = [];
     const resume = async (runId: string) => {
       const r = await wf.runResumable({}, { runId, journal: inner });
       results.push(r);
       return r;
     };
-    const wakerA = createWorkflowWaker({ journal: noTicketProtection, resume });
-    const wakerB = createWorkflowWaker({ journal: noTicketProtection, resume });
+    const wakerA = createWorkflowWaker({ journal: inner, resume });
+    const wakerB = createWorkflowWaker({ journal: inner, resume });
 
     const [ra, rb] = await Promise.all([wakerA.tick(), wakerB.tick()]);
-    expect(ra.resumed).toBe(1); // BOTH "won" the (defeated) ticket — worst case demonstrated
+    expect(defeated, 'setup: the hold was defeated for both wakers').toBe(2);
+    expect(ra.resumed).toBe(1); // BOTH "won" the (defeated) hold — worst case demonstrated
     expect(rb.resumed).toBe(1);
     // "runResumable is idempotent anyway" means the RUN'S OUTCOME is single-sourced (CAS on the
-    // step's journal record) — NOT that a step's own internal side effects are magically deduped
+    // step's store record) — NOT that a step's own internal side effects are magically deduped
     // (a bare counter inside a step is not itself durable; steps with side effects must be
     // idempotent themselves, same as everywhere else in @gnldev/workflow — see cas.test.ts). Both
     // callers nonetheless converge on the IDENTICAL final result: the losing compute's output is
@@ -160,12 +172,9 @@ describe('@gnldev/scheduler — createWorkflowWaker', () => {
 
   it('resume() throwing does not kill tick(): the error is swallowed per-run, other runs in the same tick still resume, onError observes it', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('wfrun:bad', {
-      runId: 'bad', status: 'suspended', reason: { kind: 'time', untilMs: 0 }, updatedAt: 1,
-    } satisfies WorkflowRunStatus);
-    await journal.put('wfrun:good', {
-      runId: 'good', status: 'suspended', reason: { kind: 'time', untilMs: 0 }, updatedAt: 1,
-    } satisfies WorkflowRunStatus);
+    await warm(journal);
+    await dueRun(journal, 'bad');
+    await dueRun(journal, 'good', 30);
 
     const errors: Array<{ runId: string; error: unknown }> = [];
     const resumed: string[] = [];
@@ -188,28 +197,29 @@ describe('@gnldev/scheduler — createWorkflowWaker', () => {
 
   it('default onError (no hook given): console.warn ONCE per runId per failure streak, then again after a NEW streak starts', async () => {
     const journal = new InMemoryJournal();
+    await warm(journal);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
-      let seq = 0;
       let shouldFail = true;
       let calls = 0;
-      // Y5 (k3): a FAILED resume does not move the run — no workflow rewrites its suspend record when
-      // the attempt throws — so the record is NOT refreshed between failing ticks. Refreshing it here hid
-      // A1: a waker that never retries a failed wake passed this test.
-      const putFresh = async () =>
-        journal.put('wfrun:w', {
-          runId: 'w', status: 'suspended', reason: { kind: 'time', untilMs: 0 }, updatedAt: 1, suspendSeq: ++seq,
-        } satisfies WorkflowRunStatus);
+      // Y5 (k3): a FAILED resume does not move the run — no workflow rewrites its suspend record when the attempt throws — so the
+      // record is NOT refreshed between failing ticks. A real run with two time waits: the first one's resume succeeds and the run
+      // suspends again at the second (a new suspend point: a new wake).
+      const t1 = Date.now() + 200;
+      const t2 = t1 + 500;
+      const wf = workflow<Record<string, never>>().then(sleep('a', t1)).then(sleep('b', t2)).then(step('end', async () => ({ ok: true })));
+      expect(await wf.runResumable({}, { runId: 'w', journal })).toMatchObject({ status: 'suspended', stepId: 'a' });
+      await sleepMs(Math.max(0, t1 - Date.now()) + 50);
 
       const waker = createWorkflowWaker({
         journal,
         resume: async () => {
           calls++;
           if (shouldFail) throw new Error('boom');
+          return wf.runResumable({}, { runId: 'w', journal });
         },
       });
 
-      await putFresh();
       await waker.tick(); // fail #1 — new streak → warns
       expect(warn).toHaveBeenCalledTimes(1);
 
@@ -218,12 +228,13 @@ describe('@gnldev/scheduler — createWorkflowWaker', () => {
       expect(warn).toHaveBeenCalledTimes(1);
 
       shouldFail = false;
-      await waker.tick(); // retried again, succeeds → streak reset
+      await waker.tick(); // retried again, succeeds (the run moves on to its second wait) → streak reset
       expect(calls).toBe(3);
       expect(warn).toHaveBeenCalledTimes(1);
+      expect(await getWorkflowRunStatus(journal, 'w')).toMatchObject({ status: 'suspended', stepId: 'b' });
 
       shouldFail = true;
-      await putFresh(); // the run suspended again: a new wake
+      await sleepMs(Math.max(0, t2 - Date.now()) + 50); // the run's second wait is due: a new wake
       await waker.tick(); // fails again → NEW streak → warns again
       expect(calls).toBe(4);
       expect(warn).toHaveBeenCalledTimes(2);
@@ -234,12 +245,12 @@ describe('@gnldev/scheduler — createWorkflowWaker', () => {
 
   it('start()/stop(): stop() halts ticking, no dangling timer (no further scans after stop)', async () => {
     const journal = new InMemoryJournal();
-    const origListKeys = journal.listKeys!.bind(journal);
+    await warm(journal);
+    // A scan is the store's pick of due waits (`steps.pickDueWaits`), the first read of every tick: patched in place on the store.
+    const steps = (await scopeOf(journal, 'test')).store.steps as any;
+    const pick = steps.pickDueWaits.bind(steps);
     let scans = 0;
-    vi.spyOn(journal, 'listKeys').mockImplementation((...args: Parameters<typeof origListKeys>) => {
-      scans++;
-      return origListKeys(...args);
-    });
+    steps.pickDueWaits = (...args: unknown[]) => { scans++; return pick(...args); };
 
     const waker = createWorkflowWaker({ journal, resume: async () => {}, intervalMs: 15 });
     // Virtual time: the assertions are scan counts in fixed windows, unmeasurable on a loaded machine.
@@ -267,6 +278,7 @@ describe('@gnldev/scheduler — createWorkflowWaker', () => {
 
   it('integration: a REAL @gnldev/workflow with sleep() — suspend → waker resumes → completes', async () => {
     const journal = new InMemoryJournal();
+    await warm(journal);
     const untilMs = Date.now() + 60;
     const wf = workflow<{ x: number }>()
       .then(sleep('wake', untilMs))
@@ -283,7 +295,7 @@ describe('@gnldev/scheduler — createWorkflowWaker', () => {
     waker.start();
     try {
       await new Promise((r) => setTimeout(r, 150));
-      const status = await journal.get<WorkflowRunStatus>('wfrun:int1');
+      const status = await getWorkflowRunStatus(journal, 'int1');
       expect(status?.status).toBe('completed');
     } finally {
       waker.stop();

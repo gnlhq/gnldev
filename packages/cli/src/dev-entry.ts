@@ -26,6 +26,9 @@ try {
     host: process.env.GNL_HOST,
     port: process.env.GNL_PORT ? Number(process.env.GNL_PORT) : undefined,
     allowOpenNetwork: process.env.GNL_ALLOW_OPEN_NETWORK === '1',
+    // The private channel between `gnl dev` (commands/dev.ts, which rewrites it from its flag on every run) and this
+    // child process; not a user setting and not documented as one.
+    allowOpenAccess: process.env.GNL_ALLOW_OPEN_ACCESS === '1',
   });
 } catch (err) {
   console.error(err instanceof Error ? err.message : String(err));

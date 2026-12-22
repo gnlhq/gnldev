@@ -8,10 +8,16 @@
 // end user by the subject view, and nothing asked the path the view does not cover: staff filtering
 // by a user (`?resourceId=`). The same hand reading also skipped the `_v` rule, so an unstamped record
 // naming Ayşe — which every gate reads as staff's — was listed as hers.
-import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, createGnl } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryStorage, createGnl, toJournal } from '@gnldev/durable';
+import { runOwnerOf } from '../../durable/src/run-identity.js';
+import { upgraded018 } from '../../durable/test/store-seed.js';
+import { legacy018 } from '../../durable/test/legacy-018.js';
 import { workflow, step, waitForResume } from '@gnldev/workflow';
 import { createRestApi } from '../src/index.js';
+
+// ONE copy of durable: the storages made here (and the helper that upgrades a 0.18 file) and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const model = {
   specificationVersion: 'v4' as const, provider: 'm', modelId: 'm', supportedUrls: {},
@@ -32,8 +38,8 @@ const auth = {
   authorize: () => ({ allow: true }),
 };
 
-async function setup() {
-  const storage = new InMemoryStorage();
+async function setup(world?: Parameters<typeof upgraded018>[0]) {
+  const storage: any = world ? (await upgraded018(world)).storage : new InMemoryStorage();
   // A memory that records a thread's owner the way the storage-backed ones do: on the first turn
   // that names a user. A staff turn names nobody, so its thread has no owner record.
   const threads = new Map<string, string>();
@@ -59,25 +65,35 @@ async function setup() {
     }));
     return { status: r.status, body: await r.text() };
   };
-  const journal = storage.runs as any;
-  return { config, call, journal };
+  return { config, call };
 }
 
-/** Ayşe's row, and every kind of row that is NOT hers although a hand reading could think so. */
+/**
+ * Ayşe's row, and every kind of row that is NOT hers although a hand reading could think so. Two of them are a 0.18 file's
+ * (today's store cannot write a workflow run with no owner record, or one whose input record names a person without stamping
+ * an owner): they are written by the real 0.18 packages, then the file is upgraded and served.
+ */
 async function seedWorkflows() {
-  const s = await setup();
-  const { call, journal, config } = s;
+  const w18 = await (await legacy018()).load('workflow');
+  const legacyWorld = async (j: any) => {
+    const wf = () => w18.workflow().then(w18.step('s', async () => 'x')).then(w18.waitForResume('ok'));
+    // record gone, rows present: the gates read it as staff's (a run with a registry record and steps, and no `:input`)
+    expect((await wf().runResumable({}, { runId: 'wf-legacy', journal: j })).status).toBe('suspended');
+    // an UNSTAMPED record naming Ayşe (a caller's bytes, not an owner): the gates read it as staff's
+    expect((await wf().runResumable({}, { runId: 'wf-unstamped', journal: j })).status).toBe('suspended');
+    await j.put('wf-unstamped:input', { resourceId: 'u-ayse', workflow: 'w' });
+  };
+  const s = await setup(legacyWorld);
+  const { call, config } = s;
   expect((await call('ayse', '/workflows/w/run', { runId: 'wf-ayse', input: {} })).status).toBe(200);
   // ownerless: staff's own work
   expect((await call('ops', '/workflows/w/run', { runId: 'wf-staff', input: {} })).status).toBe(200);
   // born with no caller at all
   await createGnl(config).runWorkflow('w', {}, { runId: 'wf-unknown' });
-  // record gone, rows present: the gates read it as staff's
-  expect((await call('ayse', '/workflows/w/run', { runId: 'wf-legacy', input: {} })).status).toBe(200);
-  await journal.deletePrefix('wf-legacy:input');
-  // an UNSTAMPED record naming Ayşe (a caller's bytes, not an owner): the gates read it as staff's
-  expect((await call('ops', '/workflows/w/run', { runId: 'wf-unstamped', input: {} })).status).toBe(200);
-  await journal.put('wf-unstamped:input', { resourceId: 'u-ayse', workflow: 'w' });
+  // The rows exist (so "not in her list" and "the gates refuse her" below are about rows that are there), each with no owner of hers.
+  for (const id of ['wf-ayse', 'wf-staff', 'wf-unknown', 'wf-legacy', 'wf-unstamped']) {
+    expect((await runOwnerOf(toJournal(config.storage) as never, id)).state, `${id} has a run row`).not.toBe('missing');
+  }
   return s;
 }
 const NOT_HERS = ['wf-staff', 'wf-unknown', 'wf-legacy', 'wf-unstamped'];

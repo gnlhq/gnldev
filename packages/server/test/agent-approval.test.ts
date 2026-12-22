@@ -4,7 +4,7 @@
 // (idempotent) into the journal ONCE at `createRestApi` construction; the flag OPTS IN to enforcing it
 // on run/resume/stream — off by default (backward compat: an existing deployment is unaffected).
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, listLog } from '@gnldev/durable';
+import { InMemoryJournal, readAuditPage } from '@gnldev/durable';
 import { roleAuth } from '@gnldev/auth';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
@@ -34,7 +34,7 @@ const run = (api: any, name: string, runId: string, headers: Record<string, stri
 describe('@gnldev/server agent approval registry', () => {
   it('requireAgentApproval OFF (default) → agent serves, no regression from a pending registry record', async () => {
     const journal = new InMemoryJournal();
-    const api = createRestApi({ journal, agents: { a: { model: mkModel('ok') } } });
+    const api = createRestApi({ journal, agents: { a: { model: mkModel('ok') } } }, { allowOpenAccess: true });
     const res = await run(api, 'a', 'r1');
     expect(res.status).toBe(200);
     const body = await res.json();
@@ -48,7 +48,7 @@ describe('@gnldev/server agent approval registry', () => {
     const journal = new InMemoryJournal();
     const api = createRestApi(
       { journal, agents: { a: { model: mkModel('ok') } } },
-      { requireAgentApproval: true },
+      { allowOpenAccess: true, requireAgentApproval: true },
     );
     const denied = await run(api, 'a', 'r1');
     expect(denied.status).toBe(403);
@@ -74,7 +74,7 @@ describe('@gnldev/server agent approval registry', () => {
     const journal = new InMemoryJournal();
     const api = createRestApi(
       { journal, agents: { a: { model: mkModel('ok') } } },
-      { requireAgentApproval: true },
+      { allowOpenAccess: true, requireAgentApproval: true },
     );
     const streamDenied = await call(api, '/agents/a/stream', {
       method: 'POST',
@@ -97,7 +97,7 @@ describe('@gnldev/server agent approval registry', () => {
     const journal = new InMemoryJournal();
     const api = createRestApi(
       { journal, agents: { a: { model: mkModel('ok') } } },
-      { requireAgentApproval: true },
+      { allowOpenAccess: true, requireAgentApproval: true },
     );
     const res = await run(api, 'nope', 'r1');
     expect(res.status).toBe(404);
@@ -109,7 +109,7 @@ describe('@gnldev/server agent approval registry', () => {
     const journal = new InMemoryJournal();
     const api1 = createRestApi(
       { journal, agents: { a: { model: mkModel('v1'), maxSteps: 6 } } },
-      { requireAgentApproval: true },
+      { allowOpenAccess: true, requireAgentApproval: true },
     );
     await call(api1, '/agents/registry/a/approve', { method: 'POST' });
     expect((await run(api1, 'a', 'r1')).status).toBe(200);
@@ -118,7 +118,7 @@ describe('@gnldev/server agent approval registry', () => {
     // re-records the agent, detects fingerprint drift against the pinned approvedFingerprint → 'changed'.
     const api2 = createRestApi(
       { journal, agents: { a: { model: mkModel('v1'), maxSteps: 12 } } },
-      { requireAgentApproval: true },
+      { allowOpenAccess: true, requireAgentApproval: true },
     );
     const drifted = await run(api2, 'a', 'r2');
     expect(drifted.status).toBe(403);
@@ -134,7 +134,7 @@ describe('@gnldev/server agent approval registry', () => {
 
   it('GET /agents/registry lists every recorded agent with its status', async () => {
     const journal = new InMemoryJournal();
-    const api = createRestApi({ journal, agents: { a: { model: mkModel('a') }, b: { model: mkModel('b') } } });
+    const api = createRestApi({ journal, agents: { a: { model: mkModel('a') }, b: { model: mkModel('b') } } }, { allowOpenAccess: true });
     const reg = await (await call(api, '/agents/registry')).json();
     expect(reg.map((r: any) => r.name).sort()).toEqual(['a', 'b']);
     expect(reg.every((r: any) => r.status === 'pending')).toBe(true);
@@ -144,7 +144,7 @@ describe('@gnldev/server agent approval registry', () => {
     const journal = new InMemoryJournal();
     const api = createRestApi(
       { journal, agents: { a: { model: mkModel('ok') } } },
-      { requireAgentApproval: true },
+      { allowOpenAccess: true, requireAgentApproval: true },
     );
     await call(api, '/agents/registry/a/approve', { method: 'POST' });
     expect((await run(api, 'a', 'r1')).status).toBe(200);
@@ -161,13 +161,14 @@ describe('@gnldev/server agent approval registry', () => {
     expect(blocked.status).toBe(403);
     expect((await blocked.json()).code).toBe('agent_not_approved');
 
-    const auditItems = await listLog(journal, '__audit__');
-    const actions = auditItems.map((it: any) => it.payload.action);
+    // The audit trail is the store's audit table: read through its page reader (the root's, every line).
+    const auditItems = (await readAuditPage(journal, { limit: 100 })).items;
+    const actions = auditItems.map((it) => it.action);
     expect(actions).toContain('agent.approve');
     expect(actions).toContain('agent.block');
-    const blockEntry = auditItems.find((it: any) => it.payload.action === 'agent.block');
-    expect(blockEntry.payload.target).toBe('a');
-    expect(blockEntry.payload.detail).toEqual({ note: 'suspicious tool use' });
+    const blockEntry = auditItems.find((it) => it.action === 'agent.block');
+    expect(blockEntry!.target).toBe('a');
+    expect(blockEntry!.detail).toEqual({ note: 'suspicious tool use' });
   });
 
   it('approve/block are write-permission gated (a read-only identity is denied)', async () => {

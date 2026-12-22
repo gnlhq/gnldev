@@ -65,7 +65,7 @@ for (const [name, steps] of [['pending-confirm', [5, 7]], ['pending-confirm-one'
   const paid: number[] = [];
   const api = createRestApi({ storage, preset: 'assistant', memoryFactory: (st: any) => new AgentMemory({ storage: st }), agents: { a: { model: twoStep([...steps]), system: 'assistant', tools: {
     pay: { description: 'pay', inputSchema: z.object({ amount: z.number() }), sideEffect: true, confirm: true, execute: async (a: any) => { paid.push(a.amount); return { charged: a.amount }; } },
-  } } } } as any, { surfaces: [chatSurface()], protectionsBanner: false } as any);
+  } } } } as any, { allowOpenAccess: true, surfaces: [chatSurface()], protectionsBanner: false } as any);
   const res = await api(new Request('http://x/agents/a/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ workKey: 'wk-c1', resourceId: 'u1', threadId: 'th-1', messages: [{ role: 'user', content: 'pay' }] }) }));
   const body: any = await res.json();
   if (body.interrupts?.length !== 1 || paid.length) throw new Error('expected one question and nothing paid: ' + JSON.stringify(body));

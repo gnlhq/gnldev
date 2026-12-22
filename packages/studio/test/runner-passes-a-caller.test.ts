@@ -4,7 +4,7 @@
 // code-workflow run an operator started was born `unknown` — nobody's, reachable by nobody but an
 // unknown caller — and the tool test-run hard-coded `STAFF` for whoever called it, a host included.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, createGnl, identityOf } from '@gnldev/durable';
+import { InMemoryJournal, createGnl, identityOf, runOwnerOf } from '@gnldev/durable';
 import { workflow, step } from '@gnldev/workflow';
 import { createStudioRunner } from '../src/runner.js';
 import { createStudioApi } from '../src/server.js';
@@ -49,22 +49,23 @@ describe('an operator in Studio is staff to the engine', () => {
     const { journal, post } = setup();
     const res = await post('/agents/a/run', { runId: 'r1', prompt: 'hi' });
     expect(res.status, res.body).toBe(200);
-    const rec = await journal.get<Record<string, unknown>>('r1:input');
-    expect(rec?.resourceId).toBeUndefined();
-    expect(rec?.ownerKind, 'born to nobody while an operator started it').toBe('staff');
+    const owner = await runOwnerOf(journal, 'r1');
+    expect(owner.state).toBe('owned');
+    expect(owner, 'born to nobody while an operator started it').toMatchObject({ owner: { kind: 'staff' } });
+    expect((owner as { owner: { id?: string } }).owner.id).toBeUndefined();
   });
 
   it('a playground run naming a user is that user\'s (sibling)', async () => {
     const { journal, post } = setup();
     expect((await post('/agents/a/run', { runId: 'r2', prompt: 'hi', resourceId: 'u-ayse' })).status).toBe(200);
-    expect((await journal.get<Record<string, unknown>>('r2:input'))?.resourceId).toBe('u-ayse');
+    expect(await runOwnerOf(journal, 'r2')).toMatchObject({ state: 'owned', owner: { kind: 'user', id: 'u-ayse' } });
   });
 
   it('a code workflow the operator runs is staff\'s', async () => {
     const { journal, post } = setup();
     const res = await post('/workflows/w/run', { runId: 'wf1', input: {} });
     expect(res.status, res.body).toBe(200);
-    expect((await journal.get<Record<string, unknown>>('wf1:input'))?.ownerKind).toBe('staff');
+    expect(await runOwnerOf(journal, 'wf1')).toMatchObject({ state: 'owned', owner: { kind: 'staff' } });
   });
 
   it('the tool test-run tells the tool it runs for staff', async () => {
@@ -85,7 +86,7 @@ describe('the runner passes the caller it is given, and invents none', () => {
   it('a host passing a user caller: the run and the tool are that user\'s', async () => {
     const { runner, journal, seen } = setup();
     await (runner as any).run('a', { runId: 'r3', prompt: 'hi' }, { caller: { kind: 'user', id: 'u-mehmet' } });
-    expect((await journal.get<Record<string, unknown>>('r3:input'))?.resourceId).toBe('u-mehmet');
+    expect(await runOwnerOf(journal, 'r3')).toMatchObject({ state: 'owned', owner: { kind: 'user', id: 'u-mehmet' } });
     await (runner as any).runTool('probe', {}, { durable: true }, { caller: { kind: 'user', id: 'u-mehmet' } });
     expect(seen.at(-1)).toMatchObject({ kind: 'user', id: 'u-mehmet' });
   });
@@ -93,6 +94,6 @@ describe('the runner passes the caller it is given, and invents none', () => {
   it('a host passing no ctx to run: `unknown`, as the engine reads a call with no caller', async () => {
     const { runner, journal } = setup();
     await (runner as any).run('a', { runId: 'r4', prompt: 'hi' });
-    expect((await journal.get<Record<string, unknown>>('r4:input'))?.ownerKind).toBe('unknown');
+    expect(await runOwnerOf(journal, 'r4')).toMatchObject({ state: 'owned', owner: { kind: 'unknown' } });
   });
 });

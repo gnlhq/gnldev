@@ -15,13 +15,9 @@ import { PostgresStorage } from '@gnldev/durable/postgres';
 import { createConsumer, eventEraser } from '@gnldev/events';
 import { createWorker, jobEraser, queueUpgrade } from '@gnldev/queue';
 import * as S from '../../generate/shapes.mjs';
-import { FIXTURES_090 } from '../support.js';
+import { FIXTURES_090, ROOT_018 } from '../support.js';
+import { upgradeWith018At } from '../from-0.16.0/chain.js';
 
-/** The `schema` step of `storage.upgrade()`: whether it ran, and the statements it applied (or, dry, would apply). */
-async function schemaStep(s: { upgrade(o: { only: ['schema']; dryRun?: boolean }): Promise<{ steps: Array<{ name: string; ran: boolean; detail?: Record<string, unknown> }> }> }, dryRun = false) {
-  const step = (await s.upgrade({ only: ['schema'], dryRun })).steps.find((x) => x.name === 'schema')!;
-  return { ran: step.ran, statements: (step.detail?.statements ?? []) as string[] };
-}
 
 const RUN = process.env.GNL_INTEGRATION === '1';
 const PG_URL = process.env.GNL_PG_URL ?? 'postgres://postgres:gnl@localhost:55432/gnl';
@@ -65,12 +61,16 @@ async function loadPostgres(variant: Variant): Promise<Loaded> {
   await loader.connect();
   await loader.query(readFileSync(join(FIXTURES_090, `postgres-${variant}.sql`), 'utf8'));
   await loader.end();
-  // The step this version refuses a 0.9.0 store without (its run status in four flag columns): what
-  // `gnl upgrade` runs first. Every other step is left to the tests, as before.
+  // The documented chain for a store older than 0.18 (CHANGELOG: "run 0.18's `gnl upgrade`, then this release's"): the
+  // published 0.18.0's own upgrade (with the queue's and the scheduler's steps), then this version's, every step.
   {
+    const steps018 = upgradeWith018At('postgres', u.toString());
+    if (steps018.some((x) => x.error)) throw new Error(`0.18's upgrade failed: ${JSON.stringify(steps018)}`);
     const first = new PostgresStorage({ connectionString: u.toString() });
-    await first.upgrade({ only: ['run-status'] });
+    const report = await first.upgrade();
     await first.close();
+    const due = report.steps.filter((x: { pending?: boolean; ran?: boolean }) => x.pending && !x.ran).map((x: { name: string }) => x.name);
+    if (due.length) throw new Error(`steps still due after the upgrade: ${due.join(', ')}`);
   }
   const opened: Store[] = [];
   const open = async () => {
@@ -110,14 +110,17 @@ const worker = (storage: Store, ran: string[]) =>
 const consumer = (storage: Store, seen: string[]) =>
   createConsumer(storage.work!, E.topic, async (p: { n: string }) => { seen.push(p.n); }, { name: E.consumer });
 
-describe.skipIf(!RUN)('upgrade from 0.9.0 — work store on a real Postgres', () => {
+describe.skipIf(!RUN || !ROOT_018)('upgrade from 0.9.0 — work store on a real Postgres', () => {
   const loadAs = loadPostgres;
   const load = () => loadAs('work');
-  it('the current code migrates the 0.9.0 schema once, and a second open changes nothing', async () => {
+  // `checkSchema` is gone (CHANGELOG: "the store's schema is created and checked by the store itself, and `gnl upgrade
+  // --list` says whether a database needs upgrading"): after the chain nothing is due, and a second open's upgrade runs nothing.
+  it('the chain migrates the 0.9.0 store once, and a second open changes nothing', async () => {
     const f = await load();
-    expect(await f.storage.checkSchema()).toMatchObject({ ok: true, missingTables: [], missingColumns: [] });
     const again = await f.reopen();
-    expect((await schemaStep(again)).statements).toEqual([]);
+    const dry = await again.upgrade({ dryRun: true });
+    expect(dry.steps.filter((x) => x.pending).map((x) => x.name)).toEqual([]);
+    expect((await again.upgrade()).steps.filter((x) => x.ran).map((x) => x.name)).toEqual([]);
   });
 
   it('the first drain after the upgrade runs every job 0.9.0 left pending, once', async () => {

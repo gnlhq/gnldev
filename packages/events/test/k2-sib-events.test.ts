@@ -5,6 +5,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { InMemoryStorage } from '@gnldev/durable';
 import { emit, createConsumer } from '../src/index.js';
+import { takeHoldElsewhere } from './_store-view.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -45,9 +46,7 @@ describe('K2 siblings: event consumer hold', () => {
     const running = c.poll();
     await sleep(20);
     // Another poll's start after an expiry: the attempt record is no longer the one this attempt holds.
-    const key = 'evtatt:t:A:p';
-    const cur = await work.get<any>(key);
-    await work.put(key, { ...cur, n: cur.n + 1, nextAt: Date.now() + 10_000 });
+    await takeHoldElsewhere(work, 't', 'A');
     await sleep(150);
     open();
     await running;

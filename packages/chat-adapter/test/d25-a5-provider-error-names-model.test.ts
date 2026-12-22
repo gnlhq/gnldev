@@ -14,7 +14,7 @@ for (const env of ['development', 'production'] as const) {
   it(`A5 (chat, ${env}): the chat answer to a 404 names the model and the provider`, async () => {
     vi.stubEnv('NODE_ENV', env);
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: bad } } } as any, { identify: () => ({ userId: 'u1' }) as any, allowedHosts: ['localhost'] } as any);
+    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: bad } } } as any, { allowOpenAccess: true, identify: () => ({ userId: 'u1' }) as any, allowedHosts: ['localhost'] } as any);
     const res = await app.request('http://localhost/agents/chat/chat', { method: 'POST', headers: { 'content-type': 'application/json', host: 'localhost' }, body: JSON.stringify({ id: `a5-${env}`, messages: [{ id: 'm1', role: 'user', parts: [{ type: 'text', text: 'hi' }] }] }) });
     const text = await res.text();
     expect(text).toMatch(/404/); // control: the status is already said

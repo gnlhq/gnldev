@@ -1,0 +1,619 @@
+{
+ "capturedOn": "main @ 7cfef901 (0.18.0)",
+ "states": {
+  "torn-suspend": {
+   "runId": "r018-torn-suspend",
+   "trace": [
+    {
+     "kind": "putIfMatch",
+     "keys": [
+      "r018-torn-suspend:tool:call-r018-torn-suspend.gnl-60rkjyuj-0-0"
+     ],
+     "side": false,
+     "success": true
+    },
+    {
+     "kind": "putIfAbsent",
+     "keys": [
+      "xthr:th-t8:dup-pay-27670b7fdef9cd2b"
+     ],
+     "side": true,
+     "success": false
+    }
+   ],
+   "tables": {
+    "gnl_meta": [
+     {
+      "k": "schema_version",
+      "v": "1"
+     }
+    ],
+    "gnl_run_journal": [
+     {
+      "key": "__hand__:/r018-torn-suspend#a7d767b1-5730-4345-9375-cd0aef1d9ffe#",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"what\":\"the run is executing\",\"at\":1794729213901}}",
+      "created_at": 1794729213902,
+      "owner": null,
+      "ord": 1
+     },
+     {
+      "key": "thread:records:v1",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794729214077,\"firstContact\":true}}",
+      "created_at": 1794729214078,
+      "owner": null,
+      "ord": 2
+     },
+     {
+      "key": "thread:th-t8:owner",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794729214079,\"resourceId\":\"u-t8\"}}",
+      "created_at": 1794729214079,
+      "owner": "u-t8",
+      "ord": 3
+     },
+     {
+      "key": "r018-torn-suspend:outcome",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"running\",\"at\":1794729214090,\"attempt\":1794729214089}}",
+      "created_at": 1794729214090,
+      "owner": null,
+      "ord": 5
+     },
+     {
+      "key": "r018-torn-suspend:input",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794729214095,\"prompt\":\"pay\",\"messages\":null,\"system\":null,\"threadId\":\"th-t8\",\"resourceId\":\"u-t8\",\"hash\":\"246da038dc972b38\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794729214083,
+      "owner": null,
+      "ord": 4
+     },
+     {
+      "key": "r018-torn-suspend:cfg:limits",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"sideEffectDuplicates\":{\"action\":\"suspend\",\"scope\":\"thread\"}}}",
+      "created_at": 1794729214097,
+      "owner": null,
+      "ord": 7
+     },
+     {
+      "key": "r018-torn-suspend:model:0",
+      "run_id": "r018-torn-suspend",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-r018-torn-suspend.gnl-60rkjyuj-0-0\",\"toolName\":\"pay\",\"input\":\"{\\\"ref\\\":\\\"F-9\\\",\\\"amount\\\":50}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":10,\"noCache\":10,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":5,\"text\":5,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"mock-model\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794729214126,
+      "owner": null,
+      "ord": 9
+     },
+     {
+      "key": "r018-torn-suspend:proc:__gnl_model_claim:0",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794729214128,\"reqHash\":\"ab45d97d9d159c6f\"}}",
+      "created_at": 1794729214124,
+      "owner": null,
+      "ord": 8
+     },
+     {
+      "key": "xthr:th-t8:dup-pay-27670b7fdef9cd2b",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-r018-torn-suspend.gnl-60rkjyuj-0-0\",\"firstRunId\":\"r018-torn-suspend\",\"at\":1794729214144,\"inFlight\":true,\"ttlMs\":30000,\"proc\":\"a7d767b1-5730-4345-9375-cd0aef1d9ffe\",\"hold\":\"8eeabbdd-f318-46d5-b54d-b9105311e38d.63a4211c-f4d2-4b05-9fb9-c44df240b57c\"}}",
+      "created_at": 1794729214144,
+      "owner": null,
+      "ord": 11
+     },
+     {
+      "key": "xid:res:u-t8:pay:05cba5e2757ba32d",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"v\":1,\"toolName\":\"pay\",\"identity\":{\"ref\":\"f-9\"},\"amounts\":{\"amount\":50},\"first\":{\"runId\":\"r018-torn-suspend\",\"toolCallId\":\"call-r018-torn-suspend.gnl-60rkjyuj-0-0\",\"at\":1794729214148},\"inFlight\":true,\"ttlMs\":30000,\"proc\":\"a7d767b1-5730-4345-9375-cd0aef1d9ffe\",\"hold\":\"8eeabbdd-f318-46d5-b54d-b9105311e38d.63a4211c-f4d2-4b05-9fb9-c44df240b57c\"}}",
+      "created_at": 1794729214149,
+      "owner": null,
+      "ord": 12
+     },
+     {
+      "key": "r018-torn-suspend:tool:call-r018-torn-suspend.gnl-60rkjyuj-0-0",
+      "run_id": "r018-torn-suspend",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"output\":{\"paid\":true},\"argsHash\":\"27670b7fdef9cd2b\",\"toolName\":\"pay\",\"idempotencyKey\":\"r018-torn-suspend:call-r018-torn-suspend.gnl-60rkjyuj-0-0\",\"resolvedToolCallIds\":[\"call-r018-torn-suspend.gnl-60rkjyuj-0-0\"],\"resolvedBy\":[{\"runId\":\"r018-torn-suspend\",\"toolCallId\":\"call-r018-torn-suspend.gnl-60rkjyuj-0-0\"}],\"_v\":2}}",
+      "created_at": 1794729214141,
+      "owner": null,
+      "ord": 10
+     }
+    ],
+    "gnl_runs": [
+     {
+      "run_id": "r018-torn-suspend",
+      "model_steps": 1,
+      "tool_calls": 1,
+      "suspended_count": 0,
+      "outcome": "running",
+      "status": "running",
+      "created_at": 1794729214086,
+      "updated_at": 1794729214154,
+      "thread_id": "th-t8",
+      "resource_id": "u-t8"
+     }
+    ],
+    "k1_t8_effects": [
+     {
+      "id": 1,
+      "run_id": "r018-torn-suspend",
+      "pid": 2814607
+     }
+    ]
+   }
+  },
+  "in-doubt-suspend": {
+   "runId": "r018-in-doubt-suspend",
+   "trace": [],
+   "tables": {
+    "gnl_meta": [
+     {
+      "k": "schema_version",
+      "v": "1"
+     }
+    ],
+    "gnl_run_journal": [
+     {
+      "key": "__hand__:/r018-in-doubt-suspend#4fa31c9d-6ebd-4e64-a5e0-d3ca74e08fb4#",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"what\":\"the run is executing\",\"at\":1794729215200}}",
+      "created_at": 1794729215202,
+      "owner": null,
+      "ord": 1
+     },
+     {
+      "key": "thread:records:v1",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794729215487,\"firstContact\":true}}",
+      "created_at": 1794729215488,
+      "owner": null,
+      "ord": 2
+     },
+     {
+      "key": "thread:th-t8:owner",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794729215489,\"resourceId\":\"u-t8\"}}",
+      "created_at": 1794729215489,
+      "owner": "u-t8",
+      "ord": 3
+     },
+     {
+      "key": "r018-in-doubt-suspend:outcome",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"running\",\"at\":1794729215502,\"attempt\":1794729215500}}",
+      "created_at": 1794729215503,
+      "owner": null,
+      "ord": 5
+     },
+     {
+      "key": "r018-in-doubt-suspend:input",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794729215508,\"prompt\":\"pay\",\"messages\":null,\"system\":null,\"threadId\":\"th-t8\",\"resourceId\":\"u-t8\",\"hash\":\"246da038dc972b38\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794729215494,
+      "owner": null,
+      "ord": 4
+     },
+     {
+      "key": "r018-in-doubt-suspend:cfg:limits",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"sideEffectDuplicates\":{\"action\":\"suspend\",\"scope\":\"thread\"}}}",
+      "created_at": 1794729215511,
+      "owner": null,
+      "ord": 7
+     },
+     {
+      "key": "r018-in-doubt-suspend:model:0",
+      "run_id": "r018-in-doubt-suspend",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-r018-in-doubt-suspend.gnl-68frlpxh-0-0\",\"toolName\":\"pay\",\"input\":\"{\\\"ref\\\":\\\"F-9\\\",\\\"amount\\\":50}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":10,\"noCache\":10,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":5,\"text\":5,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"mock-model\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794729215545,
+      "owner": null,
+      "ord": 9
+     },
+     {
+      "key": "r018-in-doubt-suspend:proc:__gnl_model_claim:0",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794729215547,\"reqHash\":\"ab45d97d9d159c6f\"}}",
+      "created_at": 1794729215542,
+      "owner": null,
+      "ord": 8
+     },
+     {
+      "key": "r018-in-doubt-suspend:tool:call-r018-in-doubt-suspend.gnl-68frlpxh-0-0",
+      "run_id": "r018-in-doubt-suspend",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"running\",\"startedAt\":1794729215559,\"attempts\":1,\"claimTtlMs\":30000,\"idempotencyKey\":\"r018-in-doubt-suspend:call-r018-in-doubt-suspend.gnl-68frlpxh-0-0\",\"proc\":\"4fa31c9d-6ebd-4e64-a5e0-d3ca74e08fb4\",\"hold\":\"ba875c7c-9b63-4316-a266-77b1bfbe1690.aaf48779-7354-46c4-81da-0352d0832535\",\"_v\":2}}",
+      "created_at": 1794729215560,
+      "owner": null,
+      "ord": 10
+     },
+     {
+      "key": "xthr:th-t8:dup-pay-27670b7fdef9cd2b",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-r018-in-doubt-suspend.gnl-68frlpxh-0-0\",\"firstRunId\":\"r018-in-doubt-suspend\",\"at\":1794729215563,\"inFlight\":true,\"ttlMs\":30000,\"proc\":\"4fa31c9d-6ebd-4e64-a5e0-d3ca74e08fb4\",\"hold\":\"ba875c7c-9b63-4316-a266-77b1bfbe1690.aaf48779-7354-46c4-81da-0352d0832535\"}}",
+      "created_at": 1794729215563,
+      "owner": null,
+      "ord": 11
+     },
+     {
+      "key": "xid:res:u-t8:pay:05cba5e2757ba32d",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"v\":1,\"toolName\":\"pay\",\"identity\":{\"ref\":\"f-9\"},\"amounts\":{\"amount\":50},\"first\":{\"runId\":\"r018-in-doubt-suspend\",\"toolCallId\":\"call-r018-in-doubt-suspend.gnl-68frlpxh-0-0\",\"at\":1794729215565},\"inFlight\":true,\"ttlMs\":30000,\"proc\":\"4fa31c9d-6ebd-4e64-a5e0-d3ca74e08fb4\",\"hold\":\"ba875c7c-9b63-4316-a266-77b1bfbe1690.aaf48779-7354-46c4-81da-0352d0832535\"}}",
+      "created_at": 1794729215565,
+      "owner": null,
+      "ord": 12
+     }
+    ],
+    "gnl_runs": [
+     {
+      "run_id": "r018-in-doubt-suspend",
+      "model_steps": 1,
+      "tool_calls": 1,
+      "suspended_count": 0,
+      "outcome": "running",
+      "status": "running",
+      "created_at": 1794729215497,
+      "updated_at": 1794729215560,
+      "thread_id": "th-t8",
+      "resource_id": "u-t8"
+     }
+    ],
+    "k1_t8_effects": [
+     {
+      "id": 1,
+      "run_id": "r018-in-doubt-suspend",
+      "pid": 2814716
+     }
+    ]
+   }
+  },
+  "torn-skip": {
+   "runId": "r018-torn-skip",
+   "trace": [
+    {
+     "kind": "putIfMatch",
+     "keys": [
+      "r018-torn-skip:tool:call-r018-torn-skip.gnl-2alb7a1u-0-0"
+     ],
+     "side": false,
+     "success": true
+    },
+    {
+     "kind": "putIfAbsent",
+     "keys": [
+      "xthr:th-t8:dup-pay-27670b7fdef9cd2b"
+     ],
+     "side": true,
+     "success": false
+    }
+   ],
+   "tables": {
+    "gnl_meta": [
+     {
+      "k": "schema_version",
+      "v": "1"
+     }
+    ],
+    "gnl_run_journal": [
+     {
+      "key": "__hand__:/r018-torn-skip#a29cd290-0aa1-4252-acfe-5d922a8f8747#",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"what\":\"the run is executing\",\"at\":1794729216554}}",
+      "created_at": 1794729216555,
+      "owner": null,
+      "ord": 1
+     },
+     {
+      "key": "thread:records:v1",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794729216771,\"firstContact\":true}}",
+      "created_at": 1794729216771,
+      "owner": null,
+      "ord": 2
+     },
+     {
+      "key": "thread:th-t8:owner",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794729216772,\"resourceId\":\"u-t8\"}}",
+      "created_at": 1794729216773,
+      "owner": "u-t8",
+      "ord": 3
+     },
+     {
+      "key": "r018-torn-skip:outcome",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"running\",\"at\":1794729216785,\"attempt\":1794729216783}}",
+      "created_at": 1794729216786,
+      "owner": null,
+      "ord": 5
+     },
+     {
+      "key": "r018-torn-skip:input",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794729216791,\"prompt\":\"pay\",\"messages\":null,\"system\":null,\"threadId\":\"th-t8\",\"resourceId\":\"u-t8\",\"hash\":\"246da038dc972b38\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794729216777,
+      "owner": null,
+      "ord": 4
+     },
+     {
+      "key": "r018-torn-skip:cfg:limits",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"sideEffectDuplicates\":{\"action\":\"skip\",\"scope\":\"thread\"}}}",
+      "created_at": 1794729216793,
+      "owner": null,
+      "ord": 7
+     },
+     {
+      "key": "r018-torn-skip:model:0",
+      "run_id": "r018-torn-skip",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-r018-torn-skip.gnl-2alb7a1u-0-0\",\"toolName\":\"pay\",\"input\":\"{\\\"ref\\\":\\\"F-9\\\",\\\"amount\\\":50}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":10,\"noCache\":10,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":5,\"text\":5,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"mock-model\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794729216827,
+      "owner": null,
+      "ord": 9
+     },
+     {
+      "key": "r018-torn-skip:proc:__gnl_model_claim:0",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794729216830,\"reqHash\":\"ab45d97d9d159c6f\"}}",
+      "created_at": 1794729216825,
+      "owner": null,
+      "ord": 8
+     },
+     {
+      "key": "xthr:th-t8:dup-pay-27670b7fdef9cd2b",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-r018-torn-skip.gnl-2alb7a1u-0-0\",\"firstRunId\":\"r018-torn-skip\",\"at\":1794729216847,\"inFlight\":true,\"ttlMs\":30000,\"proc\":\"a29cd290-0aa1-4252-acfe-5d922a8f8747\",\"hold\":\"7e655e33-aaae-4387-b77e-0019dc496ce8.9b8f36c2-992c-490d-998c-74d19c4430a0\"}}",
+      "created_at": 1794729216848,
+      "owner": null,
+      "ord": 11
+     },
+     {
+      "key": "xid:res:u-t8:pay:05cba5e2757ba32d",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"v\":1,\"toolName\":\"pay\",\"identity\":{\"ref\":\"f-9\"},\"amounts\":{\"amount\":50},\"first\":{\"runId\":\"r018-torn-skip\",\"toolCallId\":\"call-r018-torn-skip.gnl-2alb7a1u-0-0\",\"at\":1794729216850},\"inFlight\":true,\"ttlMs\":30000,\"proc\":\"a29cd290-0aa1-4252-acfe-5d922a8f8747\",\"hold\":\"7e655e33-aaae-4387-b77e-0019dc496ce8.9b8f36c2-992c-490d-998c-74d19c4430a0\"}}",
+      "created_at": 1794729216850,
+      "owner": null,
+      "ord": 12
+     },
+     {
+      "key": "r018-torn-skip:tool:call-r018-torn-skip.gnl-2alb7a1u-0-0",
+      "run_id": "r018-torn-skip",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"output\":{\"paid\":true},\"argsHash\":\"27670b7fdef9cd2b\",\"toolName\":\"pay\",\"idempotencyKey\":\"r018-torn-skip:call-r018-torn-skip.gnl-2alb7a1u-0-0\",\"resolvedToolCallIds\":[\"call-r018-torn-skip.gnl-2alb7a1u-0-0\"],\"resolvedBy\":[{\"runId\":\"r018-torn-skip\",\"toolCallId\":\"call-r018-torn-skip.gnl-2alb7a1u-0-0\"}],\"_v\":2}}",
+      "created_at": 1794729216844,
+      "owner": null,
+      "ord": 10
+     }
+    ],
+    "gnl_runs": [
+     {
+      "run_id": "r018-torn-skip",
+      "model_steps": 1,
+      "tool_calls": 1,
+      "suspended_count": 0,
+      "outcome": "running",
+      "status": "running",
+      "created_at": 1794729216780,
+      "updated_at": 1794729216857,
+      "thread_id": "th-t8",
+      "resource_id": "u-t8"
+     }
+    ],
+    "k1_t8_effects": [
+     {
+      "id": 1,
+      "run_id": "r018-torn-skip",
+      "pid": 2814816
+     }
+    ]
+   }
+  },
+  "in-doubt-skip": {
+   "runId": "r018-in-doubt-skip",
+   "trace": [],
+   "tables": {
+    "gnl_meta": [
+     {
+      "k": "schema_version",
+      "v": "1"
+     }
+    ],
+    "gnl_run_journal": [
+     {
+      "key": "__hand__:/r018-in-doubt-skip#3fe1e74d-03fc-41a7-895d-f19b42d548ba#",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"what\":\"the run is executing\",\"at\":1794729217851}}",
+      "created_at": 1794729217853,
+      "owner": null,
+      "ord": 1
+     },
+     {
+      "key": "thread:records:v1",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794729218064,\"firstContact\":true}}",
+      "created_at": 1794729218064,
+      "owner": null,
+      "ord": 2
+     },
+     {
+      "key": "thread:th-t8:owner",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794729218066,\"resourceId\":\"u-t8\"}}",
+      "created_at": 1794729218066,
+      "owner": "u-t8",
+      "ord": 3
+     },
+     {
+      "key": "r018-in-doubt-skip:outcome",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"running\",\"at\":1794729218079,\"attempt\":1794729218077}}",
+      "created_at": 1794729218079,
+      "owner": null,
+      "ord": 5
+     },
+     {
+      "key": "r018-in-doubt-skip:input",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794729218084,\"prompt\":\"pay\",\"messages\":null,\"system\":null,\"threadId\":\"th-t8\",\"resourceId\":\"u-t8\",\"hash\":\"246da038dc972b38\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794729218071,
+      "owner": null,
+      "ord": 4
+     },
+     {
+      "key": "r018-in-doubt-skip:cfg:limits",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"sideEffectDuplicates\":{\"action\":\"skip\",\"scope\":\"thread\"}}}",
+      "created_at": 1794729218087,
+      "owner": null,
+      "ord": 7
+     },
+     {
+      "key": "r018-in-doubt-skip:model:0",
+      "run_id": "r018-in-doubt-skip",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-r018-in-doubt-skip.gnl-1s0jahzl-0-0\",\"toolName\":\"pay\",\"input\":\"{\\\"ref\\\":\\\"F-9\\\",\\\"amount\\\":50}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":10,\"noCache\":10,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":5,\"text\":5,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"mock-model\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794729218118,
+      "owner": null,
+      "ord": 9
+     },
+     {
+      "key": "r018-in-doubt-skip:proc:__gnl_model_claim:0",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794729218120,\"reqHash\":\"ab45d97d9d159c6f\"}}",
+      "created_at": 1794729218115,
+      "owner": null,
+      "ord": 8
+     },
+     {
+      "key": "r018-in-doubt-skip:tool:call-r018-in-doubt-skip.gnl-1s0jahzl-0-0",
+      "run_id": "r018-in-doubt-skip",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"running\",\"startedAt\":1794729218132,\"attempts\":1,\"claimTtlMs\":30000,\"idempotencyKey\":\"r018-in-doubt-skip:call-r018-in-doubt-skip.gnl-1s0jahzl-0-0\",\"proc\":\"3fe1e74d-03fc-41a7-895d-f19b42d548ba\",\"hold\":\"f377216a-6387-45f6-8885-ef721418036c.f45345bf-4cd5-448a-9e50-8ac4265697bd\",\"_v\":2}}",
+      "created_at": 1794729218133,
+      "owner": null,
+      "ord": 10
+     },
+     {
+      "key": "xthr:th-t8:dup-pay-27670b7fdef9cd2b",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-r018-in-doubt-skip.gnl-1s0jahzl-0-0\",\"firstRunId\":\"r018-in-doubt-skip\",\"at\":1794729218136,\"inFlight\":true,\"ttlMs\":30000,\"proc\":\"3fe1e74d-03fc-41a7-895d-f19b42d548ba\",\"hold\":\"f377216a-6387-45f6-8885-ef721418036c.f45345bf-4cd5-448a-9e50-8ac4265697bd\"}}",
+      "created_at": 1794729218136,
+      "owner": null,
+      "ord": 11
+     },
+     {
+      "key": "xid:res:u-t8:pay:05cba5e2757ba32d",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"v\":1,\"toolName\":\"pay\",\"identity\":{\"ref\":\"f-9\"},\"amounts\":{\"amount\":50},\"first\":{\"runId\":\"r018-in-doubt-skip\",\"toolCallId\":\"call-r018-in-doubt-skip.gnl-1s0jahzl-0-0\",\"at\":1794729218138},\"inFlight\":true,\"ttlMs\":30000,\"proc\":\"3fe1e74d-03fc-41a7-895d-f19b42d548ba\",\"hold\":\"f377216a-6387-45f6-8885-ef721418036c.f45345bf-4cd5-448a-9e50-8ac4265697bd\"}}",
+      "created_at": 1794729218138,
+      "owner": null,
+      "ord": 12
+     }
+    ],
+    "gnl_runs": [
+     {
+      "run_id": "r018-in-doubt-skip",
+      "model_steps": 1,
+      "tool_calls": 1,
+      "suspended_count": 0,
+      "outcome": "running",
+      "status": "running",
+      "created_at": 1794729218074,
+      "updated_at": 1794729218133,
+      "thread_id": "th-t8",
+      "resource_id": "u-t8"
+     }
+    ],
+    "k1_t8_effects": [
+     {
+      "id": 1,
+      "run_id": "r018-in-doubt-skip",
+      "pid": 2814930
+     }
+    ]
+   }
+  }
+ }
+}

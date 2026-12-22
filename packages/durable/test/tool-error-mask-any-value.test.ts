@@ -130,14 +130,14 @@ describe('e2e: masking never changes whether a run completes', () => {
         const r: any = await runDurable({
           runId: 'd1', journal, prompt: 'x',
           model: toolCallingModel({ toolName: 'fetchUser', input: { id: 'u1' }, doneText: 'done' }),
-          tools: { fetchUser: { execute: async () => { throw mk(); } } },
+          tools: { fetchUser: { sideEffect: false, execute: async () => { throw mk(); } } },
           ...(withMask ? { processors: [mask] } : {}),
         } as any);
         expect(r.text).toBe('done');
         if (withMask) {
-          const dump: string[] = [];
-          for (const k of (journal as any).keys()) dump.push(JSON.stringify(await journal.get(k)));
-          expect(dump.join('\n')).not.toContain(SECRET);
+          const dump = JSON.stringify(await journal.readRun('d1'));
+          expect(dump, 'the run left its records and they carry the masked text').toContain('[REDACTED_EMAIL]');
+          expect(dump).not.toContain(SECRET);
         }
       });
     }
@@ -153,7 +153,7 @@ describe('e2e: hostile thrown values', () => {
     const r: any = await runDurable({
       runId: 'h1', journal, prompt: 'x',
       model: toolCallingModel({ toolName: 'fetchUser', input: { id: 'u1' }, doneText: 'done' }),
-      tools: { fetchUser: { execute: async () => { const e = new Error(`request for ${SECRET}`); Object.defineProperty(e, 'name', { get() { throw new Error('x'); } }); throw e; } } },
+      tools: { fetchUser: { sideEffect: false, execute: async () => { const e = new Error(`request for ${SECRET}`); Object.defineProperty(e, 'name', { get() { throw new Error('x'); } }); throw e; } } },
       processors: [mask],
     } as any);
     expect(r.text).toBe('done');
@@ -164,11 +164,10 @@ describe('e2e: hostile thrown values', () => {
     await runDurable({
       runId: 'h2', journal, prompt: 'x',
       model: toolCallingModel({ toolName: 'fetchUser', input: { id: 'u1' }, doneText: 'done' }),
-      tools: { fetchUser: { execute: async () => { const e = new Error('x'); Object.defineProperty(e, 'message', { get() { throw new Error('getter'); } }); throw e; } } },
+      tools: { fetchUser: { sideEffect: false, execute: async () => { const e = new Error('x'); Object.defineProperty(e, 'message', { get() { throw new Error('getter'); } }); throw e; } } },
       processors: [mask],
     } as any).catch(() => undefined);
-    const tool = [] as any[];
-    for (const k of (journal as any).keys()) if (k.includes(':tool:')) tool.push(await journal.get(k));
+    const tool = (await journal.readRun('h2')).filter((e) => e.key.includes(':tool:')).map((e) => e.value as any);
     expect(tool.length).toBeGreaterThan(0);
     expect(tool.every((t) => t.status === 'failed')).toBe(true);
   });

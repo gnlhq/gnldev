@@ -1,5 +1,5 @@
 // gnl.config convention: defineConfig (type helper) + loadConfig (dynamic loader).
-import type { CreateGnlConfig, RunLimits } from '@gnldev/durable';
+import type { CreateGnlConfig } from '@gnldev/durable';
 import { readFileSync } from 'node:fs';
 import { parseEnv } from 'node:util';
 import { refuseUnknownNames } from '@gnldev/options';
@@ -8,7 +8,7 @@ import { DEFINE_CONFIG_NAMES } from './option-names.js';
 /**
  * A static credential — structurally `Cred` from `@gnldev/auth`, declared here instead of imported.
  *
- * `@gnldev/auth` is an OPTIONAL peer: auth is opt-in, and a project without it still writes a
+ * `@gnldev/auth` is an OPTIONAL peer: a project without it still writes a
  * `gnl.config.ts`. But `GnlDevConfig` is what `defineConfig` types, so the import landed in the
  * emitted `config.d.ts`, and a consumer compiling with `skipLibCheck: false` got
  * `TS2307: Cannot find module '@gnldev/auth'` for a package they deliberately did not install. An
@@ -119,19 +119,11 @@ export interface GnlDevConfig extends CreateGnlConfig {
    */
   surfaces?: ReadonlyArray<object>;
   /**
-   * Optional auth (opt-in), the classes of `@gnldev/auth`'s `roleAuth`. If none is given, REST + Studio
-   * stay OPEN. Each can also come from env: GNL_<SUPERADMIN|ADMIN|CLIENT|VIEWER>_TOKEN, or _USER + _PASS;
+   * The classes of `@gnldev/auth`'s `roleAuth`. If none is given (and no env credential), `gnl dev` refuses to
+   * start unless run with `--allow-open-access`. Each can also come from env: GNL_<SUPERADMIN|ADMIN|CLIENT|VIEWER>_TOKEN, or _USER + _PASS;
    * and GNL_END_USER_SECRET for `endUsers.secret`. `endUsers` is how end users hold a token of their own.
    */
   auth?: { superAdmin?: GnlCred; admin?: GnlCred; client?: GnlCred; viewer?: GnlCred; endUsers?: GnlEndUsers };
-  /**
-   * The per-run limits of every run this deployment starts — `maxCostUsd`, `maxTokens`, `maxToolCalls`,
-   * loop detection. They are `createRestApi`'s `limits`: the SERVER-SIDE upper bound, which a request's
-   * own `limits` can only tighten, and which applies as-is when a request names none. `gnl dev` passes
-   * it, and so does the `src/app.ts` that `gnl add host` writes. Unset → no limit, exactly as before.
-   * Studio's own Playground runs are not REST requests and are not capped by it.
-   */
-  limits?: RunLimits;
   /** Paid @gnldev/auth-ee license key (or GNL_LICENSE_KEY env). If installed, the premium provider takes over. */
   license?: string;
   /** License signature public key (base64url DER spki; or GNL_EE_PUBLIC_KEY env). */

@@ -4,7 +4,7 @@
 import { describe, it, expect } from 'vitest';
 import { tool } from 'ai';
 import { z } from 'zod';
-import { runDurable, gnlTool, InMemoryJournal } from '@gnldev/durable';
+import { runDurable, gnlTool, InMemoryJournal, recordsOf } from '@gnldev/durable';
 import { createStudioApi } from '@gnldev/studio';
 import { createMockModel } from '../../durable/test/mock.js';
 import { studioOptimizer } from '../src/index.js';
@@ -32,6 +32,7 @@ describe('the optimizer tab, end to end', () => {
     await runDurable({ runId: 'r1', journal, prompt: 'refund a', model: planned('big'), tools: { refund }, agentName: 'support' } as any);
     expect(executed).toBe(1);
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: journal,
       optimizer: studioOptimizer({ config, models: { 'small/model': planned('small') }, pricing: { big: { inputPer1M: 10, outputPer1M: 40 }, small: { inputPer1M: 1, outputPer1M: 4 } } }),
     });
@@ -51,7 +52,7 @@ describe('the optimizer tab, end to end', () => {
     const opt = studioOptimizer({ config: { agents: { support: {} } }, models: {} });
     const journal = new InMemoryJournal();
     await expect(opt.replay(journal as any, { agent: 'support', model: 'nope' })).rejects.toThrow(/no candidate model named 'nope'/);
-    expect(await journal.listKeys!('__optimizer__:')).toEqual([]);
+    expect(await recordsOf(journal, 'test').listRecords('optimizer:exp', '')).toEqual([]);
   });
 
   it('a misspelled option is refused', () => {

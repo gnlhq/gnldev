@@ -23,7 +23,7 @@ export interface RepeatFacts {
   /** How the earlier work was recognised: identical arguments, the same declared business identity, or a similar one. */
   match: 'identical-arguments' | 'same-business-identity' | 'similar-work';
   /** The earlier work finished, or was started and has not finished (it may have run). */
-  state: 'completed' | 'in-flight';
+  state: 'completed' | 'in-flight' | 'running';
   where: RepeatWhere;
   /** How long ago the earlier work happened, in ms, when known. */
   ageMs?: number;
@@ -62,6 +62,12 @@ const WHERE_WORDS: Record<RepeatWhere, string> = {
   'another-channel': 'in another channel',
 };
 
+/** Where work running RIGHT NOW is (K12-40 D1): its place, never "earlier", with the channel it came through when known. */
+function runningWhere(f: RepeatFacts): string {
+  const place = f.where === 'this-conversation' ? 'in this conversation' : WHERE_WORDS[f.where];
+  return `${place}${f.priorChannel && f.where === 'another-channel' ? ` (via ${f.priorChannel})` : ''}`;
+}
+
 function whenWhere(f: RepeatFacts): string {
   const via = f.priorChannel && f.where === 'another-channel' ? `, via ${f.priorChannel}` : '';
   const age = f.ageMs !== undefined ? ` (${ago(f.ageMs)}${via})` : via ? ` (${via.slice(2)})` : '';
@@ -72,12 +78,23 @@ function defaultText(f: RepeatFacts): string {
   if (f.match === 'similar-work') {
     const pct = f.similarityPct !== undefined ? ` (${f.similarityPct}% match)` : '';
     const what = f.priorCanonical ? `: "${f.priorCanonical}"` : '';
+    if (f.state === 'running') {
+      return `Similar work is running right now ${runningWhere(f)}${pct} — it has not finished${what}. A human must approve executing it again.`;
+    }
+    if (f.state === 'in-flight') {
+      // The earlier attempt has not finished — it may have run (an attempt in its body, or one that died or threw there).
+      const differ = f.amountsDiffer?.length ? ` The amounts differ (${f.amountsDiffer.join(', ')}).` : '';
+      return `Similar work was started ${WHERE_WORDS[f.where]}${pct} and has not finished — it may have run${what}.${f.identityDiffers ? ' The identity fields differ, so this may be the same job written differently.' : ''}${differ} A human must approve executing it again.`;
+    }
     if (f.amountsDiffer?.length) {
       return `Semantically similar work already succeeded ${WHERE_WORDS[f.where]}${pct} but the amounts differ (${f.amountsDiffer.join(', ')}). A human must decide: new job, or a duplicate with a typo?`;
     }
     return `Similar work already succeeded ${WHERE_WORDS[f.where]}${pct}${what}.${f.identityDiffers ? ' The identity fields differ, so this may be the same job written differently.' : ''} A human must approve executing it again.`;
   }
   const same = f.match === 'same-business-identity' ? 'the same business identity' : 'identical arguments';
+  if (f.state === 'running') {
+    return `Duplicate side effect: '${f.tool}' with ${same} is running right now ${runningWhere(f)} — it has not finished. A human must approve executing it again.`;
+  }
   if (f.state === 'in-flight') {
     return `Duplicate side effect: '${f.tool}' with ${same} was started ${whenWhere(f)} and has not finished — it may have run. A human must approve executing it again.`;
   }
@@ -103,6 +120,7 @@ export function repeatNote(facts: RepeatFacts, hook?: QuestionTextHook): string 
   const custom = hook?.(facts);
   if (typeof custom === 'string' && custom.trim() !== '') return ` ⚠ ${custom}`;
   const same = facts.match === 'same-business-identity' ? 'the same business identity' : 'identical work';
+  if (facts.state === 'running') return ` ⚠ Work with ${same} is running right now ${runningWhere(facts)} — it has not finished; approve only if you intend to run it a second time beside it.`;
   if (facts.state === 'in-flight') return ` ⚠ Work with ${same} was started ${whenWhere(facts)} and has not finished — it may have run; check before approving.`;
   const what = `${facts.priorCanonical ? ` ("${facts.priorCanonical}")` : ''}${facts.otherRun ? `: ${otherRunWords(facts.otherRun)}` : ''}`;
   if (facts.amountsDiffer?.length) return ` ⚠ Work with ${same} was completed ${whenWhere(facts)}${what} but the amounts DIFFER (${facts.amountsDiffer.join(', ')}) — check carefully before approving.`;
@@ -111,10 +129,12 @@ export function repeatNote(facts: RepeatFacts, hook?: QuestionTextHook): string 
 
 /**
  * Where earlier work that came through the cross-channel identity record (`xid`) happened, from this call's
- * point of view: another CHANNEL only when both channels are known and differ, otherwise another
- * conversation (the same user, the same way in, a different thread or run).
+ * point of view: THIS conversation when its run's thread is this call's (`sameConversation`, K12-41 D1 — the id
+ * record keeps no conversation; the caller reads it from the run), else another CHANNEL only when both channels
+ * are known and differ, otherwise another conversation (the same user, the same way in, a different thread).
  */
-export function priorOrigin(prior: { at: number; channel?: string }, now: number, thisChannel?: string): Pick<RepeatFacts, 'where' | 'ageMs' | 'priorChannel'> {
+export function priorOrigin(prior: { at: number; channel?: string }, now: number, thisChannel?: string, sameConversation = false): Pick<RepeatFacts, 'where' | 'ageMs' | 'priorChannel'> {
   const differs = prior.channel !== undefined && thisChannel !== undefined && prior.channel !== thisChannel;
-  return { where: differs ? 'another-channel' : 'another-conversation', ageMs: Math.max(0, now - prior.at), ...(prior.channel !== undefined ? { priorChannel: prior.channel } : {}) };
+  const where = sameConversation ? 'this-conversation' : differs ? 'another-channel' : 'another-conversation';
+  return { where, ageMs: Math.max(0, now - prior.at), ...(prior.channel !== undefined ? { priorChannel: prior.channel } : {}) };
 }

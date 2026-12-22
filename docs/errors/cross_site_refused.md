@@ -10,7 +10,8 @@ API or Studio whose provider names identities (`roleAuth`, `@gnldev/auth-ee`, a 
 a request that resolved to no caller and that the provider allowed anyway (a provider that lets anonymous
 requests through) — a request the provider refuses is answered with its own refusal (`roleAuth`'s 401),
 from any site; or to a standalone door (`createChatRoute`, `createAguiRoute`, `createMcpServer`
-over HTTP) for a request that resolved no caller — the door has no `identify`, or its `identify` answered
+over HTTP) for a request that resolved no caller and that the door serves anyway because it was built with
+`allowOpenAccess: true` (without it such a door refuses to start, or answers 401) — the door has no `identify`, or its `identify` answered
 nothing for this request (an anonymous visitor, or `identify: () => undefined`). Having an `identify`
 does not turn the check off; resolving a caller does. A door handed `authorize` asks it first, as
 REST and Studio ask their provider: an anonymous request it refuses is answered with that refusal

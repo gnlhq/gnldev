@@ -3,7 +3,7 @@
 import { rmSync } from 'node:fs';
 import { z } from 'zod';
 import { tool } from 'ai';
-import { runDurable, resumeRun, getRunCost, forkRun, reconstructState, toJournal, createGnl, rolloverRun } from '@gnldev/durable';
+import { runDurable, resumeRun, getRunCost, forkRun, reconstructState, toJournal, createGnl, rolloverRun, readRunInput } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { createAgentTool } from '@gnldev/durable';
 import { AgentMemory } from '@gnldev/memory';
@@ -62,9 +62,10 @@ await section('@gnldev/durable — exactly-once (charge→crash→resume)', asyn
 
 await section('@gnldev/processors — PII redaction (masked in the journal)', async () => {
   await runDurable({ runId: 'pii-1', journal, model: mkModel(async () => finalText('ok')), processors: [piiRedactor(), promptInjectionDetector()], prompt: 'mail: ada@x.com' });
-  const input = await journal.get<any>('pii-1:input');
-  assert(!JSON.stringify(input).includes('ada@x.com'), 'raw email remained in the journal');
-  return 'raw email was not written to the journal';
+  const input = await readRunInput(journal, 'pii-1');
+  assert(input !== undefined, 'the run has no frozen input');
+  assert(!JSON.stringify(input).includes('ada@x.com'), 'raw email remained in the run\'s input');
+  return 'raw email was not written to the run\'s input';
 });
 
 await section('@gnldev/memory — schema working memory + tool', async () => {
@@ -157,7 +158,7 @@ await section('@gnldev/events — event bus (exactly-once marking + at-least-onc
 
 await section('@gnldev/a2a + @gnldev/server — remote agent (cross-network exactly-once)', async () => {
   const remote = { charges: 0 };
-  const app = createRestApi({ journal: new (await import('@gnldev/durable')).InMemoryJournal(), agents: { billing: { model: agentModel('charge', 'rc', { amt: 20 }, 'charged'), tools: { charge: { execute: async () => (remote.charges++, { ok: true }) } }, maxSteps: 6 } } });
+  const app = createRestApi({ journal: new (await import('@gnldev/durable')).InMemoryJournal(), agents: { billing: { model: agentModel('charge', 'rc', { amt: 20 }, 'charged'), tools: { charge: { execute: async () => (remote.charges++, { ok: true }) } }, maxSteps: 6 } } }, { allowOpenAccess: true }); // an in-process demo: open access, said out loud
   // createRestApi returns a FetchHandler (a callable taking a Request), not a Hono app —
   // so build a real Request. The URL must be absolute; the host is irrelevant to the handler.
   const fetchImpl = ((u: any, i: any) => app(new Request(new URL(String(u), 'http://demo.local'), i))) as any;
@@ -204,7 +205,7 @@ await section('@gnldev/durable — time-travel + fork', async () => {
 });
 
 await section('@gnldev/studio — state endpoint + fork', async () => {
-  const app = createStudioApp({ reader, resume: async () => ({ text: 'ok' }) });
+  const app = createStudioApp({ reader, resume: async () => ({ text: 'ok' }), allowOpenAccess: true }); // an in-process demo: open access, said out loud
   const call = (path: string) => app(new Request(new URL(path, 'http://demo.local')));
   const caps = await (await call('/api/capabilities')).json() as any;
   assert(caps.fork === true, 'fork capability disabled');
@@ -255,12 +256,16 @@ await section('@gnldev/workflow — retry(attempts) (fails twice → succeeds on
   const wf = workflow<{}>().then(retry(flaky, { attempts: 3 }));
   const out: any = await wf.run({}, { runId: 'retry-1', journal });
   assert(out.ok === true && tries.n === 3, `did not succeed on the 3rd attempt (tries=${tries.n})`);
-  // Journal proof of the counter: 2 failed attempts were counted (a successful attempt doesn't
-  // increment it). retry() keeps this in the journal's COUNTERS, not under a plain key — see
-  // bumpAttempts() in @gnldev/workflow, which leaves the plain field untouched by design.
-  const used = (await reader.getCounters!('retry-1:wf:charge:attempts'))?.n;
-  assert(used === 2, `attempts counter is ${used}, should be 2`);
-  return `2 failed attempts (journal attempts=${used}) → 3rd attempt succeeded`;
+  // Proof that the attempts survive: a step that always fails spends its 3 attempts in the first run; the same run id
+  // run again does not start over (the body is not entered, the run fails at once on the spent attempts).
+  const dead = { n: 0 };
+  const alwaysFails = step('dead-charge', async () => { dead.n++; throw new Error('down'); });
+  const wf2 = workflow<{}>().then(retry(alwaysFails, { attempts: 3 }));
+  await wf2.run({}, { runId: 'retry-2', journal }).then(() => assert(false, 'a step that always fails succeeded'), () => undefined);
+  assert(dead.n === 3, `the 3 attempts were not all spent (tries=${dead.n})`);
+  await wf2.run({}, { runId: 'retry-2', journal }).then(() => assert(false, 'a spent step succeeded'), () => undefined);
+  assert(dead.n === 3, `the spent attempts started over (tries=${dead.n})`);
+  return `3rd attempt succeeded; a step whose 3 attempts were spent does not start over on the same run (tries=${dead.n})`;
 });
 
 await section('@gnldev/rag — chunkDocuments (markdown) → GraphRag indirect-relevance contrast', async () => {
@@ -292,10 +297,14 @@ await section('@gnldev/processors — toolSearch (4 tools → 1 selection, journ
     invoice: { description: 'invoice generation', execute: async () => ({}) },
     password: { description: 'password reset', execute: async () => ({}) },
   };
-  const opts = () => ({ runId: 'ts-1', journal, model: agentModel('refund', 'tr', {}), tools, processors: [toolSearch({ embed: cEmbed, topK: 1 })], prompt: 'I want my refund back' });
+  // The selection is what the model is offered: the tool names its first call carries.
+  const offered: string[][] = [];
+  const base = agentModel('refund', 'tr', {});
+  const model = mkModel(async (o: any) => { offered.push((o.tools ?? []).map((t: any) => t.name)); return base.doGenerate(o); });
+  const opts = () => ({ runId: 'ts-1', journal, model, tools, processors: [toolSearch({ embed: cEmbed, topK: 1 })], prompt: 'I want my refund back' });
   await runDurable(opts() as any);
-  const sel = await journal.get<{ v: string[] }>('ts-1:proc:tool-search');
-  assert(JSON.stringify(sel?.v) === JSON.stringify(['refund']), `wrong tool selected: ${JSON.stringify(sel?.v)}`);
+  const sel = offered[0];
+  assert(JSON.stringify(sel) === JSON.stringify(['refund']), `wrong tool selected: ${JSON.stringify(sel)}`);
   const c1 = embedCalls.n; // 1 query + 4 tool descriptions
   await runDurable(opts() as any); // resume
   assert(embedCalls.n === c1, `embed was called again on resume (${embedCalls.n} ≠ ${c1})`);

@@ -6,6 +6,7 @@ import { InMemoryJournal } from '../src/journal.js';
 import { runNetwork, getNetworkTrace, netKeys, type NetworkTarget } from '../src/network.js';
 import { createGnl } from '../src/registry.js';
 import { createMockModel, finalTextResult } from './mock.js';
+import { readNetworkRecord } from './fixtures/network-records.js';
 
 /** Router mock that returns the given texts in sequence; counter tracks the number of calls. */
 function scriptedRouter(answers: string[], counter?: { calls: number }) {
@@ -156,8 +157,8 @@ describe('runNetwork', () => {
       routerModel: scriptedRouter([final('f')]),
       agents: { a: fakeTarget('x') }, task: 'g',
     });
-    expect(await journal.readRun('r8')).toEqual([]); // only :net: keys exist, no model/tool
-    expect(await journal.listKeys(netKeys.route('r8', 0))).toHaveLength(1);
+    expect(await journal.readRun('r8')).toEqual([]); // only network records exist, no model/tool
+    expect((await getNetworkTrace(journal, 'r8')).routes).toEqual([{ i: 0, decision: { action: 'final', answer: 'f' } }]);
   });
 });
 
@@ -182,7 +183,7 @@ describe('interrupts and resilient parse/fallback', () => {
     expect(r1.suspended).toEqual({ i: 0, agent: 'a', task: 't1' });
     expect(r1.interrupts).toHaveLength(1);
     expect(r1.steps).toHaveLength(0);
-    expect(await journal.get(netKeys.step('s1', 0))).toBeUndefined(); // empty result did NOT PERSIST
+    expect(await readNetworkRecord(journal, 's1', { kind: 'step', iteration: 0 })).toBeUndefined(); // empty result did NOT PERSIST
 
     // Approval given → retry with the same runId: the route decision is frozen (the router does not rerun
     // for round-0; the FRESH router's FIRST answer is therefore consumed as round-1's final decision),

@@ -40,7 +40,7 @@ const send = (app: any, headers: Record<string, string>, body: string) =>
 function setup(opts: Record<string, unknown> = {}) {
   const prompts: string[] = [];
   const journal = new InMemoryJournal();
-  const app = createChatRoute({ journal, memoryFactory: (j: any) => new BasicMemory(j), agents: { a: { model: echoModel(prompts) } } } as any, opts as any);
+  const app = createChatRoute({ journal, memoryFactory: (j: any) => new BasicMemory(j), agents: { a: { model: echoModel(prompts) } } } as any, { allowOpenAccess: true, ...opts } as any);
   return { app, prompts };
 }
 

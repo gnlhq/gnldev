@@ -1,9 +1,10 @@
 // Runtime budget enforcement: a new run request from an org that's over budget gets 402; resume is exempt; /usage reports it.
-// Limit source: journal `__budget__:*` (managed by Studio) > opts.budgets fallback.
+// Limit source: the store's budget settings (managed by Studio) > opts.budgets fallback.
 import { describe, it, expect } from 'vitest';
 import { tool } from 'ai';
 import { z } from 'zod';
-import { InMemoryJournal, BUDGET_PRE } from '@gnldev/durable';
+import { InMemoryJournal, writeBudget } from '@gnldev/durable';
+import { workflow, step, waitForResume } from '@gnldev/workflow';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
 
@@ -32,10 +33,10 @@ const run = (api: any, org: string | undefined, runId: string) =>
 describe('@gnldev/server budget enforcement', () => {
   it('once the journal budget is exceeded, a new run gets 402 (usage + limit in the body); other orgs are unaffected', async () => {
     const journal = new InMemoryJournal();
-    await journal.put(BUDGET_PRE + 'acme', { tokenLimit: 15 });
+    await writeBudget(journal, 'acme',{ tokenLimit: 15 });
     const api = createRestApi(
       { journal, agents: { a: { model: mkModel(10) } } },
-      { org: {} },
+      { allowOpenAccess: true, org: {} },
     );
 
     expect((await run(api, 'acme', 'r1')).status).toBe(200); // 10 tokens — under the limit
@@ -54,14 +55,14 @@ describe('@gnldev/server budget enforcement', () => {
     const journal = new InMemoryJournal();
     const api = createRestApi(
       { journal, agents: { a: { model: mkModel(10) } } },
-      { org: {}, budgets: { perOrg: { acme: { tokenLimit: 5 } } } },
+      { allowOpenAccess: true, org: {}, budgets: { perOrg: { acme: { tokenLimit: 5 } } } },
     );
     expect((await run(api, 'acme', 'r1')).status).toBe(200); // first run: usage 0 ≤ 5
     expect((await run(api, 'acme', 'r2')).status).toBe(402); // 10 > 5
 
     // Studio scenario: a higher limit in the journal overrides the fallback. The gate reads the
     // journal LIVE on every request (no stale 402 cache) → opens immediately on the SAME instance.
-    await journal.put(BUDGET_PRE + 'acme', { tokenLimit: 1000 });
+    await writeBudget(journal, 'acme',{ tokenLimit: 1000 });
     expect((await run(api, 'acme', 'r3')).status).toBe(200);
   });
 
@@ -70,7 +71,7 @@ describe('@gnldev/server budget enforcement', () => {
     // acme + globex will together use 20 tokens; default limit is 15 (total > limit).
     const api = createRestApi(
       { journal, agents: { a: { model: mkModel(10) } } },
-      { org: {}, budgets: { default: { tokenLimit: 15 } } },
+      { allowOpenAccess: true, org: {}, budgets: { default: { tokenLimit: 15 } } },
     );
     expect((await run(api, 'acme', 'a1')).status).toBe(200);   // acme: 10 ≤ 15
     expect((await run(api, 'globex', 'g1')).status).toBe(200); // globex: 10 ≤ 15 (isolated)
@@ -94,7 +95,7 @@ describe('@gnldev/server budget enforcement', () => {
     // the org option is not given at all → scope() falls back to the shared defaultInstance (orgId undefined).
     const api = createRestApi(
       { journal, agents: { a: { model: mkModel(10) } } },
-      { budgets: { default: { tokenLimit: 15 } } },
+      { allowOpenAccess: true, budgets: { default: { tokenLimit: 15 } } },
     );
 
     expect((await run(api, undefined, 'r1')).status).toBe(200); // 10 ≤ 15
@@ -114,8 +115,8 @@ describe('@gnldev/server budget enforcement', () => {
 
   it('GET /usage reports the scope\'s usage + effective limit', async () => {
     const journal = new InMemoryJournal();
-    await journal.put(BUDGET_PRE + 'acme', { tokenLimit: 100 });
-    const api = createRestApi({ journal, agents: { a: { model: mkModel(10) } } }, { org: {} });
+    await writeBudget(journal, 'acme',{ tokenLimit: 100 });
+    const api = createRestApi({ journal, agents: { a: { model: mkModel(10) } } }, { allowOpenAccess: true, org: {} });
     await run(api, 'acme', 'r1');
 
     const res = await (await call(api, '/usage', { headers: { 'x-gnl-org': 'acme' } })).json();
@@ -133,26 +134,12 @@ describe('@gnldev/server budget enforcement', () => {
   describe('1.2/1.3 — resume intent bypasses the budget gate (new work is still ENFORCED)', () => {
     it('H2: a suspended workflow in an over-budget org completes with 200 using the SAME runId; a new workflow gets 402', async () => {
       const journal = new InMemoryJournal();
-      await journal.put(BUDGET_PRE + 'acme', { tokenLimit: 15 });
-      // Minimal suspend/resume mock workflow: suspends without a `_suspend` marker, completes once it has one.
-      const wf = {
-        build: () => [{ id: 'step1' }],
-        async runResumable(input: any, ctx: { runId: string; journal: any }) {
-          const done = await ctx.journal.get(`${ctx.runId}:wf:step1`);
-          if (done !== undefined) return { status: 'completed' as const, output: done };
-          const suspended = await ctx.journal.get(`${ctx.runId}:wf:_suspend`);
-          if (!suspended) {
-            await ctx.journal.put(`${ctx.runId}:wf:_suspend`, { stepId: 'step1' });
-            return { status: 'suspended' as const, stepId: 'step1' };
-          }
-          const output = { done: true, echo: input };
-          await ctx.journal.put(`${ctx.runId}:wf:step1`, output);
-          return { status: 'completed' as const, output };
-        },
-      };
+      await writeBudget(journal, 'acme',{ tokenLimit: 15 });
+      // A real workflow that suspends on a wait for a person's answer and completes once it is answered.
+      const wf = workflow<any>().then(step('step1', async ({ input }: any) => ({ echo: input }))).then(waitForResume<{ ok: boolean }>('approve'));
       const api = createRestApi(
         { journal, agents: { a: { model: mkModel(10) } }, workflows: { wf } },
-        { org: {} },
+        { allowOpenAccess: true, org: {} },
       );
       const post = (path: string, body: any) =>
         call(api, path, {
@@ -176,15 +163,15 @@ describe('@gnldev/server budget enforcement', () => {
       expect(freshBlocked.status).toBe(402);
 
       // Resume the suspended workflow with the SAME runId → COMPLETES with 200 even though the budget is exceeded.
-      const resumed = await (await post('/workflows/wf/run', { runId: 'w1', input: { q: 1 } })).json();
+      const resumed = await (await post('/workflows/wf/run', { runId: 'w1', resume: { approve: { ok: true } } })).json();
       expect(resumed.ok).toBe(true);
       expect(resumed.suspended).toBe(false);
-      expect(resumed.output).toEqual({ done: true, echo: { q: 1 } });
+      expect(resumed.output).toEqual({ ok: true });
     });
 
     it('1.3: a suspended agent stream (approvals+runId) in an over-budget org completes with 200; a new stream gets 402', async () => {
       const journal = new InMemoryJournal();
-      await journal.put(BUDGET_PRE + 'acme', { tokenLimit: 15 });
+      await writeBudget(journal, 'acme',{ tokenLimit: 15 });
       const charges = { n: 0 };
       const tools = {
         chargeCard: tool({
@@ -236,7 +223,7 @@ describe('@gnldev/server budget enforcement', () => {
       };
       const api = createRestApi(
         { journal, agents: { a: { model: mkModel(10) }, pay: { model: payModel, tools, guard, maxSteps: 6 } } },
-        { org: {} },
+        { allowOpenAccess: true, org: {} },
       );
       const stream = (body: any) =>
         call(api, '/agents/pay/stream', {
@@ -291,7 +278,7 @@ describe('@gnldev/server budget enforcement', () => {
 
     it('/agents/:name/run: a suspended approval (approvals+same runId) in an over-budget org completes with 200; a new run gets 402', async () => {
       const journal = new InMemoryJournal();
-      await journal.put(BUDGET_PRE + 'acme', { tokenLimit: 15 });
+      await writeBudget(journal, 'acme',{ tokenLimit: 15 });
       const charges = { n: 0 };
       const tools = {
         chargeCard: tool({
@@ -304,7 +291,7 @@ describe('@gnldev/server budget enforcement', () => {
         toolName === 'chargeCard' && args.amount > 1000 ? { action: 'require-approval' as const } : { action: 'allow' as const };
       const api = createRestApi(
         { journal, agents: { a: { model: mkModel(10) }, pay: { model: mkPayModel(), tools, guard, maxSteps: 6 } } },
-        { org: {} },
+        { allowOpenAccess: true, org: {} },
       );
       const post = (path: string, body: any) =>
         call(api, path, {
@@ -338,7 +325,7 @@ describe('@gnldev/server budget enforcement', () => {
 
     it('/agents/:name/resume: only a GENUINE resume (a trace exists in the journal) bypasses the budget gate; a spoofed (traceless) runId is refused before any work', async () => {
       const journal = new InMemoryJournal();
-      await journal.put(BUDGET_PRE + 'acme', { tokenLimit: 15 });
+      await writeBudget(journal, 'acme',{ tokenLimit: 15 });
       const charges = { n: 0 };
       const tools = {
         chargeCard: tool({
@@ -351,7 +338,7 @@ describe('@gnldev/server budget enforcement', () => {
         toolName === 'chargeCard' && args.amount > 1000 ? { action: 'require-approval' as const } : { action: 'allow' as const };
       const api = createRestApi(
         { journal, agents: { a: { model: mkModel(10) }, pay: { model: mkPayModel(), tools, guard, maxSteps: 6 } } },
-        { org: {} },
+        { allowOpenAccess: true, org: {} },
       );
       const post = (path: string, body: any) =>
         call(api, path, {

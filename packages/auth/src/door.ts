@@ -9,6 +9,7 @@ import { callerKind, engineCallerOf, answererOf, type EngineCaller, type EngineA
 import { markRefusal, notePrincipal, noteVerdict, credentialRejected, CREDENTIAL_REJECTED } from './decision.js';
 import { permissionContext } from './gate.js';
 import { openSurfaceGuard } from './open-surface.js';
+import { decideDoorAccess, warnOpenAccess, signedOutRefusal, type OpenAccessNotChosenError } from './closed-door.js';
 
 /**
  * Why a door refuses an application that names no user. The sentence @gnldev/server answers an
@@ -112,11 +113,24 @@ export interface DoorGateOptions {
   /** `true` for a door other sites are meant to embed: lifts the cross-site check only. */
   allowCrossSite?: boolean;
   /**
+   * `true` serves callers with no identity: the ONE named choice (closed-door.ts). Without it a door with no
+   * `identify` refuses to be built, and a request `identify` names nobody for is answered 401. With it the
+   * door is built, warns once at startup, and serves such a request under the host rule and the cross-site check.
+   */
+  allowOpenAccess?: boolean;
+  /**
    * The REST mount that replaces this door, e.g. `'createRestApi(config, { auth, surfaces: [chatSurface()] })'`.
-   * Given → in production a door with no `identify` refuses to start, naming it. Omitted → no such rule
-   * (an MCP server over stdio, spawned by its one client, is a legitimate door with no `identify`).
+   * Named in the refusal of a door that has no `identify` — a way out that needs no provider of its own.
    */
   restMount?: string;
+  /**
+   * An MCP server is built before anyone says over which transport it is served, and over stdio or in
+   * process the client spawned this process: its process boundary is the trust boundary, and no identity
+   * is correct. `true` moves the refusal from where the door is built to the message that arrives in an
+   * HTTP request (`ask.http`) — `admit` throws `OpenAccessNotChosenError` for it — and the warning of
+   * `allowOpenAccess: true` to `access.warn()`, which the host prints where it is served over HTTP.
+   */
+  processBoundary?: boolean;
   /**
    * Print this door's protections when it is built (default `true`), as @gnldev/server prints its own —
    * to standard error (`printProtections`). `false` when something else already prints them.
@@ -177,6 +191,11 @@ export type DoorAdmission =
   | { principal: Principal | undefined; caller: EngineCaller; answerer?: EngineAnswerer }
   | { refused: DoorRefusal };
 
+export interface DoorAccessHandle {
+  /** The decision, for a host that refuses or warns at its own moment (`processBoundary`). */
+  readonly access: { open: boolean; refusal?: OpenAccessNotChosenError; warn(): void };
+}
+
 /**
  * The preamble every standalone door runs before it does anything — ONE copy, which the chat, AG-UI and
  * MCP doors call (it was three, cloned line for line, and the clones shared a wrong rule: "the door was
@@ -192,23 +211,31 @@ export type DoorAdmission =
  * Every refusal is recorded for the door's `onDecision` (`markRefusal` / `noteVerdict`).
  *
  * Built once, where the door is built: an `allowedHosts` entry that can never match throws there, and so
- * does a door with a `restMount` and no `identify` in production.
+ * does a door with no `identify` and no `allowOpenAccess: true` (`OpenAccessNotChosenError`), in every
+ * environment. A request `identify` names nobody for is refused 401 unless the door has `allowOpenAccess: true`.
  */
-export function doorGate(opts: DoorGateOptions): (req: Request, ask?: { named?: unknown; permission?: string }) => Promise<DoorAdmission> {
+export function doorGate(opts: DoorGateOptions): ((req: Request, ask?: { named?: unknown; permission?: string; http?: boolean }) => Promise<DoorAdmission>) & DoorAccessHandle {
   refuseUnknownNames('doorGate', opts, DOOR_GATE_NAMES);
-  if (opts.protectionsBanner !== false) printProtections(doorProtectionLines(opts));
-  if (opts.restMount !== undefined && process.env.NODE_ENV === 'production' && !opts.identify) {
-    throw new Error(
-      `[gnl ${opts.door}] no \`identify\` in production: this door has no auth of its own, so every caller would run the model ` +
-        `and leave an ownerless run. Mount it on the REST API instead — ${opts.restMount} — or pass ` +
-        '`identify: (req) => principal` reading your verified session; it may answer undefined for a visitor who has none, ' +
-        'who is then served as anonymous (with the host rule and the cross-site check: allowedHosts, allowCrossSite).',
-    );
+  // ONE rule for every door (closed-door.ts): no `identify` and no `allowOpenAccess: true` → refuse, in every environment.
+  const decided = decideDoorAccess({ door: opts.door, hasProvider: !!opts.identify, allowOpenAccess: opts.allowOpenAccess, providerOption: 'identify', restMount: opts.restMount });
+  if (!opts.processBoundary) {
+    if (decided.refusal) throw decided.refusal;
+    if (decided.open) warnOpenAccess(opts.door);
   }
+  if (opts.protectionsBanner !== false) printProtections(doorProtectionLines(opts));
   const guard = openSurfaceGuard({ surface: { door: opts.door }, allowedHosts: opts.allowedHosts, allowCrossSite: opts.allowCrossSite });
-  return async (req, ask = {}) => {
+  const admit = async (req: Request, ask: { named?: unknown; permission?: string; http?: boolean } = {}): Promise<DoorAdmission> => {
+    // A door that trusts its process boundary refuses only what arrives in an HTTP request.
+    const reached = !opts.processBoundary || ask.http === true;
+    if (reached && decided.refusal) throw decided.refusal;
     const who = await callerOfRequest(opts.identify, req, ask.named);
     if ('refused' in who) return { refused: { status: who.status ?? 400, body: { error: who.refused } } };
+    // A provider is present but this request carries no identity: refused unless the door chose open access.
+    // (A `processBoundary` door keeps its own answer for it: MCP hides every tool from a caller `identify` cannot place.)
+    if (!opts.processBoundary) {
+      const signedOut = signedOutRefusal(req, decided, who.principal);
+      if (signedOut) return { refused: { status: signedOut.status, body: { error: signedOut.error } } };
+    }
     if (ask.permission !== undefined) {
       const denied = await authorizeDoorRequest(opts.authorize, who.principal, req, ask.permission);
       if (denied) return { refused: { status: denied.status, body: { error: denied.refused } } };
@@ -218,6 +245,7 @@ export function doorGate(opts: DoorGateOptions): (req: Request, ask?: { named?: 
     const answerer = answererOf(who.principal);
     return answerer ? { ...who, answerer } : who;
   };
+  return Object.assign(admit, { access: { open: decided.open, ...(decided.refusal ? { refusal: decided.refusal } : {}), warn: () => warnOpenAccess(opts.door) } });
 }
 
-const DOOR_GATE_NAMES = optionNames<DoorGateOptions>()(['door', 'identify', 'authorize', 'allowedHosts', 'allowCrossSite', 'restMount', 'protectionsBanner', 'uncheckedWhen']);
+const DOOR_GATE_NAMES = optionNames<DoorGateOptions>()(['door', 'identify', 'authorize', 'allowOpenAccess', 'allowedHosts', 'allowCrossSite', 'restMount', 'processBoundary', 'protectionsBanner', 'uncheckedWhen']);

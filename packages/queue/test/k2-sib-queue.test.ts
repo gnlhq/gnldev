@@ -6,16 +6,29 @@
 //   Q3  the lease is genuinely taken (its token replaced — what another worker's takeover writes): the
 //       handler's ctx.signal aborts with a lease reason, and this worker writes no outcome.
 import { describe, it, expect, afterAll } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { Storage } from '@gnldev/durable';
+import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { createDatabaseSync, dropDatabaseSync } from '../../../test/support/pg-admin.js';
 import { enqueue, listJobs, createWorker, cancelJob } from '../src/index.js';
+import { takeLeaseRow, leaseRowCount } from './fixtures/lease-row.js';
 
 const PG_URL = process.env.GNL_PG_URL;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const drops: string[] = [];
 afterAll(() => { for (const n of drops) dropDatabaseSync(n); });
 let seq = 0;
-async function open(): Promise<Storage> {
+const tmp: string[] = [];
+afterAll(() => { for (const d of tmp) rmSync(d, { recursive: true, force: true }); });
+type Backend = 'sqlite' | 'postgres';
+const BACKENDS: Backend[] = PG_URL ? ['sqlite', 'postgres'] : ['sqlite'];
+async function open(backend: Backend): Promise<Storage> {
+  if (backend === 'sqlite') {
+    const dir = mkdtempSync(join(tmpdir(), 'k2q-')); tmp.push(dir);
+    return new SqliteStorage(join(dir, 'q.db')) as unknown as Storage;
+  }
   const name = `k2q_${process.pid}_${seq++}`; drops.push(name);
   const s = new (await import('@gnldev/durable/postgres')).PostgresStorage({ connectionString: createDatabaseSync(name) }) as unknown as Storage;
   await s.init?.();
@@ -24,9 +37,9 @@ async function open(): Promise<Storage> {
 async function until(cond: () => boolean | Promise<boolean>, ms: number) { const end = Date.now() + ms; while (Date.now() < end) { if (await cond()) return true; await sleep(20); } return cond(); }
 const waitAbort = (signal: AbortSignal) => new Promise<never>((_, rej) => { if (signal.aborted) rej(signal.reason); signal.addEventListener('abort', () => rej(signal.reason), { once: true }); });
 
-describe.skipIf(!PG_URL)('K2 siblings: queue job execution right', () => {
+describe.each(BACKENDS)('K2 siblings: queue job execution right (%s)', (backend) => {
   it('Q1 maxHoldMs stops an obeying handler; the attempt fails, retries, and dead-letters at maxAttempts', async () => {
-    const s = await open();
+    const s = await open(backend);
     const id = await enqueue(s.work!, 't', {});
     const reasons: string[] = [];
     let entered = 0;
@@ -51,7 +64,7 @@ describe.skipIf(!PG_URL)('K2 siblings: queue job execution right', () => {
   }, 30_000);
 
   it('Q2 cancelJob while the handler runs: cancelled, ran once, never retried', async () => {
-    const s = await open();
+    const s = await open(backend);
     const id = await enqueue(s.work!, 't', {});
     const reasons: string[] = [];
     let entered = 0;
@@ -76,7 +89,7 @@ describe.skipIf(!PG_URL)('K2 siblings: queue job execution right', () => {
   }, 30_000);
 
   it('Q3 the lease taken from under the handler: ctx.signal aborts with a lease reason; no outcome from this worker', async () => {
-    const s = await open();
+    const s = await open(backend);
     const id = await enqueue(s.work!, 't', {});
     const reasons: string[] = [];
     let entered = 0;
@@ -94,27 +107,25 @@ describe.skipIf(!PG_URL)('K2 siblings: queue job execution right', () => {
     worker.start();
     await until(() => entered === 1, 10_000);
     // Another worker's takeover: the lease record now carries a token that is not this worker's.
-    const runs: any = s.runs;
-    const key = (await runs.listKeys('')).find((k: string) => k.startsWith(`job:${id}:lease`) && k.endsWith(':lock'));
-    const cur = await runs.get(key);
-    // Its holder is another process: the record names this one no more (k3 — a lock's `proc`/`hold` say
-    // whose it is; kept, they would say this process holds it still, and it would take the job again).
-    const { proc: _proc, hold: _hold, ...theirs } = cur;
-    await runs.put(key, { ...theirs, owner: 'other', token: 'not-yours', expires: Date.now() + 60_000 });
+    expect(await leaseRowCount(s, id), 'the worker holds the job\'s lease row').toBe(1);
+    // Another worker's takeover: the lease row now names another owner and token, and no process of this one.
+    expect(await takeLeaseRow(s, id, 60_000)).toBe(1);
     const aborted = await until(() => reasons.length > 0, 3_000);
     release();
     await sleep(500);
     worker.stop();
     const job = (await listJobs(s.work!)).items.find((j) => j.id === id);
-    console.log('[K2-Q3]', JSON.stringify({ key, aborted, reasons, effects, job }));
+    console.log('[K2-Q3]', JSON.stringify({ aborted, reasons, effects, job }));
     await s.close?.();
     expect(aborted, 'ctx.signal aborted when the lease was taken').toBe(true);
     expect(reasons[0]).toMatch(/lease|lock/i);
     expect(effects).toBe(0);
-    expect(job?.status).not.toBe('done');
+    // CHANGELOG: "a handler that finished after its worker lost the job makes it `done` at once (a fact), whoever holds it" — this
+    // handler returned (it obeyed the signal), so the job reads done; the effect it was stopped before never ran (effects 0 above).
+    expect(job?.status).toBe('done');
   }, 30_000);
   it('Q4 an obeying handler stopped by a lost lease is not reported as a failure (onError) and spends no attempt', async () => {
-    const s = await open();
+    const s = await open(backend);
     const id = await enqueue(s.work!, 't', {});
     let entered = 0;
     const errors: string[] = [];
@@ -127,20 +138,20 @@ describe.skipIf(!PG_URL)('K2 siblings: queue job execution right', () => {
     }, { owner: 'q4', ttlMs: 600, pollMs: 20, backoff: false, maxAttempts: 3, onError: (e) => errors.push(String((e as Error)?.message ?? e)) });
     worker.start();
     await until(() => entered === 1, 10_000);
-    const runs: any = s.runs;
-    const key = (await runs.listKeys('')).find((k: string) => k.startsWith(`job:${id}:lease`) && k.endsWith(':lock'));
-    const cur = await runs.get(key);
-    // Its holder is another process: the record names this one no more (k3 — a lock's `proc`/`hold` say
-    // whose it is; kept, they would say this process holds it still, and it would take the job again).
-    const { proc: _proc, hold: _hold, ...theirs } = cur;
-    await runs.put(key, { ...theirs, owner: 'other', token: 'not-yours', expires: Date.now() + 60_000 });
+    expect(await leaseRowCount(s, id), 'the worker holds the job\'s lease row').toBe(1);
+    // Another worker's takeover: the lease row now names another owner and token, and no process of this one.
+    expect(await takeLeaseRow(s, id, 60_000)).toBe(1);
     await sleep(2_500);
     worker.stop();
     const job = (await listJobs(s.work!)).items.find((j) => j.id === id);
+    const leases = await leaseRowCount(s, id);
     console.log('[K2-Q4]', JSON.stringify({ entered, aborted, errors, job }));
     await s.close?.();
     expect(aborted, 'the handler was stopped').toBe(true);
     expect(errors, 'a lost lease is not the handler failing').toEqual([]);
-    expect(job?.status).toBe('pending');
+    // CHANGELOG: "`JobStatus.status` also reads `running` (a worker holds the job)" — the other holder's lease row still holds it:
+    // this worker neither failed it, nor dead-lettered it, nor gave it back.
+    expect(job?.status).toBe('running');
+    expect(leases, 'the other holder\'s lease is still the only one').toBe(1);
   }, 30_000);
 });

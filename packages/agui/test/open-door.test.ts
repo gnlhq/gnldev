@@ -21,7 +21,7 @@ const post = (h: any, headers: Record<string, string>, runId: string) =>
 
 function setup(opts: Record<string, unknown> = {}) {
   const calls = { n: 0 };
-  const h = createAguiRoute({ journal: new InMemoryJournal(), agents: { a: { model: model(calls) } } } as any, opts as any);
+  const h = createAguiRoute({ journal: new InMemoryJournal(), agents: { a: { model: model(calls) } } } as any, { allowOpenAccess: true, ...opts } as any);
   return { h, calls };
 }
 

@@ -16,6 +16,7 @@ import { readIncidents } from '../src/incidents.js';
 import { DuplicateSideEffectError, TaintedSideEffectError } from '../src/limits.js';
 import { mintCallId } from '../src/call-identity.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
+import { readToolEntry } from './store-seed.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -56,7 +57,7 @@ describe('two-phase deny (suspend first → deny on RESUME) — real bug #3', ()
     const r2 = await resumeRun('dd-g', { journal, ...mk(), approvals: { 'call-1': false } });
     expect(counter.runs).toBe(0); // never executed
     expect(r2.interrupts).toHaveLength(0); // NOT re-suspended — this was the bug
-    const rec = await journal.get<any>(`dd-g:tool:${cid(1, 'dd-g')}`);
+    const rec = await readToolEntry(journal, 'dd-g', `dd-g:tool:${cid(1, 'dd-g')}`);
     expect(rec).toMatchObject({ status: 'denied' });
     // The original suspend reason still carries into the denial — but QUOTED, behind the outcome.
     // Verbatim it read as a live request ("needs a human"), and a model handed that alongside
@@ -82,7 +83,7 @@ describe('two-phase deny (suspend first → deny on RESUME) — real bug #3', ()
     const r2 = await resumeRun('dd-d', { journal, ...mk(), approvals: { 'call-2': false } });
     expect(counter.runs).toBe(1); // the duplicate stayed un-executed
     expect(r2.interrupts).toHaveLength(0);
-    const rec = await journal.get<any>(`dd-d:tool:${cid(2, 'dd-d')}`);
+    const rec = await readToolEntry(journal, 'dd-d', `dd-d:tool:${cid(2, 'dd-d')}`);
     expect(rec).toMatchObject({ status: 'denied' });
     expect(rec.output.reason).toContain('Duplicate side effect'); // provenance survives into the denial
     expect(r2.text).toContain('Done');
@@ -115,7 +116,7 @@ describe('two-phase deny (suspend first → deny on RESUME) — real bug #3', ()
     const r2 = await resumeRun('dd-t', { journal, model: model(), tools: { fetchPage, sendMoney }, limits, approvals: { 'call-2': false } });
     expect(counters.sends).toBe(0); // the injected action never ran
     expect(r2.interrupts).toHaveLength(0);
-    const rec = await journal.get<any>(`dd-t:tool:${cid(2, 'dd-t')}`);
+    const rec = await readToolEntry(journal, 'dd-t', `dd-t:tool:${cid(2, 'dd-t')}`);
     expect(rec).toMatchObject({ status: 'denied' });
     expect(rec.output.reason).toContain(`'fetchPage' (${cid(1, 'dd-t')})`); // the approver's provenance carries into the denial
     expect(r2.text).toContain('Done');
@@ -287,6 +288,6 @@ describe('streaming parity', () => {
     });
     expect(await res.text).toBe('Refused.');
     expect(sends).toBe(0); // the injected action never executed, mid-stream
-    expect(await journal.get(`st-1:tool:${cid(2, 'st-1')}`)).toMatchObject({ status: 'reflected' });
+    expect(await readToolEntry(journal, 'st-1', `st-1:tool:${cid(2, 'st-1')}`)).toMatchObject({ status: 'reflected' });
   });
 });

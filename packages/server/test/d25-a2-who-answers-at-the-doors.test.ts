@@ -23,7 +23,7 @@ import { createAguiRoute, aguiSurface } from '../../agui/src/index.js';
 import { createA2AServer } from '../../a2a/src/server.js';
 
 // Call ids are GNL ids (`c1.gnl-<run>-<step>-<n>`, the provider's id is the prefix): an approval row is found by the provider's id.
-const isApprovalOf = (key: string, providerId: string): boolean => key.includes(':approval:') && providerIdOf(key.slice(key.lastIndexOf(':approval:') + ':approval:'.length)) === providerId;
+import { answersForCall } from './answers-of.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 
@@ -90,8 +90,7 @@ const post = async (h: Handler, path: string, authz: string | undefined, body: u
   return { status: res.status, text: await res.text() };
 };
 async function rowsFor(journal: Journal, toolCallId: string): Promise<any[]> {
-  const keys = (await journal.listKeys('')).filter((k) => isApprovalOf(k, toolCallId));
-  return Promise.all(keys.map((k) => journal.get(k)));
+  return answersForCall(journal as never, toolCallId, providerIdOf);
 }
 /** The id the system gave the question, read from the door's own answer (every door names it as `toolCallId`). */
 const askedIn = (text: string): string => /"toolCallId":\s*"([^"]+)"/.exec(text)![1]!;
@@ -384,10 +383,11 @@ describe('approvers (createGnl) — fourEyes() and your own rule', () => {
   });
 });
 
-describe('an in-doubt question ("may already have happened") is approve — over REST', () => {
-  // A side-effecting refund (idempotency 'args') whose first attempt (c1) failed after leaving. The model
-  // asks again with the same args (c2): the engine refuses the retry (SideEffectRetryBlockedError) until
-  // somebody answers the id it names. That answer is an approve.
+describe('an in-doubt call ("may already have happened") is no approval question — over REST (K-1/R12)', () => {
+  // A side-effecting refund (idempotency 'args') whose first attempt (c1) threw after leaving. Its outcome is
+  // unknown: every door answers 409 outcome_unknown, for the end user and for staff alike. Nobody's approval
+  // answers it (so there is no "who may answer" — an approve question is the only kind with that rule): it
+  // never re-runs the call and is not journaled. Only the outcome answers do (declareInDoubtNotDone).
   function inDoubtApi() {
     let n = 0;
     const storage = new InMemoryStorage();
@@ -398,21 +398,33 @@ describe('an in-doubt question ("may already have happened") is approve — over
     return { api, effects: () => n, journal: storage.runs as unknown as Journal };
   }
 
-  it('the end user\'s yes to retry is refused (403, the engine\'s code); staff\'s yes retries once', async () => {
+  it('neither the end user\'s yes nor staff\'s yes retries it (409 outcome_unknown, nothing journaled); "it did not run" retries once', async () => {
     const s = inDoubtApi();
-    await post(s.api, '/agents/support/run', AYSE, { runId: 'd1', prompt: 'refund' });
+    const first = await post(s.api, '/agents/support/run', AYSE, { runId: 'd1', prompt: 'refund' });
     expect(s.effects(), 'precondition: one attempt').toBe(1);
-    // Measured on release/0.17.1 (a separate finding, not this decision): the refusal names approvals['c2'],
-    // but answering c2 alone is refused again naming 'c1' (the replay meets c1's failed record first);
-    // answering both releases it. The test answers both ids — what works today for staff.
+    expect(first.status, first.text).toBe(409);
     const refused = await post(s.api, '/agents/support/run', AYSE, { runId: 'd1', prompt: 'refund' });
-    expect(refused.text, 'precondition: the retry is refused as in doubt').toContain('side_effect_retry_blocked');
+    expect(refused.status).toBe(409);
+    expect(codeOf(refused.text), 'precondition: the retry is refused as an unknown outcome').toBe('outcome_unknown');
     const both = { [mintCallId('c1', 'd1', 0, 0)]: true, [mintCallId('c2', 'd1', 1, 0)]: true };
-    expectRefused(await post(s.api, '/agents/support/run', AYSE, { runId: 'd1', prompt: 'refund', approvals: both }), 'in-doubt end user (/run)');
-    expectRefused(await post(s.api, '/agents/support/resume', AYSE, { runId: 'd1', approvals: both }), 'in-doubt end user (/resume)');
-    expect(s.effects(), 'the end user released a retry that may double the refund').toBe(1);
-    expect([...(await rowsFor(s.journal, 'c1')), ...(await rowsFor(s.journal, 'c2'))]).toEqual([]);
-    const ok = await post(s.api, '/agents/support/resume', VELI, { runId: 'd1', approvals: both });
+    for (const [who, authz] of [['end user', AYSE], ['staff', VELI]] as const) {
+      for (const r of [
+        await post(s.api, '/agents/support/run', authz, { runId: 'd1', prompt: 'refund', approvals: both }),
+        await post(s.api, '/agents/support/resume', authz, { runId: 'd1', approvals: both }),
+      ]) {
+        expect(r.status, `${who}'s yes was accepted: ${r.text.slice(0, 300)}`).toBe(409);
+        expect(codeOf(r.text)).toBe('outcome_unknown');
+      }
+      expect(s.effects(), `${who}'s yes released a retry that may double the refund`).toBe(1);
+    }
+    expect([...(await rowsFor(s.journal, 'c1')), ...(await rowsFor(s.journal, 'c2'))], 'an approval for a call that is not an open question was journaled').toEqual([]);
+    // The deliberate re-run: a person says it did not run (what `gnl pending` does), then a plain resume runs it once.
+    // (the install is org-scoped: the person reads and answers through the org's view — what `gnl pending --org` does)
+    const orgView = durable.withOrg(s.journal, 'acme') as Journal;
+    const call = (await durable.pendingWork(orgView)).inDoubt.find((c) => c.runId === 'd1');
+    expect(call, 'the call is listed in doubt').toBeDefined();
+    expect(await durable.declareInDoubtNotDone(orgView, call!, { by: 'veli' })).toBe(true);
+    const ok = await post(s.api, '/agents/support/resume', VELI, { runId: 'd1' });
     expect(ok.status, ok.text).toBe(200);
     expect(s.effects()).toBe(2);
   });

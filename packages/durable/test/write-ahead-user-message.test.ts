@@ -5,8 +5,10 @@
 // read surface. Reproduced live: a titled thread with 0 messages after a provider 403, the journal
 // `:input` still present. These tests pin the new contract: the QUESTION survives any failure; retries (same runId
 // AND the playground's fresh-runId-per-attempt) never duplicate it.
-import { describe, it, expect, vi } from 'vitest';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { describe, it, expect } from 'vitest';
+import { InMemoryJournal } from '../src/journal.js';
+import { ageMark, halfBatch, markOf } from './append-marks.js';
+import type { Memory } from '../src/memory.js';
 import { BasicMemory } from '../src/memory.js';
 import { runDurable, streamDurable } from '../src/run.js';
 import { createMockModel, createMockStreamModel } from './mock.js';
@@ -43,9 +45,10 @@ describe('write-ahead user message', () => {
 
     // The exact live-repro assertion: the thread is NOT empty — the question survived the failure.
     expect(await memory.getMessages('twa1')).toEqual([{ role: 'user', content: 'selam' }]);
-    expect(await journal.get(runKeys.memUserAppended('wa1'))).toBe(true);
+    // The user half's batch is on the thread (its identity commits with its rows).
+    expect(await halfBatch(journal, 'twa1', 'wa1', 'user')).toEqual({ seqFrom: 1, seqTo: 1 });
     // The produced half never happened.
-    expect(await journal.get(runKeys.memAppended('wa1'))).toBeUndefined();
+    expect(await halfBatch(journal, 'twa1', 'wa1', 'produced')).toBeUndefined();
   });
 
   it('retry with the SAME runId after a failure → question stored exactly once, then the answer', async () => {
@@ -176,28 +179,34 @@ describe('write-ahead user message', () => {
   // advance the clock mid-run, so the "fresh at write-ahead, stale by completion" window is fully
   // reproducible. Kept as the honest correction of that overclaim.
   it('F5: a foreign pending claim that goes STALE mid-run is taken over at completion — question rides with the answer', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
-    try {
-      const journal = new InMemoryJournal();
-      const memory = new BasicMemory(journal);
-      // A foreign worker's FRESH pending claim on the user-half marker (as if its append is in flight).
-      await journal.put(runKeys.memUserAppended('f5'), { status: 'pending', startedAt: Date.now() });
-      const model = createMockModel(async () => {
-        // The model call takes "61 seconds" — by completion time the foreign claim is stale.
-        vi.setSystemTime(Date.now() + 61_000);
-        return { content: [{ type: 'text', text: 'reply' }], finishReason: 'stop', usage, warnings: [] };
-      });
+    // A developer's own memory: its append runs under the run row's append marks (a store-kept memory has none: its
+    // batches are written with its rows). Its first append fails after the claim — the state a foreign worker whose
+    // append is in flight leaves: the user half's mark is `pending`.
+    const journal = new InMemoryJournal();
+    const rows: any[] = [];
+    let calls = 0;
+    const memory: Memory = {
+      async getMessages() { return [...rows]; },
+      async append(_t: string, messages: any[]) {
+        if (++calls === 1) throw new Error('foreign worker dies mid-append');
+        rows.push(...messages);
+      },
+    };
+    await expect(runDurable({ runId: 'f5', journal, memory, threadId: 'tf5', model: replyModel(), prompt: 'selam' })).rejects.toThrow('foreign worker');
+    expect(await markOf(journal, 'f5', 'user')).toBe('pending');
 
-      await runDurable({ runId: 'f5', journal, memory, threadId: 'tf5', model, prompt: 'selam' });
+    // The model call takes "61 seconds" — by completion time the claim is stale.
+    const model = createMockModel(async () => {
+      await ageMark(journal, 'f5', 'user', 61_000);
+      return { content: [{ type: 'text', text: 'reply' }], finishReason: 'stop', usage, warnings: [] };
+    });
 
-      const saved = await memory.getMessages('tf5');
-      // Write-ahead SKIPPED (fresh foreign claim) — but the completion append took over the stale
-      // claim and recovered the question alongside the answer.
-      expect(saved).toEqual([{ role: 'user', content: 'selam' }, expect.objectContaining({ role: 'assistant' })]);
-      expect(await journal.get(runKeys.memUserAppended('f5'))).toBe(true);
-    } finally {
-      vi.useRealTimers();
-    }
+    await runDurable({ runId: 'f5', journal, memory, threadId: 'tf5', model, prompt: 'selam' });
+
+    // Write-ahead SKIPPED (fresh claim) — but the completion append took over the stale
+    // claim and recovered the question alongside the answer.
+    expect(rows).toEqual([{ role: 'user', content: 'selam' }, expect.objectContaining({ role: 'assistant' })]);
+    expect(await markOf(journal, 'f5', 'user')).toBe('done');
   });
 
   it('streamDurable parity: pre-stream provider failure keeps the question; the stream call itself rejects', async () => {

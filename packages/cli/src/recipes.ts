@@ -1,4 +1,3 @@
-import { randomBytes } from 'node:crypto';
 // Shared feature recipes — the single source used by BOTH `gnl add <feature>` (writes the src file +
 // prints hand-wiring) and `gnl init` feature-composition (writes the src file + GENERATES gnl.config.ts).
 //
@@ -32,14 +31,6 @@ export interface VariantOption {
   hint?: string;
   /** Checked when the list opens, and the set a non-interactive run gets. */
   default?: boolean;
-}
-
-/**
- * A per-project development token. Random, so it is never a value anyone can look up in this
- * package's published source — which is what `admin-dev` was.
- */
-function devToken(role: string): string {
-  return `${role}-${randomBytes(9).toString('base64url')}`;
 }
 
 export interface RecipeWiring {
@@ -187,6 +178,10 @@ export const ledger: { charges: { orderId: string; amount: number }[] } = { char
 
 export const chargeOrder = {
   description: 'Charge a customer order (has a real side effect — must run exactly once).',
+  // Declared, not guessed: a charge changes the world. \`toolPolicy: 'strict'\` refuses a tool that does not
+  // say so, and 'strict-critical' (the critical preset) also wants its crash-window answer, which is the
+  // \`idempotencyKey\` below: the business key that dedups the charge.
+  sideEffect: true as const,
   idempotency: 'args' as const,
   idempotencyKey: (args: any) => String(args.orderId),
   // How far the key holds is your call, and GNL asks for it: 'cross-run' charges an order once for
@@ -302,7 +297,12 @@ export const memoryFactory: NonNullable<CreateGnlConfig['memoryFactory']> = (sto
     file: 'src/workflows/checkout.ts',
     dep: '@gnldev/workflow',
     contents: `// A durable multi-step workflow. Each step is journaled → resumes from where it crashed.
-// Appears in Studio → Workflows (list + run).
+// Appears in Studio → Workflows (list + run). Over HTTP, give the work a name (\`workKey\`) — every preset
+// accepts it, and preset critical refuses a workflow run without one (a retry of a nameless run would be a
+// second checkout). The same workKey again replays the recorded run:
+//
+//   curl -s localhost:3000/workflows/checkout/run -H "authorization: Bearer $GNL_ADMIN_TOKEN" \\
+//     -H 'content-type: application/json' -d '{"workKey":"order-42","input":{"orderId":"42"}}'
 import { workflow, step } from '@gnldev/workflow';
 
 export const checkout = workflow<{ orderId?: string }>()
@@ -318,6 +318,7 @@ export const checkout = workflow<{ orderId?: string }>()
     humanWire: `import { checkout } from './src/workflows/checkout.js';
 // …then add to the config object (top level):
   workflows: { checkout },   // appears in Studio → Workflows (list + run)`,
+    note: 'Run it over HTTP with a name for the work, which every preset accepts (preset critical refuses a workflow run without one — a retry of a nameless run would be a second checkout): `curl -s localhost:3000/workflows/checkout/run -H "authorization: Bearer $GNL_ADMIN_TOKEN" -H \'content-type: application/json\' -d \'{"workKey":"order-42","input":{"orderId":"42"}}\'`. The same workKey again replays the recorded run.',
   },
 
   auth: {
@@ -325,31 +326,27 @@ export const checkout = workflow<{ orderId?: string }>()
     label: 'Role-based auth',
     file: 'src/auth.ts',
     // @gnldev/auth is already a dependency of the base template — no dep to add.
-    // Generated, not literal. The previous version wrote `admin-dev`/`viewer-dev` — which meant the
-    // working admin credential for every scaffolded project was published in the npm tarball of this
-    // package. The production guard below did not close it: outside production `gnl dev --host
-    // 0.0.0.0` bound to every interface, printed "(auth: protected)", and accepted `Bearer admin-dev`
-    // as full admin. Now each project gets its own value at scaffold time, so there is nothing
-    // shared to look up.
+    // Read from the environment, never written into source. The first version wrote `admin-dev`/`viewer-dev`
+    // — the working admin credential of every scaffolded project was published in the npm tarball of this
+    // package — and the second a per-project value in this file, which sat in the source tree and was used
+    // in every environment but one string. Now the value lives in the project's git-ignored `.env`
+    // (`gnl init` and `gnl add auth` generate it), and without it the process refuses to start, in every
+    // environment: NODE_ENV decides nothing here.
     contents: () => `// Role-based auth for the REST API + Studio (admin = read/write, viewer = read).
-// Provide credentials only — the dev server calls roleAuth() for you. Omit \`auth\` → the API stays open.
+// Provide credentials only — the dev server calls roleAuth() for you.
 import type { Cred } from '@gnldev/auth';
 
-// The dev fallbacks below were generated when this file was created and are unique to this project.
-// They are convenience for local work ONLY: they sit in your source tree, so treat them as public.
-// In production the process refuses to start without real tokens from the environment.
-function credential(envVar: string, devFallback: string): string {
+// The values come from the environment (your git-ignored \`.env\` locally, your host's secrets when deployed).
+// There is no default: without GNL_ADMIN_TOKEN the process refuses to start, whatever NODE_ENV says.
+function required(envVar: string): string {
   const value = process.env[envVar];
   if (value) return value;
-  if (process.env.NODE_ENV === 'production') {
-    throw new Error(\`\${envVar} is not set — refusing to start with the development default.\`);
-  }
-  return devFallback;
+  throw new Error(\`\${envVar} is not set — refusing to start without a credential. Set it in .env (gnl init writes one) or your host's environment.\`);
 }
 
 export const auth: { admin?: Cred; viewer?: Cred } = {
-  admin: { token: credential('GNL_ADMIN_TOKEN', '${devToken('admin')}') },
-  viewer: { token: credential('GNL_VIEWER_TOKEN', '${devToken('viewer')}') },
+  admin: { token: required('GNL_ADMIN_TOKEN') },
+  ...(process.env.GNL_VIEWER_TOKEN ? { viewer: { token: process.env.GNL_VIEWER_TOKEN } } : {}),
 };
 `,
     wiring: {
@@ -359,7 +356,8 @@ export const auth: { admin?: Cred; viewer?: Cred } = {
     },
     humanWire: `import { auth } from './src/auth.js';
 // …then add to the config object (top level):
-  auth,   // { admin: { token }, viewer: { token } } — omit to keep the API open`,
+  auth,   // { admin: { token }, viewer?: { token } } — read from GNL_ADMIN_TOKEN / GNL_VIEWER_TOKEN`,
+    env: ['GNL_ADMIN_TOKEN=            # required: the admin credential (gnl add writes a random one into .env)', 'GNL_VIEWER_TOKEN=           # optional: a read-only credential'],
     note: 'Free tier = token/role auth (JWT via @gnldev/auth). SSO (Auth0/WorkOS), RBAC and user management are in the paid @gnldev/auth-ee.',
   },
   schedule: {
@@ -428,7 +426,7 @@ So that \`storage.upgrade()\` and \`gnl upgrade\` know this package's steps, reg
 // through \`runDurable\` with the runId the context hands you, and the send happens once — the same
 // journal, the same guarantee your agents get.
 import { createGnl } from '@gnldev/durable';
-import { enqueue, createWorker } from '@gnldev/queue';
+import { enqueue, createWorker, type JobCtx } from '@gnldev/queue';
 import config from '../../gnl.config.js';
 
 const storage = config.storage!;
@@ -439,9 +437,12 @@ const worker = createWorker(storage, {
   // makes the work inside it replay instead of repeat. Calling the agent BY NAME (rather than
   // assembling a runDurable call here) is what keeps the job on the same profile, tools and
   // protections the rest of the project has; a second assembly is a second set of defaults.
-  summarize: async (payload: { text: string }, ctx: { runId: string }) =>
+  // \`ctx.caller\` is the job's owner: the worker has already recorded it as the owner of \`ctx.runId\`, so
+  // the run is started as that owner — started as anyone else, it is refused.
+  summarize: async (payload: { text: string }, ctx: JobCtx) =>
     gnl.run('assistant', {
       runId: ctx.runId,
+      caller: ctx.caller,
       prompt: \`Summarize in one sentence: \${payload.text}\`,
     }),
 });

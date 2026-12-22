@@ -1,19 +1,39 @@
 // Retention/GDPR purge: ALL trace of the target run is deleted, NEIGHBORING runs are untouched.
 // Since deletion is destructive, boundaries are specifically tested (prefix neighboring: r-1 vs r-10).
 import { describe, it, expect } from 'vitest';
+import { readNetworkRecord, seedNetworkRecord } from './fixtures/network-records.js';
+import { getNetworkTrace } from '../src/network.js';
 import { InMemoryJournal, runKeys, purgeRun, purgeThread, sweepRuns, createGnl, netKeys, mintCallId } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { createMockModel, finalTextResult } from './mock.js';
+import { runDurable } from '../src/run.js';
+import { readRunInput } from '../src/store-run-view.js';
+import { seedModelStep, seedToolCall, readStepRecord } from './store-seed.js';
+import { scopeOf, memoryScopeOf } from '../src/store-scope.js';
+import { admitIn, STAFF } from '../src/run-identity.js';
+import { age } from './store/cancel/fixture.js';
+import { rowOf } from './store/admission/fixture.js';
 
+// A workflow run as the registry admits it (no outcome of its own), with its steps and status the workflow's store rows.
+async function wfRun(journal: any, runId: string, o: { parentRunId?: string; derived?: boolean; steps?: Record<string, unknown>; status?: 'completed' | 'suspended'; reason?: unknown } = {}) {
+  await admitIn(journal, { runId, caller: STAFF, kind: 'workflow', entityName: 'onboarding', writesOutcome: false, newRun: true, ...(o.derived ? { mint: runId } : {}), ...(o.parentRunId ? { parentRunId: o.parentRunId } : {}) });
+  const s = await scopeOf(journal, 'wfRun');
+  for (const [id, output] of Object.entries(o.steps ?? {})) await s.store.workflow.writeStepOutput({ ...s.at, runId, stepKey: `wf:${id}`, output });
+  if (o.status === 'suspended') await s.store.workflow.suspendRun({ ...s.at, runId, stepId: 'review', waitKey: 'manager', reason: o.reason ?? { kind: 'event' }, workflowName: 'onboarding' });
+  if (o.status === 'completed') await s.store.workflow.completeRun({ ...s.at, runId, workflowName: 'onboarding' });
+}
+const wfRead = async (journal: any, runId: string) => {
+  const s = await scopeOf(journal, 'wfRead');
+  return { steps: await s.store.workflow.readRunSteps({ ...s.at, runId }), status: await s.store.workflow.readStatus({ ...s.at, runId }) };
+};
+
+// Runs written as the engine writes them: admitted through the store, the input frozen with the run, steps and calls on the store.
 async function seed(journal: any) {
-  await journal.put(runKeys.model('r-1', 0), { content: [], usage: {} });
-  await journal.put(runKeys.tool('r-1', 'c1'), { status: 'succeeded', output: 1 });
-  await journal.put(runKeys.input('r-1'), { prompt: 'secret personal data' });
-  await journal.put(runKeys.cfgModel('r-1'), { spec: 'm/1' });
-  await journal.put(runKeys.memAppended('r-1'), true);
+  const model = createMockModel(async () => finalTextResult('done'));
+  await runDurable({ journal, runId: 'r-1', model, prompt: 'secret personal data' } as never);
   // NEIGHBORS: the 'r-1' prefix must NOT CAPTURE 'r-10'
-  await journal.put(runKeys.model('r-10', 0), { content: [] });
-  await journal.put(runKeys.model('other', 0), { content: [] });
+  await runDurable({ journal, runId: 'r-10', model, prompt: 'neighbor' } as never);
+  await runDurable({ journal, runId: 'other', model, prompt: 'other' } as never);
 }
 
 describe.each([
@@ -24,15 +44,17 @@ describe.each([
     const journal = make();
     await seed(journal);
 
+    expect(await readRunInput(journal, 'r-1')).toMatchObject({ prompt: 'secret personal data' }); // precondition: the PII is on the store
     const deleted = await purgeRun(journal, 'r-1');
-    expect(deleted).toBeGreaterThanOrEqual(5);
+    expect(deleted).toBe(1); // the store removes the run whole and counts runs, not the journal keys the old layout spread it over
 
-    expect(await journal.get(runKeys.model('r-1', 0))).toBeUndefined();
-    expect(await journal.get(runKeys.input('r-1'))).toBeUndefined(); // PII gone
-    expect(await journal.get(runKeys.memAppended('r-1'))).toBeUndefined();
+    expect(await readStepRecord(journal, 'r-1', 0)).toBeUndefined();
+    expect(await journal.readRun('r-1')).toEqual([]);
+    expect(await readRunInput(journal, 'r-1')).toBeUndefined(); // PII gone
     // Neighbors intact
-    expect(await journal.get(runKeys.model('r-10', 0))).toBeDefined();
-    expect(await journal.get(runKeys.model('other', 0))).toBeDefined();
+    expect(await readStepRecord(journal, 'r-10', 0)).toBeDefined();
+    expect(await readStepRecord(journal, 'other', 0)).toBeDefined();
+    expect(await readRunInput(journal, 'r-10')).toMatchObject({ prompt: 'neighbor' });
 
     const runs = await journal.listRuns();
     const ids = (Array.isArray(runs) ? runs : runs.items).map((r: any) => r.runId);
@@ -42,73 +64,37 @@ describe.each([
 });
 
 describe('sweepRuns (retention TTL)', () => {
-  // Controlled-timestamp stub: derives readRun/listRuns from the entries list.
-  function stubJournal(runs: Record<string, { ts: number | undefined; suspended?: boolean }[]>) {
-    const store = new Map<string, unknown>();
-    for (const [rid, entries] of Object.entries(runs)) {
-      // `:input` because a run HAS one — run.ts writes it unconditionally, before the first model
-      // call, for every run. The stub used to fabricate runs without it, which no engine does, and
-      // the sweep never noticed because it did not ask. It asks now (isRealRun), so a fixture that
-      // omits it is describing a row no run ever wrote — which is exactly what must not be purged.
-      store.set(`${rid}:input`, { _v: 2, prompt: 'x' });
-      entries.forEach((e, i) => store.set(`${rid}:${e.suspended ? 'tool' : 'model'}:${i}`, e.suspended ? { status: 'suspended', output: {} } : { content: [] }));
-    }
-    const meta = runs;
-    const counters = new Map<string, Record<string, number>>();
-    return {
-      store,
-      async get(k: string) { return store.get(k); },
-      async put(k: string, v: unknown) { store.set(k, v); },
-      // The rest of a store's guarantees (journal.ts JOURNAL_GUARANTEES), over the same map: one process,
-      // no await between a read and its write, so each is atomic.
-      async putIfAbsent(k: string, v: unknown) { if (store.has(k)) return false; store.set(k, v); return true; },
-      async putIfMatch(k: string, e: unknown, v: unknown) { if (!store.has(k) || JSON.stringify(store.get(k)) !== JSON.stringify(e)) return false; store.set(k, v); return true; },
-      async applyBatch(b: { claim?: { key: string; value: unknown }; incrs?: { key: string; fields: Record<string, number> }[]; puts?: { key: string; value: unknown }[] }) {
-        if (b.claim && store.has(b.claim.key)) return false;
-        if (b.claim) store.set(b.claim.key, b.claim.value);
-        for (const i of b.incrs ?? []) { const c = counters.get(i.key) ?? {}; for (const [f, d] of Object.entries(i.fields)) c[f] = (c[f] ?? 0) + d; counters.set(i.key, c); }
-        for (const p of b.puts ?? []) store.set(p.key, p.value);
-        return true;
-      },
-      async incrBy(k: string, fields: Record<string, number>) { const c = counters.get(k) ?? {}; for (const [f, d] of Object.entries(fields)) c[f] = (c[f] ?? 0) + d; counters.set(k, c); return { ...c }; },
-      async getCounters(k: string) { return counters.get(k); },
-      async listKeys(prefix: string) { return [...store.keys()].filter((k) => k.startsWith(prefix)).sort(); },
-      async now() { return Date.now(); },
-      async deletePrefix(prefix: string) {
-        let d = 0;
-        for (const k of [...store.keys()]) if (k.startsWith(prefix)) { store.delete(k); d++; }
-        return d;
-      },
-      async listRuns() { return Object.keys(meta).filter((rid) => [...store.keys()].some((k) => k.startsWith(rid + ':'))).map((runId) => ({ runId, status: 'completed', modelSteps: 0, toolCalls: 0 })); },
-      async readRun(runId: string) {
-        return (meta[runId] ?? []).map((e, i) => ({
-          key: `${runId}:${e.suspended ? 'tool' : 'model'}:${i}`, runId,
-          kind: (e.suspended ? 'tool' : 'model') as 'tool' | 'model',
-          value: e.suspended ? { status: 'suspended', output: {} } : { content: [] },
-          seq: i, ts: e.ts,
-        })).filter((e) => store.has(e.key));
-      },
-    };
-  }
+  // The runs are the store's: each is born by the store's admission and answered through its steps; the age of a run is
+  // its row's time columns moved into the past (the store's own clock), as the store's tests do.
+  const AGE = ['last_activity_at', 'created_at', 'ended_at'] as const;
 
-  it('old completed ones are deleted; fresh, suspended, and timestamp-less ones are kept', async () => {
-    const NOW = 1_000_000;
-    const j = stubJournal({
-      old: [{ ts: NOW - 10_000 }],
-      fresh: [{ ts: NOW - 1_000 }],
-      pending: [{ ts: NOW - 10_000 }, { ts: NOW - 10_000, suspended: true }], // old BUT suspended
-      unclear: [{ ts: undefined }], // age unmeasurable → keep
-    });
-    const r = await sweepRuns(j as any, { olderThanMs: 5_000, now: NOW });
+  it('old completed ones are deleted; fresh, suspended, and (no run is ever timestamp-less) young ones are kept', async () => {
+    const j = new InMemoryJournal();
+    const sc = await scopeOf(j, 'purge.test');
+    const org = sc.at.orgId ?? '';
+    await seedModelStep(j, 'old', { content: [] });
+    await seedModelStep(j, 'fresh', { content: [] });
+    await seedModelStep(j, 'pending', { content: [] }, { end: 'suspended' }); // old BUT suspended
+    await seedModelStep(j, 'unclear', { content: [] });                    // the old "age unmeasurable" run: a row always has its time
+    await age(sc.store, org, 'old', 10_000, AGE);
+    await age(sc.store, org, 'fresh', 1_000, AGE);
+    await age(sc.store, org, 'pending', 10_000, AGE);
+    for (const id of ['old', 'fresh', 'pending', 'unclear']) {
+      const t = await rowOf(sc.store, 'runs', { org_id: org, run_id: id }, { created_at: 'time', last_activity_at: 'time' });
+      expect(t?.created_at, `${id} has its time`).not.toBeNull();
+      expect(t?.last_activity_at, `${id} has its time`).not.toBeNull();
+    }
+    const r = await sweepRuns(j as any, { olderThanMs: 5_000 });
     expect(r.purged).toEqual(['old']);
     expect(r.keptSuspended).toBe(1);
-    expect(r.keptNoTs).toBe(1);
-    expect(await j.get('old:model:0')).toBeUndefined();
-    expect(await j.get('fresh:model:0')).toBeDefined();
-    expect(await j.get('pending:tool:1')).toBeDefined();
+    expect(r.keptNoTs).toBe(0); // a run's row always has its time (cancel/types.ts): there is no timestamp-less run to keep
+    expect(await readStepRecord(j, 'old', 0)).toBeUndefined();
+    expect(await readStepRecord(j, 'fresh', 0)).toBeDefined();
+    expect(await readStepRecord(j, 'unclear', 0)).toBeDefined();
+    expect((await j.readRun('pending')).length).toBeGreaterThan(0);
 
     // keepSuspended:false → the suspended-but-old one is deleted too
-    const r2 = await sweepRuns(j as any, { olderThanMs: 5_000, now: NOW, keepSuspended: false });
+    const r2 = await sweepRuns(j as any, { olderThanMs: 5_000, keepSuspended: false });
     expect(r2.purged).toEqual(['pending']);
   });
 });
@@ -144,35 +130,38 @@ describe('purgeRun network cascade', () => {
 
     // Precondition: both the parent network decisions (`n1:net:*`) and the sub-agent journal (`net:n1:0:*`) exist.
     const nestedId = netKeys.nestedRunId('n1', 0); // 'net:n1:0'
-    const parentNetKeys = await journal.listKeys('n1:net:');
-    const nestedKeys = await journal.listKeys(`${nestedId}:`);
-    expect(parentNetKeys.length).toBeGreaterThan(0);
+    const parentTrace = await getNetworkTrace(journal, 'n1');
+    const nestedKeys = await journal.readRun(nestedId);
+    expect(parentTrace.routes.length).toBeGreaterThan(0);
+    expect(parentTrace.steps.length).toBeGreaterThan(0);
     expect(nestedKeys.length).toBeGreaterThan(0);
     expect(await journal.readRun(nestedId)).not.toEqual([]); // sub-agent really ran durably
 
     const deleted = await purgeRun(journal, 'n1');
-    expect(deleted).toBeGreaterThanOrEqual(parentNetKeys.length + nestedKeys.length);
+    expect(deleted).toBeGreaterThanOrEqual(nestedKeys.length);
 
     // BOTH parent (`n1:*`) AND network nested (`net:n1:*`) are completely gone.
-    expect(await journal.listKeys('n1:')).toHaveLength(0);
-    expect(await journal.listKeys('net:n1:')).toHaveLength(0);
+    expect(await journal.readRun('n1')).toEqual([]);
+    expect(await getNetworkTrace(journal, 'n1')).toEqual({ routes: [], steps: [] }); // the network's own records too
+    expect(await journal.readRun(nestedId)).toEqual([]);
     expect(await journal.readRun(nestedId)).toEqual([]);
   });
 });
 
 describe('purge helpers', () => {
-  it('purgeThread deletes the BasicMemory trace; a clear error when deletePrefix is missing', async () => {
+  it('purgeThread deletes the thread\'s messages and leaves another thread\'s; a hand-made journal is refused', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('mem:th-1:messages', [{ role: 'user', content: 'personal' }]);
-    await journal.put('mem:th-1:working', 'notes');
-    await journal.put('mem:th-2:messages', [{ role: 'user', content: 'stays' }]);
+    const st = await memoryScopeOf(journal, 'purge.test');
+    await st.store.messages.append({ ...st.at, threadId: 'th-1', messages: [{ role: 'user', content: 'personal' }] });
+    await st.store.messages.append({ ...st.at, threadId: 'th-2', messages: [{ role: 'user', content: 'stays' }] });
+    expect(await st.store.messages.readMessages({ ...st.at, threadId: 'th-1' }), 'the thread has its message').toHaveLength(1);
 
-    expect(await purgeThread(journal, 'th-1')).toBe(2);
-    expect(await journal.get('mem:th-1:messages')).toBeUndefined();
-    expect(await journal.get('mem:th-2:messages')).toBeDefined();
+    expect(await purgeThread(journal, 'th-1')).toBeGreaterThan(0);
+    expect(await st.store.messages.readMessages({ ...st.at, threadId: 'th-1' })).toHaveLength(0);
+    expect(await st.store.messages.readMessages({ ...st.at, threadId: 'th-2' })).toHaveLength(1);
 
-    const noDelete = { get: async () => undefined, put: async () => {} };
-    await expect(purgeRun(noDelete as any, 'x')).rejects.toThrow('deletePrefix');
+    const handMade = { get: async () => undefined, put: async () => {} };
+    await expect(purgeRun(handMade as any, 'x')).rejects.toThrow(/the store did not make/); // CHANGELOG: 'a hand-made journal ... is refused'
   });
 });
 
@@ -202,19 +191,21 @@ describe('purgeRun agent-tool cascade (H5)', () => {
     await purgeRun(journal, 'p1');
     expect(await journal.readRun('p1')).toEqual([]);
     expect(await journal.readRun(nested)).toEqual([]); // cascade: no orphaned PII
-    expect(await journal.listKeys(`${nested}:`)).toEqual([]);
+    const ids = ((await journal.listRuns()) as any[]).map((r: any) => r.runId ?? r);
+    expect(ids, 'the nested run is gone from the run list').not.toContain(nested);
   });
 
   it('deep chain: parent → agent → agent (grandchild) all deleted; neighboring agent run REMAINS', async () => {
     const journal = new InMemoryJournal();
     // Synthetic three levels (exact schema match): p2's tool is tc1 → agent:tc1's tool is tc2 → agent:tc2.
-    await journal.put(runKeys.model('p2', 0), { content: [] });
-    await journal.put(runKeys.tool('p2', 'tc1'), { status: 'succeeded', output: 1 });
-    await journal.put(runKeys.model('agent:tc1', 0), { content: [] });
-    await journal.put(runKeys.tool('agent:tc1', 'tc2'), { status: 'succeeded', output: 2 });
-    await journal.put(runKeys.model('agent:tc2', 0), { content: ['grandchild PII'] });
+    // Each run's steps and calls are written through the store, as the engine writes them.
+    const e1 = await seedModelStep(journal, 'p2', { content: [] }, { end: 'none' });
+    await seedToolCall(journal, 'p2', e1, 'tc1', 1);
+    const e2 = await seedModelStep(journal, 'agent:tc1', { content: [] }, { end: 'none', mint: true });
+    await seedToolCall(journal, 'agent:tc1', e2, 'tc2', 2);
+    await seedModelStep(journal, 'agent:tc2', { content: ['grandchild PII'] }, { end: 'none', mint: true });
     // NEIGHBOR: another parent's child — must not be touched.
-    await journal.put(runKeys.model('agent:other', 0), { content: [] });
+    await seedModelStep(journal, 'agent:other', { content: [] }, { end: 'none', mint: true });
 
     await purgeRun(journal, 'p2');
     expect(await journal.readRun('agent:tc1')).toEqual([]);
@@ -225,13 +216,18 @@ describe('purgeRun agent-tool cascade (H5)', () => {
   it('network child\'s agent-tool grandchild is also cascaded (net → agent chain)', async () => {
     const journal = new InMemoryJournal();
     // p3's network step: nested run net:p3:0; that run called an agent-tool (tcX).
-    await journal.put('p3:net:route:0', { v: { action: 'route', agent: 'a', task: 't' } });
-    await journal.put(runKeys.model('net:p3:0', 0), { content: [] });
-    await journal.put(runKeys.tool('net:p3:0', 'tcX'), { status: 'succeeded', output: 1 });
-    await journal.put(runKeys.model('agent:tcX', 0), { content: ['deep PII'] });
+    await seedNetworkRecord(journal, 'p3', { kind: 'route', iteration: 0 }, { action: 'route', agent: 'a', task: 't' });
+    // The nested runs are written as the engine writes them: steps and calls through the store (0.18's journal
+    // keys of such runs reach the store only through `gnl upgrade`, covered by the upgrade tests).
+    const en = await seedModelStep(journal, 'net:p3:0', { content: [] }, { end: 'none', mint: true, parentRunId: 'p3' });
+    await seedToolCall(journal, 'net:p3:0', en, 'tcX', 1);
+    await seedModelStep(journal, 'agent:tcX', { content: ['deep PII'] }, { end: 'none', mint: true, parentRunId: 'net:p3:0' });
+    expect((await journal.readRun('agent:tcX')).length).toBe(1); // precondition: the grandchild is there
+    expect(await readNetworkRecord(journal, 'p3', { kind: 'route', iteration: 0 }), 'the route record is there').toBeDefined();
 
     await purgeRun(journal, 'p3');
-    expect(await journal.listKeys('p3:')).toEqual([]);
+    expect(await journal.readRun('p3')).toEqual([]);
+    expect(await readNetworkRecord(journal, 'p3', { kind: 'route', iteration: 0 })).toBeUndefined();
     expect(await journal.readRun('net:p3:0')).toEqual([]);
     expect(await journal.readRun('agent:tcX')).toEqual([]); // net→agent grandchild gone too
   });
@@ -239,10 +235,11 @@ describe('purgeRun agent-tool cascade (H5)', () => {
   it('cycle safety: a synthetic chain pointing to itself does not enter an infinite loop', async () => {
     const journal = new InMemoryJournal();
     // agent:tcA's tool is tcA → its child is again agent:tcA (itself). Protected by seen-set.
-    await journal.put(runKeys.tool('agent:tcA', 'tcA'), { status: 'succeeded', output: 1 });
-    await journal.put(runKeys.model('agent:tcA', 0), { content: [] });
+    const e = await seedModelStep(journal, 'agent:tcA', { content: [] }, { end: 'none', mint: true, parentRunId: 'agent:tcA' });
+    await seedToolCall(journal, 'agent:tcA', e, 'tcA', 1);
+    expect((await journal.readRun('agent:tcA')).length, 'the run has its rows').toBeGreaterThanOrEqual(1);
     const deleted = await purgeRun(journal, 'agent:tcA');
-    expect(deleted).toBeGreaterThanOrEqual(2);
+    expect(deleted).toBeGreaterThanOrEqual(1);
     expect(await journal.readRun('agent:tcA')).toEqual([]);
   });
 });
@@ -269,8 +266,10 @@ describe('purgeRun workflow-as-tool cascade', () => {
           build: () => [{ id: 'collect' }],
           run: async () => ({}),
           async runResumable(_input: unknown, ctx: { runId: string; journal: any }) {
-            await ctx.journal.put(`${ctx.runId}:wf:collect`, { customer: 'secret personal data' });
-            await ctx.journal.put(`wfrun:${ctx.runId}`, { runId: ctx.runId, status: 'completed', updatedAt: Date.now() });
+            // What the real engine writes on the store: a step's output row and the run's status.
+            const s = await scopeOf(ctx.journal, 'wf-onboarding');
+            await s.store.workflow.writeStepOutput({ ...s.at, runId: ctx.runId, stepKey: 'wf:collect', output: { customer: 'secret personal data' } });
+            await s.store.workflow.completeRun({ ...s.at, runId: ctx.runId, workflowName: 'onboarding' });
             return { status: 'completed' as const, output: { shipped: true } };
           },
         },
@@ -281,43 +280,45 @@ describe('purgeRun workflow-as-tool cascade', () => {
     // EXTENDS the child's (the child's id with a `0` after it) — the registry key has no terminator after the
     // runId, so a prefix delete of the child's record would take this one with it.
     const child = `wf:p-wf:${mintCallId('call-w1', 'p-wf', 0, 0)}`;
-    await journal.put('wf:p-other:call-w1:wf:collect', { keep: true });
-    await journal.put('wfrun:wf:p-other:call-w1', { runId: 'wf:p-other:call-w1', status: 'completed' });
-    await journal.put(`wfrun:${child}0`, { runId: `${child}0`, status: 'completed' });
+    await wfRun(journal, 'wf:p-other:call-w1', { derived: true, steps: { collect: { keep: true } }, status: 'completed' });
+    await wfRun(journal, `${child}0`, { derived: true, status: 'completed' });
 
     await gnl.run('clerk', { runId: 'p-wf', prompt: 'onboard order 8812' });
 
     // Precondition: the workflow really ran durably under the parent-scoped nested id.
-    expect(await journal.get(`${child}:wf:collect`)).toBeDefined();
-    expect(await journal.get(`wfrun:${child}`)).toBeDefined();
+    expect((await wfRead(journal, child)).steps, 'the child workflow wrote its step').toHaveLength(1);
+    expect((await wfRead(journal, child)).status).toBeDefined();
 
     await purgeRun(journal, 'p-wf');
 
-    expect(await journal.listKeys('p-wf:')).toEqual([]);
-    expect(await journal.listKeys(`${child}:`)).toEqual([]); // no orphaned step output
-    expect(await journal.get(`wfrun:${child}`)).toBeUndefined(); // and it stops advertising itself
-    expect(await journal.get('wf:p-other:call-w1:wf:collect')).toBeDefined();
-    expect(await journal.get('wfrun:wf:p-other:call-w1')).toBeDefined();
-    expect(await journal.get(`wfrun:${child}0`)).toBeDefined(); // r-1 did not take r-10
+    expect(await journal.readRun('p-wf')).toEqual([]);
+    expect((await wfRead(journal, child)).steps).toEqual([]); // no orphaned step output
+    expect((await wfRead(journal, child)).status).toBeUndefined(); // and it stops advertising itself
+    expect((await wfRead(journal, 'wf:p-other:call-w1')).steps).toHaveLength(1);
+    expect((await wfRead(journal, 'wf:p-other:call-w1')).status).toBeDefined();
+    expect((await wfRead(journal, `${child}0`)).status).toBeDefined(); // r-1 did not take r-10
   });
 
   it('legacy bare `wf:<toolCallId>` children are cascaded too; another parent\'s child REMAINS', async () => {
     const journal = new InMemoryJournal();
     // Synthetic, exact schema match — the pre-parent-scoping shape still sitting in older journals:
     // p4's tool is tcW → the workflow ran as `wf:tcW`, with a suspend reason in its registry record.
-    await journal.put(runKeys.model('p4', 0), { content: [] });
-    await journal.put(runKeys.tool('p4', 'tcW'), { status: 'succeeded', output: { suspended: true } });
-    await journal.put('wf:tcW:wf:review', { applicant: 'PII in a step output' });
-    await journal.put('wfrun:wf:tcW', { runId: 'wf:tcW', status: 'suspended', reason: 'needs a manager' });
+    // The runs are the store's, as the engine writes them (a 0.18 journal's runs reach the store through `gnl upgrade`);
+    // the workflow's own step output and registry record are its live journal rows (@gnldev/workflow writes them).
+    const e4 = await seedModelStep(journal, 'p4', { content: [] }, { end: 'none' });
+    await seedToolCall(journal, 'p4', e4, 'tcW', 1);
+    await wfRun(journal, 'wf:tcW', { derived: true, parentRunId: 'p4', steps: { review: { applicant: 'PII in a step output' } }, status: 'suspended', reason: 'needs a manager' });
     // NEIGHBOR: another parent's workflow child — must not be touched.
-    await journal.put('wf:tcOther:wf:review', { applicant: 'stays' });
-    await journal.put('wfrun:wf:tcOther', { runId: 'wf:tcOther', status: 'completed' });
+    await wfRun(journal, 'wf:tcOther', { derived: true, parentRunId: 'p-other', steps: { review: { applicant: 'stays' } }, status: 'completed' });
+    expect((await wfRead(journal, 'wf:tcW')).steps, 'the child has its step').toHaveLength(1);
+    expect((await wfRead(journal, 'wf:tcW')).status).toMatchObject({ status: 'suspended' });
 
     await purgeRun(journal, 'p4');
-    expect(await journal.listKeys('wf:tcW:')).toEqual([]);
-    expect(await journal.get('wfrun:wf:tcW')).toBeUndefined();
-    expect(await journal.get('wf:tcOther:wf:review')).toBeDefined();
-    expect(await journal.get('wfrun:wf:tcOther')).toBeDefined();
+    expect((await wfRead(journal, 'wf:tcW')).steps).toEqual([]);
+    expect((await wfRead(journal, 'wf:tcW')).status).toBeUndefined();
+    expect(await journal.readRun('wf:tcW')).toEqual([]);
+    expect((await wfRead(journal, 'wf:tcOther')).steps).toHaveLength(1);
+    expect((await wfRead(journal, 'wf:tcOther')).status).toBeDefined();
   });
 
   it('purging a workflow run of its own drops its registry record, without touching the r-10 neighbor', async () => {
@@ -325,13 +326,14 @@ describe('purgeRun workflow-as-tool cascade', () => {
     // record is not under `<runId>:`, so every prefix delete in purgeRun used to miss it and a swept
     // run kept showing up in listWorkflowRuns — with its suspend reason and waitId still readable.
     const journal = new InMemoryJournal();
-    await journal.put('r-1:wf:review', { applicant: 'personal data' });
-    await journal.put('wfrun:r-1', { runId: 'r-1', status: 'suspended', waitId: 'manager', reason: 'personal data' });
-    await journal.put('wfrun:r-10', { runId: 'r-10', status: 'completed' });
+    await wfRun(journal, 'r-1', { steps: { review: { applicant: 'personal data' } }, status: 'suspended', reason: 'personal data' });
+    await wfRun(journal, 'r-10', { status: 'completed' });
+    expect((await wfRead(journal, 'r-1')).status, 'the run advertises itself').toMatchObject({ status: 'suspended' });
+    expect((await wfRead(journal, 'r-1')).steps).toHaveLength(1);
 
     await purgeRun(journal, 'r-1');
-    expect(await journal.get('wfrun:r-1')).toBeUndefined();
-    expect(await journal.get('r-1:wf:review')).toBeUndefined();
-    expect(await journal.get('wfrun:r-10')).toBeDefined();
+    expect((await wfRead(journal, 'r-1')).status).toBeUndefined();
+    expect((await wfRead(journal, 'r-1')).steps).toEqual([]);
+    expect((await wfRead(journal, 'r-10')).status).toBeDefined();
   });
 });

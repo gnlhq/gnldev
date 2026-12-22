@@ -19,11 +19,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import pg from 'pg';
 import {
-  InMemoryStorage, BasicMemory, runDurable, eraseSubject, subjectRuns, toJournal, withOrg, withOrgStorage, purgeOrganization, ORG_RECORD_PRE, type Storage,
+  InMemoryStorage, BasicMemory, runDurable, eraseSubject, subjectRuns, toJournal, withOrg, withOrgStorage, purgeOrganization, type Storage,
 } from '@gnldev/durable';
-import { SqliteStorage } from '../../durable/src/sqlite-storage.js';
-import { PostgresStorage } from '../../durable/src/postgres-storage.js';
+// The same copy of durable the engine functions above come from: an organization's deletion clears its budget limits through the store's port.
+import { SqliteStorage } from '@gnldev/durable/sqlite';
+import { PostgresStorage } from '@gnldev/durable/postgres';
 import { memoryPreset } from '../src/index.js';
+import { registerOrganizationOnStore } from '@gnldev/durable';
+import { dumpStoreTables } from './store-rows.js';
 
 (globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
 const PG_URL = process.env.GNL_PG_URL;
@@ -36,37 +39,13 @@ let seq = 0;
 async function make(kind: string): Promise<{ s: Storage; rows: () => Promise<string[]> }> {
   if (kind === 'InMemory') {
     const s = new InMemoryStorage();
-    return {
-      s, rows: async () => {
-        const out: string[] = [];
-        const seen = new WeakSet<object>();
-        const walk = (v: unknown, p: string, d: number) => {
-          if (d > 12) return;
-          if (typeof v === 'string') { out.push(`${p} :: ${v}`); return; }
-          if (!v || typeof v !== 'object' || seen.has(v as object)) return;
-          seen.add(v as object);
-          if (v instanceof Map) { for (const [k, x] of v) { out.push(`${p}{${String(k)}}`); walk(x, `${p}{${String(k)}}`, d + 1); } return; }
-          if (Array.isArray(v)) { v.forEach((x, i) => walk(x, `${p}[${i}]`, d + 1)); return; }
-          for (const k of Object.keys(v as object)) walk((v as any)[k], `${p}.${k}`, d + 1);
-        };
-        walk(s, 'mem', 0);
-        return out;
-      },
-    };
+    return { s, rows: async () => (await dumpStoreTables(s)).map(([t, r]) => `${t} :: ${r}`) };
   }
   if (kind === 'Sqlite') {
     const dir = mkdtempSync(join(tmpdir(), 'gnl-turn-taken-back-'));
     const s = new SqliteStorage(join(dir, 'w.db'));
     ends.push(() => { s.close?.(); rmSync(dir, { recursive: true, force: true }); });
-    const db = (s as any).db;
-    return {
-      s: s as unknown as Storage,
-      rows: async () => {
-        const out: string[] = [];
-        for (const t of db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()) for (const r of db.prepare(`SELECT * FROM ${t.name}`).all()) out.push(`${t.name} :: ${JSON.stringify(r)}`);
-        return out;
-      },
-    };
+    return { s: s as unknown as Storage, rows: async () => (await dumpStoreTables(s)).map(([t, r]) => `${t} :: ${r}`) };
   }
   if (!admin) { admin = new pg.Client({ connectionString: PG_URL }); await admin.connect(); ends.unshift(() => admin!.end()); }
   const name = `cpc_turn_back_${process.pid}_${Date.now().toString(36)}_${seq++}`;
@@ -91,12 +70,27 @@ async function make(kind: string): Promise<{ s: Storage; rows: () => Promise<str
 
 const usage = { inputTokens: { total: 1, noCache: 1, cacheRead: undefined, cacheWrite: undefined }, outputTokens: { total: 1, text: 1, reasoning: undefined } };
 const gate = () => { let open!: () => void; const p = new Promise<void>((r) => { open = r; }); return { p, open }; };
-const textModel = (txt: string, onReturn?: () => void): any => ({
+const textModel = (txt: string, onReturn?: () => void | Promise<void>): any => ({
   specificationVersion: 'v4', provider: 'mock', modelId: 'm', supportedUrls: {},
-  doGenerate: async () => { const r = { content: [{ type: 'text', text: txt }], finishReason: { unified: 'stop', raw: 'stop' }, usage, warnings: [] }; onReturn?.(); return r; },
+  doGenerate: async () => { const r = { content: [{ type: 'text', text: txt }], finishReason: { unified: 'stop', raw: 'stop' }, usage, warnings: [] }; await onReturn?.(); return r; },
 });
 
-/** A memory whose next append (once armed) waits — the worker is between its fence read and its append. */
+/**
+ * The worker between its last read and the write of its turn: the MODEL's reply is held at its return. A store-kept
+ * memory's turn is written by the run in the store's own transaction (the fence read and the rows are one transaction,
+ * so there is no memory call to hold between them); what an erasure racing it must find is the same: the worker has read
+ * everything and not yet written, and its write is refused or taken back.
+ */
+function holdingModel() {
+  const reached = gate();
+  const release = gate();
+  return { hold: async () => { reached.open(); await release.p; }, reached: reached.p, release: release.open };
+}
+
+/**
+ * A memory whose next read of the thread's history (once armed) returns late — the worker is past its admission and before its
+ * write-ahead of the user's message (a store-kept memory's write-ahead is the store's transaction, not a memory call).
+ */
 function holdingMemory<M extends object>(inner: M) {
   let armed = false;
   const reached = gate();
@@ -104,10 +98,13 @@ function holdingMemory<M extends object>(inner: M) {
   const m = new Proxy(inner, {
     get(t, p) {
       const v = (t as any)[p];
-      if ((p === 'append' || p === 'appendOnce') && typeof v === 'function') {
+      if ((p === 'loadContext' || p === 'getMessages') && typeof v === 'function') {
         return async (...a: unknown[]) => {
+          const out = await v.apply(t, a);
+          // Held AFTER the read: the memory has done what it does on a turn's arrival (a thread row, its title); the
+          // erasure lands between that and the write-ahead.
           if (armed) { armed = false; reached.open(); await release.p; }
-          return v.apply(t, a);
+          return out;
         };
       }
       return typeof v === 'function' ? v.bind(t) : v;
@@ -122,17 +119,18 @@ const memoryOf = (kind: (typeof MEMS)[number], s: Storage) => (kind === 'BasicMe
 
 describe.each(KINDS)('a turn appended as its run is erased — %s', (kind) => {
   for (const memKind of MEMS) {
-    it(`${memKind}: erased between the fence read and the append — the worker takes the turn back; nothing of her stays`, async () => {
+    it(`${memKind}: erased after the worker's last read and before its turn is written — the worker takes the turn back; nothing of her stays`, async () => {
       const { s, rows } = await make(kind);
       const J = toJournal(s.runs);
       const id = Math.random().toString(36).slice(2, 8);
       const who = `ayse-${id}`, thread = `T-${id}`, secret = `IBAN-SECRET-${id}`;
       const inner: any = memoryOf(memKind, s);
       await runDurable({ runId: `r1-${id}`, journal: J, model: textModel('hello'), memory: inner, prompt: 'first turn', threadId: thread, resourceId: who } as any);
-      const h = holdingMemory(inner);
-      const run = runDurable({ runId: `r2-${id}`, journal: J, model: textModel(`your IBAN is ${secret}`, h.arm), memory: h.m, prompt: `mine is ${secret}`, threadId: thread, resourceId: who } as any)
+      const h = holdingModel();
+      const run = runDurable({ runId: `r2-${id}`, journal: J, model: textModel(`your IBAN is ${secret}`, h.hold), memory: inner, prompt: `mine is ${secret}`, threadId: thread, resourceId: who } as any)
         .then((v) => ({ ok: v }), (e: unknown) => ({ err: e }));
       await h.reached;
+      expect((await rows()).filter((x) => x.includes(who)).length, 'her rows existed before the erasure').toBeGreaterThan(0);
       await eraseSubject(s, who);
       h.release();
       const out: any = await run;
@@ -150,7 +148,7 @@ describe.each(KINDS)('a turn appended as its run is erased — %s', (kind) => {
       const inner: any = memoryOf(memKind, s);
       await runDurable({ runId: `r1-${id}`, journal: J, model: textModel('hello'), memory: inner, prompt: 'first turn', threadId: thread, resourceId: who } as any);
       const h = holdingMemory(inner);
-      h.arm(); // the first append of the next turn: BasicMemory's write-ahead of the prompt (AgentMemory appends it with the answer)
+      h.arm(); // the first read of the next turn: the worker is before its write-ahead of the prompt
       let modelCalls = 0;
       const model = textModel(`your IBAN is ${secret}`, () => { modelCalls++; });
       const run = runDurable({ runId: `r2-${id}`, journal: J, model, memory: h.m, prompt: `mine is ${secret}`, threadId: thread, resourceId: who } as any)
@@ -169,27 +167,27 @@ describe.each(KINDS)('a turn appended as its run is erased — %s', (kind) => {
       const id = Math.random().toString(36).slice(2, 8);
       const who = `ayse-${id}`, thread = `T-${id}`, secret = `IBAN-SECRET-${id}`;
       const org = `acme${id}`;
-      await toJournal(s.runs).put(`${ORG_RECORD_PRE}${org}`, { id: org });
+      await registerOrganizationOnStore(toJournal(s.runs), org);
       const view = withOrgStorage(s, org);
       // The run's journal through `withOrg`, which says which organization it is in: the worker reads its
       // organization's purge marker through it. (`toJournal(withOrgStorage(…).runs)` does not say so —
       // reported separately, not this file's to change.)
       const J = withOrg(toJournal(s.runs), org);
       const inner: any = memKind === 'BasicMemory' ? new BasicMemory(J) : memoryPreset(view as any, 'chat');
-      const h = holdingMemory(inner);
-      const run = runDurable({ runId: `r-${id}`, journal: J, model: textModel(`your IBAN is ${secret}`, h.arm), memory: h.m, prompt: `mine is ${secret}`, threadId: thread, resourceId: who } as any)
+      const h = holdingModel();
+      const run = runDurable({ runId: `r-${id}`, journal: J, model: textModel(`your IBAN is ${secret}`, h.hold), memory: inner, prompt: `mine is ${secret}`, threadId: thread, resourceId: who } as any)
         .then((v) => ({ ok: v }), (e: unknown) => ({ err: e }));
       await h.reached;
+      expect((await rows()).filter((x) => x.includes(org)).length, 'the organization had rows before its deletion').toBeGreaterThan(0);
       await purgeOrganization(s, org);
       h.release();
       const out: any = await run;
       expect(out.err?.name).toBe('RunErasedError');
       expect((await rows()).filter((x) => x.includes(secret) || x.includes(who))).toEqual([]);
-      // Nothing of the run in the purged partition — no fence either. Stated remainders: the counters the
-      // worker incremented (aggregates, no content) and a journal log emptied by the retraction.
-      const left = (await toJournal(s.runs).listKeys!(`org:${org}:`)).filter((k) => !/:(__usage__|__metrics__:)/.test(k));
-      for (const k of left) expect(k === `org:${org}:mem:${thread}:messages` && JSON.stringify(await toJournal(s.runs).get(k)).includes('"parts":[]')).toBe(true);
-      await toJournal(s.runs).put(`${ORG_RECORD_PRE}${org}`, { id: org });
+      // Nothing of the run in the purged partition — no fence either (the counters/aggregates carry no content and no org id).
+      // The organization registry row (status 'purged') is the purge's own marker, not content.
+      expect((await rows()).filter((x) => x.includes(org) && !/^gnl_organizations(#\d+)? :: /.test(x)), 'no row but the purge marker names the deleted organization').toEqual([]);
+      await registerOrganizationOnStore(toJournal(s.runs), org);
       const next: any = memKind === 'BasicMemory' ? new BasicMemory(withOrg(toJournal(s.runs), org)) : memoryPreset(withOrgStorage(s, org) as any, 'chat');
       expect((await next.getMessages(thread)).length).toBe(0);
     }, 120_000);

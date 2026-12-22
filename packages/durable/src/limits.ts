@@ -4,73 +4,13 @@
 // run) cap — the TWO COMPLEMENT each other, neither replaces the other. FULLY OPT-IN: if `limits` is
 // not provided (undefined/unset fields), no check runs → existing tests/behavior are preserved AS-IS.
 //
-// (audit — O(step³) finding): previously `checkToolGate`/`enforceStepLimits`/`scopedUsage` fetched
-// ALL of the run's records (+ RECURSIVELY the sub-runs) via `readRun(runId)` on EVERY call — for an
-// N-step run that's O(N) scan per step × N steps = O(N²) (even worse with fan-out). This file now keeps
-// CUMULATIVE counters in a SINGLE per-run "limit state" key (`runKeys.proc(runId, '__gnl_limits_state')`
-// runKeys.proc is the SAME family as other internal journals (model-claim, stream-checkpoint); it is
-// INVISIBLE to parseJournalKey, does NOT affect reader/time-travel/forkRun):
-// IF the key EXISTS: O(1) `get` + (only if there's new data) UPDATE with targeted O(1) `get`s — no readRun.
-// IF the key DOES NOT EXIST (the run's FIRST encounter with limits — a fresh run or an old run that
-//     later had limits enabled): computed FROM SCRATCH with a ONE-TIME `readRun`, and the key is SEEDED
-//     (backward compatible: correct count on an old run's resume) — from the NEXT call onward it drops to O(1).
-// Model steps are STRICTLY SEQUENTIAL and NEVER OVERWRITTEN once written (durable-model.ts: `step`
-// only increments AFTER a SUCCESSFUL journal write) → `enforceStepLimits` finds new steps by "chasing"
-// the `runKeys.model` keys IN ORDER with targeted `get`s (see `computeModelStepsDelta`) — ENTIRELY
-// targeted reads, no readRun. Tool calls, on the other hand, are keyed by toolCallId (opaque, not
-// sequential) and `checkToolGate` decides BEFORE execution (prospectively) — WHICH IS WHY it cannot yet
-// know this call's OUTCOME; the state update (loop chain/succeeded counter/fan-out toolCallId list) is
-// instead done via `recordToolOutcome` at the MOMENT durable-tool.ts writes the tool's OUTCOME to the
-// journal (checkToolGate ITSELF still only READS — the read/write responsibility stays separated, no confusion).
-//
-// AUDIT FIX (lost-update — Finding A): previously ALL fields (numeric counters + loop chain + fan-out
-// list) lived TOGETHER in a SINGLE '__gnl_limits_state' key, written via `get`→(in-memory mutate)→`put`.
-// Because the AI SDK runs a model step's tools in PARALLEL via `Promise.all` (confirmed), two concurrent
-// `recordToolOutcome` calls would read the SAME stale struct and BOTH write the ENTIRE struct back (not
-// just the field EACH ONE changed) → the second `put` SILENTLY overwrote the first one's increment
-// (succeededToolCalls/totalTokens/costUsd/consecutiveRepeats PERMANENTLY undercounted; maxToolCalls/
-// maxCostUsd/loopDetection silently UNDER-enforced — the limit-BREACH direction, the unsafe side).
-//
-// FIX: the state is now SPLIT into TWO SEPARATE keys:
-// `__gnl_limits_counters`: ONLY PURELY-ADDITIVE numeric fields (modelStepsSeen/totalTokens/costUsd/
-//     succeededToolCalls) — written ATOMICALLY via `journal.incrBy` (H8a, engine-internal atomic: SQL
-// UPSERT arithmetic), read via `getCounters`. incrBy is COMMUTATIVE: no matter
-// WHICH ORDER two concurrent deltas are applied in, both are summed WITHOUT LOSS — the "last writer
-//     wins" risk of a struct-put is STRUCTURALLY eliminated.
-// `__gnl_limits_state` (name preserved): ONLY the RESETTABLE/conditional "chain" fields
-//     (lastToolName/lastArgsHash/consecutiveRepeats/subRunIds) — these are NOT additive (RESET to
-//     0/undefined when the chain breaks), don't fit incrBy; so they're written via `journal.putIfMatch`
-//     (H1) with CAS-RETRY (up to 3 attempts: read → apply mutate → `putIfAbsent` if the key is missing /
-//     `putIfMatch(read-value, new-value)` if present; if lost, retry with the FRESH value).
-// SEEDING (`ensureSeeded`): on the run's FIRST encounter with limits (a ONE-TIME full scan via
-//     readRun), the reconstructed counters are now written via `incrBy` INSTEAD OF a put — so that a
-// LIVE increment (incrBy) that happens to interleave with the seeding is NOT LOST (thanks to incrBy's
-//     commutativity — "subsequent increments are never lost"). SEEDING ITSELF (the readRun scan) is
-//     limited to a SINGLE winner via an ATOMIC `putIfAbsent` on the chain key (or a `claim()` get+put
-//     fallback if unavailable): if multiple concurrent "first encounter" calls happen, only the winner
-//     scans + seeds, the losers fall through to the normal live-increment path (`recordToolOutcome` below).
-// KNOWN NARROW BOUND (documented, knowingly accepted): a losing `recordToolOutcome` call's OWN
-//     toolCallId may (depending on timing) ALREADY have been captured by the winner's scan — in that
-//     case that ONE event may rarely be DOUBLE counted. This is a narrow race window that can occur only
-// ONCE in the run's LIFETIME (at the moment of first encounter, and only if it's TRULY concurrent) —
-// NOT a persistent/ongoing drift, in the SAME spirit as the file's "advisory + single-executor
-//     assumption" bound (see the COMPATIBILITY NOTE below). BEYOND this (steady-state — once the run is
-//     already seeded) ALL concurrent `recordToolOutcome` calls are LOSSLESS thanks to incrBy/CAS-retry —
-//     this is exactly the main (and frequently recurring) Finding A scenario (see test/limits-concurrency.test.ts).
-//
-// COMPATIBILITY NOTE (fail-safe direction): if a toolCallId transitions failed→succeeded (or
-// suspended→approved→succeeded) via crash+resume — ONLY in this RARE crash-resume-retry scenario — the
-// loop chain's consecutive count may (briefly) also count that toolCallId's INTERMEDIATE transient state
-// as a chain-breaker; this can ONLY make the chain appear SHORTER than it is (never LONGER) → it ONLY
-// REDUCES conservatism (the false-negative direction — it may skip a block, it will NEVER block WRONGLY).
-// cost counters are NOT AFFECTED by this transition (the terminal status per toolCallId is counted
-// exactly once). The `succeededToolCalls` counter NOW ALSO counts a FAILED SIDE-EFFECT attempt (audit
-// C3 — the effect may have executed before the throw), so a failed→succeeded transition on a side-effect
-// tool may count that ONE toolCallId TWICE — but only ever in the OVER-count (limit-STRICTER, fail-SAFE)
-// direction, never under. Failed read-only tools and running intermediate statuses are still never counted.
-//
-// The determinism principle is PRESERVED: counters are cumulative sums DERIVED from journal records (no
-// in-memory shared counter — the keys live in the journal) → resume/replay still produces the SAME result.
+// WHERE THE COUNTS LIVE: the store. A model step's answer moves the run's counters and its request's totals
+// (`request_totals`, keyed by the request's root run) once, in its own transaction; a windowed call's ending does the
+// same (B4 S4). A sub-agent or a network member runs under the request's root, so its spend lands on the same totals:
+// the budget reads them (`storeSpend`) and counts nothing itself — no seeding scan, no journal counter, no sub-run list.
+// A call's maxToolCalls seat is its own row's (`takeSeat`: `seat_state` and `request_totals.seats`), its maxConcurrency
+// slot the store's (`takeSlot`); the loop chain is the run row's `loop_*` columns, moved by a compare-and-set at every
+// outcome (design §8). A crash and a resume replay the same rows: what was counted stays counted, once.
 //
 // TWO DIFFERENT THROW PATHS (BECAUSE OF the AI SDK's tool-execute error-swallowing behavior — see NOTE):
 // Model-step limits (maxTokens/maxCostUsd): thrown directly AFTER doGenerate in durable-model.ts —
@@ -84,12 +24,13 @@
 //    returns normally (BEFORE memory/recordRunUsage). Because nothing was written to the journal, a
 //    blocked call is re-evaluated FROM SCRATCH on the NEXT attempt once the limit is RAISED (replay
 //    regenerates the same toolCallId) — no approval is REQUIRED (DIFFERENT from guard's require-approval).
-import { runRecordPrefix, composeRunId } from './run-id-grammar.js';
-import { claim, runKeys, nestedAgentRunId, executedHere } from './journal.js';
 import { usageAndCostFromModelValue, modelRecordFacts, type RunCostOptions } from './cost.js';
 import { effectivePricingTable } from './pricing.js';
-import type { Journal, JournalReader, ToolJournalRecord } from './journal.js';
+import type { JournalReader } from './journal.js';
 import type { SemanticDupConfig } from './semantic-dup.js';
+import { scopeOf } from './store-scope.js';
+import { StorePortMissingError } from './store/errors.js';
+import type { LoopChain } from './store/tool-calls/types.js';
 
 /** Per-run runaway protection (opt-in): fields that aren't provided are not enforced. */
 export interface RunLimits {
@@ -252,25 +193,6 @@ export interface RunLimits {
      * can ask for it again" (said, not hidden) and an incident is journaled. Not silent, and no question.
      */
     | { byClass: Partial<Record<import('./policy-matrix.js').EffectClass, import('./policy-matrix.js').DupSpec>>; default?: import('./policy-matrix.js').DupSpec; semantic?: SemanticDupConfig };
-  /**
-   * How far one human approval reaches.
-   *
-   * An approval answers a specific question — "this crashed mid-flight and the effect MAY have
-   * landed; attempt it anyway?" — and it is journaled per toolCallId so a crash cannot lose the
-   * decision. That is the default, `'call'`: the answer stands for that call, and further attempts
-   * are bounded by `maxRetries`.
-   *
-   * The cost of that convenience is that a later resume faces the SAME uncertainty afresh and
-   * proceeds on an answer the operator gave about an EARLIER attempt. For a payment that is one
-   * click authorising several charges, most of them unasked. `'attempt'` spends the approval on the
-   * attempt it unblocks: if that attempt fails, the next one asks again.
-   *
-   * A DENIAL is never spent under either setting — it keeps denying without re-asking.
-   *
-   * Default `'call'`, which is the behaviour that shipped; choose `'attempt'` where a repeat is
-   * expensive enough that a second click is cheaper than a second effect.
-   */
-  approvalScope?: 'call' | 'attempt';
   /**
    * What to do when a SIDE-EFFECT tool (H7
    * signal) is about to execute AFTER untrusted external content entered the conversation (an
@@ -446,291 +368,10 @@ export class TaintedSideEffectError extends Error {
   }
 }
 
-// ── Per-run limit-state keys ─────────────────────────────────────
-// INTERNAL journals like runKeys.proc — INVISIBLE to parseJournalKey (only `${runId}:model:*` /
-// `${runId}:tool:*` are made visible), meaning it does not affect any existing mechanism other than
-// reader/time-travel/forkRun/retention.purgeRun's `${runId}:` prefix-deletion.
-const LIMITS_CHAIN_NAME = '__gnl_limits_state';
-const LIMITS_COUNTERS_NAME = '__gnl_limits_counters';
-
-/** Purely-ADDITIVE (monotonically increasing) counters — written ATOMICALLY via H8a `incrBy` (see the FIX note at the top of the file). */
-interface LimitCounters {
-  /** The NEXT model-step index to be read (0-based) — ALL steps below this index have been counted. */
-  modelStepsSeen: number;
-  totalTokens: number;
-  costUsd: number;
-  /** The count of this run's OWN (EXCLUDING fan-out) successful tool calls. */
-  succeededToolCalls: number;
-}
-
-/** RESETTABLE/conditional "loop chain" fields — DON'T FIT incrBy, written via CAS-retry (putIfMatch). */
-interface LimitChain {
-  /** Loop chain: a FORWARD rolling counter that is MATHEMATICALLY IDENTICAL to "how many times in a row
-   * SUCCEEDED with the same tool+argsHash, counted backward from the END of the journal" (see the
-   * COMPATIBILITY NOTE at the top of the file). */
-  lastToolName?: string;
-  lastArgsHash?: string;
-  consecutiveRepeats: number;
-  /** The reconsider nudge has been DELIVERED for THIS chain (see
-   * RunLimits.loopDetection.onRepeat) — the next identical repeat escalates to the hard block. Reset
-   *  together with the chain (any different/failed call builds a fresh object without the flag).
-   * Absent on records written before this field existed → false (backward compatible). */
-  reflected?: boolean;
-  /** toolCallIds seen from this run's tool entries — candidates for fan-out inheritance
-   *  (`agent:${toolCallId}`); `sumSubRuns` sums these RECURSIVELY with O(1) `get`s (no readRun). */
-  subRunIds: string[];
-  /** Child runs registered by id when their delegation STARTED (`registerSubRun`) — the network's
-   *  children too, whose ids are not derived from a toolCallId. Absent on older chains → []. */
-  childRunIds?: string[];
-}
-
-function emptyCounters(): LimitCounters {
-  return { modelStepsSeen: 0, totalTokens: 0, costUsd: 0, succeededToolCalls: 0 };
-}
-
-function emptyChain(): LimitChain {
-  return { consecutiveRepeats: 0, subRunIds: [] };
-}
-
-function chainKey(runId: string): string {
-  return runKeys.proc(runId, LIMITS_CHAIN_NAME);
-}
-
-function countersKey(runId: string): string {
-  return runKeys.proc(runId, LIMITS_COUNTERS_NAME);
-}
-
-/** The surface checkToolGate/enforceStepLimits/recordToolOutcome use: the store's guarantees
- *  (`ctx.journal`, a Journal — get/put and the CAS/counter primitives H1/H8a); readRun comes from
- *  JournalReader (optional — without it a limit that needs history is not enforced, said out loud). */
-type LimitsStore = Pick<Journal, 'get' | 'put' | 'putIfAbsent' | 'putIfMatch' | 'incrBy' | 'getCounters'> &
-  Partial<JournalReader>;
-
-async function readChain(store: LimitsStore, runId: string): Promise<LimitChain | undefined> {
-  return store.get<LimitChain>(chainKey(runId));
-}
-
-/** H8a unified read: `getCounters` on adapters that support `incrBy`; otherwise a plain-key `get`
- *  (the same one the fallback write path uses). */
-async function readCounters(store: LimitsStore, runId: string): Promise<LimitCounters | undefined> {
-  const c = await store.getCounters(countersKey(runId));
-  if (c) {
-    return {
-      modelStepsSeen: c.modelStepsSeen ?? 0,
-      totalTokens: c.totalTokens ?? 0,
-      costUsd: c.costUsd ?? 0,
-      succeededToolCalls: c.succeededToolCalls ?? 0,
-    };
-  }
-  // A run an earlier version counted with get→put keeps its counters as a plain record.
-  return store.get<LimitCounters>(countersKey(runId));
-}
-
-/** H8a unified write (delta): ATOMIC at the engine level IF `incrBy` is AVAILABLE (lost-update is
- *  impossible — see the FIX note at the top of the file); otherwise/on failure falls back to get→put
- *  (the SAME pattern as budget.ts's `addUsage` — SINGLE-PROCESS safe fallback, documented bound). Zero
- *  deltas are SKIPPED to reduce noise. */
-async function incrCounters(store: LimitsStore, runId: string, delta: Partial<LimitCounters>, requestRunId?: string, givesBackSeat = false): Promise<void> {
-  const clean: Record<string, number> = {};
-  for (const [k, v] of Object.entries(delta)) if (v) clean[k] = v;
-  if (Object.keys(clean).length === 0) return;
-  // The request's total moves with every run's own count (see requestTotals); modelStepsSeen is a run's
-  // own bookkeeping and does not sum. A call that held a seat there gives it back in the same step.
-  if (requestRunId !== undefined) {
-    const { modelStepsSeen: _own, ...spend } = clean;
-    if (Object.keys(spend).length) await addToRequest(store, requestRunId, givesBackSeat ? { ...spend, [SEATS]: -1 } : spend);
-  }
-  await store.incrBy(countersKey(runId), clean);
-}
-
-const CHAIN_CAS_ATTEMPTS = 3;
-
-/**
- * Updates the chain fields (lastToolName/lastArgsHash/consecutiveRepeats/subRunIds) via CAS-RETRY: if
- * `putIfMatch`/`putIfAbsent` are AVAILABLE, up to `CHAIN_CAS_ATTEMPTS` attempts (read → apply `mutate` →
- * `putIfAbsent` if the key is missing / `putIfMatch(read-value, new-value)` if present; if lost, retry
- * with the FRESH value) — a loser NEVER blindly overwrites. IF the CAS primitives are UNAVAILABLE (or
- * all attempts are exhausted under high contention), falls back to get→put: SINGLE-PROCESS safe, a rare
- * INTERMEDIATE update may be overwritten under distributed multi-worker contention — the SAME as the
- * "advisory" bound documented at the top of the file.
- */
-/**
- * A delegation that has STARTED is part of its parent's budget. `sumSubRuns` found children only through
- * the parent's finished tool calls — for a delegation, when the child had already finished — so a child
- * (or a sibling) measuring the request's budget mid-flight saw none of the work in progress below it
- * (measured: limit 2, four restarts). And a network's children were never found at all: their ids are
- * not derived from a toolCallId (measured: limit 2, four tool calls). Every delegation registers its
- * child here by id, at birth — when the parent's limits are in play, i.e. its chain exists: a run with
- * limits seeds it at its first model step or tool gate, before it can delegate (a network run, which
- * has neither, seeds it at its start — `seedLimits`). No chain, no limits: nothing to register, and
- * no history scan per child (measured: seeding here, 200 parallel children scanned the parent 200 times).
- * @internal — engine plumbing (agent-tool.ts runDelegated).
- */
-export async function registerSubRun(journal: unknown, parentRunId: string, childRunId: string, requestRunId?: string): Promise<void> {
-  const store = journal as LimitsStore;
-  if (typeof store.get !== 'function' || typeof store.put !== 'function') return;
-  // The registry serves the walk (sumSubRuns), which a request with a kept total never takes: every child
-  // adds to that total itself. Measured: 200 children writing one parent key cost 978 reads and 587
-  // compare-and-set writes on Postgres.
-  if (requestRunId !== undefined && (await hasRequestTotal(store, requestRunId))) return;
-  if ((await readChain(store, parentRunId)) === undefined) return;
-  await writeChainCas(store, parentRunId, (chain) => (chain.childRunIds?.includes(childRunId) ? chain : { ...chain, childRunIds: [...(chain.childRunIds ?? []), childRunId] }));
-}
-
-/**
- * A SEAT for one tool call under `maxToolCalls`, taken atomically right before it executes and given
- * back once its outcome is journaled. The gate (checkToolGate) counts calls that have FINISHED, so
- * calls issued in parallel all passed it before any finished (measured: limit 5, twelve ran — run
- * directly or through sub-agents alike). Seats close that window: a call runs only if the request's
- * finished calls plus the seats held now are under the limit. Held at the request's root, like the
- * budget it measures. A delegation takes no seat (its child's calls do — see recordToolOutcome).
- * @internal — engine plumbing (durable-tool.ts).
- */
-export async function takeToolSeat(journal: unknown, requestRunId: string, limits: RunLimits | undefined): Promise<{ ok: boolean; seat?: ToolSeat }> {
-  if (limits?.maxToolCalls == null) return { ok: true };
-  const store = journal as LimitsStore;
-  const root = requestRunId;
-  // One atomic step on the request's total: the increment says which seat this call got and, in the same
-  // step, how many calls have finished — so parallel calls never retry against each other (measured: a
-  // bounded compare-and-set retry refused all but 22 of 200 parallel calls with the limit far away), and
-  // a finished call, which gives its seat back in the step that counts it (recordToolOutcome), is never
-  // seen twice. A seat past the limit is given back at once.
-  if (await hasRequestTotal(store, root)) {
-    const after = await store.incrBy(requestKey(root), { succeededToolCalls: 0, [SEATS]: 1 });
-    if (after && typeof after[SEATS] === 'number' && typeof after.succeededToolCalls === 'number') {
-      if (after.succeededToolCalls + after[SEATS] <= limits.maxToolCalls) return { ok: true, seat: 'request' };
-      await store.incrBy(requestKey(root), { [SEATS]: -1 });
-      return { ok: false };
-    }
-    // A custom incrBy that does not return the values: undo, and take the seat by compare-and-set.
-    await store.incrBy(requestKey(root), { [SEATS]: -1 });
-  }
-  // A request an earlier version started keeps no total, and a custom incrBy may not say its values: the
-  // seat is a compare-and-set on its own key. A finished call is counted before its seat is given back,
-  // so a call at the limit's edge may be refused while another finishes — never one past the limit.
-  const key = seatsKey(root);
-  for (;;) {
-    const done = (await requestSpend(store, root, {})).succeededToolCalls;
-    const current = await store.get<{ held: number }>(key);
-    const held = current?.held ?? 0;
-    if (done + held >= limits.maxToolCalls) return { ok: false };
-    const next = { held: held + 1 };
-    // A lost race means another call took a seat: read again — refusing here would refuse a call the
-    // limit admits.
-    if (current === undefined ? await store.putIfAbsent(key, next) : await store.putIfMatch(key, current, next)) return { ok: true, seat: 'own-key' };
-  }
-}
-
-/** Gives a seat back (see takeToolSeat) — for a call whose outcome did not give it back.
- *  @internal — engine plumbing (durable-tool.ts). */
-export async function releaseToolSeat(journal: unknown, requestRunId: string, seat: ToolSeat): Promise<void> {
-  const store = journal as LimitsStore;
-  if (seat === 'request') {
-    await store.incrBy(requestKey(requestRunId), { [SEATS]: -1 });
-    return;
-  }
-  const key = seatsKey(requestRunId);
-  for (;;) {
-    const current = await store.get<{ held: number }>(key);
-    if (!current || current.held <= 0) return;
-    const next = { held: current.held - 1 };
-    if (await store.putIfMatch(key, current, next)) return;
-  }
-}
-
-/** Where a maxToolCalls seat is held: in the request's total, or (see takeToolSeat) on its own key. */
-export type ToolSeat = 'request' | 'own-key';
-/** The seats field of the request's total. Written after succeededToolCalls in every step that moves
- *  both, so a store that locks field by field (Postgres) takes them in one order. */
-const SEATS = 'seats';
-
-
-const SEAT_CAS_ATTEMPTS = 20;
-
-/**
- * A slot under `maxConcurrency` (RunLimits): waits until fewer than the cap of this request's tool
- * calls are executing, then takes one. Slots are named by their holder and stamped, so a process that
- * died holding one does not hold it forever: a slot older than `staleMs` is not counted.
- * Returns false only when `signal` aborted the wait. @internal — engine plumbing (durable-tool.ts).
- */
-export async function takeConcurrencySlot(
-  journal: unknown, requestRunId: string, limits: RunLimits | undefined,
-  holder: string, staleMs: number, signal?: AbortSignal,
-): Promise<boolean> {
-  const cap = limits?.maxConcurrency;
-  if (cap == null) return true;
-  const store = journal as LimitsStore;
-  const key = slotsKey(requestRunId);
-  for (let wait = 5; ; wait = Math.min(wait * 2, 100)) {
-    if (signal?.aborted) return false;
-    const now = Date.now();
-    const current = await store.get<Record<string, number>>(key);
-    const live = Object.entries(current ?? {}).filter(([h, at]) => h !== holder && now - at < staleMs);
-    if (live.length < cap) {
-      const next = Object.fromEntries([...live, [holder, now]]);
-      if (current === undefined ? await store.putIfAbsent(key, next) : await store.putIfMatch(key, current, next)) return true;
-      continue; // lost a race for the slot — read again at once
-    }
-    await new Promise((r) => setTimeout(r, wait));
-  }
-}
-
-/** Gives a slot back (see takeConcurrencySlot). @internal — engine plumbing (durable-tool.ts). */
-export async function releaseConcurrencySlot(journal: unknown, requestRunId: string, limits: RunLimits | undefined, holder: string): Promise<void> {
-  if (limits?.maxConcurrency == null) return;
-  const store = journal as LimitsStore;
-  const key = slotsKey(requestRunId);
-  for (let attempt = 0; attempt < SEAT_CAS_ATTEMPTS * 3; attempt++) {
-    const current = await store.get<Record<string, number>>(key);
-    if (!current || !(holder in current)) return;
-    const { [holder]: _gone, ...next } = current;
-    if (await store.putIfMatch(key, current, next)) return;
-  }
-}
-
-const slotsKey = (runId: string): string => runKeys.proc(runId, 'limits-slots');
-const seatsKey = (runId: string): string => runKeys.proc(runId, 'limits-seats');
-
-/**
- * Seeds a run's limit state before it delegates, for a run that delegates without a model step or tool
- * gate of its own (a network: its router is not a durable tool call). See registerSubRun.
- * @internal — engine plumbing (registry.ts runNetwork).
- */
-export async function seedLimits(journal: unknown, runId: string): Promise<void> {
-  const store = journal as LimitsStore;
-  if (typeof (store as unknown as JournalReader).readRun !== 'function' || typeof store.get !== 'function') return;
-  if ((await readChain(store, runId)) !== undefined) return;
-  await ensureSeeded(store as unknown as JournalReader, store, runId, { pricing: await effectivePricingTable(store as never) }, undefined, runId);
-}
-
-async function writeChainCas(
-  store: LimitsStore,
-  runId: string,
-  mutate: (chain: LimitChain) => LimitChain,
-): Promise<void> {
-  const key = chainKey(runId);
-  for (let attempt = 0; attempt < CHAIN_CAS_ATTEMPTS; attempt++) {
-    const current = await store.get<LimitChain>(key);
-    const next = mutate(current ?? emptyChain());
-    // Lost: someone created or changed it in between — retry with the fresh value.
-    if (current === undefined ? await store.putIfAbsent(key, next) : await store.putIfMatch(key, current, next)) return;
-  }
-  // High contention: CHAIN_CAS_ATTEMPTS exhausted → last-resort best-effort get→put (documented bound, see above).
-  const current = await store.get<LimitChain>(key);
-  await store.put(key, mutate(current ?? emptyChain()));
-}
-
-/** Adds a model-step record to the counter DELTA (O(1), the pricing logic is SHARED with cost.ts). */
-function applyModelStepDelta(delta: LimitCounters, value: unknown, opts: RunCostOptions, unpriced?: Set<string>, noUsage?: Set<string>): void {
-  const u = usageAndCostFromModelValue(value, opts);
-  if (u) {
-    delta.totalTokens += u.totalTokens;
-    delta.costUsd += u.costUsd;
-    // A step that reported nothing is not an 'unpriced' one: a price would not change it (see noteNoUsage).
-    if (!u.priced && usageReported(u)) unpriced?.add(u.modelId);
-  }
-  noteNoUsage(value, u, noUsage);
-  delta.modelStepsSeen++;
+/** The store's loop chain of a run (the run row's `loop_*` columns), read with no write; the empty chain for a run the store does not hold. */
+async function readLoopChain(journal: unknown, runId: string): Promise<LoopChain> {
+  const s = await scopeOf(journal, 'checkToolGate');
+  return (await s.store.toolCalls.readLoopChain({ ...s.at, runId })) ?? { lastTool: null, lastArgsHash: null, repeats: 0, reflected: false };
 }
 
 /**
@@ -750,318 +391,16 @@ function noteNoUsage(value: unknown, u: { totalTokens: number; inputTokens: numb
 }
 
 /**
- * Adds a tool call's OUTCOME (succeeded/failed/denied/suspended) to the chain — used BOTH by the live
- * `recordToolOutcome` hook AND BY `seedFromHistory`'s replay of the historical scan with the SAME logic
- * (since both paths call the SAME function, seeding and incremental updates are ALWAYS consistent). The
- * succeededToolCalls counter is NOT applied HERE, it's applied separately by the caller via
- * `incrCounters` (this function only returns the RESETTABLE chain fields).
+ * The spend the store counted for the request (`request_totals`, every run of the request, moved by each model step's
+ * answer), else the run's own counters when the store keeps no total for that request. Zero for a journal with no port.
  */
-function applyToolOutcomeToChain(
-  chain: LimitChain,
-  toolCallId: string,
-  toolName: string | undefined,
-  argsHash: string | undefined,
-  status: ToolJournalRecord['status'] | undefined,
-): LimitChain {
-  const subRunIds = chain.subRunIds.includes(toolCallId) ? chain.subRunIds : [...chain.subRunIds, toolCallId];
-  // The registered children are not part of the loop chain: a reset of the chain keeps them.
-  const kids = chain.childRunIds?.length ? { childRunIds: chain.childRunIds } : {};
-  if (status === 'succeeded') {
-    if (chain.lastToolName === toolName && chain.lastArgsHash === argsHash) {
-      return { ...chain, subRunIds, consecutiveRepeats: chain.consecutiveRepeats + 1 };
-    }
-    return { lastToolName: toolName, lastArgsHash: argsHash, consecutiveRepeats: 1, subRunIds, ...kids };
-  }
-  // A 'reflected' record must NOT break the chain — the nudge is ABOUT this
-  // very chain; resetting it would hand the model a fresh window of maxRepeats identical executions
-  // right after being warned (the nudge would never escalate). Counts are PRESERVED, only the
-  // "delivered" flag is set → checkToolGate escalates the next identical repeat to the hard block.
-  // (This branch is also replayed VERBATIM by seedFromHistory's scan — a reseeded chain reconstructs
-  // the flag from the journaled 'reflected' record, so the escalation survives a state-key loss.)
-  // MATCH-ONLY flag: a 'reflected' record can also come from the DUPLICATE guard (sideEffectDuplicates:
-  // 'reflect'), whose (tool,args) may NOT be the current consecutive chain — flagging a FOREIGN chain
-  // would silently swallow that chain's own future nudge (it would hard-block un-warned). The loop
-  // detector's own reflections always match by construction, so this narrowing changes nothing for them.
-  if (status === 'reflected') {
-    if (chain.lastToolName === toolName && chain.lastArgsHash === argsHash) {
-      return { ...chain, subRunIds, reflected: true };
-    }
-    return { ...chain, subRunIds };
-  }
-  // EVERY FAILED/denied/suspended record BREAKS the chain — SAME as the original backward-scan
-  // algorithm (the old version of limits.ts): stop at the first record where `v.status !== 'succeeded'`.
-  return { lastToolName: undefined, lastArgsHash: undefined, consecutiveRepeats: 0, subRunIds, ...kids };
-}
-
-/**
- * A ONE-TIME full scan (called ONLY WHEN the chain key does NOT EXIST — first encounter/seeding an old
- * run). THANKS TO `reader.readRun`'s ordering contract (first-write order) AND the strict
- * sequentiality of model steps, both the counter totals and the chain/fan-out candidates are
- * reconstructed correctly in a single FORWARD pass, in the CORRECT order (the order readRun returns =
- * the actual order of occurrence).
- */
-async function seedFromHistory(
-  reader: JournalReader,
-  runId: string,
-  opts: RunCostOptions,
-  unpriced?: Set<string>,
-  noUsage?: Set<string>,
-): Promise<{ counters: LimitCounters; chain: LimitChain }> {
-  const entries = await reader.readRun(runId);
-  const counters = emptyCounters();
-  let chain = emptyChain();
-  const prefix = runRecordPrefix(runId, 'tool');
-  for (const e of entries) {
-    if (e.kind === 'model') {
-      applyModelStepDelta(counters, e.value, opts, unpriced, noUsage);
-      continue;
-    }
-    if (e.kind !== 'tool') continue;
-    if (!e.key.startsWith(prefix)) continue; // unexpected key shape — skip (defensive, same as old behavior)
-    const toolCallId = e.key.slice(prefix.length);
-    const v = e.value as ToolJournalRecord | undefined;
-    // A SHADOW of a record whose authoritative key is not run-scoped — skipped for the same reason
-    // `compensateRun` skips it (compensation.ts), and to keep the rule above true.
-    //
-    // The live rule only ever fires from `writeToolTerminal`. A cross-run DEDUP HIT returns from the
-    // journal without writing a terminal, so it increments nothing — but it does leave a shadow, and
-    // counting that here made the seed disagree with the live path. Measured, two runs sharing one
-    // cross-run charge under `maxToolCalls: 1`: the deduping run executed ZERO tools and died with
-    // RunLimitExceededError where it used to complete, and whether it died depended on whether the
-    // dedup hit happened to be the run's FIRST tool call — same work, same run, different budget.
-    //
-    // The executing run's shadow is skipped too, and that is deliberate rather than overlooked: its
-    // call WAS counted live at the moment it ran, and this scan only happens when the chain key is
-    // absent — which means limits were not in play then either, so there was nothing to reconstruct. I
-    // tried to build a case where the executor's shadow needed to count (a later resume, a fork with
-    // limits added afterwards) and could not produce one; a narrower marker distinguishing the two
-    // shadows was written and then removed, because a schema field justified only by an unmeasured
-    // scenario is a liability. If such a case turns up, this is the line to split.
-    // ...except the request-window record this run executed (journal.ts ranBy): it lives outside the run's
-    // key space, so its mirror is the only trace the scan can count — the live rule counted it here.
-    if (v?.mirrorOf !== undefined && !executedHere(v as never, runId, e.key.slice(prefix.length))) continue;
-    // MUST match recordToolOutcome's live-increment rule EXACTLY so a first-encounter
-    // seed reconstructs the SAME count — a succeeded call OR a failed SIDE-EFFECT attempt (the failed
-    // record carries `sideEffect`; older records without it fall back to not-counted, matching pre-C3).
-    if ((v?.status === 'succeeded' && v.delegation !== true) || (v?.status === 'failed' && v.sideEffect === true)) counters.succeededToolCalls++;
-    chain = applyToolOutcomeToChain(chain, toolCallId, (v as any)?.toolName, (v as any)?.argsHash, v?.status);
-  }
-  return { counters, chain };
-}
-
-/**
- * On the run's FIRST encounter with limits (chain key MISSING), seeds via a ONE-TIME full scan (readRun)
- * (see the FIX note at the top of the file). Seeding is limited to a SINGLE winner via an ATOMIC
- * `putIfAbsent` on the chain key: ONLY the WINNER adds
- * the counters via `incrCounters` + writes the chain; the LOSER writes nothing (the caller falls through
- * to the normal live-increment path). `true` ⟺ THIS call won (the readRun scan MAY ALREADY INCLUDE this
- * call's own contribution — the winner must NOT apply it AGAIN, to avoid double counting — see the early
- * return in `recordToolOutcome`).
- */
-/**
- * THE REQUEST'S SPEND, KEPT AT ITS ROOT. Measuring a request's budget used to walk every run under it on
- * every check — every tool call and every model step re-read each sub-agent's counters (profiled:
- * `sumSubRuns` 41% of busy time; 200 sub-agents on Sqlite 3.4x slower than before the request was
- * measured at all). Every run now adds its spend to one key at the request's root as it counts it, and a
- * check reads that one key. The key is created when the ROOT first meets its limits — before it can
- * delegate — so it holds the whole request. A request started by an earlier version has no such key:
- * it keeps the walk (`sumSubRuns`), which is slower and still right.
- */
-const requestKey = (requestRunId: string): string => runKeys.proc(requestRunId, '__gnl_limits_request');
-
-async function requestTotals(store: LimitsStore, requestRunId: string): Promise<LimitCounters | undefined> {
-  const raw = await store.getCounters(requestKey(requestRunId));
-  if (!raw || !raw.created) return undefined;
-  return { modelStepsSeen: 0, totalTokens: raw.totalTokens ?? 0, costUsd: raw.costUsd ?? 0, succeededToolCalls: raw.succeededToolCalls ?? 0 };
-}
-
-async function bumpRequest(store: LimitsStore, requestRunId: string, fields: Record<string, number>): Promise<void> {
-  await store.incrBy(requestKey(requestRunId), fields);
-}
-
-/** Adds to the request's total — only once it exists: an earlier version's request keeps the walk. */
-async function addToRequest(store: LimitsStore, requestRunId: string, spend: Record<string, number>): Promise<void> {
-  if (!(await hasRequestTotal(store, requestRunId))) return;
-  await bumpRequest(store, requestRunId, spend);
-}
-
-/**
- * Whether the request keeps a total. Once kept it stays kept (it is created once, at the root's first
- * step, and never unset), so a yes is remembered per store and the question costs no read after it.
- */
-async function hasRequestTotal(store: LimitsStore, requestRunId: string): Promise<boolean> {
-  const known = requestsWithTotal.get(store as object);
-  if (known?.has(requestRunId)) return true;
-  if (!(await requestTotals(store, requestRunId))) return false;
-  if (known) { if (known.size >= KNOWN_REQUESTS_MAX) known.clear(); known.add(requestRunId); }
-  else requestsWithTotal.set(store as object, new Set([requestRunId]));
-  return true;
-}
-const requestsWithTotal = new WeakMap<object, Set<string>>();
-const KNOWN_REQUESTS_MAX = 10_000;
-
-/** The request's spend: its total where one is kept, else the walk over its runs. */
-async function requestSpend(store: LimitsStore, requestRunId: string, opts: RunCostOptions): Promise<{ totalTokens: number; costUsd: number; succeededToolCalls: number }> {
-  const kept = await requestTotals(store, requestRunId);
-  if (kept) return kept;
-  const own = (await readCounters(store, requestRunId)) ?? emptyCounters();
-  const chain = (await readChain(store, requestRunId)) ?? emptyChain();
-  const sub = await sumSubRuns(store, requestRunId, chain.subRunIds, opts, new Set([requestRunId]), chain.childRunIds);
-  return { totalTokens: own.totalTokens + sub.totalTokens, costUsd: own.costUsd + sub.costUsd, succeededToolCalls: own.succeededToolCalls + sub.succeededToolCalls };
-}
-
-async function ensureSeeded(
-  reader: JournalReader,
-  store: LimitsStore,
-  runId: string,
-  opts: RunCostOptions,
-  unpriced?: Set<string>,
-  requestRunId?: string,
-  noUsage?: Set<string>,
-): Promise<boolean> {
-  if ((await readChain(store, runId)) !== undefined) return false; // already seeded
-  if (typeof reader.readRun !== 'function') return false; // fail-open
-  const seeded = await seedFromHistory(reader, runId, opts, unpriced, noUsage);
-  const key = chainKey(runId);
-  const won = await store.putIfAbsent(key, seeded.chain);
-  if (!won) return false; // another call already seeded it — fall through to the normal increment path
-  if (requestRunId !== undefined && requestRunId === runId) {
-    // The root meets its limits: the request's total starts here, with what the root already spent.
-    const c = seeded.counters;
-    await bumpRequest(store, runId, { created: 1, totalTokens: c.totalTokens ?? 0, costUsd: c.costUsd ?? 0, succeededToolCalls: c.succeededToolCalls ?? 0 });
-    await incrCounters(store, runId, seeded.counters);
-  } else {
-    await incrCounters(store, runId, seeded.counters, requestRunId);
-  }
-  return true;
-}
-
-/**
- * FAN-OUT INHERITANCE (W1 design decision — see apiOrNotes): RECURSIVELY sums the usage of a
- * runId's sub-agent (agent-tool.ts `delegationTool`, the network path) runs. Sub-agent runIds are
- * DETERMINISTICALLY derived (`agent:${toolCallId}`, the SAME pattern as agent-tool.ts). O(1) `get`(s)
- * are read from EACH sub-run's OWN counter/chain key (since the sub-run inherits the SAME `limits`
- * through agent-tool.ts, it already kept a cumulative total DURING its own run) → the total cost is
- * O(number of sub-runs) `get`s, no readRun. If a sub-agent never ran (no counter key), its contribution
- * is zero — harmless. `seen`: defense against cyclic/double-counted references.
- */
-/**
- * Nested run ids PROVEN ABSENT, per store. Misses only — a hit is re-read every time, because a
- * sub-agent's counters are exactly the thing that must stay live.
- *
- * `subRunIds` collects EVERY tool call, and almost none of them are sub-agents; each non-sub-agent
- * costs two `get`s (the parent-scoped id and the legacy bare one) on EVERY subsequent model step. That
- * is quadratic and it was measured that way — one tool call per step, counting only counter reads:
- *
- *   10 steps →   200      30 steps →  1800      60 steps →  7200      (= 2k²)
- *
- * Cheap on a local store; on Postgres it is 7200 round trips inside one run's spend check.
- *
- * Why a miss is permanent: a toolCallId enters `subRunIds` from `recordToolOutcome`, which
- * durable-tool.ts calls at the moment it writes the tool's OUTCOME — so the tool's execute has already
- * returned, and a sub-agent it ran has already written its counters. If neither key exists then,
- * neither ever will. A suspended sub-agent is a HIT (its counters exist and are non-zero), so it keeps
- * being re-read and its later growth is still counted.
- *
- * KNOWN BOUND, accepted deliberately: a tool that starts a sub-agent WITHOUT awaiting it returns
- * before those counters are written, so it is cached as a miss and never attributed. Such a run
- * already escapes attribution in every other respect — it can outlive its parent entirely — and
- * `createAgentTool` awaits.
- *
- * In-memory and per store object, so it costs nothing durable and cannot go stale across processes: a
- * resumed run in a fresh process simply re-probes once per id and re-learns.
- */
-const absentNestedRuns = new WeakMap<object, Set<string>>();
-
-function absentFor(store: LimitsStore): Set<string> {
-  let s = absentNestedRuns.get(store as object);
-  if (!s) { s = new Set(); absentNestedRuns.set(store as object, s); }
-  return s;
-}
-
-async function sumSubRuns(
-  store: LimitsStore,
-  parentRunId: string | undefined,
-  subRunIds: string[],
-  opts: RunCostOptions,
-  seen: Set<string>,
-  childRunIds: string[] = [],
-): Promise<{ totalTokens: number; costUsd: number; succeededToolCalls: number }> {
-  const absent = absentFor(store);
-  let totalTokens = 0;
-  let costUsd = 0;
-  let succeededToolCalls = 0;
-  // Per toolCallId both shapes: the parent-scoped id a sub-agent uses now, and the bare legacy one still
-  // present in journals written before it was scoped; plus children registered by id. A miss costs one
-  // O(1) `get` and sums 0.
-  // A child registered at BIRTH (childRunIds) may simply not have spent yet: a miss there is "not yet",
-  // never "never". Caching it as absent — the rule for a FINISHED call's candidate shapes, below — hid
-  // every sub-agent from the budget for good (measured: four sub-agents spent 120 tokens, the request
-  // counted 0 of them).
-  const groups: { ids: string[]; live: boolean }[] = [
-    ...subRunIds.map((toolCallId) => ({ ids: [nestedAgentRunId(parentRunId, toolCallId), composeRunId('agent', undefined, toolCallId)], live: false })),
-    ...childRunIds.map((id) => ({ ids: [id], live: true })),
-  ];
-  for (const { ids: candidates, live } of groups) {
-    for (const nestedRunId of new Set(candidates)) {
-      if (seen.has(nestedRunId)) continue;
-      if (!live && absent.has(nestedRunId)) continue; // proven absent on an earlier step — see absentNestedRuns
-      seen.add(nestedRunId);
-      const nested = await readCounters(store, nestedRunId); // O(1) — the sub-run already kept this DURING its own run
-      if (!nested) { if (!live) absent.add(nestedRunId); continue; } // a finished call's sub-agent that never ran → 0, and never will
-      totalTokens += nested.totalTokens;
-      costUsd += nested.costUsd;
-      succeededToolCalls += nested.succeededToolCalls;
-      const nestedChain = await readChain(store, nestedRunId);
-      if (nestedChain?.subRunIds.length || nestedChain?.childRunIds?.length) {
-        const grand = await sumSubRuns(store, nestedRunId, nestedChain.subRunIds, opts, seen, nestedChain.childRunIds); // multi-level fan-out
-        totalTokens += grand.totalTokens;
-        costUsd += grand.costUsd;
-        succeededToolCalls += grand.succeededToolCalls;
-      }
-    }
-  }
-  return { totalTokens, costUsd, succeededToolCalls };
-}
-
-/**
- * Model steps are STRICTLY SEQUENTIAL and write-once (durable-model.ts: `step` only increments AFTER a
- * SUCCESSFUL write, the same key is NEVER overwritten) → walks FORWARD from `modelStepsSeen` with
- * targeted `get(runKeys.model(runId, n))` calls; stops at the first `undefined`. In the normal flow
- * (since enforceStepLimits is called immediately AFTER each step) this finishes with EXACTLY 1 `get` —
- * no readRun. Returns a DELTA (no mutation — model steps are never processed concurrently, see the FIX
- * note at the top of the file, but it's still kept delta-based so `incrCounters` remains the single
- * source of truth).
- */
-async function computeModelStepsDelta(
-  store: LimitsStore,
-  runId: string,
-  modelStepsSeen: number,
-  opts: RunCostOptions,
-  /** Model ids this delta could not price — collected so the caller can refuse to claim a $ ceiling. */
-  unpriced: Set<string> = new Set(),
-  noUsage?: Set<string>,
-): Promise<Partial<LimitCounters> | undefined> {
-  if (typeof store.get !== 'function') return undefined;
-  let seen = modelStepsSeen;
-  let totalTokens = 0;
-  let costUsd = 0;
-  let stepsAdded = 0;
-  for (;;) {
-    const rec = await store.get(runKeys.model(runId, seen));
-    if (rec === undefined) break;
-    const u = usageAndCostFromModelValue(rec, opts);
-    if (u) {
-      totalTokens += u.totalTokens;
-      costUsd += u.costUsd;
-      if (!u.priced && usageReported(u)) unpriced.add(u.modelId);
-    }
-    noteNoUsage(rec, u, noUsage);
-    seen++;
-    stepsAdded++;
-  }
-  if (stepsAdded === 0) return undefined;
-  return { modelStepsSeen: stepsAdded, totalTokens, costUsd };
+async function storeSpend(journal: unknown, runId: string, requestRunId: string): Promise<{ totalTokens: number; costUsd: number }> {
+  let s;
+  // A CONTRACT, not a swallow (lead ruling, PL75d exception): a port-less journal keeps no store spend to add (its own counters still count). Other failures throw.
+  try { s = await scopeOf(journal, 'enforceStepLimits'); } catch (e) { if (e instanceof StorePortMissingError) return { totalTokens: 0, costUsd: 0 }; throw e; }
+  const c = await s.store.toolCalls.readCounters({ ...s.at, runId, requestRootId: requestRunId });
+  const from = c.request ?? c.run;
+  return from ? { totalTokens: from.totalTokens, costUsd: Number(from.costUsd) } : { totalTokens: 0, costUsd: 0 };
 }
 
 /**
@@ -1130,10 +469,13 @@ export async function enforceStepLimits(
   // sub-agents each spent one more step on a budget a sibling had already used up (measured: 90 tokens
   // on a 60-token budget through sub-agents, 75 directly).
   when: 'after' | 'before' = 'after',
+  // The model step this attempt has just recorded on the store (durable-model.ts): its spend is the store's counters'
+  // (moved in the answer's own transaction), its usage and price are read here for the warnings below.
+  stepRecord?: unknown,
 ): Promise<void> {
   if (!limits || (limits.maxCostUsd == null && limits.maxTokens == null)) return;
   if (typeof reader.readRun !== 'function') { reportUnenforceableLimits(reader, limits); return; } // fail-open (or throw under strict)
-  const store = reader as LimitsStore;
+  const store = reader as object;
 
   // Resolve the price table ONCE, here, and thread it down — the ceiling is the one place a stale or
   // missing price does real damage, and it was the one place that could not be corrected without a
@@ -1145,22 +487,15 @@ export async function enforceStepLimits(
 
   const unpriced = new Set<string>();
   const noUsage = new Set<string>();
-  await ensureSeeded(reader, store, runId, opts, unpriced, requestRunId, noUsage); // seeds with a SINGLE readRun on first encounter (no-op afterward)
-  let counters = (await readCounters(store, runId)) ?? emptyCounters();
-  const delta = await computeModelStepsDelta(store, runId, counters.modelStepsSeen, opts, unpriced, noUsage); // O(1) targeted get — no readRun
-  if (delta) {
-    await incrCounters(store, runId, delta, requestRunId);
-    counters = {
-      ...counters,
-      modelStepsSeen: counters.modelStepsSeen + (delta.modelStepsSeen ?? 0),
-      totalTokens: counters.totalTokens + (delta.totalTokens ?? 0),
-      costUsd: counters.costUsd + (delta.costUsd ?? 0),
-    };
+  if (stepRecord !== undefined) {
+    const u = usageAndCostFromModelValue(stepRecord, opts);
+    if (u && !u.priced && usageReported(u)) unpriced.add(u.modelId);
+    noteNoUsage(stepRecord, u, noUsage);
   }
 
-  const spend = await requestSpend(store, requestRunId, opts);
-  const totalTokens = spend.totalTokens;
-  const costUsd = spend.costUsd;
+  // The spend is the store's: a model step's answer moved the run's counters and its request's totals, once, in its
+  // own transaction (a windowed call's ending too, B4 S4).
+  const { totalTokens, costUsd } = await storeSpend(reader, runId, requestRunId);
 
   if (limits.maxTokens != null && (when === 'before' ? totalTokens >= limits.maxTokens : totalTokens > limits.maxTokens)) {
     throw new RunLimitExceededError(
@@ -1201,7 +536,7 @@ export async function enforceStepLimits(
       throw new Error(
         `@gnldev/durable: run '${runId}' sets maxCostUsd, but no pricing entry exists for ${names} — ` +
           'those steps count as $0, so the ceiling CANNOT be enforced. Supply prices via the `pricing` ' +
-          'option or the journal\'s __pricing__ document, or remove `strict` to fail open with a warning.',
+          'option or the store\'s pricing document (`gnl pricing set`, Studio\'s Pricing page), or remove `strict` to fail open with a warning.',
       );
     }
     if (!limitsFailOpenWarned.has(store)) {
@@ -1209,7 +544,7 @@ export async function enforceStepLimits(
       console.warn(
         `@gnldev/durable: maxCostUsd is set but ${names} has no pricing entry — those steps are counted ` +
           'as $0, so the ceiling is NOT capping this run. Supply prices via the `pricing` option or the ' +
-          'journal\'s __pricing__ document, or set `limits.strict: true` to fail loudly instead.',
+          'store\'s pricing document (`gnl pricing set`, Studio\'s Pricing page), or set `limits.strict: true` to fail loudly instead.',
       );
     }
   }
@@ -1242,7 +577,7 @@ export interface ToolGateBreach {
  *
  * Loop: IF the chain's rolling counter MATCHES the queried `toolName`+`hash`, `consecutiveRepeats` is
  *   used (otherwise 0) — MATHEMATICALLY IDENTICAL to counting consecutive successes backward from the
- * END of the journal's SUCCESSFUL records (see `applyToolOutcomeToChain`). Blocked if the prior
+ * END of the run's SUCCESSFUL calls (the store's rule `nextChain`). Blocked if the prior
  *   consecutive repeat count REACHED (>=) `maxRepeats`.
  * maxToolCalls: blocked if the total tool-call ATTEMPTS (own + sub-agents/fan-out) REACHED (>=)
  *   `maxToolCalls` — attempts = successful calls + FAILED SIDE-EFFECT calls (audit C3), NOT failed
@@ -1265,25 +600,17 @@ export async function checkToolGate(
   const needsState = (maxRepeats != null && maxRepeats > 0) || limits.maxToolCalls != null;
   if (!needsState) return undefined; // if only maxTokens/maxCostUsd are set, the tool-gate does NOTHING at all (SAME as old behavior)
 
-  const store = reader as LimitsStore;
-  // Seed with the EFFECTIVE price table, not with `{}`. The counters are additive and never recomputed,
-  // so whatever price is used here is the price those model steps keep forever. Seeding with empty
-  // options meant DEFAULT_PRICING only — the journal's `__pricing__` document was ignored — and a model
-  // priced solely by that document was recorded at $0 permanently. enforceStepLimits resolving the table
-  // correctly afterwards cannot undo it, and because `unpriced` stayed empty the "no price for this
-  // model" warning did not fire either. Measured: a step the document prices at $300 left a maxCostUsd
-  // of $0.01 unenforced, silently.
-  await ensureSeeded(reader, store, runId, { pricing: await effectivePricingTable(reader as never) }, undefined, requestRunId);
-  const chain = (await readChain(store, runId)) ?? emptyChain();
 
   if (maxRepeats != null && maxRepeats > 0) {
-    const priorRepeats = chain.lastToolName === toolName && chain.lastArgsHash === hash ? chain.consecutiveRepeats : 0;
+    // The store's loop chain, read with no write (the run row's `loop_*` columns).
+    const chain = await readLoopChain(reader, runId);
+    const priorRepeats = chain.lastTool === toolName && chain.lastArgsHash === hash ? chain.repeats : 0;
     if (priorRepeats >= maxRepeats) {
       // At the threshold the model first gets ONE
       // "reconsider" nudge (kind 'reflect' — the run continues); ONLY an identical repeat AFTER the nudge
-      // (chain.reflected — set via recordToolOutcome/seedFromHistory) falls through to the hard block.
+      // (chain.reflected — set via recordToolOutcome) falls through to the hard block.
       // Note the reflected flag only matters while the chain MATCHES this tool+hash — a different call
-      // resets the whole chain (flag included) in applyToolOutcomeToChain.
+      // resets the whole chain (flag included) in the store's rule (`nextChain`).
       if (limits.loopDetection?.onRepeat === 'reflect' && !chain.reflected) {
         // MODEL-FACING text (enters the conversation as a nudge → goes to the provider): deliberately
         // NEUTRAL — no framework name/branding (user traffic shouldn't fingerprint the underlying stack).
@@ -1309,7 +636,10 @@ export async function checkToolGate(
   }
 
   if (limits.maxToolCalls != null) {
-    const succeededToolCalls = (await requestSpend(store, requestRunId, {})).succeededToolCalls;
+    // Every call is counted on the store's `request_totals` (a call-mode row's ending, a window row's ending, B4 S2, S4),
+    // the same place its seat is held: one count, one ceiling, whichever modes a request mixes.
+    const s = await scopeOf(reader, 'checkToolGate');
+    const succeededToolCalls = (await s.store.toolCalls.readCounters({ ...s.at, runId, requestRootId: requestRunId })).request?.succeededToolCalls ?? 0;
     if (succeededToolCalls >= limits.maxToolCalls) {
       return {
         kind: 'maxToolCalls',
@@ -1321,63 +651,4 @@ export async function checkToolGate(
     }
   }
   return undefined;
-}
-
-/**
- * durable-tool.ts's hook (see the file-top description): called at the MOMENT a tool call is RESOLVED
- * (succeeded/failed/denied/suspended) and written to the journal — updates the limit state ATOMICALLY
- * (see the FIX note at the top of the file — LOSSLESS under parallel tool calls). MUST be called IF
- * `ctx.limits` is DEFINED (regardless of which fields are set): fan-out (`subRunIds`) tracking is ALSO
- * required FOR `enforceStepLimits`'s maxTokens/maxCostUsd, it cannot be said to be only for tool-limits.
- *
- * IF the chain key is MISSING (this run's FIRST encounter with limits), `ensureSeeded` ATTEMPTS to seed
- * via a ONE-TIME full scan — this scan AUTOMATICALLY INCLUDES this tool record that has JUST been
- * WRITTEN to the journal (readRun runs AFTER this put); IF seeding WAS WON (`ensureSeeded` returns
- * `true`), this call's contribution is ALREADY counted → returns early (prevents DOUBLE COUNTING). IF
- * seeding WAS LOST (another concurrent call already seeded it), falls through to the normal
- * (steady-state) increment path.
- */
-export async function recordToolOutcome(
-  journal: LimitsStore,
-  runId: string,
-  toolCallId: string,
-  toolName: string,
-  hash: string,
-  status: ToolJournalRecord['status'],
-  // Whether the tool is a SIDE EFFECT (its execute was actually invoked). A side-effect
-  // tool that ended 'failed' still counts toward maxToolCalls — the effect may have executed BEFORE the
-  // throw (chargeCard posts the charge then errors on the response). A read-only ('failed') tool does not
-  // count (it did no effect). Default `false` → direct callers that omit it keep the old success-only
-  // semantics. Ignored for non-failed statuses (a success always counts; denied/suspended/reflected never do).
-  sideEffect = false,
-  // C4: passed through so this enforcement point can warn/throw when limits are configured but the
-  // journal lacks `readRun` (optional — direct callers that omit it keep the old fail-open behavior).
-  limits?: RunLimits,
-  // A delegation's success (journal.ts `delegation`): its child's calls are counted in the child's run.
-  delegation = false,
-  // The request the run belongs to: its total moves with this count (see requestTotals).
-  requestRunId?: string,
-  // The seat this call holds (takeToolSeat). One held in the request's total is given back in the step
-  // that counts the call; returns true when it was.
-  seat?: ToolSeat,
-): Promise<boolean> {
-  if (typeof journal.get !== 'function' || typeof journal.put !== 'function') return false; // cannot write → skip silently
-
-  if ((await readChain(journal, runId)) === undefined) {
-    if (typeof journal.readRun !== 'function') { if (limits) reportUnenforceableLimits(journal, limits); return false; } // fail-open (or throw under strict)
-    // Same reason as the tool gate above: this seeding decides the recorded cost of every earlier step.
-    const won = await ensureSeeded(journal as JournalReader, journal, runId, { pricing: await effectivePricingTable(journal as never) }, undefined, requestRunId);
-    if (won) return false; // seeding ALREADY included THIS call's own outcome — double counting prevented
-    // we lost (another concurrent call seeded it) → fall through to the normal (steady-state) increment path
-  }
-
-  // succeededToolCalls now counts ATTEMPTS for side-effect tools: every 'succeeded' call PLUS every
-  // 'failed' SIDE-EFFECT call (an executed-then-threw effect). This can only make maxToolCalls STRICTER.
-  const counted = (status === 'succeeded' && !delegation) || (status === 'failed' && sideEffect);
-  const givesBackSeat = counted && seat === 'request' && requestRunId !== undefined;
-  if (counted) {
-    await incrCounters(journal, runId, { succeededToolCalls: 1 }, requestRunId, givesBackSeat); // H8a: ATOMIC — lossless under parallel calls
-  }
-  await writeChainCas(journal, runId, (chain) => applyToolOutcomeToChain(chain, toolCallId, toolName, hash, status));
-  return givesBackSeat;
 }

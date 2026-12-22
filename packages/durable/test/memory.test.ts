@@ -4,6 +4,9 @@ import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { BasicMemory } from '../src/memory.js';
 import { runDurable } from '../src/run.js';
+import { readRunInput } from '../src/store-run-view.js';
+import { scopeOf } from '../src/store-scope.js';
+import { rowOf } from './store/admission/fixture.js';
 import { createMockModel, streamFromGenerate } from './mock.js';
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
@@ -32,15 +35,21 @@ describe('memory (8.1)', () => {
   });
 
   it('threadId is stamped onto the run\'s input (:input) entry; if not given, the field is absent', async () => {
-    // studio /runs reads this and groups runs by thread. Sits in the invisible `:input` entry.
+    // studio /runs reads this and groups runs by thread. It is part of the run's frozen input record on the store.
     const journal = new InMemoryJournal();
     const memory = new BasicMemory(journal);
+    const threadOf = async (id: string) => {
+      const s = await scopeOf(journal, 't');
+      return (await rowOf(s.store, 'runs', { org_id: '', run_id: id }, { thread_id: 'text' }))?.thread_id;
+    };
     await runDurable({ runId: 'rt', journal, memory, threadId: 'th-x', model: echoUserCount(), prompt: 'hi' });
-    expect((await journal.get<{ threadId?: string }>('rt:input'))?.threadId).toBe('th-x');
+    expect((await readRunInput(journal, 'rt'))?.threadId).toBe('th-x');
+    expect(await threadOf('rt')).toBe('th-x');
 
     // run without threadId → field is not stamped (falls into the ungrouped bucket)
     await runDurable({ runId: 'rt2', journal, model: echoUserCount(), prompt: 'hi' });
-    expect((await journal.get<{ threadId?: string }>('rt2:input'))?.threadId).toBeUndefined();
+    expect((await readRunInput(journal, 'rt2'))?.threadId).toBeUndefined();
+    expect(await threadOf('rt2')).toBeNull();
   });
 
   it('idempotent append: same runId again → memory doesn\'t double-write', async () => {
@@ -58,6 +67,9 @@ describe('memory (8.1)', () => {
   it('working memory is injected into the system prompt', async () => {
     const journal = new InMemoryJournal();
     const memory = new BasicMemory(journal);
+    // CHANGELOG: "A write to a thread the store does not hold is refused with `ThreadMissingError` ... open the thread first
+    // (a run on it, or `createThread`)." — a first run opens the thread, the working memory is set on it, a second run reads it.
+    await runDurable({ runId: 'wm0', journal, memory, threadId: 'th3', model: echoUserCount(), prompt: 'hello' });
     await memory.setWorkingMemory('th3', 'User name: Ada');
 
     let seenSystem = '';

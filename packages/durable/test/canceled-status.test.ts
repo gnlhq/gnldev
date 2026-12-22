@@ -13,17 +13,19 @@
 //   - the resume refusal that follows a cancel does not flip the status back
 //   - a run that already ENDED is not relabelled by a cancel that arrived afterwards
 import { describe, it, expect } from 'vitest';
-import { newDb } from 'pg-mem';
 import { tool } from 'ai';
 import { z } from 'zod';
 import {
   runDurable, InMemoryStorage, InMemoryJournal, listRunsArray, readRunOutcome, deriveRunStatus,
-  recordRunOutcome, runStarted, cancelAgentRun, RunCanceledError, runKeys,
+  cancelAgentRun, RunCanceledError, runKeys, completeRunOnStore,
 } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
-import { claimRunOwner, STAFF } from '../src/run-identity.js';
+import { claimRunOwner, admitIn, STAFF } from '../src/run-identity.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { streamFromGenerate } from './mock.js';
+import { upgraded018 } from './store-seed.js';
+import { freshPostgresDatabase } from './real-backends.js';
+import { stampFormat } from '../src/format.js';
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const base = { specificationVersion: 'v2', provider: 'scripted', modelId: 'm', supportedUrls: {}, doStream: async function (this: any, o: any) { return streamFromGenerate(this, o); } };
@@ -68,17 +70,19 @@ describe('deriveRunStatus with the canceled vocabulary', () => {
   });
 });
 
-const adapters: [string, () => any][] = [
+// pg-mem cannot hold the store: the Postgres cell is a real database (GNL_PG_URL), as in real-backends.
+const PG_URL = process.env.GNL_PG_URL;
+const adapters: [string, () => any | Promise<any>][] = [
   ['InMemoryStorage.runs', () => new InMemoryStorage().runs],
   ['InMemoryJournal', () => new InMemoryJournal()],
   ['SqliteStorage.runs', () => new SqliteStorage().runs],
-  ['PostgresStorage.runs (pg-mem)', () => new PostgresStorage({ pool: new (newDb().adapters.createPg().Pool)() }).runs],
+  ...(PG_URL ? [['PostgresStorage.runs (real)', async () => new PostgresStorage({ connectionString: await freshPostgresDatabase(PG_URL) }).runs] as [string, () => Promise<any>]] : []),
 ];
 
 for (const [name, make] of adapters) {
   describe(`run cancellation — ${name}`, () => {
     it('reports a canceled run as canceled, and leaves a finished one alone', async () => {
-      const journal = make();
+      const journal = await make();
       await runDurable({ runId: 'lived', journal, model: good, prompt: 'x' } as any);
       // A run whose attempt was abandoned mid-work: its write-ahead says 'running', no terminal ever
       // landed. This is the shape an operator actually cancels.
@@ -94,7 +98,7 @@ for (const [name, make] of adapters) {
     });
 
     it('a run canceled before it ever started reads canceled, not completed', async () => {
-      const journal = make();
+      const journal = await make();
       // Nothing has run: no entries, no outcome. This is the case that read 'completed' — the absence
       // of a terminal record and "ended fine" were the same answer. The run is born (its owner
       // recorded) — a cancel continues a run, it does not begin one (run-identity.ts existingRun).
@@ -106,7 +110,7 @@ for (const [name, make] of adapters) {
     });
 
     it('canceled beats suspended — the approval can never be applied, so it must not be advertised', async () => {
-      const journal = make();
+      const journal = await make();
       const t = tool({ description: 'c', inputSchema: z.object({ amount: z.number() }), execute: async () => ({ ok: true }) });
       Object.assign(t, { sideEffect: true });
       const model = {
@@ -139,7 +143,7 @@ for (const [name, make] of adapters) {
     });
 
     it('surfaces through the status filter and the aggregate, both of which must agree', async () => {
-      const journal = make();
+      const journal = await make();
       await runDurable({ runId: 'f-done', journal, model: good, prompt: 'x' } as any);
       await runDurable({ runId: 'f-died', journal, model: dead, prompt: 'x' } as any).catch(() => {});
       await claimRunOwner(journal, 'f-stop', STAFF);
@@ -167,7 +171,7 @@ for (const [name, make] of adapters) {
     });
 
     it('a cancel does not relabel a run that had already ended', async () => {
-      const journal = make();
+      const journal = await make();
       await runDurable({ runId: 'finished', journal, model: good, prompt: 'x' } as any);
       await runDurable({ runId: 'broke', journal, model: dead, prompt: 'x' } as any).catch(() => {});
       // The common misclick: the run finished a second before the operator hit cancel. The FLAG still
@@ -182,38 +186,44 @@ for (const [name, make] of adapters) {
         .rejects.toBeInstanceOf(RunCanceledError);
     });
 
-    it('legacy journals — no outcome record, no cancel — read exactly as they did', async () => {
-      const journal = make();
-      await runDurable({ runId: 'legacy', journal, model: good, prompt: 'x' } as any);
-      await journal.deletePrefix(runKeys.outcome('legacy'));
-      expect(await statusOf(journal, 'legacy'), 'an old run must read as it always did').toBe('completed');
-    });
   });
 }
+
+describe('legacy journals — no outcome record, no cancel — read exactly as they did', () => {
+  it('a 0.18 run with no outcome record, once upgraded, lists as completed', async () => {
+    const { journal } = await upgraded018(async (j) => {
+      await j.put(runKeys.input('legacy'), stampFormat({ prompt: 'x' }));
+      await j.put(runKeys.model('legacy', 0), stampFormat({ content: [{ type: 'text', text: 'ok' }], finishReason: 'stop', usage }));
+    });
+    expect(await statusOf(journal, 'legacy'), 'an old run must read as it always did').toBe('completed');
+  });
+});
 
 describe('the cancel verdict under a race', () => {
   it('a straggling start marker cannot resurrect a canceled run', async () => {
     const journal = new InMemoryJournal();
     await claimRunOwner(journal, 'r', STAFF);
     await cancelAgentRun(journal, 'r', { reason: 'operator' });
-    const at = (await readRunOutcome(journal, 'r'))!.at;
-    // A worker that passed assertNotCanceled microseconds BEFORE the flag landed reaches runStarted
-    // just after it. It will throw RunCanceledError at its next model step and — correctly — record
+    // A worker that passed assertNotCanceled microseconds BEFORE the flag landed reaches its start
+    // just after it (the admission of the same run). It will throw RunCanceledError at its next model step and — correctly — record
     // nothing, so without this rule its write-ahead is the last word and the run reads 'running'.
-    await runStarted(journal, 'r', at + 5_000);
+    await admitIn(journal, { runId: 'r', caller: STAFF, kind: 'agent' }).catch(() => undefined);
     expect((await readRunOutcome(journal, 'r'))?.status).toBe('canceled');
   });
 
-  it('but a run that genuinely finished despite a late cancel says so', async () => {
+  it('a run canceled while finishing stays canceled: its late completion is refused (B5-S2)', async () => {
     const journal = new InMemoryJournal();
     await claimRunOwner(journal, 'r', STAFF);
     await cancelAgentRun(journal, 'r', { reason: 'operator' });
     const at = (await readRunOutcome(journal, 'r'))!.at;
-    // The cancel takes effect at the NEXT fresh model step; against a run on its last step it simply
-    // arrives too late to stop anything. Reporting that run as canceled would be the lie in the other
-    // direction — it ran to completion, and the journal shows the work.
-    await recordRunOutcome(journal, 'r', { status: 'completed', at: at + 5_000 });
-    expect((await readRunOutcome(journal, 'r'))?.status).toBe('completed');
+    // The cancel takes effect at the NEXT fresh model step; a run on its last step reaches its ending after the
+    // cancel landed. The ending goes through the store (`completeRunOnStore`), which refuses to end a canceled run:
+    // the verdict an operator was told stays the verdict, and the late completion does not rewrite it.
+    const { attemptEpoch } = await admitIn(journal, { runId: 'r', caller: STAFF, kind: 'agent' });
+    await completeRunOnStore(journal, 'r', attemptEpoch).catch(() => undefined);
+    const after = (await readRunOutcome(journal, 'r'))!;
+    expect(after.status).toBe('canceled');
+    expect(after.at, 'the cancel keeps its own moment').toBe(at);
   });
 
   it('re-cancelling is idempotent and keeps the ORIGINAL decision`s moment', async () => {

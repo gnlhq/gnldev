@@ -14,7 +14,8 @@
 //   cancel     → @gnldev/durable `cancelAgentRun` (durable, terminal) + this process's in-flight abort
 import {
   createGnl, scopeConfigToOrg, resolveWorkIdentity, sealRequestContext, sealFieldsOf, runOwnerOf, decideDoorRunAccess,
-  cancelAgentRun, readRunOutcome, summarizeRun, settleModelContent, surfacedInterrupts, callerConflictAnswer, requestRefusal, agentVisibleToOrg, readJsonObject, assertRunTarget,
+  cancelAgentRun, isOutcomeQuestion, readRunOutcome, summarizeRun, settleModelContent, surfacedInterrupts, callerConflictAnswer, requestRefusal, agentVisibleToOrg, readJsonObject, assertRunTarget,
+  RUN_ID_NAMED_BY,
 } from '@gnldev/durable';
 import type { CreateGnlConfig, Journal, JournalReader, RawJournal, Caller, Interrupt, RunOwner } from '@gnldev/durable';
 import { doorGate, AGENTS_RUN, markRefusal, settleDecision, decisionNotRecorded, type AccessDecision, type Authorize, type Identify, refuseMisplacedOptions, doorOptionKeys } from '@gnldev/auth';
@@ -37,7 +38,7 @@ export const A2A_ERROR_CODES = {
 } as const;
 
 /** A2A task states this door produces. */
-export type A2ATaskState = 'working' | 'input-required' | 'completed' | 'canceled' | 'failed';
+export type A2ATaskState = 'submitted' | 'working' | 'input-required' | 'completed' | 'canceled' | 'failed';
 
 export type A2APart = { kind: 'text'; text: string } | { kind: 'data'; data: Record<string, unknown> };
 
@@ -78,7 +79,8 @@ export interface A2AServerOptions {
    * WHO is calling — the application's one answer (@gnldev/auth `Identify`), the same function handed to
    * @gnldev/server, @gnldev/agui, @gnldev/chat-adapter and @gnldev/mcp. An application credential names
    * the end user it acts for in `params.metadata.resourceId` (the REST routes' `resourceId`).
-   * Without it every caller is anonymous (`unknown`), which reaches only runs born anonymous.
+   * Without it the server refuses to be built unless `allowOpenAccess: true` (then every caller is anonymous
+   * (`unknown`), which reaches only runs born anonymous).
    */
   identify?: Identify;
   /** The provider's `authorize`: asked for `agents:run`, `runs:read` and `run:cancel`. */
@@ -89,6 +91,15 @@ export interface A2AServerOptions {
   allowedHosts?: readonly string[] | true;
   /** `true` lifts the cross-site check for a request with no identity. */
   allowCrossSite?: boolean;
+  /**
+   * `true` is the ONE named choice to serve a request that carries no identity. Without a provider —
+   * no `identify` — this door refuses to be built (`OpenAccessNotChosenError` from @gnldev/auth), in every
+   * environment; `NODE_ENV` plays no part. With `identify` and without this option, a request `identify`
+   * names nobody for is answered 401. With it the door is built, warns once through `console.warn`, and
+   * serves such a request under the host rule and the cross-site check (`allowedHosts`, `allowCrossSite`).
+   * Only the literal `true` counts.
+   */
+  allowOpenAccess?: boolean;
   /** Print this door's protections when it is built (default `true`); `false` when something else already prints them. */
   protectionsBanner?: boolean;
   /**
@@ -117,7 +128,7 @@ function textOf(content: unknown): string {
 }
 
 /** Every option createA2AServer takes in its SECOND argument, held to `A2AServerOptions` by `pnpm typecheck` below. */
-const A2A_SERVER_OPTION_KEYS = doorOptionKeys<A2AServerOptions>()(['identify', 'authorize', 'onDecision', 'allowedHosts', 'allowCrossSite', 'protectionsBanner', 'baseUrl', 'agentVersion']);
+const A2A_SERVER_OPTION_KEYS = doorOptionKeys<A2AServerOptions>()(['identify', 'authorize', 'onDecision', 'allowedHosts', 'allowCrossSite', 'allowOpenAccess', 'protectionsBanner', 'baseUrl', 'agentVersion']);
 
 /**
  * Serve every agent of a createGnl config over A2A. Returns a fetch handler:
@@ -146,6 +157,7 @@ export function createA2AServer(config: CreateGnlConfig, opts: A2AServerOptions 
     authorize: opts.authorize,
     allowedHosts: opts.allowedHosts,
     allowCrossSite: opts.allowCrossSite,
+    allowOpenAccess: opts.allowOpenAccess,
     protectionsBanner: opts.protectionsBanner,
   });
   // Generations running in THIS process, so tasks/cancel stops them now; the durable flag stops the rest.
@@ -180,7 +192,8 @@ export function createA2AServer(config: CreateGnlConfig, opts: A2AServerOptions 
     const interrupts: Interrupt[] = entries
       .filter((e) => e.kind !== 'model' && (e.value as { status?: string } | undefined)?.status === 'suspended')
       .flatMap((e) => surfacedInterrupts((e.value as { output?: { __gnl_suspend?: unknown } }).output?.__gnl_suspend));
-    const state: A2ATaskState = status === 'suspended' ? 'input-required' : status === 'running' ? 'working' : status;
+    // A run record that has not started (`pending`) is A2A's `submitted`.
+    const state: A2ATaskState = status === 'suspended' ? 'input-required' : status === 'running' ? 'working' : status === 'pending' ? 'submitted' : status;
     // Either path's step record (a streamed one keeps parts): the engine's one reading of it.
     return toTask(runId, contextId, state, textOf(settleModelContent(last)), interrupts);
   };
@@ -189,8 +202,14 @@ export function createA2AServer(config: CreateGnlConfig, opts: A2AServerOptions 
     const msg = (parts: A2APart[]): A2AMessage => ({ kind: 'message', role: 'agent', messageId: `${runId}:${state}`, taskId: runId, contextId, parts });
     const task: A2ATask = { kind: 'task', id: runId, contextId, status: { state, timestamp: new Date().toISOString() } };
     if (state === 'input-required') {
+      // An OUTCOME question ("did this call's effect happen?") is not an approval: no approval answers it, a person does in `gnl pending`.
+      const approvals = interrupts.filter((i) => !isOutcomeQuestion(i));
+      const outcomes = interrupts.filter((i) => isOutcomeQuestion(i));
+      const sentences: string[] = [];
+      if (approvals.length > 0 || outcomes.length === 0) sentences.push(`Approval required for ${approvals.map((i) => i.toolName).join(', ') || 'a tool call'}. Reply on this task with a data part { approvals: { <toolCallId>: true | false } }.`);
+      if (outcomes.length > 0) sentences.push(`Outcome question for ${outcomes.map((i) => i.toolName).join(', ')}: did its effect happen? Answer it in 'gnl pending'; replying on this task does not answer it.`);
       task.status.message = msg([
-        { kind: 'text', text: `Approval required for ${interrupts.map((i) => i.toolName).join(', ') || 'a tool call'}. Reply on this task with a data part { approvals: { <toolCallId>: true | false } }.` },
+        { kind: 'text', text: sentences.join(' ') },
         { kind: 'data', data: { interrupts } },
       ]);
     } else if (state === 'completed') {
@@ -354,6 +373,8 @@ export function createA2AServer(config: CreateGnlConfig, opts: A2AServerOptions 
       const r = await gnl.run(name, {
         ...(input.workKey !== undefined ? { workKey: input.workKey } : { runId }),
         ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
+        // The id is this door's (`a2a:<messageId>`): a "same id, different input" warning names what the client changes.
+        ...(input.prompt !== undefined && input.workKey === undefined ? { [RUN_ID_NAMED_BY]: { idName: 'messageId', field: 'messageId', example: 'msg-42-v2' } } : {}),
         ...(threadId ? { threadId } : {}),
         ...(approvals ? { approvals } : {}),
         // WHO answers them: the request's principal (a reply on a task is continued as the task's owner, so `caller` cannot say).

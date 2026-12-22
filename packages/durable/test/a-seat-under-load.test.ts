@@ -9,6 +9,8 @@ import { z } from 'zod';
 import { InMemoryStorage, createGnl, gnlTool, STAFF } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
+import { scopeOf } from '../src/store-scope.js';
+import { hookCalls } from './fixtures/hook-writes.js';
 import { createMockModel, toolCallResult, finalTextResult } from './mock.js';
 
 const usage = { inputTokens: 1, outputTokens: 1 };
@@ -76,15 +78,13 @@ it('a call that asks while another is being counted is not refused (limit 2: bot
   const did: string[] = [];
   let aDone = false;
   const s = new InMemoryStorage() as any;
-  const slowed = new Set<string>();
-  for (const host of [s, s.runs]) for (const m of ['putIfMatch', 'putIfAbsent', 'incrBy', 'put']) {
-    if (typeof host?.[m] !== 'function') continue;
-    const orig = host[m].bind(host);
-    host[m] = async (k: string, ...r: any[]) => {
-      if (aDone && /p0/.test(k) && /limits_(counters|state)/.test(k) && !slowed.has(m + k)) { slowed.add(m + k); await sleep(150); }
-      return orig(k, ...r);
-    };
-  }
+  // A finished call is counted and its seat given back in ONE store step (`endCall`). The first end after A's body is A's
+  // own: its write is slowed (as the one step is, under load), so B asks for its seat in the window A's ending opens.
+  let slowedEnds = 0;
+  await hookCalls(s.runs, async (c, next) => {
+    if (c.source === 'store' && c.name === 'toolCalls.endCall' && aDone && slowedEnds === 0) { slowedEnds++; await sleep(150); }
+    return next();
+  }, { scopeOf });
   const t = gnlTool({ description: 't', inputSchema: z.object({}).passthrough(), execute: async (a: any) => { did.push(a.k); if (a.k === 'A') aDone = true; return { ok: true }; } }, { sideEffect: true, idempotencyWindow: 'run', idempotencyKey: (a: any) => String(a.k) } as any);
   const parent = createMockModel(async ({ prompt }: any) => prompt.some((m: any) => m.role === 'tool') ? finalTextResult('ok')
     : { content: ['A', 'B'].map((task, i) => ({ type: 'tool-call', toolCallId: `p${i}`, toolName: 'agent_w', input: JSON.stringify({ task }) })), finishReason: 'tool-calls', usage, warnings: [] });
@@ -96,6 +96,6 @@ it('a call that asks while another is being counted is not refused (limit 2: bot
   });
   await createGnl({ storage: s, agents: { parent: { model: parent, agents: ['w'] }, w: { model: w, tools: { t } } } } as any)
     .run('parent', { runId: 'r', prompt: 'go', caller: STAFF, limits: { maxToolCalls: 2 } } as any);
-  expect(slowed.size).toBeGreaterThan(0); // the window was opened
+  expect(slowedEnds).toBeGreaterThan(0); // the window was opened
   expect(did.sort()).toEqual(['A', 'B']);
 }, 30_000);

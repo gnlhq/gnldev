@@ -1,11 +1,15 @@
 // A recorded run copied into a capsule and played again with a change. The run, its journal and its tools
 // are only read; a call the recording never made is listed for someone to answer, and answered it goes on.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { tool } from 'ai';
 import { z } from 'zod';
-import { runDurable, gnlTool, InMemoryJournal, runKeys } from '@gnldev/durable';
+import { runDurable, gnlTool, InMemoryJournal } from '@gnldev/durable';
 import { createMockModel } from '../../durable/test/mock.js';
+import { rewriteMemoryLayout } from '../../durable/test/run-details-tamper.js';
 import { runCapsule } from '../src/index.js';
+
+// ONE copy of durable: the journal this file makes, the tamper helper and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const usage = { inputTokens: 100, outputTokens: 10 };
 
@@ -39,6 +43,22 @@ async function recorded() {
   return { journal, ran, trap };
 }
 
+/** A run whose memory put two earlier turns and a working memory ("prefers refunds") into its input. */
+async function rememberingRun(journal: InMemoryJournal) {
+    const memory: any = {
+      async getMessages() { return []; }, async append() {},
+      async loadContext() {
+        return {
+          messages: [{ role: 'user', content: 'Hi, I ordered a lamp.' }, { role: 'assistant', content: 'How can I help?' }],
+          provenance: { recalled: [], recentCount: 2 }, system: '# Working Memory\nprefers refunds',
+        };
+      },
+    };
+    const def = (name: string) => tool({ description: name, inputSchema: z.object({ orderId: z.string() }), execute: async () => ({ ok: name }) });
+    const tools = { findOrder: gnlTool(def('findOrder'), { sideEffect: false }), replace: gnlTool(def('replace'), { sideEffect: true }), refund: gnlTool(def('refund'), { sideEffect: true }) };
+    await runDurable({ runId: 'remembering', journal, memory, threadId: 't', model: agentModel(), system: 'Help with orders.', prompt: 'My lamp came broken.', tools } as any);
+}
+
 describe('a capsule changes nothing but the copy', () => {
   it('unchanged, every trial makes the recorded calls again', async () => {
     const { journal, trap } = await recorded();
@@ -51,8 +71,9 @@ describe('a capsule changes nothing but the copy', () => {
 
   it('a changed prompt asks for a call the run never made: listed to answer; answered, it goes on — and nothing ran or was written', async () => {
     const { journal, ran, trap } = await recorded();
-    const keys = (await journal.listKeys('')).sort();
-    const before = JSON.stringify(await Promise.all(keys.map((k) => journal.get(k))));
+    const everything = async () => JSON.stringify({ entries: await journal.readRun('r1'), runs: await journal.listRuns() });
+    const before = await everything();
+    expect((await journal.readRun('r1')).length, 'setup: the recorded run has rows to compare').toBeGreaterThan(0);
     const system = 'Help with orders. If it came broken, refund it.';
     const stopped = await runCapsule({ journal, runId: 'r1', model: agentModel(), tools: trap as any, system, trials: 2 });
     expect(stopped.sameAsRecorded.value).toBe(0);
@@ -64,8 +85,7 @@ describe('a capsule changes nothing but the copy', () => {
     expect(answered.paths[0]!.text).toBe('Done: {"refunded":250}');
     expect(answered.paths[0]!.sameAsRecorded).toBe(false);
     expect(ran).toEqual(['findOrder', 'replace']); // only the recording's own run
-    expect((await journal.listKeys('')).sort()).toEqual(keys);
-    expect(JSON.stringify(await Promise.all(keys.map((k) => journal.get(k))))).toBe(before);
+    expect(await everything()).toBe(before);
   });
 
   it('history off: the model sees the last message alone', async () => {
@@ -79,18 +99,7 @@ describe('a capsule changes nothing but the copy', () => {
 
   it('memory off: exactly what the run\'s layout proves memory put in is left out — the working memory too', async () => {
     const journal = new InMemoryJournal();
-    const memory: any = {
-      async getMessages() { return []; }, async append() {},
-      async loadContext() {
-        return {
-          messages: [{ role: 'user', content: 'Hi, I ordered a lamp.' }, { role: 'assistant', content: 'How can I help?' }],
-          provenance: { recalled: [], recentCount: 2 }, system: '# Working Memory\nprefers refunds',
-        };
-      },
-    };
-    const def = (name: string) => tool({ description: name, inputSchema: z.object({ orderId: z.string() }), execute: async () => ({ ok: name }) });
-    const tools = { findOrder: gnlTool(def('findOrder'), { sideEffect: false }), replace: gnlTool(def('replace'), { sideEffect: true }), refund: gnlTool(def('refund'), { sideEffect: true }) };
-    await runDurable({ runId: 'remembering', journal, memory, threadId: 't', model: agentModel(), system: 'Help with orders.', prompt: 'My lamp came broken.', tools } as any);
+    await rememberingRun(journal);
     const { trap } = await recorded();
     const seen = { users: [] as number[] };
     // with memory the working memory says "refund", so the run refunds; without it, it replaces
@@ -106,11 +115,13 @@ describe('a capsule changes nothing but the copy', () => {
     const { journal, trap } = await recorded();
     // a run with no memory record at all
     await expect(runCapsule({ journal, runId: 'r1', model: agentModel(), tools: trap as any, trials: 1, memory: false })).rejects.toThrow(/no memory record/);
+    await rememberingRun(journal);
+    const refused = () => runCapsule({ journal, runId: 'remembering', model: agentModel(), tools: trap as any, trials: 1, memory: false });
     // a record of the shape written before layouts existed: its counts are not used to guess positions
-    await journal.put(runKeys.memoryContext('r1'), { v: 1, threadId: 't', recalled: [], recentCount: 2, incomingCount: 1, echoTrimmed: 0 });
-    await expect(runCapsule({ journal, runId: 'r1', model: agentModel(), tools: trap as any, trials: 1, memory: false })).rejects.toThrow(/cannot be diagnosed .* no memory layout/);
+    await rewriteMemoryLayout(journal, 'remembering', ({ layout: _l, systemSpans: _s, ...legacy }) => legacy);
+    await expect(refused()).rejects.toThrow(/cannot be diagnosed .* no memory layout/);
     // a layout of a version this release does not read
-    await journal.put(runKeys.memoryContext('r1'), { v: 1, threadId: 't', recalled: [], recentCount: 2, incomingCount: 1, echoTrimmed: 0, layout: { v: 2 } });
-    await expect(runCapsule({ journal, runId: 'r1', model: agentModel(), tools: trap as any, trials: 1, memory: false })).rejects.toThrow(/version this release does not read/);
+    await rewriteMemoryLayout(journal, 'remembering', (legacy) => ({ ...legacy, layout: { v: 2 } }));
+    await expect(refused()).rejects.toThrow(/version this release does not read/);
   });
 });

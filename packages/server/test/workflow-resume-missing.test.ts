@@ -3,12 +3,17 @@
 // "completed" run owned by the caller in the listing. A resume needs a run: a missing one is a 404 and
 // nothing is written. For a caller who is not staff a foreign run answers the same 404 (ADR-0001: a
 // non-staff caller sees a foreign run as missing), as `/agents/:name/resume` already did.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { InMemoryStorage, BasicMemory } from '@gnldev/durable';
 import { roleAuth, signSubjectToken } from '@gnldev/auth';
 import { workflow, step, waitForResume } from '@gnldev/workflow';
 import { createRestApi } from '../src/index.js';
 import { echo } from './conformance-registry.js';
+import { scopeOf } from '../../durable/src/store-scope.js';
+import { engineOf } from '../../durable/src/store/port.js';
+
+// ONE copy of durable: the storage made here, the helpers that read its store and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const SECRET = 'x'.repeat(40);
 const tok = (sub: string) => `Bearer ${signSubjectToken({ sub }, SECRET, { ttlSec: 600 })}`;
@@ -24,7 +29,19 @@ function world() {
     const r = await api(new Request(`http://x${path}`, { method, headers: { authorization: who, 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) }));
     return { status: r.status, body: await r.text() };
   };
-  const keysOf = async (id: string) => (await storage.runs.listKeys!('')).filter((k: string) => k.includes(id));
+  // Every row of every table of the store that names the run: what the run left behind.
+  const keysOf = async (id: string) => {
+    const sc: any = await scopeOf(storage.runs, 'test');
+    const e: any = engineOf(sc.store);
+    const out: string[] = [];
+    for (const t of (await e.query("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name", [])).rows.map((r: any) => String(r.name))) {
+      for (const row of (await e.query(`SELECT * FROM "${t}"`, [])).rows as any[]) {
+        const json = JSON.stringify(row, (_k, v) => (typeof v === 'bigint' ? String(v) : v instanceof Uint8Array ? Buffer.from(v).toString('latin1') : v));
+        if (json.includes(id)) out.push(`${t}: ${json}`);
+      }
+    }
+    return out;
+  };
   return { call, keysOf };
 }
 
@@ -42,6 +59,7 @@ describe('D-8: resuming a workflow run that is not there', () => {
     const { call, keysOf } = world();
     expect((await call(tok('u-ayse'), 'POST', '/workflows/w/run', { runId: 'wf-ayse', input: { s: 'AYSE-WF' } })).status).toBe(200);
     const before = await keysOf('wf-ayse');
+    expect(before.length, 'the run left rows, so "untouched" proves something').toBeGreaterThan(0);
     const foreign = await call(tok('u-mallory'), 'POST', '/workflows/w/run', { runId: 'wf-ayse', resume: { approve: { ok: true } } });
     const missing = await call(tok('u-mallory'), 'POST', '/workflows/w/run', { runId: 'wf-none', resume: { approve: { ok: true } } });
     expect(foreign.status).toBe(404);

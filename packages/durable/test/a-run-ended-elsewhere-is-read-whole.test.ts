@@ -19,8 +19,11 @@ import {
 } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
-import { stampFormat } from '../src/format.js';
-import { execKey } from '../src/exec-record.js';
+import { scopeOf } from '../src/store-scope.js';
+import { argsHash } from '../src/hash.js';
+import { callIdOf } from '../src/call-row.js';
+import { readRunOutcome, completeRunOnStore } from '../src/outcome.js';
+import { execRowOf } from './fixtures/exec-store.js';
 import { mintCallId } from '../src/call-identity.js';
 import { textOf } from './detached/models.js';
 
@@ -104,7 +107,7 @@ const effectTool = (executions: { n: number }) => Object.assign(
 );
 
 describe.each(STORES)('a run that ended outside the execution that follows it — %s', (_name, make) => {
-  it('the late process ends the run itself (its events refused): a reader still gets the call\'s result and the answer', async () => {
+  it('the late process cannot end the run (its epoch is stale): a reader still gets the call\'s result and the answer', async () => {
     const storage = await make();
     const journal = storage.runs as unknown as Journal;
     const runId = `r-whole-${unique()}`;
@@ -112,48 +115,52 @@ describe.each(STORES)('a run that ended outside the execution that follows it �
     await claimRunOwner(journal as any, runId, user('alice'));
     // The model names its call `call-1`; the journal holds it under GNL's id (step 0, first of the answer).
     const callId = mintCallId('call-1', runId, 0, 0);
-    const key = runKeys.tool(runId, callId);
-    const at = journal.now ? await journal.now() : Date.now();
-    // The call at its ceiling: attempt 3 held by 'C' (gone), started, never reported.
-    await journal.put(key, stampFormat({ status: 'running', startedAt: at, attempts: MAX, claimTtlMs: TTL, idempotencyKey: `${runId}:${callId}`, proc: 'C' }));
+    // The call at its ceiling: attempt 3 held by 'C' (gone), started, never reported — three claims through the store.
+    const sc = await scopeOf(journal, 'ceiling');
+    const attemptEpoch = (await sc.store.endings.readCompletion({ ...sc.at, runId } as never))!.attemptEpoch;
+    const call = { callId: callIdOf(runId, callId), toolCallId: callId, toolName: 'effect', callAddress: runKeys.tool(runId, callId), argsHash: argsHash({ order: 'o-1' }), sideEffect: true, idempotencyKey: `${runId}:${callId}` };
+    let holderC: any;
+    for (const proc of ['A', 'B', 'C']) {
+      const seen = await sc.store.toolCalls.readCall({ ...sc.at, callId: call.callId } as never);
+      const taken = await sc.store.toolCalls.takeClaim({ ...sc.at, runId, attemptEpoch, call, claimTtlMs: TTL, holdId: `h-${proc}`, processId: proc, ...(seen ? { over: { state: seen.state, claimEpoch: seen.claimEpoch } } : {}) } as never);
+      if (taken.outcome !== 'taken') throw new Error(`the attempt of '${proc}' was not taken: ${JSON.stringify(taken)}`);
+      holderC = taken.holder;
+    }
     const executions = { n: 0 };
     const calls = { n: 0 };
     const launch = (signal: AbortSignal) => streamDurable({ journal, runId, model: echoModel(calls), tools: { effect: effectTool(executions) }, prompt: 'do it', resourceId: 'alice', abortSignal: signal } as any);
-    // The interleaving measured: the late process's outcome lands after the continuing execution has
-    // launched and before it looks at the outcome. (Its launch writes the run's 'running' outcome ahead;
-    // the late process's 'completed' is written over it.)
-    let lateOutcome: unknown;
-    const resumeLaunch = async (signal: AbortSignal) => {
-      const r = await launch(signal);
-      if (lateOutcome !== undefined) await journal.put(runKeys.outcome(runId), lateOutcome);
-      return r;
-    };
-    // No timer here: the test sweeps by hand, so the late process ends the run before anyone resumes it.
-    const runs = new DetachedRuns({ journal, liveness: d, resume: () => resumeLaunch, sweepMs: 0, outcomeAskMs: 60_000 });
+    // No timer here: the test sweeps by hand.
+    const runs = new DetachedRuns({ journal, liveness: d, resume: () => launch, sweepMs: 0, outcomeAskMs: 60_000 });
     perTest.push(() => runs.close());
     await runs.start({ runId, launch });
     const events = () => readRunEvents(journal, runId, 0);
     const lastState = async () => { const st = (await events()).filter((e) => e.kind === 'status'); return (st[st.length - 1]?.data as any)?.state; };
     await until('the run parks on the call', async () => (await lastState()) === 'waiting-outcome');
-    await until('its execution record is parked', async () => (await journal.get<any>(execKey(undefined, runId)))?.status === 'parked');
+    await until('its execution record is parked', async () => (await execRowOf(journal, runId))?.execStatus === 'parked');
 
-    // C wakes up: its body lands the effect, it records the result, and its stream goes on to the run's
-    // end — what the late process does with the execution it was given. Its events are not written (the
-    // numbers it holds are taken); the run's journal gets the result, the answer and the outcome.
-    await journal.put(key, stampFormat({ status: 'succeeded', output: 'done o-1', toolName: 'effect', idempotencyKey: `${runId}:${callId}` }));
-    const late = await streamDurable({ journal, runId, model: echoModel(calls), tools: { effect: effectTool(executions) }, prompt: 'do it', resourceId: 'alice' } as any) as any;
-    for await (const _ of late.fullStream) { /* the late process's stream, to its end */ }
-    expect(await late.text).toContain('done o-1');
-    const modelCalls = calls.n;
-    lateOutcome = await journal.get(runKeys.outcome(runId));
-    expect(lateOutcome, 'the late process ended the run').toMatchObject({ status: 'completed' });
-
-    await runs.sweep();
+    // The late process C holds the epoch the run was parked at. Its body lands the effect and it records the result on its
+    // own claim; a newer execution then continues the run (the call is settled) and ends it.
+    const lateEpoch = (await execRowOf(journal, runId))!.attemptEpoch;
+    const ended = await sc.store.toolCalls.endCall({ ...sc.at, runId, holder: holderC, ending: { state: 'succeeded', result: 'done o-1' } } as never);
+    expect(ended.outcome, 'C records its result on its own claim').toBe('written');
+    expect(await runs.sweep()).toBe(1);
     await until('the run is read as completed', async () => (await lastState()) === 'completed');
+    const outcomeBefore = await readRunOutcome(journal, runId);
+    expect(outcomeBefore, 'the newer execution ended the run').toMatchObject({ status: 'completed' });
+    const eventsBefore = await events();
+    const modelCalls = calls.n;
+
+    // C's stream goes on to the run's end and tries to end the run with the epoch it was given: the store refuses it
+    // (`stale`) and writes nothing — the newer execution's ending stands.
+    expect(await completeRunOnStore(journal, runId, lateEpoch, { output: { text: 'late', processed: false } }), 'the late process cannot end the run').toBe('stale');
+    expect(await readRunOutcome(journal, runId), 'the outcome is the newer execution\'s').toEqual(outcomeBefore);
+    expect((await events()).map((e) => e.seq), 'no event written by the late process').toEqual(eventsBefore.map((e) => e.seq));
     const evs = await events();
     const results = evs.filter((e) => e.kind === 'tool-result').map((e) => (e.data as any).output);
     expect(results, 'the reader sees the call\'s real result after the blocked one').toContain('done o-1');
     expect(textOf(evs as any), 'and the answer the run gave').toContain('done o-1');
+    const seqs = evs.map((e) => e.seq);
+    expect(new Set(seqs).size, 'no event twice').toBe(seqs.length);
     expect(calls.n, 'replayed from the journal: no model call').toBe(modelCalls);
     expect(executions.n, 'and no tool call').toBe(0);
   });
