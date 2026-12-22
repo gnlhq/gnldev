@@ -12,6 +12,8 @@ import { describe, it, expect } from 'vitest';
 import * as durable from '../src/index.js';
 import { InMemoryJournal, InMemoryStorage, withOrg, purgeOrganization, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
+import { user } from '../src/run-identity.js';
+import { seedModelStep, modelRecord } from './store-seed.js';
 
 const withRootScope = (j: unknown) => (durable as unknown as { withRootScope: (j: unknown) => any }).withRootScope(j);
 
@@ -19,36 +21,36 @@ describe('the root scope\'s run reader hides every organization\'s runs', () => 
   async function seeded() {
     const root = new InMemoryJournal();
     const acme = withOrg(root as never, 'acme') as any;
-    await acme.put('r1:input', { secret: 'ACME' });
-    await acme.put('r1:model:0', { text: 'acme secret' });
-    await root.put('r2:model:0', { text: 'root' });
+    await seedModelStep(acme, 'r1', modelRecord(10, { text: 'acme secret' }), { caller: user('u-acme') });
+    await seedModelStep(root, 'r2', modelRecord(10, { text: 'root' }));
     return root;
   }
 
-  it('listRuns, listRunsPaged, readRun, readRunStats, get, getMany and listKeys answer as if acme\'s rows were not there', async () => {
+  it('listRuns, listRunsPaged, readRun and readRunStats answer as if acme\'s rows were not there', async () => {
     const view = withRootScope(await seeded());
     expect((await view.listRuns()).map((r: { runId: string }) => r.runId)).toEqual(['r2']);
     expect((await view.listRunsPaged({ limit: 10 })).items.map((r: { runId: string }) => r.runId)).toEqual(['r2']);
+    expect((await view.readRun('r2')).length, 'the root\'s own run is read').toBeGreaterThan(0);
+    expect(await view.readRun('r1'), 'acme\'s run is not the root\'s').toEqual([]);
     expect(await view.readRun('org:acme:r1')).toEqual([]);
     expect(await view.readRunStats('org:acme:r1')).toEqual({ entries: 0, bytes: 0 });
-    expect(await view.get('org:acme:r1:input')).toBeUndefined();
-    expect(await view.getMany(['org:acme:r1:input', 'r2:model:0'])).toEqual([undefined, { text: 'root' }]);
-    expect(await view.listKeys('')).toEqual(['r2:model:0']);
-    expect(await view.listKeys('org:')).toEqual([]);
-    // The store's count covers acme's run too, so the view does not answer with it.
-    expect(await view.countRunsByStatus()).toBeUndefined();
+    expect(await view.readRunStats('r1')).toEqual({ entries: 0, bytes: 0 });
+    expect((await view.readRunStats('r2')).entries).toBeGreaterThan(0);
+    // CHANGELOG: "The root view's run counts and change feed hold the root's runs only": one root run (r2), not acme's r1 as well.
+    expect(await view.countRunsByStatus()).toEqual({ completed: 1 });
+    expect(await view.countRuns()).toBe(1);
   });
 
   it('CONTROL: with no organization rows, the store\'s cheap count is the root\'s and is kept', async () => {
     const root = new InMemoryJournal();
-    await root.put('r2:model:0', { text: 'root' });
+    await seedModelStep(root, 'r2', modelRecord(10, { text: 'root' }));
     expect(await withRootScope(root).countRunsByStatus()).toEqual(await root.countRunsByStatus());
   });
 
   it('a page is filled from past other organizations\' runs (no short page, no skipped run)', async () => {
     const root = new InMemoryJournal();
-    for (let i = 0; i < 120; i++) await (withOrg(root as never, 'acme') as any).put(`a${String(i).padStart(3, '0')}:model:0`, { i });
-    for (let i = 0; i < 5; i++) await root.put(`z${i}:model:0`, { i });
+    for (let i = 0; i < 120; i++) await seedModelStep(withOrg(root as never, 'acme') as any, `a${String(i).padStart(3, '0')}`, modelRecord(2));
+    for (let i = 0; i < 5; i++) await seedModelStep(root, `z${i}`, modelRecord(2));
     const view = withRootScope(root);
     const seen: string[] = [];
     let cursor: string | undefined;
@@ -64,45 +66,36 @@ describe('the root scope\'s run reader hides every organization\'s runs', () => 
     const view = withRootScope(await seeded());
     const acme = withOrg(view, 'acme') as any;
     expect((await acme.listRuns()).map((r: { runId: string }) => r.runId)).toEqual(['r1']);
-    expect(await acme.get('r1:input')).toEqual({ secret: 'ACME' });
+    expect(JSON.stringify(await acme.readRun('r1')), 'acme reads its own run through the root view').toContain('acme secret');
   });
 
   it('writes pass through unchanged — the view hides, it does not refuse', async () => {
     const root = await seeded();
     const view = withRootScope(root);
-    await view.put('r3:model:0', { ok: 1 });
-    expect(await root.get('r3:model:0')).toEqual({ ok: 1 });
+    await seedModelStep(view, 'r3', modelRecord(2, { text: 'through the view' }));
+    expect(JSON.stringify(await root.readRun('r3')), 'a write through the view is the root\'s').toContain('through the view');
   });
 });
 
 describe('one owner for the organization-space rule', () => {
-  it('isOrganizationKey and orgSpaceSql are exported, and agree with each other on SQLite', async () => {
-    const { isOrganizationKey, orgSpaceSql } = durable as unknown as {
-      isOrganizationKey: (id: string) => boolean;
-      orgSpaceSql: (col: string, ph: () => string, o?: { orgId?: string; outside?: boolean }) => { cond: string; params: unknown[] };
-    };
-    const s = new SqliteStorage(':memory:');
-    const db = (s as unknown as { db: { prepare(sql: string): { all(...a: unknown[]): Array<{ k: string }> } ; exec(sql: string): void } }).db;
-    db.exec('CREATE TABLE t (k TEXT)');
+  // `orgSpaceSql` (the SQL half of the rule) is removed with the key-prefix tables it tested (CHANGELOG: "Removed: the
+  // key-prefix helpers `orgSpaceSql`, `memoryPartitionOf` and `inMemoryPartition`"); the rule itself stays `isOrganizationKey`.
+  it('isOrganizationKey is the one rule: the lower-case `org:` space is an organization\'s, and no other spelling is', () => {
+    const { isOrganizationKey, parseOrganizationKey } = durable;
     const keys = ['org:acme:x', 'ORG:acme:x', 'org:🚀team:x', 'orgnotes', 'org', 'Org:y', 'org:'];
-    for (const k of keys) (db.prepare('INSERT INTO t (k) VALUES (?)') as unknown as { run(k: string): void }).run(k);
-    const inside = orgSpaceSql('k', () => '?');
-    const sqlInside = db.prepare(`SELECT k FROM t WHERE ${inside.cond} ORDER BY k`).all(...inside.params).map((r) => r.k);
-    expect(sqlInside).toEqual(keys.filter(isOrganizationKey).sort());
-    const outside = orgSpaceSql('k', () => '?', { outside: true });
-    const sqlOutside = db.prepare(`SELECT k FROM t WHERE ${outside.cond} ORDER BY k`).all(...outside.params).map((r) => r.k);
-    expect(sqlOutside).toEqual(keys.filter((k) => !isOrganizationKey(k)).sort());
-    const astral = orgSpaceSql('k', () => '?', { orgId: '🚀team' });
-    expect(db.prepare(`SELECT k FROM t WHERE ${astral.cond}`).all(...astral.params).map((r) => r.k)).toEqual(['org:🚀team:x']);
+    expect(keys.filter(isOrganizationKey)).toEqual(['org:acme:x', 'org:🚀team:x', 'org:']);
+    expect(parseOrganizationKey('org:🚀team:x')?.orgId).toBe('🚀team');
+    expect(parseOrganizationKey('ORG:acme:x')).toBeUndefined();
   });
 
-  it('SQLite adoptIntoOrg moves a root key spelled ORG:… (LIKE ignored case and counted it as already scoped)', async () => {
+  it('SQLite adoptIntoOrg moves a root run whose id is spelled ORG:… (LIKE ignored case and counted it as already scoped)', async () => {
     const s = new SqliteStorage(':memory:');
-    await s.runs.put('ORG:legacy:model:0', { v: 1 });
-    await s.runs.put('plain:model:0', { v: 2 });
+    await seedModelStep(s.runs, 'ORG:legacy', modelRecord(2, { text: 'legacy' }));
+    await seedModelStep(s.runs, 'plain', modelRecord(2));
     const r = await s.adoptIntoOrg!('acme', { allowUnregistered: true });
-    expect(await s.runs.get('org:acme:ORG:legacy:model:0')).toEqual({ v: 1 });
-    expect(await s.runs.get('ORG:legacy:model:0')).toBeUndefined();
+    const acme = withOrg(s.runs as never, 'acme') as any;
+    expect(JSON.stringify(await acme.readRun('ORG:legacy')), 'the run moved into the organization').toContain('legacy');
+    expect(await s.runs.readRun('ORG:legacy'), 'and left the root').toEqual([]);
     expect(r.alreadyScoped).toBe(0);
   });
 

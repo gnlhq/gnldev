@@ -6,8 +6,8 @@
 //   W2 … and when the process dies after the task ended and before its wake wrote anything (another
 //      process ends the task again, and that ending wakes the agent);
 //   W3 a task stopped for a human (its body's process died with no way to know whether the effect ran)
-//      is continued by the human's answer — the answer reaches the TASK, as its owner, and nobody else's
-//      answer does;
+//      is continued by the human's answer to the outcome question — not by an approval, and a stranger
+//      cannot reach it;
 //   W4 two tasks of one thread that end together wake the agent one after the other: no continuation
 //      answers from a history the other is still writing into.
 import { describe, it, expect, afterEach } from 'vitest';
@@ -15,6 +15,8 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { existsSync } from 'node:fs';
 import { mintCallId } from '../src/call-identity.js';
+import { pendingWork, declareInDoubtNotDone, storeLiveness, livenessFor, unbindLiveness } from '../src/index.js';
+import { SqliteStorage } from '../src/sqlite-storage.js';
 import { newStore, startNode, post, waitFor, stopNode, sleep, linesOf, effectCount, PG_BASE, type Node, type Store } from './detached/harness.js';
 
 const fixture = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'deferred-node.ts');
@@ -71,7 +73,7 @@ describe.each(kinds)('W1/W2 the agent is woken exactly once (%s)', (kind) => {
 });
 
 describe('W3 a task stopped for a human is continued by the human', () => {
-  it('W3: SIGKILL mid-body, no recover() — the task waits; a stranger cannot answer it; its owner cannot either (a question over a call that may already have happened is permission, d25 step 2); staff\'s approval runs it, once, and wakes the agent', { timeout: 60_000 }, async () => {
+  it('W3: SIGKILL mid-body, no recover() — the task waits on the outcome question; a stranger cannot answer it; an approval (even staff\'s) is not the answer; a person\'s "it did not run" runs it, once, and wakes the agent', { timeout: 60_000 }, async () => {
     const s = store();
     const env = { DF_TASK_MS: '1500', DF_SWEEP_MS: '200' };
     const a = await node(s, env);
@@ -89,17 +91,23 @@ describe('W3 a task stopped for a human is continued by the human', () => {
     await sleep(1_000);
     expect(effectCount(s), 'the stranger\'s answer ran the effect').toBe(0);
 
-    // The owner's own yes is refused: whether the effect already happened is not hers to say (approve, d25 step 2).
-    const owner = await post(b, '/chat', { runId: `task:w3:${gid('w3')}`, threadId: 'TW3', approvals: { [gid('w3')]: true } });
-    expect(owner.status, 'the owner approved a question over a call that may already have happened').not.toBe(200);
-    expect(await owner.clone().text()).toContain('ApprovalNotPermittedError');
+    // An approval answers "may it run?", not "did it already run?" — not even an authorised person's (K-1).
+    await post(b, '/chat', { runId: `task:w3:${gid('w3')}`, threadId: 'TW3', staff: true, approvals: { [gid('w3')]: true } });
     await sleep(1_000);
-    expect(effectCount(s), 'the owner\'s refused answer ran the effect').toBe(0);
+    expect(effectCount(s), 'an approval re-ran a call whose effect may already have happened').toBe(0);
 
-    // An authorised person's yes continues the task (as its owner) and wakes the agent.
-    const staff = await post(b, '/chat', { runId: `task:w3:${gid('w3')}`, threadId: 'TW3', staff: true, approvals: { [gid('w3')]: true } });
-    expect(staff.status, await staff.clone().text()).toBe(200);
-    await waitFor(() => done(b, `cont:w3:${gid('w3')}`), 20_000, 'the continuation after the approval');
+    // The answer to the outcome question, as `gnl pending` gives it: it did not run.
+    const storage = new SqliteStorage(s.where);
+    const live = livenessFor(storage.runs as any) ? undefined : await storeLiveness(storage.runs as any, { own: () => (storage as any).processLiveness?.() });
+    try {
+      const asked = (await pendingWork(storage.runs as any)).inDoubt.find((c) => c.runId === `task:w3:${gid('w3')}`);
+      expect(asked, 'gnl pending lists the task\'s call').toBeDefined();
+      expect(await declareInDoubtNotDone(storage.runs as any, asked!, { by: 'operator' })).toBe(true);
+    } finally {
+      if (live) { unbindLiveness(storage.runs as any); await live.close().catch(() => {}); }
+      await (storage as any).close?.();
+    }
+    await waitFor(() => done(b, `cont:w3:${gid('w3')}`), 20_000, 'the continuation after the answer');
     await sleep(1_000);
     expect(effectCount(s), 'side effects').toBe(1);
     expect(results(await thread(b, 'TW3')).length, 'result messages').toBe(1);

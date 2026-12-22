@@ -4,7 +4,7 @@
 // else names are compared.
 import { describe, it, expect } from 'vitest';
 import { randomBytes } from 'node:crypto';
-import { InMemoryJournal, listLog } from '@gnldev/durable';
+import { InMemoryJournal, readAuditPage } from '@gnldev/durable';
 import { roleAuth, signSubjectToken } from '@gnldev/auth';
 import { createRestApi } from '../src/index.js';
 
@@ -35,7 +35,7 @@ describe('audit actors', () => {
     expect((await post(endUser, '/runs/r-u/cancel', {})).status).toBe(200);
     expect((await post(staff, '/agents/a/run', { runId: 'r-s', prompt: 'hi' })).status).toBe(200);
     expect((await post(staff, '/runs/r-s/cancel', {})).status).toBe(200);
-    const byTarget = Object.fromEntries((await listLog(journal, '__audit__')).map((i: any) => [i.payload.target, i.payload.actor]));
+    const byTarget = Object.fromEntries((await readAuditPage(journal, { limit: 100 })).items.map((i) => [i.target, i.actor]));
     expect(byTarget['r-u']).toBe('ops');
     expect(byTarget['r-s']).toBe('operator:ops');
   });

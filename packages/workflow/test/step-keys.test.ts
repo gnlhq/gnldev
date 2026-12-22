@@ -13,19 +13,12 @@
 //
 // K1 = the case the panel reported; K2/K3 = siblings of the same invariant found while fixing it.
 import { describe, it, expect } from 'vitest';
-import { workflow, step, asStep, retry, isVoidStepRecord, type JournalLike } from '../src/index.js';
+import { workflow, step, asStep, retry, isVoidStepRecord } from '../src/index.js';
+import { storeJournal, stepRowOf } from './fixtures/store-journal.js';
+import { legacy018 } from '../../durable/test/legacy-018.js';
+import { served018 } from '../../durable/test/store/upgrade/fixture.js';
 
-function casJournal() {
-  const m = new Map<string, unknown>();
-  const j: JournalLike & { map: Map<string, unknown> } = {
-    map: m,
-    async get<T>(k: string) { return m.has(k) ? (structuredClone(m.get(k)) as T) : undefined; },
-    async put(k: string, v: unknown) { m.set(k, structuredClone(v)); },
-    async putIfAbsent(k: string, v: unknown) { if (m.has(k)) return false; m.set(k, structuredClone(v)); return true; },
-    async listKeys(p: string) { return [...m.keys()].filter((k) => k.startsWith(p)).sort(); },
-  };
-  return j;
-}
+const casJournal = storeJournal;
 
 describe('KEYS — one journal key per step use', () => {
   it("K1: a top-level step 'pay:check' and asStep('pay') with an inner 'check' are refused at build, naming the way through", () => {
@@ -150,18 +143,26 @@ describe('REPLAY — a replayed output equals the fresh one, for every value', (
   it('K2: isVoidStepRecord is true for what a void step stored, false for every value a step can return', async () => {
     const journal = casJournal();
     await workflow<number>().then(step('v', async () => undefined)).run(1, { runId: 'iv', journal });
-    expect(isVoidStepRecord(await journal.get('iv:wf:v'))).toBe(true);
+    expect(isVoidStepRecord((await stepRowOf(journal, 'iv', 'v'))?.output?.value)).toBe(true);
     const stored = casJournal();
     await workflow<number>().then(step('v', async () => ({ __gnlStepRecord: 'void' }))).run(1, { runId: 'iv2', journal: stored });
-    expect(isVoidStepRecord(await stored.get('iv2:wf:v'))).toBe(false);
+    const row = await stepRowOf(stored, 'iv2', 'v');
+    expect(row?.output, 'the step is recorded').toBeDefined();
+    expect(isVoidStepRecord(row?.output?.value)).toBe(false);
   });
 
   it('K3: an output written by 0.9.0 (plain value, no wrapper) still replays as itself', async () => {
-    const journal = casJournal();
-    journal.map.set('old:wf:flag', { __gnlVoid: true });
-    let runs = 0;
-    const wf = workflow<number>().then(step('flag', async () => { runs++; return 'fresh'; }));
-    expect(await wf.run(1, { runId: 'old', journal })).toEqual({ __gnlVoid: true });
-    expect(runs).toBe(0);
+    // A 0.18 key-value record, written by the real 0.18 package and moved onto the store by the upgrade (the store cannot write this shape).
+    const w = await served018(async (j) => {
+      const old = await (await legacy018()).load('workflow');
+      await old.workflow().then(old.step('flag', async () => 'then')).run(1, { runId: 'old', journal: j });
+      await j.put('old:wf:flag', { __gnlVoid: true }); // as 0.9.0 wrote it: the plain value, no wrapper
+    });
+    try {
+      let runs = 0;
+      const wf = workflow<number>().then(step('flag', async () => { runs++; return 'fresh'; }));
+      expect(await wf.run(1, { runId: 'old', journal: w.journal })).toEqual({ __gnlVoid: true });
+      expect(runs).toBe(0);
+    } finally { await w.close(); }
   });
 });

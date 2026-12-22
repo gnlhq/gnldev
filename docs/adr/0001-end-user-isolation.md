@@ -37,7 +37,7 @@ an option documented nowhere. Two review panels then measured what was left afte
    anyone who is not staff. A record that does not exist yet may be created.
 4. **One door per concern.** Chat and AG-UI are `surfaces` of `createRestApi`: they translate the
    wire format, and the API decides identity, organization and ownership. The standalone routes
-   refuse to start in production without `identity`. MCP takes its identity from the same provider
+   refuse to start without `identify` in every environment (K-8; this said "in production" until 0.19). MCP takes its identity from the same provider
    (`identityFromAuth`) and serves no caller it cannot place. MCP, chat, AG-UI and REST all scope an
    organization's storage through `scopeConfigToOrg`.
 5. **End users hold their own token, in the free tier.** `roleAuth({ endUsers })` verifies a token the

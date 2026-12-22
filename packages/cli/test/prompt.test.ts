@@ -113,7 +113,7 @@ describe('rendered lines fit the terminal', () => {
   const longItems = [
     { id: 'a', label: 'A person, on a screen, waiting for the answer', hint: 'a repeat can be turned into a question' },
     { id: 'b', label: 'A scheduler or a queue — nobody is watching', hint: 'nobody to ask, so a repeated payment is refused outright' },
-    { id: 'c', label: 'Money or stock moves, and a double is unacceptable', hint: 'the above, plus a run lock, input fingerprinting, tombstones' },
+    { id: 'c', label: 'Money or stock moves, and a double is unacceptable', hint: 'the above, plus a run lock, and input fingerprinting' },
   ];
 
   it.each([40, 60, 80, 120])('at %i columns every line is within the width', (width) => {

@@ -35,8 +35,8 @@ const app = createAguiRoute({
   journal: new SqliteStorage('runs.db').runs,
   agents: { support: { model: 'anthropic/claude-opus-4-8', tools, guard, maxSteps: 8 } },
 }, {
-  // Who is calling. In production the route refuses to start without this (see "identify" below).
-  // A visitor with no session is anonymous: answered on localhost / an IP and the names you list in
+  // Who is calling. Without this the route refuses to start, in every environment (see "identify" below).
+  // A visitor with no session is answered 401 unless you also pass `allowOpenAccess: true`; then it is anonymous: answered on localhost / an IP and the names you list in
   // `allowedHosts`, and only from this machine's pages unless you pass `allowCrossSite: true`.
   // With end users, prefer `aguiSurface()` on createRestApi: the API's auth decides it for you.
   identify: async (req): Promise<Principal | undefined> => {
@@ -79,8 +79,9 @@ spec](https://github.com/ag-ui-protocol/ag-ui) are marked with comments in `type
 the API's auth decides identity, organization and ownership:
 `createRestApi(config, { auth, surfaces: [aguiSurface()] })`. `aguiSurface({ path })` changes the
 path. The standalone `createAguiRoute` below is for a host that authenticates the request itself; in
-production it refuses to start without `identify` (which may answer `undefined` for a visitor with no
-session: that visitor is anonymous, with the checks below).
+every environment it refuses to start without `identify` (or `allowOpenAccess: true`). A visitor with no
+session — `identify` answered `undefined` — is answered 401; `allowOpenAccess: true` next to `identify` serves
+such visitors as anonymous, with the checks below.
 
 ## API
 - `createAguiRoute(config, opts?)` — a single-endpoint Hono router from `@gnldev/durable`'s `CreateGnlConfig`:
@@ -99,7 +100,7 @@ session: that visitor is anonymous, with the checks below).
 ### A request with no identity: what the route refuses
 
 A request carries an identity when `identify` resolved a caller for it. One that did not — the route has
-no `identify`, or `identify` answered nothing for it — has no identity to check, so it is refused what a
+no `identify`, or `identify` answered nothing for it — has no identity to check. The route serves it only with `allowOpenAccess: true`, and then it is refused what a
 REST API with no auth refuses — the same two checks, from the same `@gnldev/auth` functions (`doorGate`):
 
 - a request addressed by a name other than `localhost`, a `*.localhost` name or an IP address → 403
@@ -254,7 +255,7 @@ All eight are `CALLER_CONFLICT_CODES` in `@gnldev/durable`, and this route retur
 | `run_actor_mismatch` | Started by one actor, re-used by another — the first is frozen into the input, first-wins. |
 | `thread_owner_mismatch` | The `resourceId` and the `threadId` belong to different people; nothing was appended. |
 | `run_target_mismatch` | That id was started for another agent, workflow, network or batch item — `detail.startedFor` says which. |
-| `run_swept` | Retention deleted the record; a `${runId}:swept` tombstone says it existed. |
+| `run_swept` | Retention deleted the record; a tombstone (keyed by a digest of the id) says it existed. |
 | `batch_plan_mismatch` | A `batchId` carries one plan, and these items are not it. |
 
 **Blocked — the request is right, the moment is not.** The three 409s carry `resumable: true`:

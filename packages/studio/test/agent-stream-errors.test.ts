@@ -26,7 +26,7 @@ describe('/agents/:name/stream — error taxonomy parity with /agents/:name/run 
     const err = new RunLimitExceededError("run 'r1' exceeded the maxTokens limit (20) with 30 tokens", {
       kind: 'maxTokens', value: 30, limit: 20,
     });
-    const app = createStudioApp({ reader: journal, gnl: runnerThatThrowsOnStream(err) });
+    const app = createStudioApp({ allowOpenAccess: true, reader: journal, gnl: runnerThatThrowsOnStream(err) });
 
     const res = await call(app, '/api/agents/flaky/stream', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId: 'r1', prompt: 'hi' }),
@@ -42,7 +42,7 @@ describe('/agents/:name/stream — error taxonomy parity with /agents/:name/run 
 
   it('an error runErrorResponse does NOT recognize keeps the old flat 400 (unchanged fallback)', async () => {
     const journal = new InMemoryJournal();
-    const app = createStudioApp({ reader: journal, gnl: runnerThatThrowsOnStream(new Error('boom')) });
+    const app = createStudioApp({ allowOpenAccess: true, reader: journal, gnl: runnerThatThrowsOnStream(new Error('boom')) });
 
     const res = await call(app, '/api/agents/flaky/stream', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId: 'r2', prompt: 'hi' }),
@@ -80,7 +80,7 @@ describe('/agents/:name/{run,stream} — a runId re-used on another thread', () 
 
   for (const route of ['/api/agents/flaky/run', '/api/agents/flaky/stream']) {
     it(`${route} → 409 + code=run_thread_mismatch + detail (NOT a flat 400)`, async () => {
-      const app = createStudioApp({ reader: new InMemoryJournal(), gnl: runnerThatThrows(mismatch()) });
+      const app = createStudioApp({ allowOpenAccess: true, reader: new InMemoryJournal(), gnl: runnerThatThrows(mismatch()) });
 
       const res = await call(app, route, {
         method: 'POST', headers: { 'content-type': 'application/json' },

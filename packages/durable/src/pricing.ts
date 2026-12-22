@@ -1,17 +1,9 @@
 // Approximate model pricing table ($/1M tokens). The user can override it (getRunCost opts.pricing).
 import type { Journal } from './journal.js';
-import { orgParentOf } from './organization.js';
+import { scopeOf } from './store-scope.js';
+import type { ModelPricing } from './contract/store-shapes.js';
+export type { ModelPricing } from './contract/store-shapes.js';
 
-export interface ModelPricing {
-  inputPer1M: number;
-  outputPer1M: number;
-  cachedInputPer1M?: number;
-  /**
-   * Cache WRITE rate. Without it a written token is billed at `inputPer1M`. Anthropic: 1.25x input for
-   * the 5-minute TTL (the rows below), 2x for 1 hour; OpenAI GPT-5.6+: 1.25x (30 min), 2.5x (12 h).
-   */
-  cacheWritePer1M?: number;
-}
 
 /**
  * List prices in USD per 1M tokens, transcribed from the vendors' own pricing pages on 2026-08-18:
@@ -37,7 +29,7 @@ export interface ModelPricing {
  *
  * These are list prices: they ignore batch (-50%), data-residency (1.1x) and negotiated discounts, and
  * they go stale when a vendor changes them. For billing, override with `getRunCost({ pricing })` or the
- * journal's `__pricing__` document rather than trusting this.
+ * store's pricing document (`gnl pricing`, Studio's Pricing page) rather than trusting this.
  */
 export const DEFAULT_PRICING: Record<string, ModelPricing> = {
   // ── Anthropic ────────────────────────────────────────────────────────────────
@@ -97,25 +89,62 @@ export interface PricingDoc {
   replace?: boolean;
 }
 
-/** The journal key for the pricing document — invisible to parseJournalKey (same pattern as policy/budget). */
+/** The record key of the pricing document: one row of `ext_records` `registry:pricing` (the root's, `org_id` '') on the store. */
 export const PRICING_KEY = '__pricing__';
 
-/** Reads the pricing document from the journal LIVE (undefined if absent — caller falls back to DEFAULT_PRICING). */
+const NAMESPACE = 'registry:pricing';
+
+/**
+ * Reads the pricing document LIVE (undefined if absent — caller falls back to DEFAULT_PRICING).
+ *
+ * The document is written at the root (Studio and the CLI both require an unbound platform admin), so the
+ * read of an organization-scoped journal tries the organization's own row first and then the root's: a global
+ * table stays reachable from inside a scope while a per-organization override still wins. A journal with no
+ * port is refused (StorePortMissingError).
+ */
 export async function readPricing(journal: Partial<Journal>): Promise<PricingDoc | undefined> {
-  if (typeof journal.get !== 'function') return undefined;
-  const own = await journal.get<PricingDoc>(PRICING_KEY);
-  if (own) return own;
-  // An organization-scoped journal prefixes every key, so a document written at the root — which is
-  // where Studio and the CLI write it, both requiring an unbound platform admin — is invisible from
-  // inside a scope. Falling back to the parent makes the global table reachable while leaving room for
-  // a per-organization override to win: the scoped read is tried first.
-  const parent = orgParentOf(journal);
-  return typeof parent?.get === 'function' ? parent.get<PricingDoc>(PRICING_KEY) : undefined;
+  const s = await scopeOf(journal, 'readPricing');
+  return s.store.system.readPricing<PricingDoc>(s.at);
 }
 
-/** Effective pricing table: journal `__pricing__` (if present) > DEFAULT_PRICING (fallback). */
+/**
+ * The document of the journal's OWN scope with the revision it was read at (the compare-and-set operand of
+ * `gnl pricing set`); no fallback to the root. undefined if there is none. @internal — plumbing for the CLI.
+ */
+export async function readPricingRecord(journal: unknown): Promise<{ readonly doc: PricingDoc; readonly rev: number } | undefined> {
+  const s = await scopeOf(journal, 'readPricingRecord');
+  const r = await s.store.owners.getRecord<PricingDoc>({ ...s.at, namespace: NAMESPACE, key: PRICING_KEY });
+  return r === undefined ? undefined : { doc: r.value, rev: r.rev };
+}
+
+/** Replaces the pricing document of the journal's scope. @internal — Studio's `PUT /pricing`. */
+export async function writePricing(journal: unknown, doc: PricingDoc): Promise<void> {
+  const s = await scopeOf(journal, 'writePricing');
+  await s.store.owners.putRecord({ ...s.at, namespace: NAMESPACE, key: PRICING_KEY, value: doc });
+}
+
+/**
+ * The write of a read-modify-write, atomic: with the `seenRev` of `readPricingRecord` the row is replaced only if
+ * it is still at that revision; with none, it is created only if it is still absent. false: another writer got
+ * there first and nothing was written. @internal — `gnl pricing set` / `rm`.
+ */
+export async function writePricingIfUnchanged(journal: unknown, doc: PricingDoc, seenRev: number | undefined): Promise<boolean> {
+  const s = await scopeOf(journal, 'writePricingIfUnchanged');
+  const at = { ...s.at, namespace: NAMESPACE, key: PRICING_KEY, value: doc };
+  if (seenRev === undefined) return (await s.store.owners.appendRecord(at)) === 'inserted';
+  return (await s.store.owners.putRecordIfRev({ ...at, seenRev })).outcome === 'written';
+}
+
+/** Effective pricing table: the stored pricing document (if present) > DEFAULT_PRICING (fallback). */
 export async function effectivePricingTable(journal: Partial<Journal>): Promise<Record<string, ModelPricing>> {
-  const doc = await readPricing(journal);
+  return pricingTableOf(await readPricing(journal));
+}
+
+/**
+ * The table a pricing document makes: its models layered over DEFAULT_PRICING (or alone with `replace`), the shipped
+ * table without one. @internal — the 0.18 upgrade prices a run by the document it reads from 0.18's own tables.
+ */
+export function pricingTableOf(doc: PricingDoc | undefined): Record<string, ModelPricing> {
   if (!doc?.models) return DEFAULT_PRICING;
   // Layered, not replaced — see PricingDoc.replace for why that is the safe default.
   return doc.replace ? doc.models : { ...DEFAULT_PRICING, ...doc.models };

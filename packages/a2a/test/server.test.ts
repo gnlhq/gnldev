@@ -27,7 +27,7 @@ function mkServer(opts: { identify?: boolean; calls?: { n: number } } = {}) {
         guard: async () => ({ action: 'require-approval' as const, reason: 'big amount' }),
       },
     },
-  } as never, opts.identify ? { identify } : {});
+  } as never, { allowOpenAccess: true, ...(opts.identify ? { identify } : {}) });
   return { serve, executed, journal };
 }
 

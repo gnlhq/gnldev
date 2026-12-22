@@ -3,12 +3,19 @@
 // 'write', is validated before the lab is called, and is audited without what the person wrote — the
 // expectation, a corrected working memory, the tool results they typed. Its result is kept under the
 // run, so whatever deletes the run deletes it. Then the same routes over the real lab, end to end.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, purgeRun, withOrg } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, purgeRun, withOrg, completeRunOnStore, recordsOf } from '@gnldev/durable';
+import { scopeOf } from '../../durable/src/store-scope.js';
+import { seedModelStep } from '../../durable/test/store-seed.js';
+import { dumpHits } from '../../durable/test/store/erasure/fixture.js';
 import { createStudioApi, type StudioLab } from '../src/server.js';
 import { call } from './call.js';
 import { studioLab } from '../../lab/src/index.js';
 import { windowMemory, agentModel, recordThread, call as toolCall, final, text, tools } from '../../lab/test/thread-fixtures.js';
+
+// ONE copy of durable: the journal this file makes, the helper that admits on it and the server that reads it must all
+// share one store link, so `@gnldev/durable` is the source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const authProvider = {
   authenticate: (req: Request) => {
@@ -24,12 +31,16 @@ const AS = { acme: { authorization: 'Bearer acme' }, globex: { authorization: 'B
 const post = (app: any, path: string, body: unknown, headers: Record<string, string> = {}) =>
   call(app, path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
 
+/** A completed run of `org` on the store, a turn of `thread`: admitted for `support`, its model step answered, its input frozen, then ended. */
 async function seeded() {
   const j = new InMemoryJournal();
-  for (const [org, run, thread] of [['acme', 'r-acme', 't-acme'], ['globex', 'r-globex', 't-globex']] as const) {
-    await j.put(`org:${org}:${run}:input`, { prompt: 'Ship my order.', agent: 'support', threadId: thread, at: 1 });
-    await j.put(`org:${org}:${run}:model:0`, { content: [{ type: 'text', text: 'ok' }], finishReason: 'stop', usage: { inputTokens: { total: 10 }, outputTokens: { total: 1 } } });
-    await j.put(`org:${org}:${run}:outcome`, { status: 'completed', at: 3 });
+  for (const [org, runId, threadId] of [['acme', 'r-acme', 't-acme'], ['globex', 'r-globex', 't-globex']] as const) {
+    const scoped = withOrg(j, org);
+    const epoch = await seedModelStep(scoped, runId, { content: [{ type: 'text', text: 'ok' }], finishReason: 'stop', usage: { inputTokens: 10, outputTokens: 1, totalTokens: 11 } },
+      { end: 'open', entityName: 'support', threadId });
+    const s = await scopeOf(scoped, 'seeded');
+    expect(await s.store.messages.freezeInput({ ...s.at, runId, attemptEpoch: epoch, freeze: { input: { prompt: 'Ship my order.' }, origin: 'host' } } as never)).toBe('frozen');
+    await completeRunOnStore(scoped, runId, epoch);
   }
   return j;
 }
@@ -84,7 +95,7 @@ describe('the thread diagnosis routes', () => {
     expect((await go({ model: 'pricey' })).status).toBe(400);
     expect((await post(app, '/lab/thread', { runId: 'r-globex', model: 'cheap/model', expect: EXPECT }, AS.acme)).status).toBe(404);
     expect(asked).toEqual([]);
-    const off = createStudioApi({ reader: await seeded() });
+    const off = createStudioApi({ allowOpenAccess: true, reader: await seeded() });
     expect((await post(off, '/lab/thread', { runId: 'r-acme', model: 'cheap/model', expect: EXPECT })).status).toBe(501);
     expect((await call(off, '/lab/thread-plan?threadId=t-acme&model=cheap/model')).status).toBe(501);
   });
@@ -109,10 +120,13 @@ describe('the thread diagnosis routes', () => {
     expect(kept[0]).toMatchObject({ kind: 'thread', target: 'r-acme', request: { overrides: 1, answers: 0 } });
     expect(JSON.stringify(kept[0].request)).not.toContain('AYSE-PRIVATE-OVERRIDE');
     expect(await list(AS.globex)).toEqual([]);
-    expect((await j.listKeys('org:acme:r-acme:derived:lab:exp:thread:')).length).toBe(1);
+    // The kept result is the organization's `lab:exp` record labelled with the run, and it holds the lab's answer.
+    expect((await recordsOf(withOrg(j, 'acme') as never, 'lab test').listRecords('lab:exp', 'thread:r-acme:')).length).toBe(1);
+    const store = (await scopeOf(j, 'lab test')).store;
+    expect(Object.keys(await dumpHits(store as never, 'AYSE-PRIVATE-WM')).length, 'the lab\'s answer is on the store before the purge').toBeGreaterThan(0);
     await purgeRun(withOrg(j, 'acme') as any, 'r-acme');
     expect(await list(AS.acme)).toEqual([]);
-    expect(JSON.stringify([...(j as any).store.entries()])).not.toMatch(/AYSE-PRIVATE/);
+    expect(await dumpHits(store as never, 'AYSE-PRIVATE'), 'no table of the store holds the person\'s text after the purge').toEqual({});
   });
 
   it('corrections reach the lab; the audit and the kept request name the parts, never the text', async () => {
@@ -151,7 +165,7 @@ describe('the thread diagnosis routes', () => {
     const trap = tools() as any;
     for (const k of Object.keys(trap)) trap[k] = { ...trap[k], execute: async () => { throw new Error('the lab ran a tool'); } };
     const lab = studioLab({ config: { agents: { shop: { tools: trap } } }, models: { cheap: agentModel(ships) }, pricing: { cheap: { inputPer1M: 1, outputPer1M: 4 } } });
-    const app = createStudioApi({ reader: journal, lab });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, lab });
     const plan = await (await call(app, '/lab/thread-plan?threadId=t&model=cheap&trials=6')).json();
     expect(plan.turns.map((t: any) => [t.turn, t.class, t.diagnosable])).toEqual([[1, 'completed', true], [2, 'completed', true]]);
     expect(plan.turns[1].experiments.plan).toMatchObject({ trials: 6, underpowered: true });

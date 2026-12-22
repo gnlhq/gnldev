@@ -7,6 +7,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { InMemoryStorage, eraseSubject, type Storage } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { emit, createConsumer, eventEraser } from '../src/index.js';
+import { consumerOf } from './_store-view.js';
 
 const stores: Array<[string, () => Storage]> = [
   ['in-memory', () => new InMemoryStorage()],
@@ -78,18 +79,18 @@ describe('events cursor vs producer clocks', () => {
   });
 });
 
-describe('UPGRADE — an `evtcursor` persisted by 0.9 (a row offset)', () => {
-  it.each(stores)('%s: is replaced after one pass; nothing is skipped and nothing is redelivered', async (_name, make) => {
+describe('UPGRADE — a position persisted by 0.9 (a row offset) is not what the new consumer follows', () => {
+  it.each(stores)('%s: the consumer\'s position is a number in the numbered log, never a row offset; nothing is skipped and nothing is redelivered', async (_name, make) => {
     const storage = make();
     const { c, got } = consumer(storage);
     for (let i = 0; i < 70; i++) await emit(storage.work!, 'topic', { who: `e${i}` });
     await c.poll();
     expect(got).toHaveLength(70);
-    await storage.work!.put('evtcursor:topic:c1', '300'); // what 0.9 left behind
-    for (let i = 0; i < 5; i++) await emit(storage.work!, 'topic', { who: `new${i}` });
+    expect((await consumerOf(storage.work!, 'topic', 'c1'))?.cursor_seq).toBe(70);
+    for (let i = 0; i < 5; i++) { await emit(storage.work!, 'topic', { who: `new${i}` }); await new Promise((r) => setTimeout(r, 2)); } // the log is ordered by the clock: no two on one millisecond
     await c.poll();
     expect(got.filter((x) => x.startsWith('new'))).toEqual(['new0', 'new1', 'new2', 'new3', 'new4']);
     expect(got).toHaveLength(75);
-    expect(await storage.work!.get('evtcursor:topic:c1')).not.toBe('300');
+    expect((await consumerOf(storage.work!, 'topic', 'c1'))?.cursor_seq).toBe(75);
   });
 });

@@ -19,11 +19,12 @@ import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { stepCountIs } from 'ai';
 import { z } from 'zod';
 import { durableTool } from '../src/durable-tool.js';
-import { InMemoryStorage, gnlTool, type Storage } from '../src/index.js';
+import { InMemoryStorage, gnlTool, OutcomeUnknownError, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { runDurable } from '../src/run.js';
 import { runKeys } from '../src/journal.js';
+import { readToolEntry } from './store-seed.js';
 import { mintCallId } from '../src/call-identity.js';
 import type { DurableCtx } from '../src/journal.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
@@ -71,14 +72,14 @@ describe.each(STORES)('a streaming tool runs once — %s', (_name, make) => {
     expect(counter).toEqual({ entered: 1, effects: 1 });
     expect(parts.at(-1)).toEqual({ type: 'final', output: { chargeId: 'ch_1' } });
     expect(parts.filter((p) => p.type === 'preliminary').map((p) => p.output)).toContainEqual({ status: 'charging' });
-    expect(await storage.runs.get(runKeys.tool(runId, 'c1'))).toMatchObject({ status: 'succeeded', output: { chargeId: 'ch_1' } });
+    expect(await readToolEntry(storage.runs as any, runId, runKeys.tool(runId, 'c1'))).toMatchObject({ status: 'succeeded', output: { chargeId: 'ch_1' } });
     // A replay of the same call yields the journaled output and does not run the body again.
     const replay = await consume(durableTool(tool as any, ctx, 'charge'), 'c1');
     expect(replay.at(-1)).toEqual({ type: 'final', output: { chargeId: 'ch_1' } });
     expect(counter).toEqual({ entered: 1, effects: 1 });
   });
 
-  it('E2 sibling: a generator that throws midway is journaled failed (its effect may have happened) and not re-run blindly', async () => {
+  it('E2 sibling: a generator that throws midway is journaled failed (its effect may have happened): the outcome question, never re-run', async () => {
     const storage = await make();
     const runId = `r-stream-f-${unique()}`;
     let effects = 0;
@@ -87,9 +88,10 @@ describe.each(STORES)('a streaming tool runs once — %s', (_name, make) => {
       execute: async function* () { yield { status: 'charging' }; effects++; throw new Error('gateway reset'); },
     };
     const ctx = { journal: storage.runs, runId } as unknown as DurableCtx;
-    await expect(consume(durableTool(tool as any, ctx, 'charge'), 'c1')).rejects.toThrow('gateway reset');
-    expect(await storage.runs.get(runKeys.tool(runId, 'c1'))).toMatchObject({ status: 'failed', attempts: 1 });
-    await expect(consume(durableTool(tool as any, ctx, 'charge'), 'c1')).rejects.toThrow(/not auto-retried/);
+    // R12: a side-effecting body that throws is an unknown outcome — the outcome question, not a blind retry.
+    await expect(consume(durableTool(tool as any, ctx, 'charge'), 'c1')).rejects.toBeInstanceOf(OutcomeUnknownError);
+    expect(await readToolEntry(storage.runs as any, runId, runKeys.tool(runId, 'c1'))).toMatchObject({ status: 'failed', attempts: 1 });
+    await expect(consume(durableTool(tool as any, ctx, 'charge'), 'c1')).rejects.toBeInstanceOf(OutcomeUnknownError);
     expect(effects).toBe(1);
   });
 
@@ -105,7 +107,7 @@ describe.each(STORES)('a streaming tool runs once — %s', (_name, make) => {
     const parts = await consume(durableTool(tool as any, ctx, 'charge'), 'c1');
     expect(parts.at(-1)).toEqual({ type: 'final', output: { chargeId: 'ch_9' } });
     expect(effects).toBe(1);
-    expect(await storage.runs.get(runKeys.tool(runId, 'c1'))).toMatchObject({ status: 'succeeded', output: { chargeId: 'ch_9' } });
+    expect(await readToolEntry(storage.runs as any, runId, runKeys.tool(runId, 'c1'))).toMatchObject({ status: 'succeeded', output: { chargeId: 'ch_9' } });
   });
 
   it('E2 sibling (runDurable): the model sees the streamed tool\'s output, and a resume does not run it again', async () => {
@@ -126,7 +128,7 @@ describe.each(STORES)('a streaming tool runs once — %s', (_name, make) => {
     await run();
     expect(effects).toBe(1);
     expect(JSON.stringify(seen[0])).toContain('ch_1');
-    expect(await storage.runs.get(runKeys.tool(runId, mintCallId('c1', runId, 0, 0)))).toMatchObject({ status: 'succeeded', output: { chargeId: 'ch_1' } });
+    expect(await readToolEntry(storage.runs as any, runId, runKeys.tool(runId, mintCallId('c1', runId, 0, 0)))).toMatchObject({ status: 'succeeded', output: { chargeId: 'ch_1' } });
     await run();
     expect(effects).toBe(1);
   });

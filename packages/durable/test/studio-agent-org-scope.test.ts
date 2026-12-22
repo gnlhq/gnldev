@@ -5,8 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import { createStudioApi } from '../../studio/src/server.js';
 import { createStudioRunner } from '../../studio/src/runner.js';
-import { InMemoryJournal } from '../src/journal.js';
-import { createGnl } from '../src/registry.js';
+import { InMemoryJournal, createGnl } from '@gnldev/durable';
 import { createMockModel, finalTextResult } from './mock.js';
 import { roleAuth } from '../../studio/src/auth.js';
 import { call } from './call.js';

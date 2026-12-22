@@ -17,10 +17,33 @@ import { runDurable } from '../src/run.js';
 import { purgeThread } from '../src/retention.js';
 import { durableTools } from '../src/durable-tool.js';
 import { readIncidents } from '../src/incidents.js';
-import { semKey, semTombKey } from '../src/semantic-dup.js';
 import type { SemDupRecord } from '../src/semantic-dup.js';
 import { mintCallId } from '../src/call-identity.js';
+import { scopeOf } from '../src/store-scope.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
+import { semRecordsOnStore, setSideColumns, callRecordOnStore, ageSideRows } from './store-side-rows.js';
+import { keyedDigest } from '../src/side-rows.js';
+import { engineOf } from '../src/store/port.js';
+import { argsHash } from '../src/hash.js';
+
+/** A table of the store, every row (a semantic ruling is a `semantic_pairs` row of kind 'tomb'; a semantic record a `sem` row of `call_claims`). */
+async function rowsIn(journal: object, table: string): Promise<Array<Record<string, unknown>>> {
+  const e: any = engineOf((await scopeOf(journal, 'semantic-dup')).store);
+  return e.family === 'sql' ? (await e.query(`SELECT * FROM ${e.dialect.table(table)}`, [])).rows : await e.coll(table).find({}).toArray();
+}
+const tombRows = async (journal: object) => (await rowsIn(journal, 'semantic_pairs')).filter((r) => r.kind === 'tomb');
+const semClaimRows = async (journal: object) => (await rowsIn(journal, 'call_claims')).filter((r) => r.kind === 'sem');
+/** The call record of provider call `pid` of run `runId` (the store's row), asserted to exist. */
+async function callOf(journal: object, runId: string, pid: string): Promise<any> {
+  const r = (await callRecordOnStore(journal, runId, mintCallId(pid, runId, 0, 0)))?.record;
+  expect(r, `setup: ${runId}'s call ${pid} has its record on the store`).toBeDefined();
+  return r;
+}
+/** The ruling "these two argument hashes are different work", written as the approval path writes it. */
+async function ruleDifferent(journal: object, threadId: string, toolName: string, a: string, b: string): Promise<void> {
+  const cs = await scopeOf(journal, 'semantic-dup');
+  await cs.store.toolCalls.recordSemanticTomb({ ...cs.at, threadId, toolName, priorDigest: keyedDigest(cs, a), newDigest: keyedDigest(cs, b), byCallRef: 'c-planted' } as never);
+}
 
 /** The GNL id of the provider id `pid` the mock model gives at step 0 of run `runId` (what the journal keys by). */
 const gid = (pid: string, runId: string) => mintCallId(pid, runId, 0, 0);
@@ -90,9 +113,9 @@ describe('FAZ-6 end-to-end flow', () => {
     // r1: "create product ABC"
     await runDurable(base(journal, 'r1', { model: model('createProduct', 'call-1', { sku: 'ABC', note: 'first' })(), tools, threadId: 'th-A', limits }) as any);
     expect(counter.n).toBe(1);
-    const semKeys = await journal.listKeys('xthr:th-A:sem-');
-    expect(semKeys).toHaveLength(1);
-    const rec = await journal.get<SemDupRecord>(semKeys[0]!);
+    const semRecs = await semRecordsOnStore(journal, 'th-A', 'createProduct');
+    expect(semRecs).toHaveLength(1);
+    const rec: SemDupRecord | undefined = semRecs[0];
     expect(rec).toMatchObject({ v: 1, toolName: 'createProduct', embedModelId: 'e2e-model', identity: { sku: 'abc' }, firstToolCallId: gid('call-1', 'r1') });
     expect(rec!.vecB64).toBeTruthy();
     expect(rec!.canonical).toBe('createProduct: abc');
@@ -102,7 +125,7 @@ describe('FAZ-6 end-to-end flow', () => {
     const r2model = model('createProduct', 'call-2', { sku: ' abc ', note: 'forgot, again' }); // proof of trim + case-fold normalization
     await runDurable(base(journal, 'r2', { model: r2model(), tools, threadId: 'th-A', limits }) as any);
     expect(counter.n).toBe(1); // NOT fired — a question was asked instead
-    const susRec = await journal.get<any>(`r2:tool:${gid('call-2', 'r2')}`);
+    const susRec = await callOf(journal, 'r2', 'call-2');
     expect(susRec.status).toBe('suspended');
     expect(susRec.output.__gnl_suspend.reason).toContain('earlier in this conversation'); // d25 P5/16: the question names where, not an internal call id
     expect(susRec.output.__gnl_suspend.reason).not.toContain('call-1');
@@ -113,14 +136,13 @@ describe('FAZ-6 end-to-end flow', () => {
     // approval: the human said "do it anyway" → it runs, and a 'different work' tombstone is born
     await runDurable(base(journal, 'r2', { model: r2model(), tools, threadId: 'th-A', limits, approvals: { 'call-2': true } }) as any);
     expect(counter.n).toBe(2);
-    const tombs = await journal.listKeys('xthr:th-A:semtomb-');
-    expect(tombs).toHaveLength(1);
+    expect(await tombRows(journal)).toHaveLength(1);
 
     // r3: the SAME arguments as r2 → now LAYER 3's exact-hash marker catches it (deterministic
     // beats probabilistic: the semantic gate is never reached, the question belongs to layer 3):
     await runDurable(base(journal, 'r3', { model: model('createProduct', 'call-3', { sku: ' abc ', note: 'forgot, again' })(), tools, threadId: 'th-A', limits }) as any);
     expect(counter.n).toBe(2);
-    const r3rec = await journal.get<any>(`r3:tool:${gid('call-3', 'r3')}`);
+    const r3rec = await callOf(journal, 'r3', 'call-3');
     expect(r3rec.status).toBe('suspended');
     expect(r3rec.output.__gnl_suspend.reason).toContain('identical arguments'); // the exact layer's voice, not the semantic one's
 
@@ -139,14 +161,15 @@ describe('FAZ-6 end-to-end flow', () => {
     await runDurable(base(journal, 't1', { model: model('createProduct', 'c1', argsA)(), tools, threadId: 'th-T', limits }) as any);
     // Plant the tombstone by hand, as if a human had already ruled this pair 'different work'
     // (the same key the approval path writes):
-    const { argsHash } = await import('../src/hash.js');
-    await journal.put(semTombKey('th-T', 'createProduct', argsHash(argsA), argsHash(argsB)), { at: 1 });
+    expect(await tombRows(journal), 'setup: no ruling yet').toEqual([]);
+    await ruleDifferent(journal, 'th-T', 'createProduct', argsHash(argsA), argsHash(argsB));
+    expect(await tombRows(journal), 'setup: the ruling is on the store').toHaveLength(1);
     await runDurable(base(journal, 't2', { model: model('createProduct', 'c2', argsB)(), tools, threadId: 'th-T', limits }) as any);
     expect(counter.n).toBe(2); // no question — this pair had already been ruled on
     // A third variant with no tombstone is still asked about (a tombstone covers a PAIR, not a blanket):
     await runDurable(base(journal, 't3', { model: model('createProduct', 'c3', { sku: 'T-1', note: 'third' })(), tools, threadId: 'th-T', limits }) as any);
     expect(counter.n).toBe(2);
-    expect((await journal.get<any>(`t3:tool:${gid('c3', 't3')}`)).status).toBe('suspended');
+    expect((await callOf(journal, 't3', 'c3')).status).toBe('suspended');
   });
 
   it('replaying the same runId never reaches the semantic gate, so the embedding is not paid for twice', async () => {
@@ -255,7 +278,7 @@ describe('FAZ-6 decision gates (score alone never decides)', () => {
     // cancel:false + the same orderId (different hash) = a real duplicate candidate → suspend
     await runDurable(base(journal, 'd3', { model: model('refund', 'c3', { orderId: 'O-1', cancel: false, note: 'w' })(), tools, threadId: 'th-D', limits }) as any);
     expect(counter.n).toBe(2);
-    expect((await journal.get<any>(`d3:tool:${gid('c3', 'd3')}`)).status).toBe('suspended');
+    expect((await callOf(journal, 'd3', 'c3')).status).toBe('suspended');
   });
 
   it('the magnitude gate: identity equal + amount different → a suspend that says "amounts differ"', async () => {
@@ -272,7 +295,7 @@ describe('FAZ-6 decision gates (score alone never decides)', () => {
     await runDurable(base(journal, 'a1', { model: model('charge', 'c1', { orderId: 'O-9', amount: 99.9 })(), tools, threadId: 'th-M', limits }) as any);
     await runDurable(base(journal, 'a2', { model: model('charge', 'c2', { orderId: 'O-9', amount: 9990 })(), tools, threadId: 'th-M', limits }) as any);
     expect(counter.n).toBe(1);
-    const rec = await journal.get<any>(`a2:tool:${gid('c2', 'a2')}`);
+    const rec = await callOf(journal, 'a2', 'c2');
     expect(rec.status).toBe('suspended');
     expect(rec.output.__gnl_suspend.reason).toContain('amounts differ');
   });
@@ -289,11 +312,10 @@ describe('FAZ-6 fail-open, stamps and lifecycle', () => {
     await runDurable(base(journal, 'f2', { model: model('createProduct', 'c2', { sku: 'B' })(), tools, threadId: 'th-F', limits }) as any);
     await runDurable(base(journal, 'f3', { model: model('createProduct', 'c3', { sku: 'C' })(), tools, threadId: 'th-F', limits }) as any);
     expect(counter.n).toBe(3); // no work was blocked
-    const rec = await journal.get<SemDupRecord>(semKey('th-F', 'createProduct', (await journal.listKeys('xthr:th-F:sem-'))[0]!.split('-').pop()!));
-    // the records exist, but carry no vector:
-    const keys = await journal.listKeys('xthr:th-F:sem-');
-    expect(keys.length).toBe(3);
-    for (const k of keys) expect((await journal.get<SemDupRecord>(k))!.vecB64).toBeUndefined();
+    // the records exist, but carry no vector (a call-mode call's semantic records are the store's side rows, B4 S2.2 (c)):
+    const recs = await semRecordsOnStore(journal, 'th-F', 'createProduct');
+    expect(recs.length).toBe(3);
+    for (const r of recs) expect(r.vecB64).toBeUndefined();
     // the third consecutive failure → one outage incident (inside f3's run)
     const inc3 = await readIncidents(journal, 'f3');
     expect(inc3.some((i) => i.source === 'semantic-guard' && String(i.message).includes('failed repeatedly'))).toBe(true);
@@ -305,20 +327,27 @@ describe('FAZ-6 fail-open, stamps and lifecycle', () => {
     const limits = semLimits(fakeEmbed(), 'model-B');
     const tools = { createProduct: { sideEffect: true, semanticIdentity: { keys: ['sku'] }, execute: async () => { counter.n++; return { ok: 1 }; } } };
     await runDurable(base(journal, 'm1', { model: model('createProduct', 'c1', { sku: 'S' })(), tools, threadId: 'th-V', limits }) as any);
-    // corrupt the record's stamp to 'model-A', as if the model had been swapped
-    const k = (await journal.listKeys('xthr:th-V:sem-'))[0]!;
-    const rec = await journal.get<SemDupRecord>(k);
-    await journal.put(k, { ...rec, embedModelId: 'model-A' });
+    // corrupt the record's stamp to 'model-A', as if the model had been swapped (on the store's side row, B4 S2.2 (c))
+    const where = { kinds: ['sem'] as const, scopeKind: 'thread', scopeId: 'th-V', toolName: 'createProduct' };
+    expect((await semRecordsOnStore(journal, 'th-V', 'createProduct')).map((r) => r.embedModelId), 'setup: the record, stamped model-B').toEqual(['model-B']);
+    expect(await setSideColumns(journal, where, { embed_model_id: 'model-A' })).toBe(1);
+    expect((await semRecordsOnStore(journal, 'th-V', 'createProduct')).map((r) => r.embedModelId), 'setup: the stamp now reads model-A').toEqual(['model-A']);
     await runDurable(base(journal, 'm2', { model: model('createProduct', 'c2', { sku: 'S', note: 'y' })(), tools, threadId: 'th-V', limits }) as any);
     expect(counter.n).toBe(2); // the stale-stamped record was excluded → no question, the work ran
   });
 
   it('purgeThread takes the sem and semtomb families in a single sweep', async () => {
     const journal = new InMemoryJournal();
-    await journal.put(semKey('th-P', 't', 'h1'), { v: 1 });
-    await journal.put(semTombKey('th-P', 't', 'h1', 'h2'), { at: 1 });
+    // A thread with a semantic record (a real success) and a ruling (written as the approval path writes it).
+    const tools = { t: { sideEffect: true, semanticIdentity: { keys: ['sku'] }, execute: async () => ({ ok: 1 }) } };
+    await runDurable(base(journal, 'p1', { model: model('t', 'c1', { sku: 'P' })(), tools, threadId: 'th-P', limits: semLimits(fakeEmbed(), 'p-model') }) as any);
+    await ruleDifferent(journal, 'th-P', 't', 'h1', 'h2');
+    expect(await semRecordsOnStore(journal, 'th-P', 't'), 'setup: the thread has its semantic record').toHaveLength(1);
+    expect(await tombRows(journal), 'setup: and its ruling').toHaveLength(1);
     await purgeThread(journal, 'th-P');
-    expect(await journal.listKeys('xthr:th-P:')).toEqual([]);
+    expect(await semRecordsOnStore(journal, 'th-P', 't')).toEqual([]);
+    expect(await semClaimRows(journal)).toEqual([]);
+    expect(await tombRows(journal)).toEqual([]);
   });
 
   it('without a threadId: a loud warn, the layer stands down, work runs normally, xthr stays empty', async () => {
@@ -331,7 +360,9 @@ describe('FAZ-6 fail-open, stamps and lifecycle', () => {
       await runDurable(base(journal, 'nt1', { model: model('createProduct', 'c1', { sku: 'Q' })(), tools, limits }) as any);
       expect(counter.n).toBe(1);
       expect(warn.mock.calls.some((c) => String(c[0]).includes('semantic guard'))).toBe(true);
-      expect(await journal.listKeys('xthr:')).toEqual([]);
+      expect((await rowsIn(journal, 'runs')).length, 'setup: the run is on the store').toBe(1);
+      expect(await semClaimRows(journal), 'no semantic record').toEqual([]);
+      expect(await tombRows(journal), 'no ruling').toEqual([]);
     } finally {
       warn.mockRestore();
     }
@@ -455,7 +486,8 @@ describe('FAZ-6 fail-open, stamps and lifecycle', () => {
     };
     await runDurable(base(journal, 'dt1', { model: model('createProduct', 'c1', { sku: 'Q' })(), tools, threadId: 'th-T', limits }) as any);
     expect(counter.n).toBe(1);
-    expect(await journal.listKeys('xthr:th-T:sem-')).toEqual([]); // no record, no half-written vector
+    expect((await rowsIn(journal, 'runs')).length, 'setup: the run is on the store').toBe(1);
+    expect(await semRecordsOnStore(journal, 'th-T', 'createProduct')).toEqual([]); // no record, no half-written vector
     const inc = await readIncidents(journal, 'dt1');
     expect(inc.some((i) => i.source === 'semantic-guard' && (i.detail as any)?.reason === 'identity-build-failed')).toBe(true);
   });
@@ -481,14 +513,14 @@ describe('FAZ-6 audit fixes', () => {
     // There IS a similar past success (it will produce a semantic candidate):
     await runDurable(base(journal, 'k1', { model: model('charge', 'c1', { orderId: 'O-7', note: 'first' })(), tools, threadId: 'th-K', limits }) as any).catch(() => {});
     expect(counter.n).toBe(1); // the first attempt fired and crashed → the record is 'failed'
-    expect((await journal.get<any>(`k1:tool:${gid('c1', 'k1')}`)).status).toBe('failed');
+    expect((await callOf(journal, 'k1', 'c1')).status).toBe('failed');
     explode = false;
     // Resume without approval: the old code found a semantic candidate and overwrote 'failed' with
     // 'suspended' ("similar work — shall I run it?"), hiding that THIS attempt may already have
     // fired. Now the record stands, the reclaim ladder answers (side-effect + unapproved → blocked),
     // and the effect is never re-fired.
     await runDurable(base(journal, 'k1', { model: model('charge', 'c1', { orderId: 'O-7', note: 'first' })(), tools, threadId: 'th-K', limits }) as any).catch(() => {});
-    const rec = await journal.get<any>(`k1:tool:${gid('c1', 'k1')}`);
+    const rec = await callOf(journal, 'k1', 'c1');
     expect(rec.status).toBe('failed'); // ezilmedi
     expect(counter.n).toBe(1); // not re-fired
   });
@@ -523,10 +555,10 @@ describe('FAZ-6 audit fixes', () => {
       await resumeRun('ap2', { journal, model: model('createProduct', 'c2', { sku: 'A-1', note: 'again' })(), tools, approvals: { 'c2': true } } as any);
     } finally { warn.mockRestore(); }
     expect(counter.n).toBe(2); // the approved work ran
-    expect(await journal.listKeys('xthr:th-AP:semtomb-')).toHaveLength(1); // the ruling was tombstoned
+    expect(await tombRows(journal)).toHaveLength(1); // the ruling was tombstoned
   });
 
-  it('concurrent paraphrase twins (the documented TOCTOU): both run, two records, no suspend', async () => {
+  it('concurrent paraphrase twins (K-12 A4): effects 1 — the later-starting twin is asked, not run', async () => {
     const journal = new InMemoryJournal();
     const counter = { n: 0 };
     const limits = semLimits(fakeEmbed(), 'tw-model');
@@ -537,26 +569,25 @@ describe('FAZ-6 audit fixes', () => {
         execute: async () => { counter.n++; await new Promise((r) => setTimeout(r, 15)); return { ok: 1 }; },
       },
     };
-    await Promise.all([
+    const both: any[] = await Promise.all([
       runDurable(base(journal, 'tp1', { model: model('createProduct', 'c1', { sku: 'TW', note: 'a' })(), tools, threadId: 'th-TW', limits }) as any),
       runDurable(base(journal, 'tp2', { model: model('createProduct', 'c2', { sku: 'TW', note: 'b' })(), tools, threadId: 'th-TW', limits }) as any),
     ]);
-    expect(counter.n).toBe(2); // the window is real: two different-hash twins cannot see each other in recall
-    expect((await journal.listKeys('xthr:th-TW:sem-')).length).toBe(2);
-    // This layer promises to catch duplicates SPREAD OVER TIME; concurrency belongs to the exact-hash and lock layers.
+    // The semantic record is written when an attempt starts, so two paraphrase twins started together see each other:
+    // the effect happens once, and exactly one of the two is asked. Which one is not pinned.
+    expect(counter.n, 'the same work ran twice').toBe(1);
+    expect(both.filter((r) => (r?.interrupts?.length ?? 0) > 0).length, 'exactly one of the two twins is asked').toBe(1);
   });
 
   it('ttlMs: a semantic record past its window stops being a candidate (aged by the storage clock)', async () => {
-    const base2 = new InMemoryJournal();
-    const clock = { t: 5_000_000 };
-    const journal: any = new Proxy(base2, {
-      get: (t, p) => (p === 'now' ? async () => clock.t : (t as any)[p] instanceof Function ? (t as any)[p].bind(t) : (t as any)[p]),
-    });
+    // A view's clock is the store's (CHANGELOG: a test cannot steer time through a view); the rows are aged on the store's own clock.
+    const journal = new InMemoryJournal();
     const counter = { n: 0 };
     const limits = { sideEffectDuplicates: { action: 'suspend' as const, scope: 'thread' as const, ttlMs: 1_000, semantic: { embed: fakeEmbed(), embedModelId: 'ttl-model' } } };
     const tools = { createProduct: { sideEffect: true, semanticIdentity: { keys: ['sku'] }, execute: async () => { counter.n++; return { ok: 1 }; } } };
     await runDurable(base(journal, 'tl1', { model: model('createProduct', 'c1', { sku: 'T', note: 'a' })(), tools, threadId: 'th-TL', limits }) as any);
-    clock.t += 2_000; // the window has passed (the exact marker ages on the same ttl)
+    // the window has passed (the exact marker ages on the same ttl): the thread's side rows move 2 s into the past
+    expect(await ageSideRows(journal, { kinds: ['dup', 'sem'], scopeKind: 'thread', scopeId: 'th-TL', toolName: 'createProduct' }, 2_000), 'setup: the marker and the semantic record were aged').toBe(2);
     await runDurable(base(journal, 'tl2', { model: model('createProduct', 'c2', { sku: 'T', note: 'b' })(), tools, threadId: 'th-TL', limits }) as any);
     expect(counter.n).toBe(2); // the aged-out record produced no question
   });
@@ -771,7 +802,9 @@ describe('FAZ-7 judge chain', () => {
     // Unconditional: this is the ONLY pin for a claim the plan marked blocker-level (an unstripped
     // judge closure kills the journal write of every judge-enabled run). A conditional assert would
     // stay green if the key were ever renamed.
-    const frozen = await journal.get<any>('fz1:cfg:limits');
+    // (The run's frozen limits are the store's `run_details` columns now, I:24; the policy is kept whole as JSON.)
+    const s = await scopeOf(journal, 'test');
+    const frozen = await s.store.admission.readRunLimits({ ...s.at, runId: 'fz1' }) as any;
     expect(frozen).toBeTruthy();
     {
       expect(frozen.sideEffectDuplicates.semantic.judge?.complete).toBeUndefined(); // closure soyuldu

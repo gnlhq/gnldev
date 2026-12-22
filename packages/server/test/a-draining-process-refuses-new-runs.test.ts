@@ -19,7 +19,7 @@ afterEach(() => endDrain());
 describe('a draining process refuses new runs with 503', () => {
   for (const path of ['/agents/a/run', '/agents/a/stream']) {
     it(`POST ${path} after drain() → 503 + Retry-After, code 'draining'`, async () => {
-      const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model } } }) as any;
+      const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model } } }, { allowOpenAccess: true }) as any;
       const before = await post(api, path, { runId: 'before', prompt: 'hi' });
       expect(before.status).toBe(200);
       await before.text();

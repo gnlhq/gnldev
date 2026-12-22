@@ -5,13 +5,12 @@
 // place (storage.ts: vectorWriteBatch / assertSameVectorOwner / vectorQueryScope / vectorDeletePlan,
 // orgVectorId + vectorAdoptCollision for adoption), measured on this input:
 //   one batch, id `x` under alice then bob  → memory: bob's; SQLite: refused after alice's half was
-//                                              written; Postgres (pg-mem): "ok", alice's, bob's dropped
+//                                              written; Postgres: "ok", alice's, bob's dropped
 //   adopt with `d1` legacy + acme's own `d1` → memory: TWO documents `d1` for acme; SQL: raw UNIQUE error
 //
-// Stores: durable InMemory / SQLite / Postgres (pg-mem), rag InMemoryVectorStore / GraphRag. With
+// Stores: durable InMemory / SQLite, rag InMemoryVectorStore / GraphRag. With
 // GNL_PG_URL, durable Postgres on a real server too; with GNL_PGVECTOR_URL, rag PostgresVectorStore.
 import { describe, it, expect, afterAll } from 'vitest';
-import { newDb } from 'pg-mem';
 import pg from 'pg';
 import { InMemoryStorage, withOrgStorage, VECTOR_PARTITION, VECTOR_ALL_PARTITIONS, type VectorStore, type VectorDeleteWhere } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
@@ -19,6 +18,7 @@ import { PostgresStorage } from '../src/postgres-storage.js';
 import type { MysqlStorage } from '../src/mysql-storage.js';
 import type { MongoStorage } from '../src/mongo-storage.js';
 import { mysqlStores, mongoStores } from './real-backends.js';
+import { seedModelStep, modelRecord } from './store-seed.js';
 import { InMemoryVectorStore, GraphRag, PostgresVectorStore } from '../../rag/src/index.js';
 
 const E = [1, 0, 0];
@@ -49,7 +49,6 @@ const durable = (name: string, mk: () => Promise<Durable>): Store => ({ name, st
 const STORES: Store[] = [
   durable('durable InMemory', async () => new InMemoryStorage()),
   durable('durable SQLite', async () => new SqliteStorage(':memory:')),
-  durable('durable Postgres (pg-mem)', async () => new PostgresStorage({ pool: new (newDb().adapters.createPg().Pool)() })),
   { name: 'rag InMemoryVectorStore', vectors: async () => new InMemoryVectorStore() as VectorStore },
   { name: 'rag GraphRag', vectors: async () => new GraphRag({ threshold: 0.6 }) as VectorStore },
   ...(PG_URL ? [durable('durable Postgres (real)', async () => new PostgresStorage({ pool: await realPool(PG_URL) }))] : []),
@@ -225,13 +224,15 @@ describe.each(STORES.filter((s) => s.storage))('adopt rename — $name', (store)
     const root = await store.storage!();
     await withOrgStorage(root, 'acme').vectors!.upsert([{ id: 'd1', text: 'ACME-OWN', shared: true, embedding: E }]);
     await root.vectors!.upsert([{ id: 'd1', text: 'LEGACY', shared: true, embedding: E }]);
-    await root.runs.put('job:1', { v: 1 });
-    expect(await outcome(() => root.adoptIntoOrg('acme', { allowUnregistered: true, dryRun: true }))).toBe('throw:VectorOwnerConflictError');
-    expect(await outcome(() => root.adoptIntoOrg('acme', { allowUnregistered: true }))).toBe('throw:VectorOwnerConflictError');
-    expect(await all(withOrgStorage(root, 'acme').vectors!)).toBe('d1/-/S=ACME-OWN');
+    await seedModelStep(root.runs, 'job-1', modelRecord(2)); // a finished run: adoption refuses runs still in flight
+    expect(await root.runs.countRuns({ runIdPrefix: 'job-' }), 'the root run exists before the adoption').toBe(1);
+    expect(await outcome(() => root.adoptIntoOrg('acme', { allowUnregistered: true, dryRun: true }))).toBe('throw:AdoptionConflictError');
+    expect(await outcome(() => root.adoptIntoOrg('acme', { allowUnregistered: true }))).toBe('throw:AdoptionConflictError');
+    expect(await all(withOrgStorage(root, 'acme').vectors!, {})).toBe('d1/-/S=ACME-OWN');
     expect((await root.vectors!.query(E, 10, { [VECTOR_ALL_PARTITIONS]: true })).map((m) => `${m.id}|${m.namespace ?? '-'}`).sort()).toEqual(['d1|-', 'org:acme:d1|org:acme']);
-    // Sibling: the journal row was not moved either — the vectors are checked before anything moves.
-    expect(await root.runs.get('job:1')).toEqual({ v: 1 });
+    // Sibling: the run was not moved either — the vectors are checked before anything moves.
+    expect(await root.runs.countRuns({ runIdPrefix: 'job-' }), 'the run is still the root\'s').toBe(1);
+    expect(await withOrgStorage(root, 'acme').runs.countRuns({ runIdPrefix: 'job-' }), 'the run did not move to acme').toBe(0);
   });
 
   it('A1 sibling: without a clash the adopted document keeps its id, and the next upsert updates it', async () => {
@@ -241,13 +242,12 @@ describe.each(STORES.filter((s) => s.storage))('adopt rename — $name', (store)
     expect(r.moved.vectors).toBe(1);
     const acme = withOrgStorage(root, 'acme').vectors!;
     await acme.upsert([{ id: 'd2', text: 'UPDATED', shared: true, embedding: E }]);
-    expect(await all(acme)).toBe('d2/-/S=UPDATED');
+    expect(await all(acme, {})).toBe('d2/-/S=UPDATED');
     expect(await all(root.vectors!, { namespace: 'org:acme', [VECTOR_PARTITION]: 'org:acme' })).toBe('org:acme:d2/-/S=UPDATED');
   });
 });
 
-// pg-mem cannot show this (its ROLLBACK undoes nothing, and it does not interleave), so only a real
-// server can: a writer that takes an id AFTER a batch was checked makes the batch fail half-way, and
+// Only a real server can show this (a local store does not interleave): a writer that takes an id AFTER a batch was checked makes the batch fail half-way, and
 // what the batch wrote before that point must go with it.
 const RACERS = STORES.filter((s) => s.name.includes('(real)'));
 describe.skipIf(RACERS.length === 0).each(RACERS.length ? RACERS : STORES.slice(0, 1))('half-batch under a racing writer — $name', (store) => {
@@ -301,7 +301,7 @@ describe.each(STORES)('reserved organization space — $name', (store) => {
       await del({ namespace: ACME, filter: { k: 1 } }),
       await del({ owner: 'bob', namespace: ACME, outsideOrganizations: true }),
     ]).toEqual(Array(7).fill('throw:ReservedVectorNameError'));
-    if (acme) expect(await all(acme)).toBe('h/-/S=ACME-SECRET');
+    if (acme) expect(await all(acme, {})).toBe('h/-/S=ACME-SECRET');
   });
 
   it('siblings: only the exact `org:` prefix is reserved — `ORG:acme`, `org%3Aacme`, `orgs`, `my-org:x` stay usable (the way through)', async () => {
@@ -330,6 +330,6 @@ describe.each(STORES)('reserved organization space — $name', (store) => {
     await acme.upsert([doc('a', { shared: true, namespace: 'org:globex' }, 'ACME')]);
     expect(await all(acme, { namespace: 'org:globex' })).toBe('a/-/S=ACME');
     expect(await acme.delete!({ namespace: 'org:globex', ids: ['g'] })).toBe(0);
-    expect(await all(globex)).toBe('g/-/S=GLOBEX');
+    expect(await all(globex, {})).toBe('g/-/S=GLOBEX');
   });
 });

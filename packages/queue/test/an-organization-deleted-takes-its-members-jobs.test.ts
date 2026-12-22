@@ -9,25 +9,13 @@
 // Siblings: on Sqlite as in memory; another organization's (`acme2`, a prefix-sharing id) and the root's
 // jobs stay; an eraser that cannot erase an organization is refused before anything is deleted.
 import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, purgeOrganization, toJournal, type Storage } from '@gnldev/durable';
+import { InMemoryStorage, purgeOrganization, type Storage } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { enqueue, createWorker, jobEraser } from '../src/index.js';
+import { everyRow, lineOf } from './fixtures/every-row.js';
 
-/** Every work-store key and log id, and every root journal key, as text. */
-async function everything(storage: Storage): Promise<string[]> {
-  const out: string[] = [];
-  const db = (storage as any).db;
-  if (db) {
-    for (const r of db.prepare('SELECT ns, id FROM gnl_work_log').all()) out.push(`log ${r.ns} ${r.id}`);
-    for (const r of db.prepare('SELECT key FROM gnl_work_kv').all()) out.push(`kv ${r.key}`);
-  } else {
-    const w = storage.work as any;
-    for (const [ns, recs] of w.logs as Map<string, any[]>) for (const r of recs) out.push(`log ${ns} ${r.id}`);
-    for (const k of (w.kv as Map<string, unknown>).keys()) out.push(`kv ${k}`);
-  }
-  for (const k of await toJournal(storage.runs).listKeys!('')) out.push(`j ${k}`);
-  return out;
-}
+/** Every row of every table of the store, as one line of text each. */
+const everything = async (storage: Storage): Promise<string[]> => (await everyRow(storage.work)).map(lineOf);
 
 const stores: Array<[string, () => Storage]> = [
   ['in-memory', () => new InMemoryStorage()],
@@ -47,11 +35,15 @@ describe.each(stores)('purgeOrganization and the queue — %s', (_name, make) =>
     await seed(storage);
     const before = await everything(storage);
     expect(before.some((x) => x.includes('~o~acme:'))).toBe(true);
+    expect(before.filter((x) => x.startsWith('gnl_jobs acme ')).length, 'acme has its two jobs (the member\'s and its own) as rows before').toBe(2);
     const report = await purgeOrganization(storage, 'acme', { erasers: [jobEraser(storage)] });
     const after = await everything(storage);
     expect(after.filter((x) => x.includes('~o~acme:'))).toEqual([]);
+    expect(after.filter((x) => x.startsWith('gnl_jobs acme ')), 'no job row of acme is left').toEqual([]);
     expect(before.filter((x) => x.includes('~o~acme2:') || x.includes('~o~:ayse:')).filter((x) => !after.includes(x))).toEqual([]);
-    expect(report.byEraser.jobs ?? 0).toBeGreaterThan(0);
+    // CHANGELOG: "Each eraser's `eraseOrganization` runs after the store has deleted the organization's runs, triggers, jobs and
+    // events, so with a bundled store their `byEraser` counts are 0." The deletion is the rows' absence above.
+    expect(report.byEraser.jobs ?? 0).toBe(0);
   });
 
   it('sibling: an eraser without eraseOrganization is refused, and nothing is deleted', async () => {

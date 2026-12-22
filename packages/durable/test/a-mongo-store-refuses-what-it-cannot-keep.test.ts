@@ -20,7 +20,9 @@
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
 import { MongoStorage, mongoLiveness } from '../src/mongo-storage.js';
+import { admitIn, STAFF } from '../src/run-identity.js';
 import { MONGO_URL, MONGO_STANDALONE_URL, freshMongoDatabase, mongoUrlFor } from './real-backends.js';
+import { ThreadMissingError } from '../src/store/memory/errors.js';
 
 type Client = {
   connect(): Promise<unknown>;
@@ -37,7 +39,7 @@ describe.skipIf(!MONGO_STANDALONE_URL)('a standalone MongoDB server is refused, 
     const s = new MongoStorage({ connectionString: url });
     try {
       await expect(s.init()).rejects.toThrow(/replica set/);
-      await expect(s.runs.put('k', 1)).rejects.toThrow(/replica set/);
+      await expect(admitIn(s, { runId: 'k', caller: STAFF, kind: 'agent', newRun: true } as never)).rejects.toThrow(/replica set/);
     } finally { await s.close(); }
     const c = new (MongoClient())(MONGO_STANDALONE_URL!);
     try {
@@ -150,16 +152,24 @@ describe.skipIf(!MONGO_URL)('the durability report says what it can and cannot s
 
 describe.skipIf(!MONGO_URL)('what a snapshot alone would let through, the thread\'s lock keeps out', () => {
   const msg = (text: string) => ({ role: 'user' as const, text, ts: 1, message: { role: 'user', content: text } });
-  it('a thread deleted while a message is appended reads as one order or the other: all gone, or the new message first', async () => {
+  it('a thread deleted while a message is appended reads as one order or the other: all gone, or the new message first; an append refused because the thread is being deleted writes nothing', async () => {
     const s = new MongoStorage({ connectionString: freshMongoDatabase() });
     try {
       for (let round = 0; round < 30; round++) {
         const t = `t-${round}`;
         await s.memory.upsertThread({ id: t, resourceId: 'u', createdAt: 1, updatedAt: 1 });
         await s.memory.appendMessages(t, ['a', 'b', 'c', 'd', 'e'].map(msg) as never);
-        await Promise.all([s.memory.deleteThread(t), s.memory.appendMessages(t, [msg('late')] as never)]);
+        const [deleted, appended] = await Promise.allSettled([s.memory.deleteThread(t), s.memory.appendMessages(t, [msg('late')] as never)]);
+        expect(deleted.status, `round ${round}: the deletion finishes`).toBe('fulfilled');
         const left = (await s.memory.getMessages(t)).items.map((m) => [m.seq, m.text]);
-        expect([[], [[0, 'late']]], `round ${round}`).toContainEqual(left);
+        if (appended.status === 'rejected') {
+          // The append landed while the thread was being deleted (or after it was purged): it is refused, nothing written.
+          expect(appended.reason, `round ${round}: the refusal`).toBeInstanceOf(ThreadMissingError);
+          expect(['deleting', 'gone'], `round ${round}: the refusal names why`).toContain((appended.reason as ThreadMissingError).state);
+          expect(left, `round ${round}: a refused append leaves nothing`).toEqual([]);
+        } else {
+          expect([[], [[0, 'late']]], `round ${round}`).toContainEqual(left);
+        }
       }
     } finally { await s.close(); }
   }, 120_000);

@@ -2,7 +2,7 @@
 // The candidate's DB comes from GNL_PG_URL (mod3_k4_<a|b|c>); every run uses fresh trigger ids.
 import { describe, it, expect, afterAll, beforeAll } from 'vitest';
 import { PostgresStorage } from '@gnldev/durable/postgres';
-import { scheduleWorkflow, pollScheduler, createScheduler, type WorkflowRunner } from '../../src/index.js';
+import { scheduleWorkflow, pollScheduler, createScheduler, listTriggers, unscheduleWorkflow, type WorkflowRunner } from '../../src/index.js';
 
 const PG_URL = process.env.GNL_PG_URL!;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -12,9 +12,10 @@ let a: PostgresStorage, b: PostgresStorage;
 beforeAll(async () => {
   a = new PostgresStorage({ connectionString: PG_URL });
   b = new PostgresStorage({ connectionString: PG_URL });
-  await a.runs.get('warm'); await b.runs.get('warm');
+  await (a.runs as any).countRuns({}); await (b.runs as any).countRuns({});
   // Hermetic: this candidate's DB starts with no triggers (an earlier run's every-150 ms triggers stay due forever).
-  await a.runs.deletePrefix!('sched:');
+  // (0.18: a journal `deletePrefix('sched:')`; today a trigger is a store row, removed by the public call.)
+  for (const t of await listTriggers(a.runs as never)) await unscheduleWorkflow(a.runs as never, { id: t.id });
 });
 afterAll(async () => { await a.close(); await b.close(); });
 

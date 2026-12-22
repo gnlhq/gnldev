@@ -24,6 +24,7 @@ import { InMemoryStorage, RunBusyError, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import type { DurableCtx, Journal } from '../src/journal.js';
+import { callRecordOnStore } from './store-side-rows.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 const ends: Array<() => Promise<unknown>> = [];
@@ -46,24 +47,6 @@ const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).sli
 
 const gate = () => { let open!: () => void; const p = new Promise<void>((r) => { open = r; }); return { p, open }; };
 
-/** The journal as one worker sees it, paused once before the first `get` of a key `pauseOn` picks. */
-function pausedAt(journal: Journal, pauseOn: (key: string) => boolean, until: Promise<void>): { journal: Journal; reached: Promise<void> } {
-  const r = gate();
-  let paused = false;
-  const j = new Proxy(journal as any, {
-    get(t, p) {
-      const v = t[p];
-      if (typeof v !== 'function') return v;
-      if (p !== 'get') return v.bind(t);
-      return async (key: string, ...rest: unknown[]) => {
-        if (!paused && pauseOn(key)) { paused = true; r.open(); await until; }
-        return v.call(t, key, ...rest);
-      };
-    },
-  });
-  return { journal: j as Journal, reached: r.p };
-}
-
 function charge() {
   let executions = 0;
   const inBody = gate();
@@ -75,40 +58,38 @@ function charge() {
   return { tool, executions: () => executions, inBody: inBody.p, holdBody: (p: Promise<void>) => { hold = p; } };
 }
 
-const statusOf = async (journal: Journal, key: string) => ((await journal.get(key)) as { status?: string } | undefined)?.status;
+const statusOf = async (journal: Journal, runId: string) => ((await callRecordOnStore(journal, runId, 'c1'))?.record as { status?: string } | undefined)?.status;
 const askApproval = () => ({ action: 'require-approval' as const, reason: 'a human decides' });
 
 describe.each(STORES)('a decision and a concurrent execution of the same call â€” %s', (_name, make) => {
   it('the duplicate guard does not take a call for a repeat of itself: the result another worker recorded stands', async () => {
     const storage = await make();
     const runId = `r-dup-self-${unique()}`;
-    const toolKey = `${runId}:tool:c1`;
     const { tool, executions } = charge();
-    const call = (journal: Journal, approvals?: Record<string, boolean>) =>
-      durableTool(tool as any, { journal, runId, ...(approvals ? { approvals } : {}) } as unknown as DurableCtx, 'charge').execute!({ amount: 20 }, { toolCallId: 'c1' } as any);
-
-    // B has read c1's record (none yet) and stops before it reads the duplicate marker.
     const aDone = gate();
-    const b = pausedAt(storage.runs, (k) => k.includes('dup-charge-'), aDone.p);
-    const bCall = call(b.journal);
-    await b.reached;
+    const read = gate();
+    const call = (guard?: DurableCtx['guard'], approvals?: Record<string, boolean>) =>
+      durableTool(tool as any, { journal: storage.runs, runId, ...(guard ? { guard } : {}), ...(approvals ? { approvals } : {}) } as unknown as DurableCtx, 'charge').execute!({ amount: 20 }, { toolCallId: 'c1' } as any);
+
+    // B has read c1's record (none yet) and stops in its guard, before it reads the duplicate marker (the store's side row).
+    const bCall = call(async () => { read.open(); await aDone.p; return { action: 'allow' as const }; });
+    await read.p;
     // A runs c1 to the end: the record is succeeded and the marker names c1.
-    expect(await call(storage.runs)).toEqual({ chargeId: 'ch_1', amount: 20 });
+    expect(await call()).toEqual({ chargeId: 'ch_1', amount: 20 });
     aDone.open();
 
     // B answers with A's result; nothing was asked, nothing overwritten.
     expect(await bCall).toEqual({ chargeId: 'ch_1', amount: 20 });
-    expect(await statusOf(storage.runs, toolKey)).toBe('succeeded');
+    expect(await statusOf(storage.runs, runId)).toBe('succeeded');
     expect(executions()).toBe(1);
     // An approval for c1 (a resume carrying one) replays the result; it does not run c1 again.
-    expect(await call(storage.runs, { c1: true })).toEqual({ chargeId: 'ch_1', amount: 20 });
+    expect(await call(undefined, { c1: true })).toEqual({ chargeId: 'ch_1', amount: 20 });
     expect(executions()).toBe(1);
   });
 
   it('a worker without the approval does not suspend a call another worker finished with it', async () => {
     const storage = await make();
     const runId = `r-approved-done-${unique()}`;
-    const toolKey = `${runId}:tool:c1`;
     const { tool, executions } = charge();
     const decide = gate();
     const read = gate();
@@ -123,7 +104,7 @@ describe.each(STORES)('a decision and a concurrent execution of the same call â€
     decide.open();
 
     expect(await bCall).toEqual({ chargeId: 'ch_1', amount: 5 });
-    expect(await statusOf(storage.runs, toolKey)).toBe('succeeded');
+    expect(await statusOf(storage.runs, runId)).toBe('succeeded');
     expect(await call({ c1: true }, askApproval as never)).toEqual({ chargeId: 'ch_1', amount: 5 });
     expect(executions()).toBe(1);
   });
@@ -131,7 +112,6 @@ describe.each(STORES)('a decision and a concurrent execution of the same call â€
   it('a worker without the approval does not suspend a call another worker is running: a third approved worker cannot take it over', async () => {
     const storage = await make();
     const runId = `r-approved-live-${unique()}`;
-    const toolKey = `${runId}:tool:c1`;
     const { tool, executions, inBody, holdBody } = charge();
     const finish = gate();
     holdBody(finish.p);
@@ -147,13 +127,13 @@ describe.each(STORES)('a decision and a concurrent execution of the same call â€
     await inBody;
     decide.open();
     await expect(bCall).rejects.toBeInstanceOf(RunBusyError); // B lost to a live executor, like a claim that lost
-    expect(await statusOf(storage.runs, toolKey)).toBe('running');
+    expect(await statusOf(storage.runs, runId)).toBe('running');
 
     // C carries the approval too. The record is A's live claim, not a question: C is busy, it does not run c1.
     await expect(call({ c1: true }, askApproval as never)).rejects.toBeInstanceOf(RunBusyError);
     finish.open();
     expect(await aCall).toEqual({ chargeId: 'ch_1', amount: 7 });
     expect(executions()).toBe(1);
-    expect(await statusOf(storage.runs, toolKey)).toBe('succeeded');
+    expect(await statusOf(storage.runs, runId)).toBe('succeeded');
   });
 }, 60_000);

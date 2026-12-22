@@ -10,6 +10,7 @@
 //
 // A fresh 'running' record now meets the claim ladder before any gate: the call is busy, like a claim
 // that lost ('args' mode waits for its outcome). Postgres runs when GNL_PG_URL is set.
+import { callRowOf } from './fixtures/question-seed.js';
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { durableTool } from '../src/durable-tool.js';
 import { InMemoryStorage, RunBusyError, type Storage } from '../src/index.js';
@@ -37,7 +38,7 @@ if (PG_URL) {
 const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 const gate = () => { let open!: () => void; const p = new Promise<void>((r) => { open = r; }); return { p, open }; };
 const askApproval = () => ({ action: 'require-approval' as const, reason: 'a human decides' });
-const statusOf = async (journal: Journal, key: string) => ((await journal.get(key)) as { status?: string } | undefined)?.status;
+const statusOf = async (journal: Journal, runId: string, toolCallId: string) => (await callRowOf(journal, runId, toolCallId))?.state;
 
 function heldCharge() {
   let executions = 0;
@@ -59,7 +60,6 @@ describe.each(STORES)('a gate and a live claim — %s', (_name, make) => {
     it(`${name}: a worker without the approval is busy, and an approved worker cannot run the call a second time`, async () => {
       const storage = await make();
       const runId = `r-live-${unique()}`;
-      const toolKey = `${runId}:tool:c1`;
       const extra = await setup(runId, storage.runs);
       const { tool, executions, inBody, finish } = heldCharge();
       const call = (approvals?: Record<string, boolean>) =>
@@ -69,7 +69,7 @@ describe.each(STORES)('a gate and a live claim — %s', (_name, make) => {
       const aCall = call({ c1: true }); // A, approved, is in the body
       await inBody;
       const b = await call().then((v) => v, (e) => e); // B resumes without the approval
-      expect(await statusOf(storage.runs, toolKey)).toBe('running');
+      expect(await statusOf(storage.runs, runId, 'c1')).toBe('running');
       expect(b).toBeInstanceOf(RunBusyError);
       // C carries the approval: the record is A's live claim, not a question.
       const c = call({ c1: true }).then((v) => v, (e) => e);
@@ -79,7 +79,7 @@ describe.each(STORES)('a gate and a live claim — %s', (_name, make) => {
       expect(await c).toBeInstanceOf(RunBusyError);
       expect(await aCall).toEqual({ chargeId: 'ch_1', amount: 11 });
       expect(executions()).toBe(1);
-      expect(await statusOf(storage.runs, toolKey)).toBe('succeeded');
+      expect(await statusOf(storage.runs, runId, 'c1')).toBe('succeeded');
     });
   }
   it("'args' mode: a worker without the approval waits for the live call's outcome instead of asking", async () => {

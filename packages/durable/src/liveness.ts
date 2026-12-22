@@ -11,6 +11,8 @@
 import { randomUUID } from 'node:crypto';
 import type { Journal } from './journal.js';
 import { judgeAlive, livenessFor, storeOf } from './process-liveness.js';
+import { scopeOf } from './store-scope.js';
+import { unlessPortMissing } from './store/errors.js';
 import type { ProcessLiveness } from './process-liveness.js';
 
 /** A stale 'running' claim (after a crash) can be taken over once it is older than this. */
@@ -28,16 +30,33 @@ export function claimTtlFor(
 }
 
 /**
+ * THE STORE'S CLOCK behind a journal, a storage or a view (`system.now`, STORE_NOW()), or undefined for one with no store
+ * port (a hand-built journal). Every kept `now` member of a bundled store reads it, so the clock is the store's, never a
+ * worker's.
+ */
+export async function storeClockOf(given: unknown): Promise<number | undefined> {
+  const s = await scopeOf(given, 'now').catch(unlessPortMissing(undefined));
+  return s ? s.store.system.now({ via: s.at.via }) : undefined;
+}
+
+/**
  * The storage's clock. `startedAt`/`at` stamps are written by whichever worker claimed, so staleness is
- * measured on the shared clock, never a local one (clock skew would decide it otherwise).
+ * measured on the shared clock, never a local one (clock skew would decide it otherwise): the store's (`storeClockOf`);
+ * a journal with no store port answers with its own `now`, else this process's clock.
  */
 export async function journalNow(journal: Pick<Journal, 'now'>): Promise<number> {
+  const at = await storeClockOf(journal);
+  if (at !== undefined) return at;
   return journal.now ? journal.now() : Date.now();
 }
 
-/** A stamp dated `at` with threshold `ttlMs` is live at `now`. An undated stamp is never live. */
+/**
+ * A stamp dated `at` with threshold `ttlMs` is live at `now`: while it is younger than the TTL. At an age
+ * equal to the TTL it is no longer live — the store's rule (`renewed_at + claim_ttl_ms > now`), so the
+ * engine and every store draw one boundary. An undated stamp is never live.
+ */
 export function isLiveStamp(at: unknown, ttlMs: number, now: number): boolean {
-  return typeof at === 'number' && now - at <= ttlMs;
+  return typeof at === 'number' && now - at < ttlMs;
 }
 
 /**
@@ -140,19 +159,45 @@ export async function holderIsLive(holder: StampHolder, journal: unknown, l: Pro
  * THE LIVENESS OF A HOLDER STAMP — the one rule: its holder's answer (`holderIsLive`), and only when
  * nobody can answer, its age (`isLiveStamp`). Every reader asks through here or `claimIsLive`.
  */
-export async function stampIsLive(at: unknown, ttlMs: number, now: number, holder: StampHolder, journal: unknown): Promise<boolean> {
+export async function stampIsLive(at: unknown, ttlMs: number, now: number | (() => Promise<number>), holder: StampHolder, journal: unknown): Promise<boolean> {
   const alive = await holderIsLive(holder, journal);
   if (alive !== undefined) return alive;
-  return isLiveStamp(at, ttlMs, now);
+  // `now` as a function: the store's clock is read only when the age decides (no holder answered) — one read saved
+  // where a liveness answers (AG5).
+  return isLiveStamp(at, ttlMs, typeof now === 'function' ? await now() : now);
 }
 
-/** `isLiveClaim`, asked of the holder first (see `stampIsLive`); `journal` is the store the claim was read from. */
+/**
+ * A CLAIM WHOSE WRITER REMOVES THE ENGINE'S "CONCLUDED DEAD" MARK ON RENEWAL (AL1). A rolling upgrade runs older
+ * processes on the same store: an older holder renews only over its stamp exactly as it wrote it, so a mark written over
+ * its claim made it lose while its body still ran, and a person's "it did not run" then ran the work twice (measured;
+ * the published version wrote no mark and gave one effect). So a claim says what its writer can do, and the engine marks
+ * only a claim that says it. The ABSENCE of the field is the safe default: a claim without it — written by an older
+ * version, or by any other writer — is judged as the published version judges it (its TTL, or its holder's process
+ * liveness), never by a mark. A reader that judges it dead refuses the call with the outcome-unknown error (durable-tool
+ * `outcomeQuestion`), the call is listed in `pendingWork` and a person's answer is taken like any other (AQ1).
+ * A capability, not a version: nothing is compared as text.
+ */
+export function removesDeadMark(rec: unknown): boolean {
+  return typeof rec === 'object' && rec !== null && (rec as { removesDeadMark?: unknown }).removesDeadMark === true;
+}
+
+/**
+ * `isLiveClaim`, asked of the holder first (see `stampIsLive`); `journal` is the store the claim was read from.
+ * A claim the engine CONCLUDED DEAD (`concludedDead`: it refused the call with the outcome-unknown error, having
+ * judged its attempts gone — durable-tool `concludeDead`) is not live for any reader: the engine and `pendingWork`
+ * judge "this attempt is dead" by this one predicate, whether or not the reader can ask the holder (AC7, R20). The mark
+ * is evidence only until the holder proves it is alive: its renewal writes the stamp without it (attempt.ts `renew`, AG1).
+ * Only a claim that carries `removesDeadMark` is read by its mark (AL1); any other is judged by its TTL or its holder's
+ * liveness, as the published version judged it — a mark another writer left on it included.
+ */
 export async function claimIsLive(
-  rec: { status?: unknown; startedAt?: unknown; claimTtlMs?: unknown; proc?: unknown; hold?: unknown } | undefined,
-  now: number,
+  rec: { status?: unknown; startedAt?: unknown; claimTtlMs?: unknown; proc?: unknown; hold?: unknown; concludedDead?: unknown } | undefined,
+  now: number | (() => Promise<number>),
   fallbackTtlMs: number,
   journal: unknown,
 ): Promise<boolean> {
   if (rec?.status !== 'running') return false;
+  if (rec.concludedDead !== undefined && removesDeadMark(rec)) return false;
   return stampIsLive(rec.startedAt, ownTtl(rec, fallbackTtlMs), now, rec, journal);
 }

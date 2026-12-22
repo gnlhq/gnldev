@@ -4,9 +4,9 @@
 import { describe, it, expect } from 'vitest';
 import { tool } from 'ai';
 import { z } from 'zod';
-import { InMemoryStorage, BasicMemory, createGnl, gnlTool, scopeConfigToOrg, readRunOutcome, purgeRun } from '../src/index.js';
-import { user } from '../src/run-identity.js';
-import { fenceRun } from '../src/erasure-fence.js';
+import { InMemoryStorage, BasicMemory, createGnl, gnlTool, scopeConfigToOrg, readRunOutcome, purgeRun, withOrgStorage } from '../src/index.js';
+import { user, runOwnerOf } from '../src/run-identity.js';
+import { eraseRunOnStore } from '../src/store-run-view.js';
 import { mintCallId } from '../src/call-identity.js';
 
 /** The GNL id of the model's `call-1` in step 0 of `runId` (what names the derived task / continuation runs). */
@@ -67,6 +67,14 @@ async function until(cond: () => Promise<boolean> | boolean, ms = 5_000) {
   throw new Error('timed out');
 }
 
+/** The runs `journal` lists under `runIdPrefix`, each with its entries, as keys (`<run>`, `<run>:<kind>:…`): `[]` holds no row of them. */
+async function keysUnder(journal: any, runIdPrefix = ''): Promise<string[]> {
+  const page = (await journal.listRuns({ ...(runIdPrefix ? { runIdPrefix } : {}), limit: 1000 })) as Array<{ runId: string }> | { items: Array<{ runId: string }> };
+  const out: string[] = [];
+  for (const r of Array.isArray(page) ? page : page.items) { out.push(r.runId); for (const e of (await journal.readRun(r.runId)) as Array<{ key: string }>) out.push(e.key); }
+  return out;
+}
+
 describe('a background tool', () => {
   it('the default is still to wait: without `background` the model gets the body\'s output', async () => {
     const { gnl, effects } = app({ background: false });
@@ -97,20 +105,29 @@ describe('a background tool', () => {
       await expect(gnl.stream('a', { runId, prompt: 'give', resourceId: 'mallory', approvals: { [cid('b2')]: true } } as any), `${runId}: approve`).rejects.toThrow();
     }
     expect(await gnl.memory!.getMessages('M'), "the stranger's thread").toEqual([]);
-    const input: any = await storage.runs.get(`task:b2:${cid('b2')}:input`);
+    // The run's birth is the store's `runs` row (B3): its owner is read through `runOwnerOf`, whose `record` is the
+    // old `:input` record rebuilt from the columns.
+    const owned = async (id: string): Promise<any> => {
+      const o = await runOwnerOf(storage.runs as any, id);
+      expect(o.state, `${id} has a runs row`).toBe('owned');
+      return o;
+    };
+    const taskOwner = await owned(`task:b2:${cid('b2')}`);
+    const input: any = taskOwner.record;
     expect(input?.owner ?? input?.resourceId ?? input?.caller, 'the task is the parent owner\'s').toBeDefined();
     expect(JSON.stringify(input)).toContain('alice');
-    expect(JSON.stringify(await storage.runs.get(`cont:b2:${cid('b2')}:input`))).toContain('alice');
+    expect(JSON.stringify((await owned(`cont:b2:${cid('b2')}`)).record)).toContain('alice');
   });
 
   it("an organization's parent: its task and continuation live in that organization", async () => {
     const { gnl, storage } = app({ org: 'acme', bodyMs: 50 });
     await turn(gnl, { runId: 'b3', threadId: 'T', prompt: 'research', caller: user('alice', 'acme') });
-    const keys = async (p: string) => (await (storage.runs as any).listKeys(p)) as string[];
-    await until(async () => (await keys(`org:acme:cont:b3:${cid('b3')}:`)).length > 0 && (await readRunOutcome(storage.runs as any, `org:acme:cont:b3:${cid('b3')}`))?.status === 'completed');
-    expect((await keys(`org:acme:task:b3:${cid('b3')}:`)).length).toBeGreaterThan(0);
-    expect(await keys('task:'), 'a task outside its organization').toEqual([]);
-    expect(await keys('cont:'), 'a continuation outside its organization').toEqual([]);
+    // The organization's rows are read through its own view of the store; the root's listing shows what is not an organization's.
+    const acme = withOrgStorage(storage, 'acme').runs as any;
+    await until(async () => (await keysUnder(acme, `cont:b3:${cid('b3')}`)).length > 0 && (await readRunOutcome(acme, `cont:b3:${cid('b3')}`))?.status === 'completed');
+    expect((await keysUnder(acme, `task:b3:${cid('b3')}`)).length).toBeGreaterThan(0);
+    expect(await keysUnder(storage.runs, 'task:'), 'a task outside its organization').toEqual([]);
+    expect(await keysUnder(storage.runs, 'cont:'), 'a continuation outside its organization').toEqual([]);
   });
 
   it('the derived runs are in the erasure model: purging the parent purges its task and continuation', async () => {
@@ -119,20 +136,20 @@ describe('a background tool', () => {
     await until(async () => (await readRunOutcome(storage.runs as any, `cont:b4:${cid('b4')}`))?.status === 'completed');
     await sleep(100);
     await purgeRun(storage.runs as any, 'b4');
-    const left = ((await (storage.runs as any).listKeys('')) as string[]).filter((k) => k.includes('b4') && !k.startsWith('__run_erased__'));
+    const left = (await keysUnder(storage.runs)).filter((k) => k.includes('b4'));
     expect(left, JSON.stringify(left)).toEqual([]);
   });
 
-  it("a parent whose erasure has begun (its fence written, its records not yet gone) gets no continuation", async () => {
-    // The erasure plans a run's children from its tool records, then fences and deletes it. A task that
-    // ends in between finds no fence of its own — its PARENT's fence is what stops it (lineage).
+  it("a parent that is erased while its task runs gets no continuation", async () => {
+    // The parent's deletion and its `erased` tombstone commit together (the store's). A task that ends after it
+    // finds no tombstone of its own — its PARENT's is what stops it (lineage).
     const { gnl, storage, calls } = app({ bodyMs: 300 });
     await turn(gnl, { runId: 'b6', threadId: 'T', prompt: 'research', resourceId: 'alice' });
-    await fenceRun(storage.runs as any, 'b6');
+    await eraseRunOnStore(storage.runs as any, 'b6');
     await sleep(1_000);
     expect(calls.filter((c) => c === 'cont'), 'the agent woken for an erased run').toEqual([]);
-    expect(((await (storage.runs as any).listKeys('cont:b6:')) as string[]), 'a continuation born under an erased parent').toEqual([]);
-    expect(((await (storage.runs as any).listKeys('task:b6:')) as string[]), "the task's records after it was stopped").toEqual([]);
+    expect((await keysUnder(storage.runs, 'cont:b6:')), 'a continuation born under an erased parent').toEqual([]);
+    expect((await keysUnder(storage.runs, 'task:b6:')), "the task's records after it was stopped").toEqual([]);
     const msgs = await gnl.memory!.getMessages('T');
     expect(msgs.filter((m: any) => textOf(m).startsWith('Background task')), 'the result written to the thread').toEqual([]);
   });

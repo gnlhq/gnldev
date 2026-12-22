@@ -107,6 +107,10 @@ export function Approvals() {
                     runId is a 32-hex digest. Same rule as the owner chip — declared or nothing, no
                     placeholder on the rows that never named their work. */}
                 {it.workKey && <Badge tone="muted">{t('workKeyBadge', { workKey: it.workKey })}</Badge>}
+                {it.outcome ? (
+                  // An OUTCOME question has no Approve/Deny: no approval answers it. Answered in `gnl pending`.
+                  <span className="ml-auto text-xs text-muted-foreground">{t('outcomeQuestion')}</span>
+                ) : (
                 <div className="ml-auto flex gap-1.5">
                   <Btn variant="ok" size="xs" busy={busy === it.toolCallId} onClick={() => decide(it.runId, it.toolCallId, true)}>
                     <Check size={13} /> {t('approve')}
@@ -115,6 +119,7 @@ export function Approvals() {
                     <X size={13} /> {t('deny')}
                   </Btn>
                 </div>
+                )}
               </div>
               {it.reason && <div className="mb-1.5 text-xs text-muted-foreground">{t('reasonLabel', { reason: it.reason })}</div>}
               {it.args !== undefined && (

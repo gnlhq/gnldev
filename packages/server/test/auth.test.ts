@@ -1,7 +1,7 @@
 // Opt-in auth: createRestApi(config, { auth }) → GET=read, POST=write. roleAuth (viewer/admin).
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { InMemoryJournal } from '@gnldev/durable';
-import { roleAuth } from '@gnldev/auth';
+import { roleAuth, OpenAccessNotChosenError } from '@gnldev/auth';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
 
@@ -19,7 +19,7 @@ const cfg = () => ({ journal: new InMemoryJournal(), agents: { pay: { model: mkM
 
 describe('@gnldev/server opt-in auth', () => {
   it('if auth is not given, all endpoints are open (regression)', async () => {
-    const api = createRestApi(cfg());
+    const api = createRestApi(cfg(), { allowOpenAccess: true });
     expect((await call(api, '/agents')).status).toBe(200);
     expect((await call(api, '/openapi.json')).status).toBe(200);
   });
@@ -45,20 +45,20 @@ describe('@gnldev/server opt-in auth', () => {
     expect([401, 403]).not.toContain((await post('Bearer adm')).status);
   });
 
-  // Audit #2: in production, createRestApi without auth can only be set up with allowOpenAccess: true.
-  describe('production fail-open audit', () => {
+  // K-8: no provider and no `allowOpenAccess: true` refuses to start in EVERY environment, not only under `production`.
+  describe('doors start closed', () => {
     afterEach(() => vi.unstubAllEnvs());
 
-    it('production + no auth → setup error', () => {
-      vi.stubEnv('NODE_ENV', 'production');
-      // NOT translated on purpose: this regex matches the exact message thrown by @gnldev/auth's
-      // makeGate (packages/auth/src/gate.ts), which is deliberately kept in Turkish because
-      // packages/studio/test/auth-org.test.ts (a different workstream) asserts on the same string.
-      expect(() => createRestApi(cfg())).toThrowError(/auth is required in production/);
+    it.each(['production', 'Production', 'staging', 'development', ''])('NODE_ENV=%j + no auth → setup error naming both ways out', (env) => {
+      vi.stubEnv('NODE_ENV', env);
+      expect(() => createRestApi(cfg())).toThrowError(OpenAccessNotChosenError);
+      expect(() => createRestApi(cfg())).toThrowError(/allowOpenAccess: true/);
+      expect(() => createRestApi(cfg())).toThrowError(/`auth`/);
     });
 
     it('production + allowOpenAccess: true → deliberate open access works', async () => {
       vi.stubEnv('NODE_ENV', 'production');
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
       const api = createRestApi(cfg(), { allowOpenAccess: true });
       expect((await call(api, '/agents')).status).toBe(200);
     });

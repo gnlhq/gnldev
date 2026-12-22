@@ -43,7 +43,7 @@ const post = (api: any, p: string, b: any) => call(api, p, { method: 'POST', hea
 
 describe('A4: the SSE interrupt event carries its runId', () => {
   it('reported — /stream, first interrupt of a run', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: oneCall(), tools, guard, maxSteps: 4 } } }, { protectionsBanner: false } as any);
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: oneCall(), tools, guard, maxSteps: 4 } } }, { allowOpenAccess: true, protectionsBanner: false } as any);
     const ev = await sse(await post(api, '/agents/a/stream', { runId: 'a4-1', prompt: 'x' }));
     const i = ev.find((e) => e.event === 'interrupt');
     expect(i, 'an interrupt event was sent').toBeDefined();
@@ -52,7 +52,7 @@ describe('A4: the SSE interrupt event carries its runId', () => {
   });
 
   it('sibling — the interrupt raised on a RESUMED /stream (after approving the first call) carries the same runId', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: twoCalls(), tools, guard, maxSteps: 6 } } }, { protectionsBanner: false } as any);
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: twoCalls(), tools, guard, maxSteps: 6 } } }, { allowOpenAccess: true, protectionsBanner: false } as any);
     const first = await sse(await post(api, '/agents/a/stream', { runId: 'a4-2', prompt: 'x' }));
     expect(first.find((e) => e.event === 'interrupt')?.data.interrupts?.[0]?.toolCallId ?? 'call-1').toSatisfy((id: string) => providerIdOf(id) === 'call-1');
     const second = await sse(await post(api, '/agents/a/stream', { runId: 'a4-2', prompt: 'x', approvals: { 'call-1': true } }));
@@ -62,7 +62,7 @@ describe('A4: the SSE interrupt event carries its runId', () => {
   });
 
   it('control (green on 0.17.1) — /run with an interrupt already answers with its runId', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: oneCall(), tools, guard, maxSteps: 4 } } }, { protectionsBanner: false } as any);
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: oneCall(), tools, guard, maxSteps: 4 } } }, { allowOpenAccess: true, protectionsBanner: false } as any);
     const j: any = await (await post(api, '/agents/a/run', { runId: 'a4-3', prompt: 'x' })).json();
     expect(j.runId).toBe('a4-3');
   });

@@ -1,7 +1,13 @@
-// A rolling deploy: a 0.9.0 process and the current code on one SQLite file at the same time. The 0.9.0
-// side runs in a child process (run-0.9.0.mjs) with the code from GNL_090_ROOT — a built checkout of
-// the 0.9.0 tag, or `node generate/load-0.9.0.mjs <dir>` (the published packages, ~8 s). Skipped when
-// GNL_090_ROOT is not set. See CHANGELOG [Unreleased] › Known limits for the contract.
+// A 0.9.0 process on a store this version wrote. The contract (CHANGELOG, "An earlier version writing after the upgrade is
+// not supported": the upgrade requires every older process stopped; "0.18 tolerated a 0.10 process writing beside it")
+// is that such a process cannot write into the store silently: it is refused or fails loudly before it writes, the
+// store's rows are as they were, and this version still reads everything it wrote. The 0.9.0 side runs in a child process
+// (run-0.9.0.mjs) with the code from GNL_090_ROOT — a built checkout of the 0.9.0 tag, or `node generate/load-0.9.0.mjs
+// <dir>` (the published packages, ~8 s). Skipped when GNL_090_ROOT is not set.
+//
+// No longer here (ended by the CHANGELOG line above, which replaced 0.18's "Known limits" of a rolling deploy): a 0.9.0
+// producer, worker or consumer sharing the queue and the events with this version (a re-scan, not a lost or repeated
+// record), and what 0.9.0 read from a journal written now. Each of those actions is below, as a refused one.
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,21 +17,23 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { BasicMemory, toJournal } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { createConsumer, emit } from '@gnldev/events';
-import { createWorker, enqueue, queueUpgrade } from '@gnldev/queue';
+import { createWorker, enqueue } from '@gnldev/queue';
 import { SemanticMemory } from '@gnldev/rag';
 import * as w from '@gnldev/workflow';
 import * as S from '../../generate/shapes.mjs';
+import { rawQuery, schemaOf } from '../support.js';
 
 const ROOT_090 = process.env.GNL_090_ROOT;
 const HELPER = fileURLToPath(new URL('./run-0.9.0.mjs', import.meta.url));
 
-/** One action by a 0.9.0 process on `file`. */
-function as090(action: string, file: string, arg = ''): { ok: true; value: any } | { ok: false; error: string } {
+/** One action by a 0.9.0 process on `file`: its exit status and its one JSON line, if it printed one. */
+function as090(action: string, file: string, arg = ''): { status: number | null; out?: { ok: boolean; value?: unknown; error?: string }; stderr: string } {
   const r = spawnSync(process.execPath, ['--no-warnings', HELPER, action, file, arg], { encoding: 'utf8', env: { ...process.env, GNL_090_ROOT: ROOT_090 } });
   const line = r.stdout.trim().split('\n').at(-1);
-  if (!line) throw new Error(`the 0.9.0 process printed nothing (exit ${r.status}): ${r.stderr.slice(-800)}`);
-  return JSON.parse(line);
+  return { status: r.status, ...(line ? { out: JSON.parse(line) } : {}), stderr: r.stderr };
 }
+/** Refused or failed loudly: a non-zero exit, or an answer that is an error. */
+const loud = (r: ReturnType<typeof as090>) => r.status !== 0 || r.out?.ok === false;
 
 const dirs: string[] = [];
 const stores: SqliteStorage[] = [];
@@ -33,7 +41,7 @@ afterEach(async () => {
   for (const s of stores.splice(0)) await s.close().catch(() => undefined);
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
-/** A file the current code opened first (as after the deploy's migration), and that open. */
+/** A file this version created and wrote, and that open. */
 function fresh() {
   const dir = mkdtempSync(join(tmpdir(), 'gnl-rolling-'));
   dirs.push(dir);
@@ -42,105 +50,95 @@ function fresh() {
   stores.push(storage);
   return { file, storage };
 }
+/** Every row of every table the file holds, by table (the store's rows: what a refused older process must leave as they were). */
+function rowsOf(file: string): Record<string, string[]> {
+  const tables = rawQuery<{ name: string }>(file, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").map((t) => t.name);
+  const enc = (r: unknown) => JSON.stringify(r, (_k, v) => (typeof v === 'bigint' ? String(v) : v instanceof Uint8Array ? Buffer.from(v).toString('hex') : v));
+  return Object.fromEntries(tables.map((t) => [t, rawQuery(file, `SELECT * FROM "${t}"`).map(enc).sort()]));
+}
 const plainWorker = (storage: SqliteStorage, ran: string[]) =>
   createWorker(storage, { plain: async (p: { n: string }) => { ran.push(p.n); } }, { maxAttempts: 2, heartbeat: false });
 const consumer = (storage: SqliteStorage, seen: string[]) =>
   createConsumer(storage.work, S.EVENTS.topic, async (p: { n: string }) => { seen.push(p.n); }, { name: S.EVENTS.consumer });
 const many = (prefix: string, n: number) => Array.from({ length: n }, (_, i) => `${prefix}${i}`);
-/** k5 E: `queue/lanes`, what `gnl upgrade` runs while 0.9.0 processes still do. It leaves the old log: its cleanup waits for them to go. */
-const moveLanes = async (storage: SqliteStorage) => { await [queueUpgrade(storage)].flat()[0]!.run(); };
 
-describe.skipIf(!ROOT_090)('rolling deploy with a 0.9.0 process — queue and events (Known limits: what holds)', () => {
-  it('jobs a 0.9.0 producer enqueues after the current worker has a cursor are run by it, once', async () => {
-    const { file, storage } = fresh();
+/** A store this version wrote: jobs (half run), events (delivered), a BasicMemory and a SemanticMemory thread, a crashed workflow. */
+async function written() {
+  const { file, storage } = fresh();
+  for (const n of many('new', 6)) await enqueue(storage.work, 'plain', { n }, { id: n });
+  const ran: string[] = [];
+  await plainWorker(storage, ran).drain();
+  for (const n of many('new', 4)) await enqueue(storage.work, 'plain', { n: `later-${n}` }, { id: `later-${n}` });
+  const seen: string[] = [];
+  for (const n of many('evt', 5)) await emit(storage.work, S.EVENTS.topic, { n }, { id: n });
+  await consumer(storage, seen).poll();
+  const bm = new BasicMemory(toJournal(storage.runs));
+  await bm.append('t', [{ role: 'user', content: 'now 1' }, { role: 'assistant', content: 'now 2' }]);
+  const sm = new SemanticMemory({ journal: toJournal(storage.runs), embed: S.fixtureEmbed });
+  await sm.append('ts', [{ role: 'user', content: 'now s' }]);
+  const calls: string[] = [];
+  await expect(S.voidThenUseWorkflow(w, calls, { crash: true }).run(1, { runId: 'vu', journal: toJournal(storage.runs) })).rejects.toThrow(/crashed/);
+  expect(ran.sort()).toEqual(many('new', 6).sort());
+  expect(seen.sort()).toEqual(many('evt', 5).sort());
+  expect((await bm.getMessages('t')).length).toBe(2);
+  expect((await sm.getMessages('ts')).length).toBe(1);
+  return { file, storage };
+}
+
+const ACTIONS: Array<[string, string]> = [
+  ['enqueue', '3'], ['emit', '3'], ['drain', ''], ['poll', ''], ['basicRead', 't'], ['basicRun', 't'], ['semanticRun', 'ts'], ['voidThenUse', 'vu'],
+];
+
+describe.skipIf(!ROOT_090)('a 0.9.0 process on a store written now (CHANGELOG: "An earlier version writing after the upgrade is not supported")', () => {
+  it.each(ACTIONS)('0.9.0 %s: refused or fails loudly, no row of the store changes, and this version still reads all of it', async (action, arg) => {
+    const { file, storage } = await written();
+    await storage.close();
+    const before = rowsOf(file);
+    expect(Object.values(before).flat().length, 'the store holds rows').toBeGreaterThan(0);
+    const r = as090(action, file, arg);
+    expect(loud(r), `the 0.9.0 ${action} answered ${JSON.stringify(r.out)} (exit ${r.status})`).toBe(true);
+    const after = rowsOf(file);
+    for (const [table, rows] of Object.entries(before)) expect(after[table], `rows of ${table}`).toEqual(rows);
+    // Every table 0.9.0 left with rows is one this version had (a table of its own it created is checked by the case below).
+    expect(Object.entries(after).filter(([t, rows]) => !(t in before) && rows.length > 0).map(([t]) => t)).toEqual([]);
+    // This version, in a new process, still reads what it wrote and runs what is left, once.
+    const again = new SqliteStorage(file);
+    stores.push(again);
     const ran: string[] = [];
-    for (const n of many('new', 60)) await enqueue(storage.work, 'plain', { n }, { id: n });
-    await plainWorker(storage, ran).drain();
-    expect(as090('enqueue', file, '3')).toMatchObject({ ok: true });
-    await expect(plainWorker(storage, ran).drain()).rejects.toThrow(/gnl upgrade/);
-    await moveLanes(storage);
-    await plainWorker(storage, ran).drain();
-    expect(ran.filter((n) => n.startsWith('old')).sort()).toEqual(many('old', 3));
-    // The 0.9.0 producer is still there: what it adds after the move, this version's worker moves.
-    expect(as090('enqueue', file, '5')).toMatchObject({ ok: true });
-    await plainWorker(storage, ran).drain();
-    expect(ran.filter((n) => n.startsWith('old')).sort()).toEqual(many('old', 5));
-    expect(new Set(ran).size).toBe(ran.length);
-  });
-
-  it('events a 0.9.0 producer emits after the current consumer has a cursor are delivered by it, once', async () => {
-    const { file, storage } = fresh();
+    await plainWorker(again, ran).drain();
+    expect(ran.sort()).toEqual(many('new', 4).map((n) => `later-${n}`).sort());
     const seen: string[] = [];
-    for (const n of many('new', 60)) await emit(storage.work, S.EVENTS.topic, { n }, { id: n });
-    await consumer(storage, seen).poll();
-    expect(as090('emit', file, '3')).toMatchObject({ ok: true });
-    await consumer(storage, seen).poll();
-    expect(seen.filter((n) => n.startsWith('old')).sort()).toEqual(many('old', 3));
-    expect(new Set(seen).size).toBe(seen.length);
+    await consumer(again, seen).poll();
+    expect(seen).toEqual([]);
+    expect((await new BasicMemory(toJournal(again.runs)).getMessages('t')).map((m: any) => m.content)).toEqual(['now 1', 'now 2']);
+    expect((await new SemanticMemory({ journal: toJournal(again.runs), embed: S.fixtureEmbed }).getMessages('ts')).map((m: any) => m.content)).toEqual(['now s']);
   });
-});
 
-describe.skipIf(!ROOT_090)('rolling deploy with a 0.9.0 process — a 0.9.0 worker or consumer beside the current one (Known limits: a re-scan, not a lost or repeated record)', () => {
-  it('a 0.9.0 worker after the current one runs nothing the current one ran, and the current one then runs what 0.9.0 left', async () => {
-    const { file, storage } = fresh();
+  // CHANGELOG ("An earlier version writing after the upgrade is not supported"): "An older process run after the upgrade
+  // fails, and may first leave empty tables of its own (0.9.0: `gnl_meta`, `gnl_run_journal` and its index
+  // `gnl_run_journal_run`); drop them." This version cannot stop a 0.9.0 process creating them; what holds: the 0.9.0
+  // process fails, it creates nothing but those (empty) objects, no row of the store changes, and this version still opens
+  // the store and serves it.
+  it('a 0.9.0 process fails, leaves at most its own empty tables (the CHANGELOG names them), changes no row, and this version still opens the store', async () => {
+    const { file, storage } = await written();
+    await storage.close();
+    const before = schemaOf(file);
+    const rowsBefore = rowsOf(file);
+    expect(Object.values(rowsBefore).flat().length, 'the store holds rows').toBeGreaterThan(0);
+    const r = as090('enqueue', file, '1');
+    expect(loud(r)).toBe(true);
+    const added = schemaOf(file).filter((x) => !before.includes(x));
+    const named = /^(table gnl_meta |table gnl_run_journal |index gnl_run_journal_run |index sqlite_autoindex_gnl_meta_1 |index sqlite_autoindex_gnl_run_journal_1 )/;
+    expect(added.filter((x) => !named.test(x)), 'objects the 0.9.0 process created beyond the ones the CHANGELOG names').toEqual([]);
+    const rowsAfter = rowsOf(file);
+    for (const [table, rows] of Object.entries(rowsBefore)) expect(rowsAfter[table], `rows of ${table}`).toEqual(rows);
+    for (const t of ['gnl_meta', 'gnl_run_journal']) if (t in rowsAfter && !(t in rowsBefore)) expect(rowsAfter[t], `${t} is empty`).toEqual([]);
+    // This version, in a new process, opens the store and serves it: what it wrote is read, what is left runs once.
+    const again = new SqliteStorage(file);
+    stores.push(again);
+    expect((await new BasicMemory(toJournal(again.runs)).getMessages('t')).map((m: any) => m.content)).toEqual(['now 1', 'now 2']);
     const ran: string[] = [];
-    for (const n of many('new', 60)) await enqueue(storage.work, 'plain', { n }, { id: n });
-    await plainWorker(storage, ran).drain();
-    const old = as090('drain', file);
-    expect(old).toEqual({ ok: true, value: [] });
-    expect(as090('enqueue', file, '2')).toMatchObject({ ok: true });
-    await expect(plainWorker(storage, ran).drain()).rejects.toThrow(/gnl upgrade/);
-    await moveLanes(storage);
-    await plainWorker(storage, ran).drain();
-    expect(ran.filter((n) => n.startsWith('old')).sort()).toEqual(many('old', 2));
-    expect(new Set(ran).size).toBe(ran.length);
-  });
-
-  it('a 0.9.0 consumer after the current one delivers nothing the current one delivered', async () => {
-    const { file, storage } = fresh();
-    const seen: string[] = [];
-    for (const n of many('new', 60)) await emit(storage.work, S.EVENTS.topic, { n }, { id: n });
-    await consumer(storage, seen).poll();
-    expect(as090('poll', file)).toEqual({ ok: true, value: [] });
-    await consumer(storage, seen).poll();
-    expect(seen).toHaveLength(60);
-  });
-});
-
-describe.skipIf(!ROOT_090)('rolling deploy with a 0.9.0 process — records written now, read by 0.9.0 (CHANGELOG: "a journal written now is not for 0.9.0")', () => {
-  it('a 0.9.0 agent turn on a BasicMemory thread written now fails loudly, and loses none of it', async () => {
-    const { file, storage } = fresh();
-    const bm = new BasicMemory(toJournal(storage.runs));
-    await bm.append('t', [{ role: 'user', content: 'now 1' }, { role: 'assistant', content: 'now 2' }]);
-    const r = as090('basicRun', file, 't');
-    expect(r.ok).toBe(false);
-    expect((await bm.getMessages('t')).map((m: any) => m.content)).toEqual(['now 1', 'now 2']);
-  });
-
-  it('a 0.9.0 agent turn on a SemanticMemory thread written now fails loudly, and loses none of it', async () => {
-    const { file, storage } = fresh();
-    const sm = new SemanticMemory({ journal: toJournal(storage.runs), embed: S.fixtureEmbed });
-    await sm.append('ts', [{ role: 'user', content: 'now s' }]);
-    expect(as090('semanticRun', file, 'ts').ok).toBe(false);
-    expect((await sm.getMessages('ts')).map((m: any) => m.content)).toEqual(['now s']);
-  });
-
-  // The two below PIN what 0.9.0 does, which no change here can alter: it is silent, not loud. The
-  // CHANGELOG says only that a journal written now "is not for 0.9.0"; its Known limits (rolling
-  // deploy) name the queue and events, not these. If that section ever promises more, these say whether
-  // the promise is true.
-  it("0.9.0's BasicMemory.getMessages on a log written now returns the stored `{ gnlLog, parts }` record, not the messages and not an error", async () => {
-    const { file, storage } = fresh();
-    await new BasicMemory(toJournal(storage.runs)).append('t', [{ role: 'user', content: 'now 1' }]);
-    const r = as090('basicRead', file, 't');
-    expect(r).toMatchObject({ ok: true, value: { gnlLog: 1 } });
-  });
-
-  it('a 0.9.0 process resuming a run after a void step written now hands the next step the record marker instead of undefined', async () => {
-    const { file, storage } = fresh();
-    const calls: string[] = [];
-    await expect(S.voidThenUseWorkflow(w, calls, { crash: true }).run(1, { runId: 'vu', journal: toJournal(storage.runs) })).rejects.toThrow(/crashed/);
-    const r = as090('voidThenUse', file, 'vu');
-    expect(r).toEqual({ ok: true, value: { receivedUndefined: false, received: { __gnlStepRecord: 'void' } } });
+    await plainWorker(again, ran).drain();
+    expect(ran.sort()).toEqual(many('new', 4).map((n) => `later-${n}`).sort());
   });
 });

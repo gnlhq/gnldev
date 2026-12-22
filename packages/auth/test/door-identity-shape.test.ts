@@ -47,7 +47,7 @@ describe('carriesIdentity asks callerKind', () => {
 
 describe('a door runs both checks for a caller the engine names nobody', () => {
   it.each(nobody)('%s: rebound host and cross-site form are refused', async (_l, p) => {
-    const door = doorGate({ door: 'createChatRoute', identify: () => p as Principal });
+    const door = doorGate({ door: 'createChatRoute', allowOpenAccess: true, identify: () => p as Principal });
     expect(codeOf(await door(rebound()))).toBe('host_not_allowed');
     expect(codeOf(await door(crossSite()))).toBe('cross_site_refused');
   });
@@ -58,7 +58,7 @@ describe('a door runs both checks for a caller the engine names nobody', () => {
     expect('refused' in (await door(crossSite(), { named: 'u-ayse' }))).toBe(false);
   });
   it('the way through for a cookie-only anonymous widget is unchanged: allowCrossSite: true lifts the cross-site check', async () => {
-    const door = doorGate({ door: 'createChatRoute', allowCrossSite: true, identify: () => ({ kind: 'subject', id: undefined, roles: [] }) as unknown as Principal });
+    const door = doorGate({ door: 'createChatRoute', allowOpenAccess: true, allowCrossSite: true, identify: () => ({ kind: 'subject', id: undefined, roles: [] }) as unknown as Principal });
     expect('refused' in (await door(crossSite()))).toBe(false);
     expect(codeOf(await door(rebound()))).toBe('host_not_allowed');
   });

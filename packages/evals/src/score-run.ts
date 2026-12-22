@@ -1,4 +1,4 @@
-import { runScoreSample, scoreRunMemoized, assertDistinctScorerNames, existingRun } from '@gnldev/durable';
+import { runScoreSample, scoreRunMemoized, assertDistinctScorerNames, existingRun, recordsOf } from '@gnldev/durable';
 import type { JournalReader, Journal, JournalEntry } from '@gnldev/durable';
 import type { Scorer, ScoreResult, ScoreSample } from './scorer.js';
 import { refuseUnknownNames } from '@gnldev/options';
@@ -60,7 +60,9 @@ export async function scoreRun(
   const sample: ScoreSample = await runScoreSample(j, runId, { entries, input: opts.input, expected: opts.expected, context });
   const { output, input } = sample;
 
-  const canMemo = opts.memo !== false && typeof j.get === 'function' && typeof j.put === 'function';
+  // The memo is the store's (`records.scoreMemo`): it is kept whenever the reader is the store's (it carries the port),
+  // decided from the port and never from which key-value members the object has.
+  const canMemo = opts.memo !== false && hasStorePort(reader);
   // The memo is written under the run: a score continues a run and does not begin one. Absent, it is
   // refused and nothing is written (@gnldev/durable `existingRun`).
   if (canMemo) await existingRun(j as Journal, runId);
@@ -70,4 +72,12 @@ export async function scoreRun(
     scores[s.name] = canMemo ? await scoreRunMemoized(j as Journal, runId, s, sample) : await s.score(sample);
   }
   return { runId, output, ...(input !== undefined ? { input } : {}), scores };
+}
+
+/** Whether `given` carries a store port: the store's own refusal (StorePortMissingError) is "no", anything else is thrown. */
+function hasStorePort(given: unknown): boolean {
+  try { recordsOf(given, 'scoreRun'); return true; } catch (e) {
+    if ((e as { name?: unknown } | null)?.name === 'StorePortMissingError') return false;
+    throw e;
+  }
 }

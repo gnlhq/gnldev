@@ -11,13 +11,15 @@
 //  - if `listKeys` is missing, behavior is unchanged (limited to the parameter) — no regression.
 import { describe, it, expect, vi } from 'vitest';
 // Kayıt artık imzalı bir nesne; bu testler KARARI sabitliyor, kaydın ŞEKLİNİ değil.
-import { decisionOf } from '../src/run.js';
+import { resolveApprovals } from '../src/run.js';
+import { scopeOf } from '../src/store-scope.js';
+import { callRecord, recordedDecision } from './fixtures/recorded-answer.js';
+import { ageClaim } from './store/tool-calls/fixture.js';
 import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
-import { InMemoryJournal, runKeys, runDurable, streamDurable, parseJournalKey, mintCallId } from '../src/index.js';
+import { InMemoryJournal, runKeys, runDurable, streamDurable, mintCallId, OutcomeUnknownError, declareInDoubtNotDone, pendingWork } from '../src/index.js';
 import type { Journal } from '../src/index.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult, createMockStreamAgent } from './mock.js';
-import { claimRunOwner, UNKNOWN as NOBODY } from '../src/run-identity.js';
 
 /** The GNL id of the run's first tool call (model step 0, first distinct provider id). */
 const gid = (runId: string, providerId = 'call-1') => mintCallId(providerId, runId, 0, 0);
@@ -67,52 +69,39 @@ function makeTools(counter: { charges: number }, crash: { active: boolean }) {
 }
 
 describe('first-class approval: approvals journal persistence', () => {
-  it('PROOF: approved but crashes before the tool runs → resume WITHOUT the approvals parameter, the tool runs thanks to the journal', async () => {
+  it('PROOF: approved, then the body crashes → the approval is journaled; after the person says "it did not run", a resume WITHOUT the approvals parameter runs the tool thanks to the journal', async () => {
     const journal = new InMemoryJournal();
     const counter = { charges: 0 };
     const crash = { active: true };
-
-    // Run 1: the tool execute THROWS — the tool can't complete, and the attempt is now in doubt ("it MAY have
-    // already happened"). That question is asked of a person; a yes sent BEFORE it existed would answer nothing
-    // (d25 step 1), so the first run carries none.
-    const r1 = await runDurable({
-      runId: 'proof-1',
-      journal,
-      model: makeModel(),
-      tools: makeTools(counter, crash),
-      prompt: 'charge 5000',
+    const args = (approvals?: Record<string, boolean>) => ({
+      runId: 'proof-1', journal, model: makeModel(), tools: makeTools(counter, crash), guard: bigChargeGuard,
+      prompt: 'charge 5000', ...(approvals ? { approvals } : {}),
     });
-    expect(counter.charges).toBe(0); // the tool couldn't complete
-    expect(r1.text).toBe('Done.'); // the run continued overall (the AI SDK swallowed the error)
-    const toolRecord1 = await journal.get<any>(runKeys.tool('proof-1', gid('proof-1')));
-    expect(toolRecord1.status).toBe('failed'); // trace of the crash
 
-    // Run 1b: the person answers the in-doubt question (yes) — and the retry crashes again.
-    await runDurable({
-      runId: 'proof-1',
-      journal,
-      model: makeModel(),
-      tools: makeTools(counter, crash),
-      approvals: { [gid('proof-1')]: true },
-      prompt: 'charge 5000',
-    });
+    // Run 0: the guard asks (an approval question exists BEFORE the body runs).
+    await runDurable(args());
     expect(counter.charges).toBe(0);
+
+    // Run 1: approved — the body THROWS. A side-effecting body that threw has an unknown outcome (K-1/R12): the
+    // run waits for the outcome question; the approval answered "may it run?", never "did it run?".
+    await expect(runDurable(args({ [gid('proof-1')]: true }))).rejects.toThrow(OutcomeUnknownError);
+    expect(counter.charges).toBe(0); // the tool couldn't complete
+    expect((await callRecord(journal, 'proof-1', gid('proof-1')))!.status).toBe('failed'); // trace of the crash
 
     // The approval decision must have been WRITTEN to the journal — INDEPENDENT of the approvals
     // parameter, at the top of run.ts.
-    expect(decisionOf(await journal.get(runKeys.approval('proof-1', gid('proof-1'))))).toBe(true);
+    expect(await recordedDecision(journal, 'proof-1', gid('proof-1'))).toBe(true);
+
+    // The person answers the outcome question: it did not run.
+    const call = (await pendingWork(journal)).inDoubt.find((c) => c.runId === 'proof-1' && c.toolCallId === gid('proof-1'));
+    expect(call, 'the crashed call is listed in doubt').toBeDefined();
+    expect(await declareInDoubtNotDone(journal, call!, { by: 'operator' })).toBe(true);
 
     // Run 2: resume WITHOUT the approvals parameter — no more crash, the tool can complete this time.
     crash.active = false;
-    const r2 = await runDurable({
-      runId: 'proof-1',
-      journal,
-      model: makeModel(),
-      tools: makeTools(counter, crash),
-      prompt: 'charge 5000',
-    });
+    const r2 = await runDurable(args());
 
-    expect(counter.charges).toBe(1); // thanks to the journal approval, the retry was NOT blocked, the tool ran
+    expect(counter.charges).toBe(1); // thanks to the journal approval, the guard did not ask again; the tool ran once
     expect(r2.text).toBe('Done.');
   });
 
@@ -138,57 +127,63 @@ describe('first-class approval: approvals journal persistence', () => {
     expect(r.text).toBe('Done.');
     // The denial decision was PERSISTED to the journal — not just in the tool's 'denied' terminal
     // state, but also in the separate approval key (so it can be enumerated/observed later via listKeys).
-    expect(decisionOf(await journal.get(runKeys.approval('deny-1', gid('deny-1'))))).toBe(false);
+    expect(await recordedDecision(journal, 'deny-1', gid('deny-1'))).toBe(false);
   });
 
-  it('a later DIFFERENT answer wins while the call has not completed (the crash must not lose an answer — it must not freeze one either)', async () => {
+  it('a later DIFFERENT answer wins while the call has not run (the crash must not lose an answer — it must not freeze one either)', async () => {
+    const journal = new InMemoryJournal();
+    const counter = { charges: 0 };
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      const args = (approvals?: Record<string, boolean>) => ({
+        runId: 'conflict-1', journal, model: makeModel(), tools: makeTools(counter, { active: false }), guard: bigChargeGuard,
+        prompt: 'charge 5000', ...(approvals ? { approvals } : {}),
+      });
+      // Run 0: the guard asks (the question exists). The process then dies after the first answer (TRUE) was
+      // written to the journal and BEFORE the body started: the answer is on file, the call has not run.
+      await runDurable(args());
+      // The first answer recorded (where a resume records it) before the process died: the call has not run.
+      await resolveApprovals(journal, 'conflict-1', { [gid('conflict-1')]: true });
+      expect(counter.charges).toBe(0);
+
+      // Run 1: a DIFFERENT answer (false) arrives while the call has not run — it is a change of mind, not a
+      // conflict: the new answer takes over, the tool never runs, and nothing is warned about.
+      await runDurable(args({ [gid('conflict-1')]: false }));
+      expect(counter.charges).toBe(0); // ret kazandı → araç KOŞMADI
+      expect(await recordedDecision(journal, 'conflict-1', gid('conflict-1'))).toBe(false);
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  // K-1/R12: once the approved body THREW, the call is no longer a question for approvals at all — its outcome
+  // is unknown and only declareInDoubtDone / declareInDoubtNotDone answer. A later approval never re-runs
+  // the call, and a yes is ignored (not recorded).
+  it('after an approved body threw, a later approval (a no, then a yes) never re-runs it: the outcome question stays open and the call is not re-run', async () => {
     const journal = new InMemoryJournal();
     const counter = { charges: 0 };
     const crash = { active: true };
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     try {
-      // Run 1: the tool crashes (can't complete) and the attempt is in doubt; run 1b: the answer TRUE (to that
-      // question) is written to the journal (first decision) and the retry crashes again.
-      await runDurable({ runId: 'conflict-1', journal, model: makeModel(), tools: makeTools(counter, crash), prompt: 'charge 5000' });
-      await runDurable({
-        runId: 'conflict-1',
-        journal,
-        model: makeModel(),
-        tools: makeTools(counter, crash),
-        approvals: { [gid('conflict-1')]: true },
-        prompt: 'charge 5000',
+      const args = (approvals?: Record<string, boolean>) => ({
+        runId: 'conflict-2', journal, model: makeModel(), tools: makeTools(counter, crash), guard: bigChargeGuard,
+        prompt: 'charge 5000', ...(approvals ? { approvals } : {}),
       });
-      expect(counter.charges).toBe(0);
-      expect(decisionOf(await journal.get(runKeys.approval('conflict-1', gid('conflict-1'))))).toBe(true);
+      await runDurable(args());
+      await expect(runDurable(args({ [gid('conflict-2')]: true }))).rejects.toThrow(OutcomeUnknownError);
+      expect(await recordedDecision(journal, 'conflict-2', gid('conflict-2'))).toBe(true);
 
-      // Run 2: CONFLICTING parameter (false) — the FIRST decision (true) in the journal must WIN, must NOT be overwritten.
       crash.active = false;
-      // Ret kazanınca çökmüş yan etkili çağrı otomatik YENİDEN DENENMEZ — ve motor bunu açıkça
-      // söyler ("not auto-retried after failed"). Koşum tamamlanmaz: doğru olan da bu, çünkü
-      // yarım kalmış bir para hareketi hakkında son söz yine insana ait.
-      await expect(runDurable({
-        runId: 'conflict-1',
-        journal,
-        model: makeModel(),
-        tools: makeTools(counter, crash),
-        approvals: { [gid('conflict-1')]: false }, // fikir değişikliği: iş henüz olmadı, ret geçerli
-        prompt: 'charge 5000',
-      })).rejects.toThrow(/not auto-retried after failed/);
-
-      // NİYET DEĞİŞTİ, VE KASITLI. Bu iddia eskiden `charges === 1` diyordu: journal'daki 'true'
-      // kazanıyor, araç KOŞUYORDU. Ölçüldü ki o kol tam olarak şu hikâyeyi üretiyor — operatör
-      // Onayla'ya basar, araç çöker (kayıt 'failed'), operatör Reddet'e basar, ARAÇ YİNE ÇALIŞIR.
-      // 'failed' terminal DEĞİLDİR: recover/reclaim merdiveni onu devralıp yeniden koşturur.
-      //
-      // "İlk karar kazanır" kuralının koruduğu şey, bir çökmenin CEVABI KAYBETMEMESİDİR — ve o
-      // korunuyor: kimse fikir değiştirmezse karar aynen yaşar (üstteki iki test bunu sabitliyor).
-      // Koruması gerekmeyen şey, iş HENÜZ OLMAMIŞKEN gelen yeni bir insan cevabını yenmektir.
-      expect(counter.charges).toBe(0); // ret kazandı → araç KOŞMADI
-      expect(decisionOf(await journal.get(runKeys.approval('conflict-1', gid('conflict-1'))))).toBe(false);
-      // Çatışma uyarısı artık yok: çatışma DEĞİL, fikir değişikliği. Uyarı yalnız iş bittikten
-      // sonra gelen (ve yok sayılan) cevap için basılıyor.
-      expect(warnSpy).not.toHaveBeenCalled();
+      for (const answer of [false, true]) {
+        await expect(runDurable(args({ [gid('conflict-2')]: answer }))).rejects.toThrow(OutcomeUnknownError);
+        expect(counter.charges, `an approval of ${answer} re-ran the call whose outcome is unknown`).toBe(0);
+        // A deny is a plain answer and is journaled (a change of mind); a later yes does not overwrite it.
+        expect(await recordedDecision(journal, 'conflict-2', gid('conflict-2')), `after ${answer}`).toBe(false);
+      }
+      expect((await pendingWork(journal)).inDoubt.some((c) => c.runId === 'conflict-2' && c.toolCallId === gid('conflict-2'))).toBe(true);
     } finally {
       warnSpy.mockRestore();
     }
@@ -231,7 +226,7 @@ describe('first-class approval: approvals journal persistence', () => {
       approvals: { [gid('inflight-1')]: true },
       prompt: 'charge 5000',
     });
-    await waitFor(async () => entered && (await journal.get<any>(runKeys.tool('inflight-1', gid('inflight-1'))))?.status === 'running');
+    await waitFor(async () => entered && (await callRecord(journal, 'inflight-1', gid('inflight-1')))?.status === 'running');
 
     // Run 2: the operator changes their mind — but the work is already happening. The claim is FRESH,
     // so this call is turned away at the door (RunBusyError), which is exactly the pre-existing
@@ -245,28 +240,25 @@ describe('first-class approval: approvals journal persistence', () => {
       approvals: { [gid('inflight-1')]: false },
       prompt: 'charge 5000',
     })).rejects.toThrow(/another executor/);
-    expect(decisionOf(await journal.get(runKeys.approval('inflight-1', gid('inflight-1'))))).toBe(true);
+    expect(await recordedDecision(journal, 'inflight-1', gid('inflight-1'))).toBe(true);
 
     // And when the side effect finally lands, the journal tells one story, not two.
     release();
     await first;
     expect(counter.charges).toBe(1);
-    expect((await journal.get<any>(runKeys.tool('inflight-1', gid('inflight-1')))).status).toBe('succeeded');
-    expect(decisionOf(await journal.get(runKeys.approval('inflight-1', gid('inflight-1'))))).toBe(true);
+    expect((await callRecord(journal, 'inflight-1', gid('inflight-1'))).status).toBe('succeeded');
+    expect(await recordedDecision(journal, 'inflight-1', gid('inflight-1'))).toBe(true);
   });
 
-  it('a BAYAT running (the worker died holding the claim) is still re-answerable — the deny wins', async () => {
+  it('a BAYAT running (the worker died holding the claim) is still re-answerable — the deny wins once the outcome question is answered', async () => {
     const journal = new InMemoryJournal();
     const counter = { charges: 0 };
     // The shape a crash leaves behind: an approval on record and a 'running' marker nobody is
-    // standing behind any more. The reclaim ladder will take this over and re-run it, so a human
-    // must still be able to say "don't" — freezing the decision here would be the freeze the
-    // first-decision-wins rule was never meant to give.
-    await claimRunOwner(journal, 'stale-1', NOBODY);
-    await journal.put(runKeys.approval('stale-1', gid('stale-1')), { v: 1, decision: true, at: Date.now() - STALE_MS });
-    await journal.put(runKeys.tool('stale-1', gid('stale-1')), { status: 'running', startedAt: Date.now() - STALE_MS });
-
-    await runDurable({
+    // standing behind any more. Whether its effect happened is asked first (the outcome question):
+    // a deny is not that answer, and writing 'denied' over it would tell the model "it did NOT run"
+    // about a call that may have. Once a person says it did not run, the call would be run again —
+    // so a human must still be able to say "don't", and the deny wins.
+    const args = {
       runId: 'stale-1',
       journal,
       model: makeModel(),
@@ -274,17 +266,34 @@ describe('first-class approval: approvals journal persistence', () => {
       guard: bigChargeGuard,
       approvals: { [gid('stale-1')]: false },
       prompt: 'charge 5000',
-    });
+    };
+    // Built as it happens: the guard asks, the yes is recorded, a worker takes the claim and dies (its renewal stamp
+    // left past its time limit, by the store's clock).
+    await runDurable({ ...args, approvals: undefined } as never);
+    await resolveApprovals(journal, 'stale-1', { [gid('stale-1')]: true });
+    const st = await scopeOf(journal, 'test');
+    const O = (st.at as { orgId?: string }).orgId ?? '';
+    const seen = (await st.store.toolCalls.readCallOf({ ...st.at, runId: 'stale-1', toolCallId: gid('stale-1') }))!;
+    const epoch = (await st.store.toolCalls.readRunEpoch({ ...st.at, runId: 'stale-1' }))!;
+    expect(await st.store.toolCalls.takeClaim({ ...st.at, runId: 'stale-1', attemptEpoch: epoch, claimTtlMs: 30_000, holdId: 'h-dead',
+      call: { callId: seen.callId, toolCallId: seen.toolCallId, toolName: seen.toolName, callAddress: runKeys.tool('stale-1', seen.toolCallId), argsHash: seen.argsHash!, sideEffect: true },
+      over: { state: seen.state, claimEpoch: seen.claimEpoch } })).toMatchObject({ outcome: 'taken' });
+    await ageClaim(st.store, O, seen.callId, STALE_MS);
+    await expect(runDurable(args)).rejects.toThrow(OutcomeUnknownError);
+    expect(await recordedDecision(journal, 'stale-1', gid('stale-1'))).toBe(false);
+    expect((await callRecord(journal, 'stale-1', gid('stale-1'))).status).toBe('running');
+    const key = runKeys.tool('stale-1', gid('stale-1'));
+    expect(await declareInDoubtNotDone(journal, { runId: 'stale-1', key, status: 'running', attempts: 1, record: await callRecord(journal, 'stale-1', gid('stale-1')) as never }, { by: 'operator' })).toBe(true);
 
-    expect(decisionOf(await journal.get(runKeys.approval('stale-1', gid('stale-1'))))).toBe(false);
-    expect((await journal.get<any>(runKeys.tool('stale-1', gid('stale-1')))).status).toBe('denied');
+    await runDurable(args);
+    expect((await callRecord(journal, 'stale-1', gid('stale-1')))!.status).toBe('denied');
     expect(counter.charges).toBe(0); // the abandoned call was NOT picked back up
   });
 
   // The mind-change semantics had never been driven through streamDurable — and streaming is the path
   // chat/agui resume on, so it is the path an operator's second click actually arrives by. It carries
   // its own copy of the probe; a parity test is the only thing that keeps the two copies one rule.
-  it('STREAM path: approve → crash → deny, and the crashed side effect is NOT pulled a second time', async () => {
+  it('STREAM path: approve → crash → deny, and the crashed side effect is NOT pulled a second time (its outcome question stays open)', async () => {
     const journal = new InMemoryJournal();
     const counter = { charges: 0 };
     const crash = { active: true };
@@ -299,42 +308,36 @@ describe('first-class approval: approvals journal persistence', () => {
         },
       }),
     };
+    const askFirst = () => ({ action: 'require-approval' as const, reason: 'a human decides' });
+    const id = gid('stream-conflict-1', 'call-charge');
 
-    // Stream 0: execute dies → the record is 'failed' (the attempt is in doubt). Stream 1: the person answers that
-    // question yes, the retry dies again → the decision is on file.
+    // Stream 0: the guard asks. Stream 1: the person approves, execute dies → the record is 'failed' and the
+    // call's outcome is unknown (K-1/R12): the stream ends on OutcomeUnknownError, the decision is on file.
     await (await streamDurable({
-      runId: 'stream-conflict-1', journal, model: createMockStreamAgent(), tools, prompt: 'charge 20', stopWhen: stepCountIs(3),
+      runId: 'stream-conflict-1', journal, model: createMockStreamAgent(), tools, guard: askFirst, prompt: 'charge 20', stopWhen: stepCountIs(3),
     })).text;
     const s1 = await streamDurable({
-      runId: 'stream-conflict-1', journal, model: createMockStreamAgent(), tools,
-      approvals: { [gid('stream-conflict-1', 'call-charge')]: true }, prompt: 'charge 20', stopWhen: stepCountIs(3),
+      runId: 'stream-conflict-1', journal, model: createMockStreamAgent(), tools, guard: askFirst,
+      approvals: { [id]: true }, prompt: 'charge 20', stopWhen: stepCountIs(3),
     });
-    await s1.text;
+    await expect(s1.text).rejects.toThrow(OutcomeUnknownError);
     expect(counter.charges).toBe(0);
-    expect((await journal.get<any>(runKeys.tool('stream-conflict-1', gid('stream-conflict-1', 'call-charge')))).status).toBe('failed');
-    expect(decisionOf(await journal.get(runKeys.approval('stream-conflict-1', gid('stream-conflict-1', 'call-charge'))))).toBe(true);
+    expect((await callRecord(journal, 'stream-conflict-1', id)).status).toBe('failed');
+    expect(await recordedDecision(journal, 'stream-conflict-1', id)).toBe(true);
 
-    // Stream 2: the operator denies. Nothing has happened yet — 'failed' is not terminal, the reclaim
-    // ladder would have re-run this — so the new answer takes over, and the charge stays unmade.
+    // Stream 2: the operator denies. The outcome is still unknown — a deny does not answer it, and nothing is
+    // pulled a second time. Same ending as the generate-path twin: the stream reports it through its terminal promise.
     crash.active = false;
     const blocked: any[] = [];
     const s2 = await streamDurable({
-      runId: 'stream-conflict-1', journal, model: createMockStreamAgent(), tools,
-      approvals: { [gid('stream-conflict-1', 'call-charge')]: false }, prompt: 'charge 20', stopWhen: stepCountIs(3),
+      runId: 'stream-conflict-1', journal, model: createMockStreamAgent(), tools, guard: askFirst,
+      approvals: { [id]: false }, prompt: 'charge 20', stopWhen: stepCountIs(3),
       onBlocked: (b) => { blocked.push(b); },
     });
-    // Same ending as the generate-path twin above: a half-made money movement is not auto-retried,
-    // and the stream reports that through its terminal promise instead of finishing quietly.
-    await expect(s2.text).rejects.toThrow(/not auto-retried after failed/);
+    await expect(s2.text).rejects.toThrow(OutcomeUnknownError);
 
-    expect(decisionOf(await journal.get(runKeys.approval('stream-conflict-1', gid('stream-conflict-1', 'call-charge'))))).toBe(false);
-    expect(counter.charges).toBe(0); // ret kazandı → araç YİNE koşmadı
-    expect(blocked.map((b) => b.kind)).toContain('SideEffectRetryBlockedError');
-  });
-
-  it("parseJournalKey: the approval key (outside model|tool) is INVISIBLE to reader/time-travel", () => {
-    const key = runKeys.approval('some-run', 'call-1');
-    expect(key).toBe('some-run:approval:call-1');
-    expect(parseJournalKey(key)).toBeNull();
+    expect(counter.charges).toBe(0); // the crashed call did NOT run again
+    expect(blocked.map((b) => b.kind)).toContain('OutcomeUnknownError');
+    expect((await pendingWork(journal)).inDoubt.some((c) => c.runId === 'stream-conflict-1' && c.toolCallId === id)).toBe(true);
   });
 });

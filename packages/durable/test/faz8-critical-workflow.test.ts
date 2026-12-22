@@ -5,6 +5,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { createGnl } from '../src/registry.js';
+import { scopeOf } from '../src/store-scope.js';
 import { RunBusyError, RunSweptError, RunInputMismatchError } from '../src/errors.js';
 import { readIdemLedger } from '../src/idem-ledger.js';
 
@@ -45,7 +46,9 @@ describe('FAZ-8 critical × runWorkflow', () => {
 
   it('tombstone rejection: a swept id cannot be run again', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('tb1:swept', { at: 1 });
+    // PL135: the tombstone is the store's `run_tombstones` row (the `<digest>` journal key is no longer read).
+    const s = await scopeOf(journal, 'faz8');
+    await s.store.owners.writeTombstone({ ...s.at, orgId: '', runId: 'tb1', kind: 'swept' });
     const gnl = createGnl({ journal, preset: 'critical', workflows: { w: wfDef() as any } });
     await expect(gnl.runWorkflow('w', {}, { runId: 'tb1' })).rejects.toBeInstanceOf(RunSweptError);
   });
@@ -107,25 +110,21 @@ describe('FAZ-8 audit fixes', () => {
   });
 
   it('K4: the DIFFERENT input that loses the fingerprint claim race gets a 409 against the winner\'s hash', async () => {
-    const inner = new InMemoryJournal();
-    let firstGet = true;
-    const journal: any = new Proxy(inner, {
-      get: (t, p) => {
-        if (p === 'get') return async (k: string) => {
-          if (k.endsWith(':wf:_input') && firstGet) { firstGet = false; return undefined; } // the race window
-          return inner.get(k);
-        };
-        const val = (t as any)[p];
-        return val instanceof Function ? val.bind(t) : val;
-      },
-    });
-    // The winner (input X) has already written the claim:
-    const { argsHash } = await import('../src/hash.js');
-    const { claimRunOwner, UNKNOWN } = await import('../src/run-identity.js');
-    await claimRunOwner(inner, 'k4', UNKNOWN); // the winner was born (its owner recorded) before its fingerprint
-    await inner.put('k4:wf:_input', { hash: argsHash({ q: 'X' }), at: 1 });
+    // The race window: the loser's first read of the run's frozen request (the store's admission read, `wf_input_hash`) misses, as
+    // if it read before the winner wrote; the winner has in fact already been admitted with input X.
+    const journal: any = new InMemoryJournal();
     const gnl = createGnl({ journal, preset: 'critical', workflows: { w: { async run(i: unknown) { return i; }, build: () => [] } as any } });
-    // The loser (input Y): sees undefined → claim false → re-reads → mismatches the winner → 409
+    await gnl.runWorkflow('w', { q: 'X' }, { runId: 'k4' }); // the winner: born with its fingerprint (X)
+    const { scopeOf } = await import('../src/store-scope.js');
+    const { store, at } = await scopeOf(journal, 'k4');
+    expect((await store.admission.readFrozenRequest({ ...at, runId: 'k4' }))?.wfInputHash, 'setup: the winner\'s fingerprint is on the store').toBeDefined();
+    const admission = store.admission as unknown as { readFrozenRequest: (i: any) => Promise<unknown> };
+    const real = admission.readFrozenRequest.bind(admission);
+    let armed = true; let missed = 0;
+    admission.readFrozenRequest = async (i: any) => { if (armed && i?.runId === 'k4') { armed = false; missed++; return undefined; } return real(i); };
+    // The loser (input Y): sees no fingerprint → enters as a START → the store holds it to the winner's → 409
     await expect(gnl.runWorkflow('w', { q: 'Y' }, { runId: 'k4' })).rejects.toBeInstanceOf(RunInputMismatchError);
+    expect(missed, 'the race window opened for the loser\'s read').toBe(1);
+    expect((await readIdemLedger(journal, { runId: 'k4' })).some((r) => r.code === 'run_input_mismatch')).toBe(true);
   });
 });

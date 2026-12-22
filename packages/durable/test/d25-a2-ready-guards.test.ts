@@ -10,7 +10,7 @@
 import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { z } from 'zod';
 import * as durable from '../src/index.js';
-import { InMemoryStorage, createGnl, STAFF, user, taintGuardian, policyGuard, POLICY_KEY, providerIdOf, mintCallId } from '../src/index.js';
+import { InMemoryStorage, createGnl, STAFF, user, taintGuardian, policyGuard, writePolicy, providerIdOf, mintCallId } from '../src/index.js';
 import { createMockModel, toolCallResult, finalTextResult, countToolResults } from './mock.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
@@ -95,7 +95,7 @@ describe('policyGuard — rule actions confirm / approve, each asks the right pe
   const build = async (action: string) => {
     const effects = { n: 0 };
     const storage = new InMemoryStorage();
-    await storage.runs.put(POLICY_KEY, { version: 1, rules: [{ tool: 'refund', action, reason: `policy: ${action}` }] });
+    await writePolicy(storage.runs, { version: 1, rules: [{ tool: 'refund', action, reason: `policy: ${action}` }] });
     const gnl = createGnl({ storage, agents: { a: {
       model: script([{ name: 'refund', id: 'call_0', input: { amount: 12500 } }]),
       tools: { refund: refundTool(effects) }, guard: policyGuard(storage.runs),

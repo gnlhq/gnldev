@@ -10,10 +10,12 @@
 // outcome is written. Postgres runs when GNL_PG_URL is set.
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { durableTool } from '../src/durable-tool.js';
-import { InMemoryStorage, RunBusyError, StepTimeoutError, type Storage } from '../src/index.js';
+import { InMemoryStorage, RunBusyError, OutcomeUnknownError, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import type { DurableCtx, Journal } from '../src/journal.js';
+import { toJournal } from '../src/storage.js';
+import { readToolEntry } from './store-seed.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 const ends: Array<() => Promise<unknown>> = [];
@@ -35,7 +37,8 @@ const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).sli
 const gate = () => { let open!: () => void; const p = new Promise<void>((r) => { open = r; }); return { p, open }; };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const settled = <T>(p: Promise<T>) => p.then((v) => v, (e) => e);
-const statusOf = async (journal: Journal, key: string) => ((await journal.get(key)) as { status?: string } | undefined)?.status;
+// A call's record is the store's (`tool_calls`): the run's entry of the call, read as the engine reads it.
+const statusOf = async (journal: Journal, key: string) => ((await readToolEntry(toJournal(journal) as never, key.split(':tool:')[0]!, key)) as { status?: string } | undefined)?.status;
 
 const TTL = 150;
 
@@ -79,7 +82,7 @@ describe.each(STORES)('a live attempt and its claim — %s', (_name, make) => {
     const { tool, executions, finish } = longCharge({ timeoutMs: TTL });
     const call = () => durableTool(tool as any, { journal: storage.runs, runId } as unknown as DurableCtx, 'charge').execute!({ amount: 2 }, { toolCallId: 'c1' } as any);
 
-    expect(await settled(call())).toBeInstanceOf(StepTimeoutError);
+    expect(await settled(call())).toBeInstanceOf(OutcomeUnknownError);
     await sleep(TTL * 3); // the attempt is still in flight
     const b = await settled(call());
     expect(executions()).toBe(1);

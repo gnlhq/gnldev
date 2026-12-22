@@ -3,8 +3,8 @@
 // (Kept from the candidate-B acceptance probes; these areas belong to ADR-0002 phase 2.)
 import { describe, it, expect } from 'vitest';
 import { indexDocuments } from '../../rag/src/index.js';
-import { runDurable } from '../src/run.js';
-import { InMemoryStorage, BasicMemory, eraseSubject, toJournal } from '../src/index.js';
+import { runDurable } from '@gnldev/durable';
+import { InMemoryStorage, BasicMemory, eraseSubject, toJournal, runOwnerOf } from '@gnldev/durable';
 import { enqueue, jobEraser } from '../../queue/src/index.js';
 import { listAllJobs as listJobs } from '../../queue/test/fixtures/k5-list-all.js';
 import { emit, createConsumer, eventEraser } from '../../events/src/index.js';
@@ -23,12 +23,15 @@ describe('owner in the name, one erasure', () => {
     expect(got[0].meta.orgId).toBeUndefined();
   });
 
-  it('a system id cannot collide with an owned one, and a lone surrogate does not throw', async () => {
+  it('a system id cannot collide with an owned one, and a lone surrogate owner is refused, nothing written', async () => {
     const work = new InMemoryStorage().work!;
     const a = await enqueue(work, 'report', {}, { id: 'acme:bob:x' });
     const b = await enqueue(work, 'report', {}, { id: 'x', orgId: 'acme', resourceId: 'bob' });
     expect(a).not.toBe(b);
-    await expect(enqueue(work, 'r', 1, { id: 'k', resourceId: 'u\uD800' })).resolves.toBeTypeOf('string');
+    const before = (await listJobs(work)).length;
+    expect(before).toBe(2);
+    await expect(enqueue(work, 'r', 1, { id: 'k', resourceId: 'u\uD800' })).rejects.toThrow(/lone surrogate/);
+    expect((await listJobs(work)).length).toBe(before);
     await expect(enqueue(work, 'r', 1, { id: b })).rejects.toThrow(/reserved/);
   });
 
@@ -44,6 +47,12 @@ describe('owner in the name, one erasure', () => {
     await scheduleWorkflow(journal, { id: 'sys', every: 3600_000, name: 'summary' });
     const memory = new BasicMemory(journal);
     await runDurable({ runId: 'ra', journal, model: createMockModel(async () => finalTextResult('ok')), prompt: 'AYSE-SECRET', threadId: 'ta', memory, resourceId: 'ayse' });
+    // The rows exist before the erasure, so "nothing left" below is a deletion and not an empty seed.
+    expect((await listJobs(storage.work!)).filter((j: any) => j.resourceId === 'ayse').length).toBe(1);
+    expect((await listTriggers(journal)).map((t: any) => t.id).filter((id: string) => id.includes('ayse-weekly')).length).toBe(1);
+    expect((await listTriggers(journal)).length).toBe(2);
+    expect((await runOwnerOf(journal as never, 'ra')).state).not.toBe('missing');
+    expect((await vectors.query([1, 0], 10)).length).toBe(2);
     await eraseSubject(storage, 'ayse', { erasers: [jobEraser(storage), triggerEraser(journal), eventEraser(storage.work!)] });
     const events: unknown[] = [];
     await createConsumer(storage.work!, 'audit', (p) => { events.push(p); }, { name: 'c' }).poll();
@@ -52,7 +61,9 @@ describe('owner in the name, one erasure', () => {
     expect((await listJobs(storage.work!)).length).toBe(1);
     expect((await listTriggers(journal)).map((t: any) => t.id)).toEqual(['sys']);
     expect(events).toEqual([]);
-    expect(await journal.get('ra:input')).toBeUndefined();
+    // The run's record is its `runs`/`run_details` row on the store (0.18: `ra:input`); erased, no row reads.
+    // (`runOwnerOf` of the same `@gnldev/durable` graph the test runs on: `frozenRequestOf` is not on the package surface.)
+    expect((await runOwnerOf(journal as never, 'ra')).state).toBe('missing');
     expect(J(await memory.getMessages('ta'))).not.toContain('AYSE-SECRET');
   });
 });

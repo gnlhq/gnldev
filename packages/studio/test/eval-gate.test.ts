@@ -11,6 +11,7 @@ const post = (app: any, path: string, body: unknown) =>
 
 function makeApp(suite: { aggregate: Record<string, number> }) {
   return createStudioApi({
+    allowOpenAccess: true,
     reader: new InMemoryJournal(),
     datasets: {
       list: () => [{ id: 'basic', cases: 3 }],
@@ -46,11 +47,11 @@ describe('eval gate (promote gate)', () => {
   });
 
   it('evalGate is set but datasets is missing → 501; behavior is unchanged for a gateless setup; capabilities flag', async () => {
-    const broken = createStudioApi({ reader: new InMemoryJournal(), evalGate: { datasetId: 'x' } });
+    const broken = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), evalGate: { datasetId: 'x' } });
     await post(broken, '/managed-agents', { name: 'a', model: 'm/1' });
     expect((await post(broken, '/managed-agents/a/promote', { version: 1 })).status).toBe(501);
 
-    const plain = createStudioApi({ reader: new InMemoryJournal() });
+    const plain = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     await post(plain, '/managed-agents', { name: 'a', model: 'm/1' });
     expect((await post(plain, '/managed-agents/a/promote', { version: 1 })).status).toBe(200); // no gate → old behavior
 

@@ -32,12 +32,12 @@ const MEMORIES: [string, () => Promise<StudioMemory>, boolean][] = [
 
 describe.each(MEMORIES)('Studio thread routes with %s', (_name, make, truncates) => {
   it('reads the thread', async () => {
-    const api = createStudioApi({ reader: new InMemoryJournal(), memory: await make() }) as Api;
+    const api = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory: await make() }) as Api;
     expect((await read(api, 't1')).map((m) => m.content)).toEqual(['m0', 'm1', 'm2', 'm3']);
   });
 
   it(truncates ? 'truncates after the index: the message at it is kept' : 'answers 501 to a truncation, and deletes nothing', async () => {
-    const api = createStudioApi({ reader: new InMemoryJournal(), memory: await make() }) as Api;
+    const api = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory: await make() }) as Api;
     const res = await del(api, 't1', 1);
     if (truncates) {
       expect(res.status).toBe(200);
@@ -54,7 +54,7 @@ describe('truncation edges, AgentMemory', () => {
   const setup = async () => {
     const m = memoryPreset(new InMemoryStorage(), 'chat');
     await m.append('t1', msgs(4));
-    return createStudioApi({ reader: new InMemoryJournal(), memory: m }) as Api;
+    return createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory: m }) as Api;
   };
   it('past the end removes nothing', async () => {
     expect(await (await del(await setup(), 't1', 99)).json()).toEqual({ ok: true, removed: 0 });

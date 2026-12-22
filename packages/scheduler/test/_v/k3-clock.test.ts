@@ -7,7 +7,7 @@ import { scheduleWorkflow, pollScheduler, type WorkflowRunner } from '../../src/
 
 const PG_URL = BASE_URL!;
 let storage: Awaited<ReturnType<typeof newStorage>>;
-beforeAll(async () => { storage = await newStorage(await scopeUrl('clock', { isolate: true })); await storage.runs.get('warm'); });
+beforeAll(async () => { storage = await newStorage(await scopeUrl('clock', { isolate: true })); await (storage.runs as any).countRuns({}); });
 afterAll(async () => { await storage.close(); });
 
 const realNow = Date.now;

@@ -16,8 +16,10 @@ import { z } from 'zod';
 import { InMemoryStorage, gnlTool, toJournal, mintCallId, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
-import { runDurable } from '../src/run.js';
-import { runKeys, type Journal } from '../src/journal.js';
+import { runDurable, resolveApprovals, hasRunProbe } from '../src/run.js';
+import { scopeOf } from '../src/store-scope.js';
+import { admitRun, ageClaim, facts } from './store/tool-calls/fixture.js';
+import type { Journal } from '../src/journal.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
@@ -39,23 +41,18 @@ if (PG_URL) {
 const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 const gate = () => { let open!: () => void; const p = new Promise<void>((r) => { open = r; }); return { p, open }; };
 
-/** The journal with a shared clock the test can move — every worker reads time from it. */
-function clocked(inner: Journal) {
-  let offset = 0;
-  const journal = new Proxy(inner, {
-    get(t, p) {
-      if (p === 'now') return async () => Date.now() + offset;
-      const v = (t as any)[p];
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  });
-  return { journal, advance: (ms: number) => { offset += ms; } };
+/** The run's recorded decision for an id (the store's `readAnswers`), as a resume merges it. */
+async function recorded(journal: Journal, runId: string, id: string): Promise<boolean | undefined> {
+  const st = await scopeOf(journal, 'test');
+  const rows = (await st.store.toolCalls.readAnswers({ ...st.at, runId })).filter((a) => a.id === id);
+  // A kept "no" stands over the question's earlier answer (the resume's merge reads it so).
+  return rows.some((a) => a.from === 'denial') ? false : rows.find((a) => a.from === 'question')?.decision;
 }
 
 describe.each(STORES)('a long call keeps the answer it runs on — %s', (_name, make) => {
-  it('a deny arriving 40 s into an approved call that may run for 120 s does not replace the approval', async () => {
+  it('a deny arriving while an approved call that may run for 120 s is in its body does not replace the approval', async () => {
     const storage = await make();
-    const { journal, advance } = clocked(toJournal(storage.runs));
+    const journal = toJournal(storage.runs);
     const runId = `r-long-${unique()}`;
     let executions = 0;
     const inBody = gate(); const finish = gate();
@@ -72,29 +69,38 @@ describe.each(STORES)('a long call keeps the answer it runs on — %s', (_name, 
     expect(asked.interrupts?.[0]?.toolCallId).toBe(c1);
     const approved = run({ [c1]: true });
     await inBody.p;
-    advance(40_000); // 40 s into a call that may take 120 s
     await run({ [c1]: false }).then((v) => v, (e) => e); // the operator's late "deny"
     finish.open();
     await approved;
 
     expect(executions).toBe(1);
-    expect((await journal.get<{ status?: string }>(runKeys.tool(runId, c1)))?.status).toBe('succeeded');
-    expect((await journal.get<{ decision?: boolean }>(runKeys.approval(runId, c1)))?.decision).toBe(true);
+    const st = await scopeOf(journal, 'test');
+    expect((await st.store.toolCalls.readCallOf({ ...st.at, runId, toolCallId: c1 }))?.state).toBe('succeeded');
+    expect(await recorded(journal, runId, c1)).toBe(true);
   });
 
+  // The claim's liveness is the store's: its renewal stamp plus ITS OWN time limit, by the store's clock (a holder
+  // that stopped renewing is aged here; the store decides "has run" under the call row's lock, ruling 4 Dec 2026).
   it('past its own threshold the claim reads as crashed, and the human may still change the answer', async () => {
     const storage = await make();
-    const { journal, advance } = clocked(toJournal(storage.runs));
+    const journal = toJournal(storage.runs);
     const runId = `r-stale-${unique()}`;
-    await journal.put(runKeys.approval(runId, 'c1'), { v: 1, decision: true, at: 1 });
-    const now = await (journal as { now: () => Promise<number> }).now();
-    await journal.put(runKeys.tool(runId, 'c1'), { status: 'running', startedAt: now, attempts: 1, claimTtlMs: 120_000, _v: 2 });
-    const { resolveApprovals, hasRunProbe } = await import('../src/run.js');
-    advance(40_000);
+    const st = await scopeOf(journal, 'test');
+    const s = st.store; const O = (st.at as { orgId?: string }).orgId ?? '';
+    const e = await admitRun(s, O, runId);
+    const c = facts(runId, 'c1');
+    await s.toolCalls.askPerson({ orgId: O, runId, attemptEpoch: e, call: c, pass: 'before-claim', kind: 'confirm', needs: 'confirm', questionId: 'c1', prompt: {}, sentinel: { __gnl_suspend: { toolCallId: 'c1', kind: 'confirm', needs: 'confirm' } }, denialReason: 'Confirmation denied.' });
+    await resolveApprovals(journal, runId, { c1: true });
+    expect(await recorded(journal, runId, 'c1')).toBe(true);
+    const seen = (await s.toolCalls.readCall({ orgId: O, callId: c.callId }))!;
+    expect(await s.toolCalls.takeClaim({ orgId: O, runId, attemptEpoch: e, call: c, claimTtlMs: 120_000, holdId: 'h-1', over: { state: seen.state, claimEpoch: seen.claimEpoch } })).toMatchObject({ outcome: 'taken' });
+    await ageClaim(s, O, c.callId, 40_000);
     expect(await hasRunProbe(journal, runId)('c1')).toBe(true); // live by its own 120 s
-    advance(90_000);
+    await resolveApprovals(journal, runId, { c1: false });
+    expect(await recorded(journal, runId, 'c1'), 'a deny 40 s into a 120 s claim').toBe(true);
+    await ageClaim(s, O, c.callId, 90_000);
     expect(await hasRunProbe(journal, runId)('c1')).toBe(false); // 130 s: crashed
-    await resolveApprovals(journal, runId, { c1: false }, { hasRun: hasRunProbe(journal, runId) });
-    expect((await journal.get<{ decision?: boolean }>(runKeys.approval(runId, 'c1')))?.decision).toBe(false);
+    await resolveApprovals(journal, runId, { c1: false });
+    expect(await recorded(journal, runId, 'c1')).toBe(false);
   });
 }, 60_000);

@@ -11,25 +11,23 @@
 // organization's view asks for its own partition through a code-only option (a Symbol key, which no
 // request body can carry).
 import { describe, it, expect } from 'vitest';
-import { newDb, DataType } from 'pg-mem';
 import { InMemoryStorage, withOrgStorage, type Storage, type MemoryStore } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
+import { freshPostgresDatabase } from './real-backends.js';
 
 const engines: [string, () => Promise<Storage>][] = [
   ['InMemoryStorage', async () => new InMemoryStorage()],
   ['SqliteStorage', async () => new SqliteStorage(':memory:') as unknown as Storage],
-  // pg-mem has no advisory locks, so the adapter withdraws its memory port there. These tests append
-  // one message at a time, so a no-op lock is enough to run the adapter's SQL for listing and recall.
-  ['PostgresStorage (pg-mem, no-op append lock)', async () => {
-    const db = newDb();
-    db.public.registerFunction({ name: 'pg_advisory_xact_lock', args: [DataType.integer, DataType.integer], returns: DataType.integer, implementation: () => 0 });
-    const s = new PostgresStorage({ pool: new (db.adapters.createPg().Pool)() });
-    await s.init();
-    (s as unknown as { advisoryLocks: boolean }).advisoryLocks = true;
-    return s as unknown as Storage;
-  }],
 ];
+if (process.env.GNL_PG_URL) {
+  engines.push(['PostgresStorage (real)', async () => {
+    // A database of its own: rows of other files on a shared database leaked into the root scope's lists.
+    const s = new PostgresStorage({ connectionString: await freshPostgresDatabase(process.env.GNL_PG_URL!) });
+    await s.init();
+    return s as unknown as Storage;
+  }]);
+}
 
 const E = [1, 0, 0];
 async function seed(mem: MemoryStore, id: string, resourceId: string, text: string) {
