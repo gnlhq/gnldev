@@ -11,11 +11,14 @@ import { PostgresStorage } from '../src/postgres-storage.js';
 
 function flakyPool(budget: { fail: number }) {
   const calls: string[] = [];
-  return {
+  const facts = new Map<string, { fact_key: string; value: unknown; value_number: unknown; updated_at: string }>();
+  const pool = {
     calls,
     on() { /* the error-listener wiring is covered by the real-backend suite */ },
     async end() {},
-    async query(sql: string) {
+    // A pool without `connect` is refused at construction: the double lends a client that answers the same way.
+    async connect() { return { query: (sql: string, p?: unknown[]) => pool.query(sql, p), release() {}, on() {}, removeListener() {} }; },
+    async query(sql: string, params?: unknown[]) {
       calls.push(sql);
       if (/CREATE\s+TABLE/i.test(sql) && budget.fail > 0) {
         budget.fail--;
@@ -25,9 +28,14 @@ function flakyPool(budget: { fail: number }) {
       }
       // `byte_ordered` keeps the collation probe on its default path; everything else is DDL.
       if (/byte_ordered/.test(sql)) return { rows: [{ byte_ordered: true }] };
+      // `store_facts` is the one table the boot reads back (format, key ring): a map answers it.
+      if (/INSERT INTO "gnl_store_facts"/.test(sql)) { const [k, v, n] = params as [string, unknown, unknown]; const fresh = !facts.has(k); if (fresh) facts.set(k, { fact_key: k, value: v, value_number: n, updated_at: '2026-01-01 00:00:00+00' }); return { rows: [], rowCount: fresh ? 1 : 0 }; }
+      if (/FROM "gnl_store_facts" WHERE fact_key = \$1/.test(sql)) { const f = facts.get((params as string[])[0]); return { rows: f ? [f] : [] }; }
+      if (/FROM "gnl_store_facts" WHERE fact_key >= /.test(sql)) { const [a, b] = params as string[]; return { rows: [...facts.values()].filter((f) => f.fact_key >= a && f.fact_key < b) }; }
       return { rows: [] };
     },
   };
+  return pool;
 }
 
 describe('PostgresStorage boot, interrupted', () => {

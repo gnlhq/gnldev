@@ -13,9 +13,14 @@
 // şartı yüzünden `resourceId` dolu ama `actor` boş bir koşumda kilit HİÇ ateşlemez. Yani "sahipli"
 // olmak tek başına reddi getirmez — `ownerActor` getirir. UI'ın düğmeyi hangi alana bakarak
 // kapatacağı buradan çıkıyor.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, createGnl, stampFormat } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, createGnl, user } from '@gnldev/durable';
+import { admitIn } from '../../durable/src/run-identity.js';
+import { scopeOf } from '../../durable/src/store-scope.js';
 import { createStudioApi } from '../src/server.js';
+
+// ONE copy of durable: the journal, the seeding below and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const drive = (api: unknown) => api as (r: Request) => Promise<Response>;
 
@@ -51,7 +56,7 @@ function gnlOf(journal: InMemoryJournal) {
 }
 
 async function inbox(journal: InMemoryJournal): Promise<Row[]> {
-  const api = drive(createStudioApi({ reader: journal }));
+  const api = drive(createStudioApi({ allowOpenAccess: true, reader: journal }));
   const body = await (await api(new Request('http://s/approvals'))).json() as { items: Row[] };
   return body.items;
 }
@@ -97,11 +102,16 @@ describe('GET /approvals: satır sahibini taşır', () => {
     // sahipsiz görünür — ve sessizce sahipsiz görünen bir kullanıcı işi tam da kapatılan delik.
     const journal = new InMemoryJournal();
     const runId = 'batch:aylik-9:F-1';
-    const sentinel = { __gnl_suspend: { toolCallId: 'item:F-1', toolName: 'payInvoice', args: { ref: 'F-1' }, reason: 'Duplicate side effect' } };
-    await journal.put(`${runId}:tool:item:F-1`, stampFormat({ status: 'suspended', output: sentinel, toolName: 'payInvoice' }));
-    // Kimlik-amaçlı `:input` (claimIdentityInput'un yazdığı şekil): frozen bir istek değil, sadece
-    // kimin olduğu. Okuma tarafı için ayrımın önemi yok — alanlar aynı yerde durur.
-    await journal.put(`${runId}:input`, stampFormat({ at: Date.now(), resourceId: 'u-ayse', actor: 'ayse', batch: 'aylik-9' }));
+    // The run is born for its end user and carries the actor stamp (what the batch runner's identity claim writes:
+    // no model step, no frozen prompt), and one tool call of it asked a person.
+    const { attemptEpoch } = await admitIn(journal, { runId, caller: user('u-ayse'), kind: 'batch', newRun: true, mint: runId, details: { actor: 'ayse' } });
+    const sentinel = { __gnl_suspend: { toolCallId: 'item:F-1', toolName: 'payInvoice', args: { ref: 'F-1' }, reason: 'Duplicate side effect', kind: 'confirm' } };
+    const s = await scopeOf(journal, 'approvals-owner');
+    await s.store.toolCalls.askPerson({
+      ...s.at, runId, attemptEpoch,
+      call: { callId: `c-${runId}`, toolCallId: 'item:F-1', toolName: 'payInvoice', callAddress: `${runId}:tool:item:F-1`, argsHash: '0000000000000007', sideEffect: false },
+      pass: 'before-claim', kind: 'confirm', needs: 'confirm', questionId: 'item:F-1', prompt: { title: 'ok?' }, sentinel, denialReason: 'Confirmation denied.',
+    } as never);
 
     const row = (await inbox(journal)).find((i) => i.runId === runId)!;
     expect(row).toBeDefined();

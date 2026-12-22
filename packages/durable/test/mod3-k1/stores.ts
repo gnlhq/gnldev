@@ -5,6 +5,7 @@
 //   GNL_MONGO_URL mongodb://host:port/db?replicaSet=…|directConnection=true   a database per scenario
 // The classes come in as `Mods`, so a child process (which runs the sources) and a test (which runs the
 // build) each bring their own and never mix two copies of the library.
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -66,8 +67,13 @@ export function openStore(m: Mods, c: Conn, liveness?: ProcessLiveness): any {
 
 export interface Fresh {
   conn: Conn;
-  /** Process-liveness sessions this database holds right now, as the server (or the lock directory) shows them. */
-  sessions(): Promise<number>;
+  /**
+   * Process-liveness sessions this database holds right now, as the server (or the lock directory) shows them.
+   * `ids`: the liveness ids the test's own stores took. A MySQL/MariaDB server whose `performance_schema` is off cannot list
+   * its locks, so there the sessions are counted as the ids among `ids` whose named lock is in use (`IS_USED_LOCK`, on this
+   * scenario's database only, never server-wide); with the schema on, the lock listing is read and `ids` is not needed.
+   */
+  sessions(ids?: readonly string[]): Promise<number>;
   dispose(): Promise<void>;
 }
 
@@ -121,18 +127,44 @@ export async function freshDatabase(kind: Kind, scope = 'default'): Promise<Fres
     await admin.query(`CREATE DATABASE ${db}`);
     const u = new URL(URLS.mysql!);
     u.pathname = `/${db}`;
+    // Only this scenario's locks: a process lock is a named lock (`gnlp_<hash of the database and the id>`) held by the
+    // session that took it, and every session of this scenario is opened on its own database `db`. The server shows every
+    // database's locks, and other files of a parallel run take and release `gnlp_` locks on it: counting server-wide minus a
+    // count taken before measured their noise.
     const held = async (): Promise<number> => {
-      const [rows] = await admin.query(`SELECT COUNT(*) AS n FROM performance_schema.metadata_locks WHERE OBJECT_TYPE = 'USER LEVEL LOCK' AND OBJECT_NAME LIKE 'gnlp\\_%'`);
+      const [rows] = await admin.query(
+        `SELECT COUNT(*) AS n FROM performance_schema.metadata_locks m JOIN performance_schema.threads t ON t.THREAD_ID = m.OWNER_THREAD_ID
+           WHERE m.OBJECT_TYPE = 'USER LEVEL LOCK' AND m.OBJECT_NAME LIKE 'gnlp\\_%' AND t.PROCESSLIST_DB = ?`, [db]);
       return Number(rows[0].n);
     };
-    const before = await held();
+    // The server's own answer to "can it list its locks": `performance_schema` is a startup option (a container may run it off,
+    // and its metadata-lock instrument may be off with it). A count that reads nothing there reads 0 for a held lock.
+    const lockListing = async (): Promise<boolean> => {
+      const [on] = await admin.query('SELECT @@performance_schema AS p');
+      if (Number(on[0].p) !== 1) return false;
+      try {
+        const [inst] = await admin.query("SELECT ENABLED FROM performance_schema.setup_instruments WHERE NAME = 'wait/lock/metadata/sql/mdl'");
+        return inst.length > 0 && inst[0].ENABLED === 'YES';
+      } catch { return false; }
+    };
+    // The lock a process liveness takes: `gnlp_` + sha1(database, NUL, id) (mysql-storage.ts `lockName`), on this scenario's database.
+    const usedBy = async (ids: readonly string[]): Promise<number> => {
+      let n = 0;
+      for (const id of new Set(ids)) {
+        const [r] = await admin.query('SELECT IS_USED_LOCK(?) AS c', [`gnlp_${createHash('sha1').update(`${db}\u0000${id}`).digest('hex')}`]);
+        if (r[0].c != null) n++;
+      }
+      return n;
+    };
+    let listing: boolean | undefined;
     return {
       conn: { kind, url: u.toString() },
-      // A process lock is a named lock (`gnlp_<hash of the database and the id>`); the server shows every
-      // database's, so what was held before this scenario is taken off.
-      async sessions() {
+      async sessions(ids?: readonly string[]) {
         await sleep(300);
-        return (await held()) - before;
+        listing ??= await lockListing();
+        if (listing) return held();
+        if (!ids) throw new Error('freshDatabase(mysql).sessions(): this server lists no locks (performance_schema or its metadata-lock instrument is off); name the liveness ids the test\'s stores took');
+        return usedBy(ids);
       },
       async dispose() { await admin.query(`DROP DATABASE IF EXISTS ${db}`); await admin.end(); },
     };

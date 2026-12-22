@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { refuseConfigNames, type CreateGnlConfig, type Answerer } from '@gnldev/durable';
+import { refuseConfigNames, isOutcomeQuestion, type CreateGnlConfig, type Answerer } from '@gnldev/durable';
 import { channelRuntime, runFor, postOnce, approvalRefusalNotice, type ReplyTool } from './core.js';
-import { enqueue, createWorker, type JobCtx, type Worker, type QueueWorkerOptions } from '@gnldev/queue';
+import { enqueue, createWorker, ANSWERS_A_QUESTION, type EnqueueOptions, type JobCtx, type Worker, type QueueWorkerOptions } from '@gnldev/queue';
 import { refuseUnknownNames, optionNames } from '@gnldev/options';
 
 /** Which organization a Slack workspace's messages run in. `{}` is the root partition (no organization). */
@@ -174,6 +174,8 @@ export function slackChannel(config: CreateGnlConfig, opts: SlackChannelOptions)
    * an approval — one message per stop with an Approve and a Deny button for each call. The run is named
    * by the message's event id, so a decision continues the same run.
    */
+  const OUTCOME_NOTICE = "A call's outcome is unknown: did its effect happen? An approval does not answer this; answer it in `gnl pending`.";
+
   async function runAndAnswer(m: SlackJob | Decision, ctx: JobCtx, approvals?: Record<string, boolean>, prompt?: string, answerer?: Answerer): Promise<unknown> {
     const workspace = opts.workspaces[m.teamId];
     if (!workspace) return { ignored: 'workspace no longer listed' };
@@ -192,6 +194,11 @@ export function slackChannel(config: CreateGnlConfig, opts: SlackChannelOptions)
       });
     } catch (e) {
       // The engine refused a yes that was not theirs to give: said in the thread, not retried (it cannot change).
+      // The run's own call is in doubt (its outcome is unknown): no approval answers it, a person does in `gnl pending`.
+      if ((e as { name?: string } | null)?.name === 'OutcomeUnknownError') {
+        await postOnce(ctx, tool, `slack-outcome:${m.teamId}:${m.eventId}`, { text: OUTCOME_NOTICE });
+        return { waitingOutcome: true };
+      }
       const notice = approvalRefusalNotice(e);
       if (notice === undefined) throw e;
       await postOnce(ctx, tool, `slack-refused:${m.teamId}:${m.eventId}`, { text: notice });
@@ -203,8 +210,14 @@ export function slackChannel(config: CreateGnlConfig, opts: SlackChannelOptions)
       return { runId: result.runId };
     }
     const studio = opts.studioUrl ? ` (or in Studio: ${opts.studioUrl.replace(/\/+$/, '')}/runs/${result.runId})` : '';
-    const blocks: unknown[] = [{ type: 'section', text: { type: 'mrkdwn', text: `This needs an approval before I go on${studio}.` } }];
+    const approvalAsks = asks.filter((a) => !isOutcomeQuestion(a));
+    const blocks: unknown[] = approvalAsks.length > 0 ? [{ type: 'section', text: { type: 'mrkdwn', text: `This needs an approval before I go on${studio}.` } }] : [];
     for (const a of asks) {
+      if (isOutcomeQuestion(a)) {
+        // An outcome question ("did this call's effect happen?") has no buttons: no approval answers it.
+        blocks.push({ type: 'section', text: { type: 'mrkdwn', text: `Did \`${a.toolName}\`'s effect happen? An approval does not answer this; answer it in \`gnl pending\`${studio}.` } });
+        continue;
+      }
       const d: Decision = { teamId: m.teamId, eventId: m.eventId, channel: m.channel, user: m.user, ts: m.ts, ...(m.threadTs ? { threadTs: m.threadTs } : {}), toolCallId: a.toolCallId, toolName: a.toolName, needs: a.needs ?? 'approve' };
       const value = JSON.stringify({ d, mac: mac(d) });
       blocks.push({ type: 'section', text: { type: 'mrkdwn', text: `*${a.toolName}* ${'`'}${JSON.stringify(a.args ?? {}).slice(0, 300)}${'`'}${a.reason ? `\n${a.reason}` : ''}` } });
@@ -213,7 +226,8 @@ export function slackChannel(config: CreateGnlConfig, opts: SlackChannelOptions)
         { type: 'button', style: 'danger', text: { type: 'plain_text', text: 'Deny' }, action_id: DENY, value },
       ] });
     }
-    await postOnce(ctx, tool, `slack-ask:${result.runId}:${asks.map((a) => a.toolCallId).join(',')}`, { text: `This needs an approval before I go on${studio}.`, blocks });
+    const lead = approvalAsks.length > 0 ? `This needs an approval before I go on${studio}.` : `A call's outcome is unknown; answer it in gnl pending${studio}.`;
+    await postOnce(ctx, tool, `slack-ask:${result.runId}:${asks.map((a) => a.toolCallId).join(',')}`, { text: lead, blocks });
     return { runId: result.runId, waiting: asks.map((a) => a.toolCallId) };
   }
 
@@ -251,7 +265,9 @@ export function slackChannel(config: CreateGnlConfig, opts: SlackChannelOptions)
       id: `slack:${d.teamId}:decide:${d.eventId}:${d.toolCallId}`,
       resourceId: `slack:${d.teamId}:${d.user}`,
       ...(workspace.orgId ? { orgId: workspace.orgId } : {}),
-    });
+      // An answer, not a request: Deny then Approve on one question is the same job again, and the first decision stands (no K-7b warning).
+      [ANSWERS_A_QUESTION]: true,
+    } as EnqueueOptions);
     return new Response(null, { status: 200 });
   }
 

@@ -41,7 +41,7 @@ describe('8.9 auto-REST', () => {
     const guard = ({ toolName, args }: any) =>
       toolName === 'chargeCard' && args.amount > 1000 ? { action: 'require-approval' as const } : { action: 'allow' as const };
 
-    const api = createRestApi({ journal, agents: { pay: { model: mkModel(), tools, guard, maxSteps: 6 } } });
+    const api = createRestApi({ journal, agents: { pay: { model: mkModel(), tools, guard, maxSteps: 6 } } }, { allowOpenAccess: true });
 
     const json = (r: Response) => r.json() as any;
 

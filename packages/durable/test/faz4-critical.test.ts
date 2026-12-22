@@ -2,8 +2,8 @@
 // 1) strictInput: a runId re-used with DIFFERENT content → RunInputMismatchError (409 family); the
 //    SAME content replays; the suspend-trace exemption admits the chat approval re-POST shape.
 // 2) actor binding: first-wins owner; a different actor is refused; no actor = no check.
-// 3) tombstone: sweepRuns({tombstones:true}) writes `${runId}:swept`; tombstonePolicy 'reject'
-//    refuses the late retry, the default re-runs (today's behavior).
+// 3) tombstone: sweepRuns writes the run's digest-keyed tombstone; a swept id is refused by default
+//    (K-7a), and `tombstonePolicy: 'ignore'` runs it once more.
 // 4) suspendedTtlMs: an EXPIRED suspended run becomes sweepable; without the ttl it stays protected.
 // 5) conflict ledger: refusals leave PII-free `idem:conflict:` records; readIdemLedger reads them,
 //    and THROWS without listKeys (an empty answer must not misread as "no conflicts").
@@ -13,6 +13,9 @@ import { stepCountIs } from 'ai';
 import { InMemoryJournal, runKeys } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { sweepRuns } from '../src/retention.js';
+import { scopeOf } from '../src/store-scope.js';
+import { engineOf } from '../src/store/port.js';
+import type { SqlEngine } from '../src/store/sql-dialect/dialect.js';
 import { readIdemLedger } from '../src/idem-ledger.js';
 import { RunInputMismatchError, RunActorMismatchError, RunSweptError } from '../src/errors.js';
 import { createGnl } from '../src/registry.js';
@@ -83,18 +86,28 @@ describe('FAZ-4 actor binding', () => {
 });
 
 describe('FAZ-4 tombstone', () => {
-  it("sweep writes the tombstone; 'reject' refuses the late retry; the default re-runs", async () => {
+  it("sweep writes the tombstone; the late retry is refused by default; 'ignore' runs the id once more", async () => {
     const journal = new InMemoryJournal();
     await runDurable(base(journal, 'tb1', { model: textModel(), prompt: 'x' }) as any);
-    const swept = await sweepRuns(journal as any, { olderThanMs: 0, tombstones: true, now: Date.now() + 60_000 });
+    const swept = await sweepRuns(journal as any, { olderThanMs: 0, now: Date.now() + 60_000 });
     expect(swept.purged).toContain('tb1');
-    expect(await journal.get('tb1:swept')).toMatchObject({ at: expect.any(Number) });
+    // K-7a: the tombstone is keyed by a digest of the id (never by the id), and written on every sweep.
+    // PL135: the tombstone is the store's `run_tombstones` row (read by `readRunTombstone`), not a `<digest>` journal key.
+    const sc = await scopeOf(journal, 'faz4');
+    expect(await sc.store.owners.readRunTombstone({ ...sc.at, orgId: '', runId: 'tb1' })).toMatchObject({ at: expect.any(Number) });
+    // Nothing of the run is left under its id: no run row, and the tombstone table holds no text naming it (the digest is kept, not the id).
+    expect((await sc.store.reads.listAllRuns({ ...sc.at })).map((r) => r.runId), 'the swept run is gone').not.toContain('tb1');
+    const e = engineOf(sc.store) as SqlEngine;
+    const tombRows = (await e.query(`SELECT * FROM ${e.dialect.table('run_tombstones')}`, [])).rows;
+    expect(tombRows.length, 'setup: the tombstone table holds the sweep\'s row').toBeGreaterThan(0);
+    expect(JSON.stringify(tombRows, (_k, v) => (typeof v === 'bigint' ? String(v) : v)).includes('tb1'), 'the tombstone names the run by digest, never by its id').toBe(false);
 
     await expect(
       runDurable(base(journal, 'tb1', { model: textModel(), prompt: 'x', tombstonePolicy: 'reject' }) as any),
     ).rejects.toBeInstanceOf(RunSweptError);
-    // Default policy: today's behavior — the swept id simply re-runs.
-    await expect(runDurable(base(journal, 'tb1', { model: textModel(), prompt: 'x' }) as any)).resolves.toBeTruthy();
+    // The default policy refuses too: a swept id is not run again unless the caller says so.
+    await expect(runDurable(base(journal, 'tb1', { model: textModel(), prompt: 'x' }) as any)).rejects.toBeInstanceOf(RunSweptError);
+    await expect(runDurable(base(journal, 'tb1', { model: textModel(), prompt: 'x', tombstonePolicy: 'ignore' }) as any)).resolves.toBeTruthy();
   });
 });
 
@@ -131,10 +144,10 @@ describe('FAZ-4 conflict ledger', () => {
     expect(ledger[0]!.detail).toMatchObject({ expectedHash: expect.any(String), actualHash: expect.any(String) });
   });
 
-  it('readIdemLedger THROWS without listKeys — no silent empty answer', async () => {
+  it('readIdemLedger THROWS on a journal the store cannot be reached through — no silent empty answer', async () => {
     const m = new Map<string, unknown>();
     const journal: any = { async get(k: string) { return m.get(k); }, async put(k: string, v: unknown) { m.set(k, v); } };
-    await expect(readIdemLedger(journal)).rejects.toThrow(/listKeys/);
+    await expect(readIdemLedger(journal)).rejects.toThrow(/readIdemLedger was handed a store without `atomicClaim`.*`compareAndSet`/s); // named: which guarantees are missing (JOURNAL_GUARANTEES)
   });
 });
 
@@ -227,9 +240,10 @@ describe('FAZ-4 audit fixes', () => {
     await runDurable(base(journal, 'sp1', { model, tools, prompt: 'x' }) as any); // suspended run
     const later = Date.now() + 60_000;
     // suspendedTtlMs forces the SLOW path; tombstones must be written there too.
-    const res = await sweepRuns(journal as any, { olderThanMs: 10, suspendedTtlMs: 1_000, tombstones: true, now: later });
+    const res = await sweepRuns(journal as any, { olderThanMs: 10, suspendedTtlMs: 1_000, now: later });
     expect(res.purged).toContain('sp1');
-    expect(await journal.get('sp1:swept')).toMatchObject({ at: later });
+    const sc = await scopeOf(journal, 'faz4');
+    expect(await sc.store.owners.readRunTombstone({ ...sc.at, orgId: '', runId: 'sp1' })).toMatchObject({ at: later });
     await expect(
       runDurable(base(journal, 'sp1', { model: textModel(), prompt: 'x', tombstonePolicy: 'reject' }) as any),
     ).rejects.toBeInstanceOf(RunSweptError);

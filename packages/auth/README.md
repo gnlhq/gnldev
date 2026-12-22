@@ -4,9 +4,23 @@
 
 The auth contract the rest of the framework speaks, plus a role-based default you can use as-is.
 
-Auth is **opt-in**: leave it out and the REST API and Studio stay open (fine for local work). Wire a
-provider in and every route is gated. In production, a missing provider is an error rather than a
-silent open door.
+Every door starts **closed**. Wire a provider in and every route is gated; leave it out and the door
+refuses to be built (`OpenAccessNotChosenError`) — in every environment, whatever `NODE_ENV` says. Serving
+callers with no identity is one named choice, `allowOpenAccess: true`, which builds the door and prints a
+warning at startup. The rule lives in one place (`closed-door.ts`) and every door asks it: the REST API,
+chat, AG-UI, A2A, Studio and (over HTTP) MCP.
+
+## For door authors
+
+A package that builds a door asks these, and does not write the rule again (`closed-door.ts`, exported from `@gnldev/auth`):
+
+- `decideDoorAccess({ door, hasProvider, allowOpenAccess, providerOption })` — the build-time rule as data: `{ open, refusal? }`. `refusal` is an `OpenAccessNotChosenError` when nothing says who the caller is and `allowOpenAccess` is not the literal `true`.
+- `startDoor(input)` — the same, acted on: throws the refusal where the door is built, prints the one startup warning when `allowOpenAccess: true` opened it, returns whether open.
+- `refusesSignedOut(access, principal, namelessIsSignedOut = true)` — the per-request rule: is a request with no identity refused (the door did not choose open access)? `namelessIsSignedOut = false` reads only a missing principal as signed out (what the REST and Studio gate does; a nameless principal is refused by the routes themselves, 403).
+- `opensToSignedOut(access, principal)` — the other side: the door chose open access and this request carries no identity, so it is served (still under the host rule and the cross-site check, `openSurfaceGuard`).
+- `signedOutRefusal(req, access, principal, namelessIsSignedOut = true)` — `refusesSignedOut` plus the record for `onDecision`; returns `{ status: 401, error }` to answer with.
+
+`doorGate` and `makeGate` are built on them; a door that is not one of those (an MCP server decides when it learns the transport) calls them directly.
 
 ## Install
 
@@ -43,7 +57,7 @@ const auth = roleAuth({
 const app = createRestApi(config, { auth });
 ```
 
-`roleAuth` returns `undefined` when no class is configured — that is what keeps auth opt-in.
+`roleAuth` returns `undefined` when no class is configured — and a door handed `undefined` refuses to be built unless it also has `allowOpenAccess: true`.
 
 ### Give your application `client`, not `admin`
 
@@ -263,7 +277,7 @@ everyone else.
 | `Identify` | `(req) => Principal \| null \| undefined` (may be async): "who is this request", written once and handed to every door — `@gnldev/server`, `@gnldev/chat-adapter`, `@gnldev/agui`, `@gnldev/mcp`. A provider's `authenticate` is one: `(req) => auth.authenticate(req)` |
 | `engineCallerOf` | The one mapping from a principal to the engine's caller: `subject` → that user, `operator` → staff, `application` → the user it names on the request (unknown if none), nothing → unknown |
 | `callerOfRequest` | What a standalone door does with a request: `identify` once, then `engineCallerOf`. An application's user is read from the request's `resourceId` for an application only; an application naming nobody is refused (`APPLICATION_NAMES_NO_USER`) |
-| `doorGate` | The one preamble every standalone door runs (`createChatRoute`, `createAguiRoute`, `createMcpServer`): `callerOfRequest`, then — for a request with no identity — the host rule and the cross-site check (`allowedHosts`; `allowCrossSite: true` lifts the cross-site check only, for a door other sites embed), then the role (`authorize`). With `restMount`, a door with no `identify` refuses to start in production. Prints the door's protections when built, to standard error (`doorProtectionLines`, `printProtections`; `protectionsBanner: false` silences it; `uncheckedWhen` names when the host and cross-site rows are not checked — MCP passes "a message with no HTTP request") |
+| `doorGate` | The one preamble every standalone door runs (`createChatRoute`, `createAguiRoute`, `createMcpServer`): `callerOfRequest`, then — for a request with no identity — the host rule and the cross-site check (`allowedHosts`; `allowCrossSite: true` lifts the cross-site check only, for a door other sites embed), then the role (`authorize`). A door with no `identify` and no `allowOpenAccess: true` refuses to be built, in every environment (`restMount` names the REST mount that gives it a provider); with `identify`, a request that names nobody is answered 401 unless the door has `allowOpenAccess: true`. `processBoundary: true` (MCP) moves the refusal from build time to the first message that arrives in an HTTP request. Prints the door's protections when built, to standard error (`doorProtectionLines`, `printProtections`; `protectionsBanner: false` silences it; `uncheckedWhen` names when the host and cross-site rows are not checked — MCP passes "a message with no HTTP request") |
 | `refuseMisplacedOptions` | The one refusal for an option given in a factory's engine config (first argument) instead of its options (second) — `createRestApi`, `createChatRoute`, `createAguiRoute`, `createA2AServer`: an `identify` there was never called and every request ran anonymously |
 | `carriesIdentity` | The one answer to "does this request carry an identity, so the open-surface checks are skipped": a principal the engine holds to a name, resolved for THIS request — by the provider (`makeGate`) or by `identify` (`doorGate`). A provider with no principal model (`bindsIdentity: false`, a `{ read, write }` pair) carries none. With a provider that binds identities, `makeGate` holds a request that resolved to nobody, and that the provider allowed anyway, to the host rule (`allowedHosts`) |
 | `permissionContext` | The context `authorize` is asked with for one permission (`allowP` and a door's `authorize`): what `*:read` covers (`isReadPermission`) is a read, everything else a write |

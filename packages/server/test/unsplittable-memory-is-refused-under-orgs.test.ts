@@ -136,7 +136,7 @@ describe('createRestApi\'s protections banner tells the truth about memory under
     const lines: string[] = [];
     const spy = vi.spyOn(console, 'error').mockImplementation((...a: unknown[]) => { lines.push(a.map(String).join(' ')); });
     let threw = false;
-    try { createRestApi(config as never, opts as never); } catch { threw = true; } finally { spy.mockRestore(); }
+    try { createRestApi(config as never, { allowOpenAccess: true, ...opts } as never); } catch { threw = true; } finally { spy.mockRestore(); }
     const rows = lines.join('\n').split('\n').map((l) => l.trim());
     // A row starts with its glyph; note lines under a row do not.
     const memoryRow = rows.find((l) => /^[✓○─?]\s/.test(l) && /\bmemory\b/i.test(l)) ?? ''; // not "InMemoryStorage"
@@ -183,7 +183,7 @@ describe('an unsplittable object WITHOUT organizations keeps working (regression
   it('REST /run on a thread consults it: loads the thread and appends the turn', async () => {
     const { model } = recordingModel();
     const { mem, calls } = ownMemory();
-    const api = createRestApi({ storage: new InMemoryStorage(), memory: mem, agents: { a: { model } } } as never, { protectionsBanner: false } as never) as unknown as (r: Request) => Promise<Response>;
+    const api = createRestApi({ storage: new InMemoryStorage(), memory: mem, agents: { a: { model } } } as never, { allowOpenAccess: true, protectionsBanner: false } as never) as unknown as (r: Request) => Promise<Response>;
     const res = await api(new Request('http://x/agents/a/run', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ runId: 'r1', threadId: 'T1', prompt: 'hi', resourceId: 'u1' }),

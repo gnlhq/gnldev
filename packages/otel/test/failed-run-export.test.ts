@@ -6,10 +6,17 @@
 // showed a healthy system precisely when nothing was working.
 //
 // The run's recorded outcome now decides, and the reason travels with it so the span says WHY.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { SpanStatusCode } from '@opentelemetry/api';
 import { exportRun } from '../src/index.js';
-import { InMemoryStorage, runDurable, runKeys } from '@gnldev/durable';
+import { InMemoryStorage, runDurable } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
+
+// ONE copy of durable: the journal this file makes, the helper that seeds it and the code under test that reads it
+// must share one store link (a second copy refuses the first copy's journal by design), so `@gnldev/durable` is the
+// source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const base = { specificationVersion: 'v2', provider: 'scripted', modelId: 'm', supportedUrls: {}, doStream: async () => { throw new Error('gen-only'); } };
@@ -99,15 +106,14 @@ describe('exporting a run that failed', () => {
     expect(root.attributes['gnl.status'], 'this exported as OK/completed').toBe('canceled');
   });
 
-  it('falls back to the old derivation for a run written before outcomes existed', async () => {
+  it('a run with no ending reads running and exports as such — never OK', async () => {
     const journal = new InMemoryStorage().runs;
-    await runDurable({ runId: 'legacy', journal, model: good, prompt: 'x' } as any);
-    // Simulate a journal from before this record existed.
-    await journal.deletePrefix(`${runKeys.outcome('legacy')}`);
+    // Born and answered a model step, never ended: a run has no ending record to fall back on, so it is `running`.
+    await seedModelStep(journal, 'legacy', { content: [] }, { end: 'open' });
 
     const root = await rootSpanOf(journal, 'legacy');
-    expect(root.status.code, 'an old run must export exactly as it did before').toBe(SpanStatusCode.OK);
-    expect(root.attributes['gnl.status']).toBe('completed');
+    expect(root.status.code).not.toBe(SpanStatusCode.OK);
+    expect(root.attributes['gnl.status']).toBe('running');
   });
 });
 

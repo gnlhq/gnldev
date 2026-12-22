@@ -10,7 +10,9 @@
 // the way out produces no leak and no error: the owner is simply handed an identifier that does not
 // work, and finds out later — or never.
 import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, withOrgStorage, orgStorageScopeOf } from '../src/index.js';
+import { InMemoryStorage, withOrgStorage, orgStorageScopeOf, toJournal } from '../src/index.js';
+import { seedModelStep, modelRecord } from './store-seed.js';
+import { registerOrganizationOnStore } from '../src/index.js';
 
 const mkMsg = (threadId: string, seq: number, text: string) =>
   ({ threadId, seq, role: 'user', text, ts: seq, message: { role: 'user', content: text } });
@@ -24,19 +26,20 @@ function twoOrgs() {
 describe('the owner can get back in — every port', () => {
   it('runs: acme reads its own run and globex cannot see it', async () => {
     const { acme, globex } = twoOrgs();
-    await acme.runs.put('r-1', { secret: 'ACME' });
+    await seedModelStep(acme.runs, 'r-1', modelRecord(10, { text: 'ACME' }));
 
-    expect(await acme.runs.get('r-1'), 'the owner cannot read what it just wrote').toEqual({ secret: 'ACME' });
-    expect(await globex.runs.get('r-1'), 'another organization read it').toBeUndefined();
+    expect(JSON.stringify(await acme.runs.readRun('r-1')), 'the owner cannot read what it just wrote').toContain('ACME');
+    expect(await globex.runs.readRun('r-1'), 'another organization read it').toEqual([]);
   });
 
-  it('runs: listKeys hands back keys the owner can actually use', async () => {
+  // `listKeys` is gone with the key-value port (CHANGELOG): the run ids a list hands back are what the owner passes back in.
+  it('runs: the run ids the list hands back are ones the owner can actually use', async () => {
     const { acme } = twoOrgs();
-    await acme.runs.put('r-1:model:0', { a: 1 });
+    await seedModelStep(acme.runs, 'r-1', modelRecord(10, { text: 'ACME' }));
 
-    const keys = await acme.runs.listKeys('r-1');
-    expect(keys, 'the owner was handed prefixed keys it cannot pass back in').toEqual(['r-1:model:0']);
-    expect(await acme.runs.get(keys[0]!), 'the returned key does not round-trip').toEqual({ a: 1 });
+    const ids = (await acme.runs.listRuns!()).items.map((r) => r.runId);
+    expect(ids, 'the owner was handed prefixed ids it cannot pass back in').toEqual(['r-1']);
+    expect(JSON.stringify(await acme.runs.readRun(ids[0]!)), 'the returned id does not round-trip').toContain('ACME');
   });
 
   it('meta / cache / work: the owner round-trips and the stranger sees nothing', async () => {
@@ -169,12 +172,13 @@ describe('a message row whose threadId disagrees with the caller', () => {
     // The row claims a DIFFERENT thread — the shape a buggy or hostile caller produces.
     await acme.memory!.appendMessages('t-1', [mkMsg('someone-elses-thread', 1, 'hello')]);
 
-    const persisted = await base.memory!.getMessages('org:acme:t-1');
-    expect(persisted.items, 'the message did not land in the thread the caller named').toHaveLength(1);
-    expect(persisted.items[0]!.threadId,
-      'the persisted row kept the id it claimed rather than the one it was filed under — at rest, the '
-      + 'row says it belongs to a thread it is not in')
-      .toBe('org:acme:t-1');
+    // An organization's rows carry the organization and the thread as columns (no `org:acme:t-1` spelling at rest): the
+    // message is in acme's t-1, says so, and is not in the thread its body claimed or in the root's t-1.
+    const filed = await acme.memory!.getMessages('t-1');
+    expect(filed.items, 'the message did not land in the thread the caller named').toHaveLength(1);
+    expect(filed.items[0]!.threadId, 'the stored row kept the id it claimed rather than the one it was filed under').toBe('t-1');
+    expect((await acme.memory!.getMessages('someone-elses-thread')).items, 'the message also landed in the thread its body claimed').toHaveLength(0);
+    expect((await base.memory!.getMessages('t-1')).items, 'the organization\'s message is in the root\'s thread').toHaveLength(0);
   });
 
   it('and a row claiming another organization\'s thread is filed under the caller\'s own', async () => {
@@ -185,9 +189,10 @@ describe('a message row whose threadId disagrees with the caller', () => {
 
     expect((await globex.memory!.getMessages('t-1')).items,
       "a row claiming another organization's thread reached that organization").toHaveLength(0);
-    const persisted = await base.memory!.getMessages('org:acme:t-1');
-    expect(persisted.items[0]!.threadId, 'the persisted row still names another organization\'s thread')
-      .toBe('org:acme:t-1');
+    const filed = await acme.memory!.getMessages('t-1');
+    expect(filed.items.map((m) => m.text), 'the message is not in the caller\'s own thread').toEqual(['ACME-SECRET']);
+    expect(filed.items[0]!.threadId, 'the stored row still names another organization\'s thread').toBe('t-1');
+    expect((await base.memory!.getMessages('org:globex:t-1')).items).toHaveLength(0);
   });
 });
 
@@ -279,8 +284,7 @@ describe('FINDING: resource-scoped recall crosses organizations', () => {
 describe('scoping a storage preserves what the store can do', () => {
   // Every optional capability the base advertises must survive. Driven off the BASE's own surface, so
   // a capability added to `InMemoryStorage` later is covered without touching this list.
-  const OPTIONAL = ['incrBy', 'getCounters', 'applyBatch', 'getMany', 'putIfMatch', 'deletePrefix',
-    'now', 'listStaleRuns', 'listKeys', 'readRun', 'readRunStats'] as const;
+  const OPTIONAL = ['incrBy', 'getCounters', 'now', 'listStaleRuns', 'readRun', 'readRunStats'] as const;
 
   it('keeps every optional run-journal capability the base has', () => {
     const base = new InMemoryStorage();
@@ -306,7 +310,7 @@ describe('scoping a storage preserves what the store can do', () => {
 
   it('listRuns answers the Page contract, not the older array shape', async () => {
     const { acme } = twoOrgs();
-    await acme.runs.put('r-1:outcome', { status: 'completed', at: 1 });
+    await seedModelStep(toJournal(acme.runs), 'r-1', { content: [] });
     const page = await acme.runs.listRuns!();
 
     expect(Array.isArray(page),
@@ -317,17 +321,18 @@ describe('scoping a storage preserves what the store can do', () => {
   });
 
   /**
-   * `countRunsByStatus` is absent from the scoped store and that is INHERITED-DELIBERATE, not a new
-   * regression: `organization.ts` says it is not bridged on purpose, and @gnldev/studio feature-detects
-   * it on the RAW reader for exactly that reason. Asserted so the deliberate omission stays visible —
-   * if it ever starts being bridged, the studio fallback around it becomes dead code.
+   * `countRunsByStatus` is bridged and counts the organization only (CHANGELOG: an organization's journal "now answer
+   * `countRunsByStatus`, counted by the store in the organization only"). It used to be absent on purpose, because the
+   * store's count covered every organization.
    */
-  it('does not bridge countRunsByStatus, matching the journal wrapper', () => {
-    const base = new InMemoryStorage();
-    expect(typeof (base.runs as unknown as Record<string, unknown>).countRunsByStatus,
-      'the base lost it, so this assertion no longer means anything').toBe('function');
-    expect(typeof (withOrgStorage(base, 'acme').runs as unknown as Record<string, unknown>).countRunsByStatus,
-      'countRunsByStatus is now bridged — studio\'s raw-reader fallback is dead code').toBe('undefined');
+  it('bridges countRunsByStatus, and it counts the organization\'s runs only', async () => {
+    const { acme, globex } = twoOrgs();
+    await seedModelStep(acme.runs, 'r-1', modelRecord(2));
+    await seedModelStep(acme.runs, 'r-2', modelRecord(2));
+    await seedModelStep(globex.runs, 'g-1', modelRecord(2));
+    expect(typeof (acme.runs as unknown as Record<string, unknown>).countRunsByStatus).toBe('function');
+    expect(await (acme.runs as any).countRunsByStatus(), 'the count includes another organization\'s runs').toEqual({ completed: 2 });
+    expect(await (globex.runs as any).countRunsByStatus()).toEqual({ completed: 1 });
   });
 });
 
@@ -348,6 +353,8 @@ describe('scoping a storage preserves what the store can do', () => {
  * exist to prevent, reached without ever passing an invalid id, because the second scope is applied by
  * a method rather than by the constructor. Asserted by NAME so the absence stops being incidental.
  */
+const acme2 = (base: InMemoryStorage) => withOrgStorage(base, 'acme').runs;
+
 describe('a scoped storage does not expose whole-store operations', () => {
   it.each(['adoptIntoOrg', 'init', 'close', 'compact'])('%s is not reachable from an organization', (method) => {
     const base = new InMemoryStorage() as unknown as Record<string, unknown>;
@@ -370,14 +377,14 @@ describe('a scoped storage does not expose whole-store operations', () => {
 
   it('so a scoped storage cannot be re-adopted into a second organization', async () => {
     const base = new InMemoryStorage();
-    await base.runs.put('r-1:model:0', { x: 1 });
-    await base.runs.put('__org__:acme', { id: 'acme' });   // adoption refuses an unregistered organization
+    await seedModelStep(base.runs, 'r-1', modelRecord(2));
+    await registerOrganizationOnStore(toJournal(base.runs), 'acme');   // adoption refuses an unregistered organization
     const acme = withOrgStorage(base, 'acme') as unknown as { adoptIntoOrg?: (o: string) => Promise<unknown> };
 
     expect(acme.adoptIntoOrg, 'the scoped storage offers a migration entry point').toBeUndefined();
     // …and the root still can, which is what the operator actually needs.
     await base.adoptIntoOrg!('acme');
-    expect((await base.runs.listKeys!('')).filter((k) => /^org:[^:]+:org:/.test(k)),
-      'a nested prefix appeared').toEqual([]);
+    expect((await acme2(base).listRuns!()).items.map((r) => r.runId), 'the run did not move into acme, or a nested id appeared').toEqual(['r-1']);
+    expect(await base.runs.readRun('r-1'), 'the run is still the root\'s').toEqual([]);
   });
 });

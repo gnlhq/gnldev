@@ -35,14 +35,6 @@ beforeEach(() => { gateCalls = []; });
  */
 async function mkApi(scores: Record<string, number> = { quality: 0.9 }) {
   const journal = new InMemoryJournal();
-  // A managed agent with one draft version, under BOTH organizations, at the same name — so a promote
-  // by either caller is a real promote of its own record rather than a 404.
-  for (const org of ['acme', 'globex']) {
-    await journal.put(`org:${org}:__studio_agent__:bot`, {
-      name: 'bot', active: null,
-      versions: [{ version: 1, model: 'openai/gpt-4o-mini', system: `${org} prompt`, at: 1 }],
-    });
-  }
   const api = createStudioApi({
     reader: journal,
     auth: authProvider,
@@ -55,9 +47,27 @@ async function mkApi(scores: Record<string, number> = { quality: 0.9 }) {
         return { ok: true, results: [], aggregate: scores };
       },
     },
-    gnl: { listAgents: () => [], run: async () => ({ text: 'x' }), listWorkflows: () => [] },
+    gnl: { listAgents: () => [{ name: 'bot' }], run: async () => ({ text: 'x' }), listWorkflows: () => [] },
   } as never) as unknown as (r: Request) => Promise<Response>;
+  // A managed agent with one draft version, under BOTH organizations, at the same name — made through the route, so
+  // a promote by either caller is a real promote of its own record rather than a 404. (The gate is on, so the first
+  // version is not auto-promoted: it is a draft.)
+  for (const org of ['acme', 'globex']) {
+    const made = await api(new Request('http://x/managed-agents', {
+      method: 'POST', headers: { 'content-type': 'application/json', ...AS[org as 'acme' | 'globex'] },
+      body: JSON.stringify({ name: 'bot', model: 'openai/gpt-4o-mini', system: `${org} prompt` }),
+    }));
+    expect(made.status, await made.text()).toBe(200);
+    expect(await activeOf(api, org as 'acme' | 'globex'), `${org}'s version 1 starts as a draft`).toBeNull();
+  }
   return { api, journal };
+}
+
+/** The managed agent `bot`'s active version in `org`, as that organization's own list shows it. */
+async function activeOf(api: (r: Request) => Promise<Response>, org: 'acme' | 'globex'): Promise<number | null | undefined> {
+  const r = await api(new Request('http://x/managed-agents', { headers: AS[org] }));
+  const list = (await r.json()).agents as Array<{ name: string; active?: number | null }>;
+  return list.find((a) => a.name === 'bot')?.active;
 }
 
 const promote = (api: (r: Request) => Promise<Response>, who: Record<string, string>) =>
@@ -103,30 +113,28 @@ describe('the gate is live, not decorative', () => {
   // Without this, "the gate was called with the right org" could be true of a gate whose verdict is
   // ignored — the call would be an expensive no-op and the control would still pass.
   it('a failing suite rejects the promote with 412 and leaves the version unpromoted', async () => {
-    const { api, journal } = await mkApi({ quality: 0.1 });
+    const { api } = await mkApi({ quality: 0.1 });
     const res = await promote(api, AS.acme);
 
     expect(res.status, 'a failing eval suite did not block the promote').toBe(412);
     expect(await res.text()).toMatch(/eval gate FAILED/);
 
-    const rec = await journal.get('org:acme:__studio_agent__:bot') as { active?: number | null };
-    expect(rec?.active, 'the version was promoted anyway, so the gate decides nothing').toBeNull();
+    expect(await activeOf(api, 'acme'), 'the version was promoted anyway, so the gate decides nothing').toBeNull();
   });
 
   it('a passing suite promotes it', async () => {
-    const { api, journal } = await mkApi({ quality: 0.9 });
+    const { api } = await mkApi({ quality: 0.9 });
     await promote(api, AS.acme);
 
-    const rec = await journal.get('org:acme:__studio_agent__:bot') as { active?: number | null };
-    expect(rec?.active, 'a passing gate did not let the promote through').toBe(1);
+    expect(await activeOf(api, 'acme'), 'a passing gate did not let the promote through').toBe(1);
   });
 
   // The promote must act on the caller's OWN record — the org scoping of the agent store itself.
   it('and promoting in one organization leaves the other untouched', async () => {
-    const { api, journal } = await mkApi();
+    const { api } = await mkApi();
     await promote(api, AS.acme);
 
-    const globex = await journal.get('org:globex:__studio_agent__:bot') as { active?: number | null };
-    expect(globex?.active, "acme's promote activated a version in another organization").toBeNull();
+    expect(await activeOf(api, 'acme'), "acme's own promote took effect").toBe(1);
+    expect(await activeOf(api, 'globex'), "acme's promote activated a version in another organization").toBeNull();
   });
 });

@@ -3,6 +3,7 @@
 //     (K3D_DUMP=<file> writes the captured requests as JSON; running the same test on the base tree and
 //     diffing the two files is the byte comparison — the in-process assertions below hold on both trees).
 //   · the model step records carry the GNL id; a replay returns the record as it stands.
+import { readModelStep, readStepRecord } from './store-seed.js';
 import { describe, it, expect, vi, beforeAll } from 'vitest';
 import { writeFileSync } from 'node:fs';
 import { stepCountIs } from 'ai';
@@ -53,7 +54,7 @@ describe('S14 — the provider sees its own ids, byte for byte', () => {
       const base = process.env.K3D_BASE === '1';
       // the request hash of each step (the divergence check's), taken on the request as the provider gets it
       const hashes: unknown[] = [];
-      for (let i = 0; i < 3; i++) hashes.push(((await journal.get(runKeys.proc(args.runId, `__gnl_model_claim:${i}`))) as any)?.reqHash);
+      for (let i = 0; i < 3; i++) hashes.push((await readModelStep(journal, args.runId, i))?.reqHash);
       dump[`${door}-${ids}`] = { requests, hashes };
       if (base) return;
       expect(paid).toEqual([5, 7]);
@@ -65,7 +66,7 @@ describe('S14 — the provider sees its own ids, byte for byte', () => {
       expect(JSON.stringify(requests)).not.toContain('.gnl-');
       expect(hashes.every((h) => typeof h === 'string')).toBe(true);
       // what the journal holds: the GNL id, per step, in the model record
-      const rec: any = await journal.get(runKeys.model(args.runId, 0));
+      const rec: any = await readStepRecord(journal, args.runId, 0);
       const text = JSON.stringify(rec);
       expect(text).toMatch(/call_[0-9a-z_]*\.gnl-[0-9a-z]{8}-0-0/);
     });

@@ -28,6 +28,9 @@
 import { RunOwnerMismatchError } from './errors.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { ADMIT_RUN_ID_NAMES } from './option-names.js';
+import { ENGINE_MINT } from './contract/run-id.js';
+export { ENGINE_MINT, composerMark } from './contract/run-id.js';
+
 
 /** How a family's keys hang off a run id. */
 type FamilyShape =
@@ -44,7 +47,7 @@ interface RecordFamily {
    * has a `runRecordPrefix`.
    */
   readonly listed?: true;
-  /** The journal replays it (`parseJournalKey`): a record of the run's timeline. */
+  /** The journal replays it (`RECORD_KEY_RE`): a record of the run's timeline. */
   readonly replayed?: true;
   /** Carries the `_v` format stamp (format.ts `isVersionedKey`). */
   readonly versioned?: true;
@@ -70,20 +73,20 @@ export const RUN_RECORD_FAMILIES = {
   proc: { shape: 'tree', listed: true, bookkeeping: ['__gnl_taint'], writer: 'journal.ts runKeys.proc — processor steps, claims, evals, taint' },
   procreport: { shape: 'tree', listed: true, writer: 'processor.ts — processor reports' },
   memctx: { shape: 'leaf', writer: 'journal.ts runKeys.memoryContext' },
-  cfg: { shape: 'tree', bookkeeping: true, writer: 'journal.ts runKeys.cfgModel/cfgLimits, suggestions.ts lessons' },
+  cfg: { shape: 'tree', bookkeeping: true, writer: 'journal.ts runKeys.cfgLimits (0.18 suggestions.ts wrote `cfg:lessons`; the freeze is `run_details.lessons` now, store/upgrade/runs.ts carries a leftover)' },
   approval: { shape: 'tree', listed: true, writer: 'journal.ts runKeys.approval — a human decision' },
   outcome: { shape: 'leaf', writer: 'journal.ts runKeys.outcome — how the run ended' },
   output: { shape: 'leaf', writer: 'journal.ts runKeys.output — what the caller got' },
   ev: { shape: 'tree', listed: true, writer: 'run-events.ts — the run\'s event log' },
   'ev-delivered': { shape: 'leaf', writer: 'detached.ts — the completion notice was delivered' },
   rollover: { shape: 'leaf', writer: 'rollover.ts — the period handoff' },
-  'usage-counted': { shape: 'leaf', writer: 'budget.ts — the run\'s usage was counted' },
+  'usage-counted': { shape: 'leaf', writer: '0.18 budget.ts — the run\'s usage was counted; no longer written (an ended run\'s `counted_once` holds it, store/upgrade/runs.ts), a leftover goes with the run\'s namespace' },
   swept: { shape: 'leaf', bookkeeping: true, writer: 'retention.ts — the retention tombstone' },
-  lock: { shape: 'leaf', bookkeeping: true, writer: 'run-lock.ts — the run lock' },
+  lock: { shape: 'leaf', bookkeeping: true, writer: 'none since B18: 0.18\'s keyed lock `<name>:lock` (a run\'s own lock is the store\'s `run_holds` row); read only as a 0.18 key' },
   net: { shape: 'tree', listed: true, writer: 'network.ts netKeys — a network\'s routes and steps' },
   incident: { shape: 'tree', listed: true, writer: 'incidents.ts — guard and limit incidents' },
   comp: { shape: 'tree', writer: 'compensation.ts — compensation records' },
-  sugg: { shape: 'tree', writer: 'suggestions.ts — the suggestion memo' },
+  sugg: { shape: 'tree', writer: '0.18 suggestions.ts — the suggestion memo `sugg:gen`; no longer written (the run row\'s `sugg_*` columns hold it, store/upgrade/runs.ts carries a leftover)' },
   wf: { shape: 'tree', listed: true, writer: '@gnldev/workflow (spells it itself: no dependency on this package) — workflow steps' },
   lease: { shape: 'tree', bookkeeping: true, writer: '@gnldev/queue — a worker\'s lease (`lease:lock`)' },
   fire: { shape: 'tree', bookkeeping: true, writer: '@gnldev/scheduler — a schedule fire (`fire:lock`)' },
@@ -109,7 +112,7 @@ const where = (p: (f: RecordFamily) => boolean): RunRecordFamily[] => familyName
 
 /** The listed families (the gate refuses these segments). */
 export const LISTED_RUN_RECORD_FAMILIES: readonly RunRecordFamily[] = where((f) => f.listed === true);
-/** The replayed families (`parseJournalKey`). */
+/** The replayed families (`RECORD_KEY_RE`). */
 export const REPLAYED_RUN_RECORD_FAMILIES: readonly RunRecordFamily[] = where((f) => f.replayed === true);
 
 /** The one key of a leaf family: `<runId>:<family>`. */
@@ -127,8 +130,23 @@ export function runRecordKey(runId: string, family: RunRecordFamily, rest?: stri
 }
 
 /**
+ * A workflow step's key in the store's workflow domain (its `steps` row): the `wf` family's rest, `wf:<step id>`, the run
+ * id being the row's own column. @gnldev/workflow spells the same key itself (no dependency on this package).
+ */
+export function workflowStepKey(stepId: string): string {
+  return `${WORKFLOW_STEP_FAMILY}:${stepId}`;
+}
+
+/** The step id of a workflow step's key (`workflowStepKey`'s inverse); `undefined` for a key that is not a step's. */
+export function workflowStepIdOf(stepKey: string): string | undefined {
+  const head = `${WORKFLOW_STEP_FAMILY}:`;
+  return stepKey.startsWith(head) ? stepKey.slice(head.length) : undefined;
+}
+const WORKFLOW_STEP_FAMILY: ListedRunRecordFamily = 'wf';
+
+/**
  * The prefix of a listed family's keys, `<runId>:<family>:` — the ONLY per-run prefix that may be listed
- * or deleted (besides the run's whole namespace, which `purgeOwnNamespace` reads by owner). Exact because
+ * or deleted (a run's whole namespace is no longer written, B18). Exact because
  * `assertRunIdSafe` refuses any run id carrying the segment.
  */
 export function runRecordPrefix(runId: string, family: ListedRunRecordFamily): string {
@@ -177,7 +195,7 @@ export function isBookkeepingRest(rest: string): boolean {
 /**
  * Families keyed by a run id that do not live under `<runId>:` (the run id sits inside the key). Their
  * prefix is NOT exact — `xreq:x:args-` also starts every key of a run named `x:args-…` — so a listing or
- * deletion keeps the keys whose `ownerOf` is the run (`ownKeysOf`), never the prefix as such.
+ * deletion keeps the keys whose `ownerOf` is the run, never the prefix as such.
  */
 export const RUN_KEYED_FAMILIES = {
   /** A request's idempotency window (journal.ts `runKeys.toolRequest`): `xreq:<request run>:args-<tool>-<hash>`. */
@@ -194,13 +212,6 @@ function ownerBefore(key: string, head: string, sep: string): string | undefined
   if (!key.startsWith(head)) return undefined;
   const i = key.lastIndexOf(sep);
   return i >= head.length ? key.slice(head.length, i) : undefined;
-}
-
-/** The keys of `family` that are `runId`'s (a listing of its prefix, minus every run whose id extends it). */
-export async function ownKeysOf(journal: { listKeys(prefix: string): Promise<string[]> }, family: RunKeyedFamily, runId: string): Promise<{ own: string[]; all: number }> {
-  const f = RUN_KEYED_FAMILIES[family];
-  const keys = await journal.listKeys(f.prefix(runId));
-  return { own: keys.filter((k) => f.ownerOf(k) === runId), all: keys.length };
 }
 
 // ── the derived family: ids minted from a workKey (hash.ts mints them) ─────────────────────────────
@@ -386,15 +397,6 @@ export function isComposedRunId(runId: unknown): boolean {
   return f !== undefined && RUN_ID_FAMILIES[f].begin === 'composer';
 }
 
-/**
- * The composer's mark on run arguments it built itself, for an id only it may begin. A symbol no request
- * body can carry: `{ [ENGINE_MINT]: runId }` on the args object (object spread keeps it). Bound to the
- * id, so the args of one run cannot begin another. The symbol is not exported; a package that composes
- * ids gets the mark from `composerMark`.
- * @internal
- */
-export const ENGINE_MINT: unique symbol = Symbol('gnl.engineMint');
-
 /** Marks run arguments the engine built for `args.runId`. @internal */
 export function minted<T extends { runId?: unknown }>(args: T): T {
   return Object.assign(args, { [ENGINE_MINT]: args.runId });
@@ -404,20 +406,6 @@ export function minted<T extends { runId?: unknown }>(args: T): T {
 export function withMintOf<T extends object>(target: T, from: unknown): T {
   const mark = mintOf(from);
   return mark === undefined ? target : Object.assign(target, { [ENGINE_MINT]: mark });
-}
-
-/**
- * The mark a package puts on the birth of a run whose id it composed (`sched:`, `job:`, `batch:` —
- * RUN_ID_FAMILIES `begin: 'composer'`): spread into the run arguments (`{ runId, caller,
- * ...composerMark(runId) }`) or passed as the birth fields of `claimRunOwner`. Without it such a run is
- * not born.
- *
- * What it protects against is a REQUEST naming the id: a request body is data and cannot carry a
- * symbol. So the one rule for this function is where it may be called: by the code that composes the id,
- * never on an id a request handed in. The door packages do not import it (check:hygiene section 6).
- */
-export function composerMark(runId: string): { readonly [ENGINE_MINT]: string } {
-  return { [ENGINE_MINT]: runId };
 }
 
 /** The engine's mark on these arguments, if any. @internal */
@@ -522,8 +510,16 @@ export function assertRunIdSafe(runId: unknown): asserts runId is string {
   }
 }
 
-/** What `admitRunId` reads: the run's frozen input, the proof it was begun. */
-interface AdmitStore { get(key: string): Promise<unknown> }
+/**
+ * Whether the run exists, as the journal's store says: its `runs` row (design §9g.1 (2); 0.18 read the run's
+ * `:input` record). Through a person's view, another person's run does not exist. A journal with no store port
+ * is refused (StorePortMissingError). Imported when asked: the store's scope reaches back into this module.
+ */
+async function runExists(journal: object, runId: string): Promise<boolean> {
+  const { scopeOf } = await import('./store-scope.js');
+  const s = await scopeOf(journal, 'admitRunId');
+  return (await s.store.admission.readFrozenRequest({ ...s.at, runId })) !== undefined;
+}
 
 /**
  * THE admission gate for a run id, asked at the one place a run is born: `claimRunOwner`
@@ -539,11 +535,11 @@ interface AdmitStore { get(key: string): Promise<unknown> }
  *     Without it, the run must already exist — continuing a run is judged by its owner record, like any
  *     other; beginning one is taking an id its composer owes someone.
  */
-export async function admitRunId(runId: unknown, ctx: { journal: AdmitStore; mint?: unknown }): Promise<void> {
+export async function admitRunId(runId: unknown, ctx: { journal: object; mint?: unknown }): Promise<void> {
   refuseUnknownNames('admitRunId', ctx, ADMIT_RUN_ID_NAMES);
   assertRunIdSafe(runId);
   if (!isComposedRunId(runId) || ctx.mint === runId) return;
-  if ((await ctx.journal.get(runRecordKey(runId, 'input'))) !== undefined) return;
+  if (await runExists(ctx.journal, runId)) return;
   const family = runIdFamilyOf(runId)!;
   throw new RunOwnerMismatchError(
     `@gnldev/durable: run '${runId.slice(0, 80)}' is composed by ${RUN_ID_FAMILIES[family].by} (${RUN_ID_FAMILIES[family].why}); ` +

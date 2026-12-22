@@ -9,19 +9,24 @@ import { BACKEND, BASE_URL, newStorage, scopeUrl } from './backends.mjs';
 import { InMemoryJournal } from '../../src/journal.js';
 import { acquireRunLock } from '../../src/run-lock.js';
 import { storeLiveness, pendingGiveBacks } from '../../src/process-liveness.js';
+import { scopeOf } from '../../src/store-scope.js';
+import { runLockRow } from '../fixtures/run-lock-row.js';
 
 const PG_URL = BASE_URL;
 const uid = () => `k3gb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const CHILD = fileURLToPath(new URL('./k3-give-back-child.mjs', import.meta.url));
 
-/** Makes the journal refuse a lock's RELEASE write (putIfMatch to `expires: 0`) while `arm.n` > 0 (n = Infinity: always). */
-function refusing<J extends object>(j: J): { j: J; arm: { n: number } } {
+/**
+ * Makes the store refuse a run lock's RELEASE write (the delete of its `run_holds` row, `admission.releaseHold`) while
+ * `arm.n` > 0 (n = Infinity: always). 0.18 refused the journal's `putIfMatch` to `expires: 0` instead.
+ */
+async function refusing<J extends object>(j: J): Promise<{ j: J; arm: { n: number } }> {
   const arm = { n: 0 };
-  const rec = j as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
-  const orig = rec.putIfMatch!.bind(j);
-  rec.putIfMatch = async (...a: unknown[]) => {
-    if (arm.n > 0 && (a[2] as { expires?: unknown } | undefined)?.expires === 0) { arm.n--; throw new Error('injected: the store refuses the write'); }
+  const adm = (await scopeOf(j, 'k3-give-back')).store.admission as unknown as Record<string, (...a: unknown[]) => Promise<unknown>>;
+  const orig = adm.releaseHold!.bind(adm);
+  adm.releaseHold = async (...a: unknown[]) => {
+    if (arm.n > 0) { arm.n--; throw new Error('injected: the store refuses the write'); }
     return orig(...a);
   };
   return { j, arm };
@@ -43,7 +48,7 @@ describe.skipIf(!PG_URL)(`k3-b2 give-back — another process, real ${BACKEND}`,
   beforeAll(async () => {
     url = await scopeUrl('give_back');
     storage = await newStorage(url, { src: true });
-    await storage.runs.get('warm');
+    await storage.runs.countRuns({});
     await storeLiveness(storage.runs, { own: () => storage.processLiveness() });
   });
   afterAll(async () => {
@@ -106,16 +111,16 @@ describe.skipIf(!PG_URL)(`k3-b2 give-back — another process, real ${BACKEND}`,
 
   it('GB3 (PG): a late retry of an old release does not free the holder\'s own re-acquisition', async () => {
     const key = uid();
-    const { arm } = refusing(storage.runs);
+    const { arm } = await refusing(storage.runs);
     const first = await acquireRunLock(storage.runs, key, 'A', 400);
     arm.n = 1;
     await first!.release(); // fails once: retried in the background
     const again = await acquireRunLock(storage.runs, key, 'A', 400);
     expect(again).not.toBeNull();
     await pause(600); // the retry of the OLD release has run by now
-    const rec = await storage.runs.get<{ token: string; expires: number }>(`${key}:lock`);
+    const rec = await runLockRow(storage.runs, key);
     const other = await acquireRunLock(storage.runs, key, 'B', 400);
-    console.log(`[k3-b2 GB3 pg] record token is the new one: ${rec?.token === again!.token}; expires in future: ${(rec?.expires ?? 0) > Date.now()}; second owner: ${other ? 'TOOK IT' : 'refused'}; pending: ${pendingGiveBacks()}`);
+    console.log(`[k3-b2 GB3 pg] record token is the new one: ${rec?.token === again!.token}; expires in future: ${(rec?.expiresMs ?? 0) > Date.now()}; second owner: ${other ? 'TOOK IT' : 'refused'}; pending: ${pendingGiveBacks()}`);
     expect(rec?.token).toBe(again!.token);
     expect(other).toBeNull();
     expect(pendingGiveBacks()).toBe(0);
@@ -125,7 +130,7 @@ describe.skipIf(!PG_URL)(`k3-b2 give-back — another process, real ${BACKEND}`,
 
 describe('k3-b2 give-back — in memory (one process)', () => {
   it('GB1 (in-memory): a release write that fails once — another owner takes the lock', async () => {
-    const { j, arm } = refusing(new InMemoryJournal());
+    const { j, arm } = await refusing(new InMemoryJournal());
     const key = uid();
     const a = await acquireRunLock(j as never, key, 'A', 400);
     arm.n = 1;
@@ -136,7 +141,7 @@ describe('k3-b2 give-back — in memory (one process)', () => {
   });
 
   it('GB3 (in-memory): a late retry of an old release does not free the holder\'s own re-acquisition', async () => {
-    const { j, arm } = refusing(new InMemoryJournal());
+    const { j, arm } = await refusing(new InMemoryJournal());
     const key = uid();
     // No liveness in memory: a lock is judged by its age. The first one expires at 50 ms and is re-acquired
     // at ~60 ms; its refused release is retried at ~+100 ms — after the re-acquisition, against it.
@@ -147,16 +152,16 @@ describe('k3-b2 give-back — in memory (one process)', () => {
     const again = await acquireRunLock(j as never, key, 'A', 5000);
     expect(again).not.toBeNull();
     await pause(1000);
-    const rec = await j.get<{ token: string; expires: number }>(`${key}:lock`);
+    const rec = await runLockRow(j, key);
     const other = await acquireRunLock(j as never, key, 'B', 400);
-    console.log(`[k3-b2 GB3 mem] token new: ${rec?.token === again!.token}; expires in future: ${(rec?.expires ?? 0) > Date.now()}; second owner: ${other ? 'TOOK IT' : 'refused'}; pending: ${pendingGiveBacks()}`);
+    console.log(`[k3-b2 GB3 mem] token new: ${rec?.token === again!.token}; expires in future: ${(rec?.expiresMs ?? 0) > Date.now()}; second owner: ${other ? 'TOOK IT' : 'refused'}; pending: ${pendingGiveBacks()}`);
     expect(pendingGiveBacks()).toBe(0);
     expect(rec?.token).toBe(again!.token);
     expect(other).toBeNull();
   });
 
   it('GB4: pending give-backs are bounded — a store that refuses every release does not grow memory without limit', async () => {
-    const { j, arm } = refusing(new InMemoryJournal());
+    const { j, arm } = await refusing(new InMemoryJournal());
     arm.n = Infinity;
     const warn = console.warn;
     let warned = 0;

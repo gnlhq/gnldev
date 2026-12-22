@@ -17,6 +17,7 @@ import { forkRun } from '../src/time-travel.js';
 import { replayRun } from '../src/regression.js';
 import { registerModelProvider } from '../src/model-router.js';
 import { echoModel } from '../src/mock-model.js';
+import { metricsAgentDayKey, readCounter } from '../src/metrics.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
 registerModelProvider('entry-inv', () => echoModel() as any);
@@ -56,6 +57,7 @@ it('resumeRun carries the frozen agent name, so per-agent metrics are recorded',
   const model = createMockModel(async () => { if (n++ === 0) throw new Error('boom'); return finalTextResult('ok'); });
   await runDurable({ runId: 'ei-r', journal: j, model, prompt: 'hi', agentName: 'billing' } as any).catch(() => {});
   await resumeRun('ei-r', { journal: j, model } as any);
-  const agentRows = [...(j as any).keys()].filter((k: string) => k.includes(':agent:billing'));
-  expect(agentRows, 'a resumed run was missing from the per-agent metrics').not.toHaveLength(0);
+  const agentDay = await readCounter(j, metricsAgentDayKey('billing', new Date().toISOString().slice(0, 10)));
+  expect(agentDay, 'a resumed run was missing from the per-agent metrics').toBeDefined();
+  expect(agentDay!.runs, 'the resumed run is counted under its agent').toBeGreaterThan(0);
 });

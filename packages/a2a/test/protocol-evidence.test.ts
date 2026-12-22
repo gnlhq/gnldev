@@ -14,7 +14,7 @@ import { textModel } from './models.js';
 
 describe('a standard A2A client against a GNL agent', () => {
   it('reads the agent card, then gets a completed Task from message/send', async () => {
-    const serve = createA2AServer({ journal: new InMemoryJournal(), agents: { helper: { model: textModel('hello from gnl'), description: 'Answers questions' } } } as never);
+    const serve = createA2AServer({ journal: new InMemoryJournal(), agents: { helper: { model: textModel('hello from gnl'), description: 'Answers questions' } } } as never, { allowOpenAccess: true });
     const fetchA2A = (url: string, init?: RequestInit) => serve(new Request(url, init));
 
     const cardRes = await fetchA2A('http://localhost/agents/helper/.well-known/agent.json');

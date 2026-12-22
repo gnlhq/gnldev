@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { durableTool } from '../src/durable-tool.js';
 import { RunBusyError, type Storage } from '../src/index.js';
+import { scopeOf } from '../src/store-scope.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { storeLiveness, unbindLiveness } from '../src/process-liveness.js';
@@ -69,7 +70,10 @@ describe.each(STORES)('a primitive keeps its store\'s liveness — %s', (_name, 
     const call = () => durableTool(tool as any, { journal: storage.runs, runId } as unknown as DurableCtx, 'charge').execute!({ amount: 1 }, { toolCallId: 'c1' } as any);
     const a = call();
     await inBody;
-    expect((await storage.runs.get<{ proc?: string }>(`${runId}:tool:c1`))?.proc).toBeTypeOf('string');
+    // The claim names its holder's process: the call row's `processId` (what the journal record's `proc` was).
+    const sc = await scopeOf(storage.runs, 'a-primitive-keeps-its-stores-liveness');
+    const row = (await sc.store.toolCalls.listRunCalls({ ...sc.at, runId } as never)).find((r) => r.toolCallId === 'c1');
+    expect(row?.processId).toBeTypeOf('string');
     stall(TTL * 3);
     const b = await settled(call());
     expect(b).toBeInstanceOf(RunBusyError);

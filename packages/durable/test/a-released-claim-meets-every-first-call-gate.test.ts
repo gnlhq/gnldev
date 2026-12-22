@@ -8,12 +8,13 @@
 // leaves. Postgres runs when GNL_PG_URL is set.
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { durableTool } from '../src/durable-tool.js';
-import { InMemoryStorage, stampFormat, type Storage } from '../src/index.js';
+import { InMemoryStorage, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { releaseFailedClaim } from '../src/idempotent-tools.js';
-import { runKeys, type DurableCtx } from '../src/journal.js';
+import { type DurableCtx } from '../src/journal.js';
 import { argsHash } from '../src/hash.js';
+import { crossRunWindow, seedFailedWindow } from './store-window-rows.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 const ends: Array<() => Promise<unknown>> = [];
@@ -39,7 +40,7 @@ describe.each(STORES)('a released claim — %s', (_name, make) => {
     const args = { order: `o-${unique()}` };
     let executions = 0;
     const tool = { sideEffect: true, confirm: true, idempotencyWindow: 'cross-run', execute: async () => { executions++; return { charged: executions }; } };
-    await storage.runs.put(runKeys.toolCrossRun('charge', argsHash(args)), stampFormat({ status: 'failed', error: 'reset', attempts: 1, sideEffect: true }));
+    await seedFailedWindow(storage.runs, crossRunWindow('charge', argsHash(args)));
     expect(await releaseFailedClaim(storage.runs, { toolName: 'charge', args })).toBe(true);
     const call = (runId: string, approvals?: Record<string, boolean>) =>
       durableTool(tool as any, { journal: storage.runs, runId, identity: { kind: 'staff', runId }, ...(approvals ? { approvals } : {}) } as unknown as DurableCtx, 'charge')

@@ -8,6 +8,14 @@ import { z } from 'zod';
 import { InMemoryJournal, runKeys } from '../src/journal.js';
 import { createGnl } from '../src/registry.js';
 import { createMockModel, finalTextResult } from './mock.js';
+import { scopeOf } from '../src/store-scope.js';
+import { frozenRequestOf } from '../src/run-identity.js';
+
+/** The run's recorded model choice as the store keeps it (`run_details.model_config`; 0.18: `<runId>:cfg:model`). */
+async function modelChoiceOf(journal: object, runId: string): Promise<string | undefined> {
+  const s = await scopeOf(journal, 'test');
+  return s.store.admission.readModelChoice({ ...s.at, runId, candidates: ['#0', '#1'] });
+}
 
 function capturingModel(text: string, seen: { calls: any[] }) {
   return createMockModel(async (options: any) => {
@@ -48,7 +56,8 @@ describe('registry: requestContext DI', () => {
     expect(JSON.stringify(opts.prompt)).toContain('acme organization');
     expect(JSON.stringify(opts.tools ?? [])).toContain('adminTool');
     // The resolved system froze into the journaled input → resume is self-contained + deterministic
-    const input = await journal.get<{ system?: string }>(runKeys.input('dyn-1'));
+    // (the frozen request on the store's `run_details`; 0.18: the `dyn-1:input` record)
+    const input = (await frozenRequestOf(journal, 'dyn-1'))?.input as { system?: string } | undefined;
     expect(input?.system).toContain('acme organization');
   });
 });
@@ -66,8 +75,8 @@ describe('registry: deterministic model fallback (C2)', () => {
     const r1: any = await gnl.run('a', { runId: 'fb-1', prompt: 'hi' });
     expect(r1.text).toBe('answer from backup');
     expect(fails.calls).toBe(1); // primary tried once
-    // The winner was frozen via CAS (object model → '#1' label)
-    expect(await journal.get(runKeys.cfgModel('fb-1'))).toEqual({ spec: '#1' });
+    // The winner was recorded first-wins as the run's model choice (object model → '#1' label)
+    expect(await modelChoiceOf(journal, 'fb-1')).toBe('#1');
 
     // Resume (same runId): the model response is replayed from the journal; primary is NEVER retried
     const r2: any = await gnl.run('a', { runId: 'fb-1', prompt: 'hi' });
@@ -83,6 +92,6 @@ describe('registry: deterministic model fallback (C2)', () => {
     await expect(gnl.run('a', { runId: 'fb-2', prompt: 'x' })).rejects.toThrow('provider down');
     expect(f1.calls).toBeGreaterThan(0);
     expect(f2.calls).toBeGreaterThan(0);
-    expect(await journal.get(runKeys.cfgModel('fb-2'))).toBeUndefined();
+    expect(await modelChoiceOf(journal, 'fb-2')).toBeUndefined();
   });
 });

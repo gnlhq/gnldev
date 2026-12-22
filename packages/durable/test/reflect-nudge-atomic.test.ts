@@ -13,6 +13,7 @@ import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { durableTool } from '../src/durable-tool.js';
 import { markRunTainted } from '../src/taint.js';
+import { claimRunOwner, UNKNOWN } from '../src/run-identity.js';
 
 const isReflect = (o: any) => !!o && typeof o === 'object' && o.__gnl_reflected === true;
 const isBlocked = (o: any) => !!o && typeof o === 'object' && '__gnl_limit_exceeded' in o;
@@ -41,7 +42,9 @@ describe('reflect-nudge markers are atomic (E4)', () => {
   it("taint-guard 'reflect': two concurrent tainted side effects deliver the nudge ONCE (loser passes as warn)", async () => {
     const journal = new InMemoryJournal();
     const runId = 'r2';
-    await markRunTainted(journal, runId, { toolName: 'fetchPage', toolCallId: 'c0' });
+    // The taint is the store's record of a run it holds (`run_taints`, its `source` one of three): born first.
+    await claimRunOwner(journal, runId, UNKNOWN);
+    await markRunTainted(journal, runId, { toolName: 'fetchPage', toolCallId: 'c0', source: 'tool' });
     let sends = 0;
     const base = { execute: async () => ({ sent: ++sends }) };
     const dt = durableTool(base, { journal, runId, limits: { taintedSideEffects: 'reflect' } });

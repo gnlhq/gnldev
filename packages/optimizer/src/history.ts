@@ -4,17 +4,18 @@
 // and a person decides. So a replay is worth keeping: "lightning-30b diverged in 8% of runs last week,
 // 3% this week" is a trend nobody sees if each result is gone when the page closes.
 //
-// Records live in the journal under `__optimizer__:exp:<agent>:` (an adoptable reserved prefix — see
-// ADOPTABLE_RESERVED_PREFIXES in @gnldev/durable), written through whatever journal the caller holds:
-// through Studio that is the caller's organization-scoped view, so an organization's history is its
-// own. A record holds run ids, calls and numbers — no conversation text.
-import type { Journal, JournalReader } from '@gnldev/durable';
+// Records are the store's `optimizer:exp` records, keyed `<agent>:<time>-<random>`, written through whatever
+// journal the caller holds: through Studio that is the caller's organization-scoped view, so an organization's
+// history is its own. A record holds run ids, calls and numbers — no conversation text.
+import { recordsOf } from '@gnldev/durable';
 import type { AgentDiagnosis } from './diagnose.js';
 import type { ReplayAgentResult, ReplayAgentSummary } from './replay-agent.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { SAVE_EXPERIMENT_NAMES, LIST_EXPERIMENTS_NAMES, RENDER_REPORT_NAMES } from './option-names.js';
 
+/** The journal prefix a 0.18 store kept these records under; `gnl upgrade` moves them. Names no live key. */
 export const EXPERIMENT_PREFIX = '__optimizer__:exp:';
+const NAMESPACE = 'optimizer:exp';
 
 export interface ExperimentRecord {
   v: 1;
@@ -31,15 +32,14 @@ export interface ExperimentRecord {
 }
 
 const keyOf = (agent: string, at: number) =>
-  `${EXPERIMENT_PREFIX}${encodeURIComponent(agent)}:${String(at).padStart(15, '0')}-${Math.random().toString(36).slice(2, 8)}`;
+  `${encodeURIComponent(agent)}:${String(at).padStart(15, '0')}-${Math.random().toString(36).slice(2, 8)}`;
 
-/** Keeps a replay's outcome. Returns the record, or undefined when the journal cannot be written. */
+/** Keeps a replay's outcome as the store's `optimizer:exp` record. A journal with no store port is refused by name (StorePortMissingError). */
 export async function saveExperiment(
-  journal: Partial<Pick<Journal, 'put'>>,
+  journal: unknown,
   e: { agent: string; model: string; limit: number; keepLast?: number; result: ReplayAgentResult; at?: number },
 ): Promise<ExperimentRecord | undefined> {
   refuseUnknownNames('saveExperiment', e, SAVE_EXPERIMENT_NAMES);
-  if (typeof journal.put !== 'function') return undefined;
   const at = e.at ?? Date.now();
   const record: ExperimentRecord = {
     v: 1, at, agent: e.agent, model: e.model, limit: e.limit, ...(e.keepLast !== undefined ? { keepLast: e.keepLast } : {}),
@@ -52,13 +52,13 @@ export async function saveExperiment(
     })),
     errors: e.result.errors,
   };
-  await journal.put(keyOf(e.agent, at), record);
+  await recordsOf(journal, 'saveExperiment').putRecord(NAMESPACE, keyOf(e.agent, at), record);
   return record;
 }
 
 export interface ListExperimentsOptions {
   /** Where they were kept. */
-  journal: Partial<Pick<Journal, 'get' | 'listKeys'>> & Partial<JournalReader>;
+  journal: unknown;
   agent: string;
   /** At most this many, newest first (default 20). */
   limit?: number;
@@ -68,11 +68,10 @@ export interface ListExperimentsOptions {
 export async function listExperiments(opts: ListExperimentsOptions): Promise<ExperimentRecord[]> {
   refuseUnknownNames('listExperiments', opts, LIST_EXPERIMENTS_NAMES);
   const { journal, agent, limit = 20 } = opts;
-  if (typeof journal.listKeys !== 'function' || typeof journal.get !== 'function') return [];
-  const keys = (await journal.listKeys(`${EXPERIMENT_PREFIX}${encodeURIComponent(agent)}:`)).sort().reverse().slice(0, limit);
+  const rows = (await recordsOf(journal, 'listExperiments').listRecords<ExperimentRecord>(NAMESPACE, `${encodeURIComponent(agent)}:`)).reverse().slice(0, limit);
   const out: ExperimentRecord[] = [];
-  for (const k of keys) {
-    const r = await journal.get<ExperimentRecord>(k);
+  for (const row of rows) {
+    const r = row.value;
     if (r && r.v === 1) out.push(r);
   }
   return out;

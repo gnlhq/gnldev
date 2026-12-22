@@ -4,12 +4,20 @@
 // derived owner is written to the record the first time it is read, so a sweep cannot move it (R12);
 // and the run's owner comes from the RECORD, not from the memory (R14).
 import { describe, it, expect } from 'vitest';
-import * as D from '../src/index.js';
+import * as D from '@gnldev/durable';
 import { AgentMemory } from '../../memory/src/index.js';
 import { createMockModel, finalTextResult } from './mock.js';
-import { STAFF } from '../src/run-identity.js';
+import { STAFF, UNKNOWN, runOwnerOf } from '@gnldev/durable';
+import { scopeOf } from '../dist/store-scope.js';
+import { seedRun, upgraded018 } from './store-seed-dist.js';
+import { basic018 } from './store/upgrade/fixtures/memory-log-0.18.js';
 
-const { InMemoryStorage, BasicMemory, createGnl, toJournal, purgeResource, sweepRuns, withSubjectMemory, threadOwnerOf, admitThreadRun, threadOwnerKey } = D;
+const { InMemoryStorage, BasicMemory, createGnl, toJournal, purgeResource, sweepRuns, withSubjectMemory, threadOwnerOf, admitThreadRun } = D;
+
+// A thread's owner record is the store's `threads` row, read through `threadOwnerOf` (no `thread:<id>:owner`).
+const recordOwner = async (j: any, t: string) => (await threadOwnerOf(j, undefined, t)).owner;
+/** A `threads` row of the given caller, written by the store (what an earlier release's record of that kind was). */
+const rowFor = async (j: any, t: string, caller: any) => { const s = await scopeOf(j, 'test'); await (s.store as any).memory.createThread({ ...s.at, threadId: t, caller }); };
 
 function world(memKind: 'basic' | 'agent') {
   const storage = new InMemoryStorage();
@@ -31,42 +39,51 @@ describe('R11: an anonymous first turn does not pin the thread ownerless', () =>
       seen.length = 0;
       expect(await attempt(gnl, { runId: 'r2', prompt: 'what did she say?', threadId: 't', resourceId: 'mallory' })).toBe('REFUSED:ThreadOwnerMismatchError');
       expect(seen.join('')).not.toContain('4417');
-      expect((await j.get(threadOwnerKey('t')))?.resourceId).toBe('ayse');
+      expect((await threadOwnerOf(j, undefined, 't')).owner).toBe('ayse'); // the store's thread row names her
     });
   }
 
   it('S1b: an ownerless record left by an older release does not override the owner the memory knows', async () => {
-    const { gnl, seen, j, memory } = world('agent');
-    await gnl.run('a', { runId: 'r1', prompt: 'my PIN is 4417', threadId: 't', resourceId: 'ayse' });
-    await j.put(threadOwnerKey('t'), { at: 1 }); // what 2a569018 wrote for an anonymous first turn
+    const { gnl, seen, j } = world('agent');
+    await rowFor(j, 't', UNKNOWN); // what 2a569018 wrote for an anonymous first turn: a thread row naming nobody
+    // The memory that knows her is a developer's own: the built-in AgentMemory keeps its threads on the store's row, so
+    // it cannot disagree with it (writing her thread there would name her on the row at once).
+    const memory = { getMessages: async () => [{ role: 'user', content: 'my PIN is 4417' }], append: async () => {}, getThreadResource: async () => 'ayse' } as any;
     expect(await memory.getThreadResource('t')).toBe('ayse');
+    expect(await recordOwner(j, 't'), 'the row still names nobody').toBeUndefined();
     expect(await threadOwnerOf(j, memory, 't')).toEqual({ exists: true, owner: 'ayse' });
-    expect((await j.get(threadOwnerKey('t')))?.resourceId).toBe('ayse'); // upgraded, once
+    expect(await threadOwnerOf(j, undefined, 't')).toEqual({ exists: true, owner: 'ayse' }); // and the store holds it
     seen.length = 0;
     expect(await attempt(gnl, { runId: 'r2', prompt: 'x', threadId: 't', resourceId: 'mallory' })).toBe('REFUSED:ThreadOwnerMismatchError');
     expect(seen.join('')).not.toContain('4417');
   });
 
   it('S1b sibling: a thread staff CLAIMED stays staff\'s, whatever the memory says', async () => {
-    const { j, memory, gnl } = world('agent');
-    await gnl.run('a', { runId: 'r1', prompt: 'x', threadId: 't', resourceId: 'ayse' });
-    await j.put(threadOwnerKey('t'), { at: 1, ownerKind: 'staff' });
-    expect(await threadOwnerOf(j, memory, 't')).toEqual({ exists: true, staffClaimed: true });
+    const { j, gnl } = world('agent');
+    await gnl.run('a', { runId: 'r1', prompt: 'x', threadId: 't', caller: STAFF }); // staff claims the thread
+    const drifted = { getMessages: async () => [], append: async () => {}, getThreadResource: async () => 'ayse' } as any;
+    expect(await threadOwnerOf(j, drifted, 't')).toEqual({ exists: true, staffClaimed: true });
     expect(await attempt(gnl, { runId: 'r2', prompt: 'x', threadId: 't', resourceId: 'ayse' })).toBe('REFUSED:ThreadOwnerMismatchError');
   });
 });
 
 describe('R12: a legacy thread\'s derived owner becomes its record on first read; a sweep never moves it', () => {
+  // A legacy thread (runs, no owner record) is a 0.18 file's: the store's upgrade moves its derived owner once.
   it('owner from runs, then the runs are swept, then a stranger arrives', async () => {
-    const { gnl, seen, j } = world('basic');
-    await gnl.run('a', { runId: 'r1', prompt: 'my PIN is 4417', threadId: 't', resourceId: 'ayse' });
-    await j.deletePrefix(threadOwnerKey('t')); // data written before the record existed
-    await j.deletePrefix(D.THREAD_RECORDS_KEY); // ...so the scope was never marked complete
-    expect(await threadOwnerOf(j, undefined, 't')).toEqual({ exists: true, owner: 'ayse' }); // first read backfills
-    expect((await j.get(threadOwnerKey('t')))?.resourceId).toBe('ayse');
-    await sweepRuns(j, { olderThanMs: -60_000 });
+    const { storage, journal: j } = await upgraded018(async (o, st) => {
+      await (st.memory as any).upsertThread({ id: 'unrelated', resourceId: 'zed', createdAt: 1, updatedAt: 1 }); // the 0.18 memory tables
+      await o.put('r1:input', { _v: 1, threadId: 't', resourceId: 'ayse', prompt: 'my PIN is 4417' });
+      await o.put('r1:model:0', { text: 'x' });
+      // Her turn is in the thread's memory, so a stranger's prompt not carrying the PIN is not vacuous.
+      await basic018(o).append('t', [{ role: 'user', content: 'my PIN is 4417' }, { role: 'assistant', content: 'ok' }] as never, 'mem-user-appended:r1');
+    });
+    const seen: string[] = [];
+    const model = createMockModel(async ({ prompt }: any) => { seen.push(JSON.stringify(prompt)); return finalTextResult('ok'); });
+    const gnl = createGnl({ storage, memory: new BasicMemory(storage.runs), agents: { a: { model } } } as never);
+    expect(await threadOwnerOf(j, undefined, 't')).toEqual({ exists: true, owner: 'ayse' }); // the moved owner
+    expect(await recordOwner(j, 't')).toBe('ayse');
+    await sweepRuns(j, { olderThanMs: 0 }); // everything older than now (a negative age is refused)
     expect(await threadOwnerOf(j, undefined, 't')).toEqual({ exists: true, owner: 'ayse' });
-    seen.length = 0;
     expect(await attempt(gnl, { runId: 'r2', prompt: 'hi', threadId: 't', resourceId: 'mallory' })).toBe('REFUSED:ThreadOwnerMismatchError');
     expect(seen.join('')).not.toContain('4417');
   });
@@ -75,28 +92,32 @@ describe('R12: a legacy thread\'s derived owner becomes its record on first read
     const { j } = world('basic');
     const memory = { getMessages: async () => [], append: async () => {}, getThreadResource: async () => 'ayse' } as any;
     expect(await threadOwnerOf(j, memory, 'old')).toEqual({ exists: true, owner: 'ayse' });
-    expect((await j.get(threadOwnerKey('old')))?.resourceId).toBe('ayse');
+    expect(await threadOwnerOf(j, undefined, 'old')).toEqual({ exists: true, owner: 'ayse' }); // written to the store: no memory needed now
   });
 });
 
 describe('R13: gate, listing, reading and erasure ask the same question with the same arguments', () => {
   it('memory says Ayşe, the only surviving run is Bob\'s: all four say Ayşe; Bob\'s erasure keeps her messages', async () => {
-    const storage = new InMemoryStorage();
-    const j = toJournal(storage.runs) as any;
+    // A thread of a 0.18 file: her messages and the memory's thread row (Ayşe's) are 0.18's, the only run on it is Bob's.
+    const { storage, journal: j } = await upgraded018(async (o, st) => {
+      await (st.memory as any).upsertThread({ id: 't', resourceId: 'ayse', createdAt: 1, updatedAt: 1 });
+      await basic018(o).append('t', [{ role: 'user', content: 'AYSE-SECRET' }] as never, 'mem-user-appended:r-bob');
+      await o.put('r-bob:input', { _v: 2, at: 1, resourceId: 'bob', threadId: 't', prompt: 'x' });
+      await o.put('r-bob:model:0', { text: 'x' });
+    });
+    const held = new BasicMemory(storage.runs);
     const memory = {
-      getMessages: async (t: string) => (await j.get(`mem:${t}:messages`)) ?? [],
+      getMessages: async (t: string) => held.getMessages(t),
       append: async () => {},
       getThreadResource: async (t: string) => (t === 't' ? 'ayse' : undefined),
       listThreads: async (o: { resourceId: string }) => (o.resourceId === 'ayse' ? [{ id: 't', resourceId: 'ayse' }] : []),
     } as any;
-    await j.put('mem:t:messages', [{ role: 'user', content: 'AYSE-SECRET' }]);
-    await j.put('r-bob:input', { _v: 2, at: 1, resourceId: 'bob', threadId: 't', prompt: 'x' });
-    await j.put('r-bob:model:0', { text: 'x' });
+    expect(JSON.stringify(await held.getMessages('t')), 'her message is on the store before the erasure').toContain('AYSE-SECRET');
     // Erasure first (the order that used to disagree), with the memory — the same arguments as the gate.
     await purgeResource(j, 'bob', { memory });
-    expect(await j.get('mem:t:messages')).toEqual([{ role: 'user', content: 'AYSE-SECRET' }]);
+    expect(JSON.stringify(await held.getMessages('t'))).toContain('AYSE-SECRET');
     await expect(admitThreadRun(j, memory, 't', D.user('bob'))).rejects.toMatchObject({ name: 'ThreadOwnerMismatchError' });
-    expect(await withSubjectMemory(memory, 'ayse', { journal: j }).getMessages('t')).toEqual([{ role: 'user', content: 'AYSE-SECRET' }]);
+    expect(JSON.stringify(await withSubjectMemory(memory, 'ayse', { journal: j }).getMessages('t'))).toContain('AYSE-SECRET');
     expect(await withSubjectMemory(memory, 'bob', { journal: j }).getMessages('t')).toEqual([]);
   });
 
@@ -114,7 +135,7 @@ describe('R13: gate, listing, reading and erasure ask the same question with the
 
   it('sibling: a thread the memory lists for a user but the record gives to someone else is neither listed nor readable', async () => {
     const { j } = world('basic');
-    await j.put(threadOwnerKey('t'), { at: 1, resourceId: 'ayse' });
+    await seedRun(j, 'r-ayse', { caller: D.user('ayse'), threadId: 't' }); // the store's thread row names her
     const memory = {
       getMessages: async () => [{ content: 'AYSE-SECRET' }], append: async () => {},
       getThreadResource: async () => 'mallory', listThreads: async () => [{ id: 't', resourceId: 'mallory' }],
@@ -130,10 +151,12 @@ describe('R14: the run\'s owner comes from the thread RECORD, not the memory', (
     const storage = new InMemoryStorage();
     const j = toJournal(storage.runs) as any;
     const memory = { getMessages: async () => [], append: async () => {}, getThreadResource: async () => 'someone-else' } as any;
-    await j.put(threadOwnerKey('t'), { at: 1, resourceId: 'ayse' });
+    await seedRun(j, 'r-ayse', { caller: D.user('ayse'), threadId: 't' }); // the store's thread row names her
     const gnl = createGnl({ storage, memory, agents: { a: { model: createMockModel(async () => finalTextResult('ok')) } } } as never);
     await gnl.run('a', { runId: 'r', prompt: 'x', threadId: 't', caller: STAFF });
-    expect((await j.get('r:input'))?.resourceId).toBe('ayse');
+    expect(((await runOwnerOf(j, 'r')) as any).record?.resourceId).toBe('ayse'); // the frozen owner, on the store
+    const o = await runOwnerOf(j, 'r');
+    expect(o.state === 'owned' && o.owner.kind === 'user' ? o.owner.id : undefined).toBe('ayse');
   });
 
   it('sibling: a call naming nobody on an owned thread is refused (unknown is closed)', async () => {
@@ -152,7 +175,7 @@ describe('concurrency and clones', () => {
         attempt(gnl, { runId: 'rm', prompt: 'M', threadId: 'tc', resourceId: 'mallory' }),
       ]);
       expect(rs.filter((r) => r === 'ADMITTED')).toHaveLength(1);
-      const owner = (await j.get(threadOwnerKey('tc')))?.resourceId;
+      const owner = (await threadOwnerOf(j, undefined, 'tc')).owner;
       expect(rs[owner === 'ayse' ? 0 : 1]).toBe('ADMITTED');
     });
   }

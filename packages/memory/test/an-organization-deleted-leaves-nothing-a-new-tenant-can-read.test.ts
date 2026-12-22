@@ -14,15 +14,20 @@
 //  O2 nothing outside acme changes: the root's and acme2's data (the same ids, the same people) stay;
 //  O3 an organization registered again under the same id reads nothing of the old one, through any port.
 import { describe, it, expect, afterEach } from 'vitest';
-import { purgeOrganization, withOrgStorage, toJournal, ORG_RECORD_PRE, workingMemoryScope, VECTOR_ALL_PARTITIONS } from '@gnldev/durable';
+import { purgeOrganization, orgPurgedAt, withOrgStorage, toJournal, workingMemoryScope, VECTOR_ALL_PARTITIONS } from '@gnldev/durable';
 import { KINDS, makeBackend, closeBackends, world, dump, portable } from './dependents-world.js';
+import { registerOrganizationOnStore } from '@gnldev/durable';
 
 // Each test's stores are closed when it ends: a Postgres store holds a pool and its own liveness session
 // (one per database), and a file of 27 open databases measured 98 of the server's 100 connections.
 afterEach(closeBackends);
 
-/** The one thing an organization's deletion leaves on purpose: when it happened (`orgPurgedKey`), no data of anyone. */
-const documentedRemainder = (x: string) => x === 'j __org_purged__:acme';
+/**
+ * The one thing an organization's deletion leaves on purpose: when it happened, no data of anyone. It is the store's
+ * purge mark (`organizations.purged_at`, read by `orgPurgedAt`), no row of the stores `dump` reads (0.18 kept it as the
+ * journal key `__org_purged__:acme`).
+ */
+const purgeMarkOf = (storage: Parameters<typeof withOrgStorage>[0]) => orgPurgedAt(toJournal(storage.runs), 'acme');
 
 /** What only the cache and meta ports hold for acme — neither is in `dump`, so they are read through the ports. */
 async function cacheAndMeta(storage: Parameters<typeof withOrgStorage>[0], org: string): Promise<void> {
@@ -41,13 +46,16 @@ for (const kind of KINDS) {
       await world(ref.storage); await world(ref.storage, 'acme2');
       await cacheAndMeta(ref.storage, 'acme2');
 
+      expect((await dump(b)).filter((x) => x.includes('org_id=acme ')).length, 'acme had rows before its deletion').toBeGreaterThan(0);
+      expect(await purgeMarkOf(b.storage)).toBeUndefined();
       await purgeOrganization(b.storage, 'acme');
 
-      const got = portable(await dump(b)).filter((x) => !documentedRemainder(x));
+      const got = portable(await dump(b));
       const want = portable(await dump(ref));
       expect(got.filter((x) => !want.includes(x))).toEqual([]); // nothing of acme stays
       expect(want.filter((x) => !got.includes(x))).toEqual([]); // nothing of anyone else went
-      expect(portable(await dump(b)).filter(documentedRemainder)).toEqual(['j __org_purged__:acme']);
+      // The documented remainder: the purge mark, in the store, and nothing else.
+      expect(await purgeMarkOf(b.storage)).toEqual(expect.any(Number));
       // acme2 still reads its own cache and meta.
       const acme2 = withOrgStorage(b.storage, 'acme2');
       expect(await acme2.cache!.get('answer:1')).toEqual({ text: 'ACME2-CACHED' });
@@ -59,7 +67,7 @@ for (const kind of KINDS) {
       await world(b.storage, 'acme');
       await cacheAndMeta(b.storage, 'acme');
       await purgeOrganization(b.storage, 'acme');
-      await toJournal(b.storage.runs).put(`${ORG_RECORD_PRE}acme`, { id: 'acme' }); // a new tenant gets the id
+      await registerOrganizationOnStore(toJournal(b.storage.runs), 'acme'); // a new tenant gets the id
       const v = withOrgStorage(b.storage, 'acme');
       expect((await v.memory!.listThreads({ limit: 100 })).items).toEqual([]);
       for (const t of ['t-a', 't-b']) {

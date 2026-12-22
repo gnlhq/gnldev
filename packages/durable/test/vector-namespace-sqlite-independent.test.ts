@@ -22,79 +22,12 @@ function tmpDb(): string {
   return join(d, 'test.db');
 }
 
-/** The raw handle, so the schema can be rewound. `node:sqlite` cannot be imported in a test file —
- *  the root vitest config externalises it — so the driver is reached through the store that owns it. */
-type Handle = { exec(sql: string): void; prepare(sql: string): { all(...a: unknown[]): unknown[]; run(...a: unknown[]): unknown } };
-const handleOf = (s: SqliteStorage): Handle => (s as unknown as { db: Handle }).db;
-
-/**
- * Rewinds `gnl_vectors` to the schema it had BEFORE the namespace column — four columns plus id — and
- * seeds it. This is what an existing installation's file looks like on the morning of the upgrade.
- */
-function legacyDatabase(path: string, rows: Array<{ id: string; text: string; embedding: number[] }>): void {
-  const seed = new SqliteStorage(path);
-  const db = handleOf(seed);
-  db.exec('DROP TABLE IF EXISTS gnl_vectors');
-  db.exec('CREATE TABLE gnl_vectors (id TEXT PRIMARY KEY, text TEXT NOT NULL, embedding TEXT NOT NULL, metadata TEXT, created_at INTEGER NOT NULL)');
-  const ins = db.prepare('INSERT INTO gnl_vectors (id, text, embedding, metadata, created_at) VALUES (?, ?, ?, ?, ?)');
-  for (const r of rows) ins.run(r.id, r.text, JSON.stringify(r.embedding), null, Date.now());
-  seed.close?.();
-}
-
 const Q = [1, 0, 0];
 
-describe('a database written before the namespace column existed', () => {
-  it('is migrated on open rather than bricked', () => {
-    const path = tmpDb();
-    legacyDatabase(path, [{ id: 'legacy', text: 'PRE-NAMESPACE', embedding: [1, 0, 0] }]);
-
-    const store = new SqliteStorage(path);
-    const cols = handleOf(store).prepare('PRAGMA table_info(gnl_vectors)').all() as { name: string }[];
-
-    expect(cols.map((c) => c.name), 'the migration did not run — every upsert will fail with "no such column"')
-      .toContain('namespace');
-  });
-
-  it('still accepts writes afterwards — the bricking case, stated directly', async () => {
-    const path = tmpDb();
-    legacyDatabase(path, [{ id: 'legacy', text: 'PRE-NAMESPACE', embedding: [1, 0, 0] }]);
-    const store = new SqliteStorage(path);
-
-    await expect(
-      store.vectors!.upsert([{ id: 'new', text: 'AFTER', namespace: 'acme', embedding: [1, 0, 0] }]),
-      'an existing store cannot be written to after the upgrade',
-    ).resolves.toBeUndefined();
-  });
-
-  it('keeps its existing rows in the un-namespaced partition, not in someone\'s namespace', async () => {
-    const path = tmpDb();
-    legacyDatabase(path, [{ id: 'legacy', text: 'PRE-NAMESPACE', embedding: [1, 0, 0] }]);
-    const store = new SqliteStorage(path);
-    await store.vectors!.upsert([{ id: 'a1', text: 'ACME', namespace: 'acme', embedding: [1, 0, 0] }]);
-
-    const acme = await store.vectors!.query(Q, 10, { namespace: 'acme' });
-    expect(acme.map((m) => m.id), 'a pre-existing row was silently adopted into an organization\'s namespace')
-      .toEqual(['a1']);
-  });
-
-  it('and those rows are still readable — migrated, not lost', async () => {
-    const path = tmpDb();
-    legacyDatabase(path, [{ id: 'legacy', text: 'PRE-NAMESPACE', embedding: [1, 0, 0] }]);
-    const store = new SqliteStorage(path);
-
-    const all = await store.vectors!.query(Q, 10);
-    expect(all.map((m) => m.id), 'the migration dropped the data it was migrating').toContain('legacy');
-  });
-
-  it('opening the same database twice does not fail on the already-added column', () => {
-    const path = tmpDb();
-    legacyDatabase(path, []);
-    new SqliteStorage(path);
-
-    expect(() => new SqliteStorage(path), 'the migration is not idempotent — a second process opening the store throws')
-      .not.toThrow();
-  });
-});
+// The cases of "a database written before the namespace column existed" (migrated on open, writes accepted afterwards, its rows
+// kept un-namespaced and readable, opening twice) are gone: a store of an earlier format is not served at all, and only its
+// upgrade changes it (CHANGELOG "A store of an earlier format is not served at all, by the store's format check"; asserted by
+// an-earlier-store-is-changed-only-by-its-upgrade.test.ts W1/W5), so the in-place `ALTER TABLE` they exercised no longer exists.
 
 describe('sqlite namespace matching', () => {
   /**
@@ -113,8 +46,8 @@ describe('sqlite namespace matching', () => {
    */
   it('the un-namespaced partition cannot be selected on its own — only searched along with the rest', async () => {
     const path = tmpDb();
-    legacyDatabase(path, [{ id: 'legacy', text: 'PRE', embedding: [1, 0, 0] }]);
     const store = new SqliteStorage(path);
+    await store.vectors!.upsert([{ id: 'legacy', text: 'PRE', embedding: [1, 0, 0] }]);
     await store.vectors!.upsert([{ id: 'a1', text: 'ACME', namespace: 'acme', embedding: [1, 0, 0] }]);
 
     // An explicit `undefined` is the same as omitting it: unrestricted, not "the legacy partition".

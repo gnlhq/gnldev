@@ -10,17 +10,11 @@
 // The suite could not have caught it: across nine files it contained exactly one `.foreach` and one
 // `.loop`. This test uses each combinator twice, which is the only shape that shows the bug.
 import { describe, it, expect } from 'vitest';
-import { workflow, type JournalLike } from '../src/index.js';
+import { workflow } from '../src/index.js';
+import { InMemoryStorage, toJournal } from '../../durable/src/index.js';
 
-function memJournal(): JournalLike {
-  const m = new Map<string, unknown>();
-  return {
-    get: async (k) => m.get(k) as any,
-    put: async (k, v) => { m.set(k, v); },
-    putIfAbsent: async (k, v) => (m.has(k) ? false : (m.set(k, v), true)),
-    listKeys: async (p) => [...m.keys()].filter((k) => k.startsWith(p)),
-  };
-}
+// The journal is the store's own: a run's steps live in the store's workflow rows, not in a key map.
+const memJournal = () => toJournal(new InMemoryStorage());
 
 const run = (wf: any, input: unknown, runId: string) =>
   wf.run(input, { runId, journal: memJournal() } as any);

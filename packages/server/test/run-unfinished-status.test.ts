@@ -47,7 +47,7 @@ function truncatedModel() {
 }
 
 const post = (model: unknown, runId: string) => call(
-  createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: model as never, maxSteps: 1 } } }),
+  createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: model as never, maxSteps: 1 } } }, { allowOpenAccess: true }),
   '/agents/a/run',
   { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId, prompt: 'selam' }) },
 );
@@ -79,7 +79,7 @@ describe('a run that ended without finishing reaches the caller as an upstream f
         } }) };
       },
     };
-    const h = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: model as never, maxSteps: 1 } } });
+    const h = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: model as never, maxSteps: 1 } } }, { allowOpenAccess: true });
     const again = () => call(h, '/agents/a/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId: 'cut-3', prompt: 'selam' }) });
     expect((await again()).status).toBe(502);
     const res = await again();
@@ -106,7 +106,7 @@ describe('a run that ended without finishing reaches the caller as an upstream f
         } }) };
       },
     };
-    const h = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: model as never, maxSteps: 1 } } });
+    const h = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: model as never, maxSteps: 1 } } }, { allowOpenAccess: true });
     const again = () => call(h, '/agents/a/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId: 'cut-2', prompt: 'selam' }) });
     const res = await again();
     expect(res.status).toBe(502);
@@ -117,7 +117,7 @@ describe('a run that ended without finishing reaches the caller as an upstream f
   });
 
   it('the stream door has already said 200: its error event carries the code', async () => {
-    const h = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: truncatedModel() as never, maxSteps: 1 } } });
+    const h = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: truncatedModel() as never, maxSteps: 1 } } }, { allowOpenAccess: true });
     const res = await call(h, '/agents/a/stream', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId: 'cut-4', prompt: 'selam' }) });
     const body = await res.text();
     const error = body.split('\n\n').find((b) => b.includes('event: error'));

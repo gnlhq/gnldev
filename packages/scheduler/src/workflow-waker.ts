@@ -1,50 +1,34 @@
 // @gnldev/scheduler/workflow-waker — P2-waker closes the "suspend and hope
 // someone polls" gap in @gnldev/workflow. `sleep(id, untilMs)`/`waitFor` suspend a run and rely on
-// someone re-calling `runResumable` to wake it up — this builds a real waker on top of the P0.4
-// suspended-run registry (`listWorkflowRuns`) the same way `pollScheduler` drives cron/interval/at
-// triggers: a self-rescheduling poll loop (`createPollLoop`, the SAME shared core `createScheduler`
-// uses — see index.ts) that scans `wfrun:` for suspended runs and calls the host-supplied `resume`
-// for the ones that are actually due.
+// someone re-calling `runResumable` to wake it up — this builds a real waker on the store's waits (B8: "mark a wait
+// woken"): a self-rescheduling poll loop (`createPollLoop`, the SAME shared core `createScheduler` uses — see
+// index.ts) that asks the store for the due waits of each suspended run's CURRENT suspend point and calls the
+// host-supplied `resume` for each.
 //
 // The waker does NOT know how to rebuild a workflow instance — it has no `workflows: {}` registry.
 // `resume(runId, status)` is host-supplied and closes over whatever registry (e.g. `createGnl` /
 // a plain `Workflow` map) actually knows how to call `runResumable` again for that run.
-import { acquireRunLock, createPollLoop, withOrg } from '@gnldev/durable';
-import type { PollLoop } from '@gnldev/durable';
+import { randomUUID } from 'node:crypto';
+import { createPollLoop } from '@gnldev/durable';
+import type { PollLoop } from '@gnldev/durable/contract';
+import { workflowWakerOf } from '@gnldev/durable/scheduler-store';
 import { rootJournal } from './root-journal.js';
-import { getWorkflowRunStatus, listWorkflowRuns } from '@gnldev/workflow';
-import type { JournalLike, WorkflowRunStatus } from '@gnldev/workflow';
+import type { WorkflowRunStatus } from '@gnldev/workflow';
 import { refuseUnknownNames } from '@gnldev/options';
 import { CREATE_WORKFLOW_WAKER_NAMES } from './option-names.js';
 
 /**
- * Per-run wake lock: held (run-lock.ts) for the length of ONE `resume()` and released after it, however
- * it ends. It used to be a permanent ticket per suspend point (`wfwake:<runId>:<updatedAt>`, put-if-absent,
- * no holder, no expiry), taken BEFORE `resume()`: a resume that threw, or a process that died inside it,
- * never gave it back, and since a failed attempt does not move `updatedAt` the run stayed suspended for
- * good (k3, A1). A lock has a holder: released when the resume ends, read as free once its process is
- * gone (or, with no liveness for the store, once its TTL passes on the store's clock).
+ * THE WAKE HOLD: the run's hold of kind `waker` on the store, held for the length of ONE `resume()` and released after
+ * it, however it ends. The hold names this process (as a run's lock does): a holder that never gives it back (its
+ * process died inside `resume()`) is passed as soon as its process is judged dead, and the run is woken again; a live
+ * holder keeps it whatever its age. This life decides only when the store has no process liveness to ask. A suspend
+ * point is marked woken only after a `resume()` that returned.
  */
-const WAKE_LOCK = (runId: string) => `wfwake:${runId}`;
-/**
- * Written AFTER a `resume()` that returned: this suspend point was woken. A suspend point is
- * `(runId, suspendSeq)` — the run's own suspend counter (@gnldev/workflow), so the same run at a NEW
- * suspend point is a new wake. It used to be `updatedAt`, a clock: a run that re-suspended within the
- * same millisecond shared the key of the point just woken and was never woken again (k3). A resume
- * that threw writes none, and the run is woken again on a later tick.
- */
-const WOKEN = (run: WorkflowRunStatus) => `wfwake:${run.runId}:${run.suspendSeq}`;
-/** How long a wake lock lasts when no process liveness answers for its holder (its age then decides). */
-const WAKE_LOCK_TTL_MS = 60_000;
-
-/** Best-effort narrowing of `WorkflowRunStatus.reason` — see `sleep`/`waitFor`/`waitForResume` in @gnldev/workflow. */
-function reasonKind(reason: unknown): { kind?: string; untilMs?: number } {
-  return reason && typeof reason === 'object' ? (reason as { kind?: string; untilMs?: number }) : {};
-}
+const WAKE_HOLD_TTL_MS = 60_000;
 
 export interface WorkflowWakerOptions {
-  /** Structurally compatible with @gnldev/workflow's JournalLike (a superset — @gnldev/durable's Journal — also works). */
-  journal: JournalLike;
+  /** The ROOT store's journal: an object that carries the store's link (the store, `storage.runs`, `toJournal(storage)`). */
+  journal: object;
   /**
    * Host-supplied resume: the waker does not know how to rebuild a workflow instance, so it hands
    * the runId + registry record back to the host, which typically calls the matching workflow's
@@ -92,7 +76,7 @@ export interface WorkflowWakerOptions {
 export interface WorkflowWakerTickResult {
   /** Runs whose `resume()` was called (this waker held their wake lock for it). */
   resumed: number;
-  /** Runs not due yet, evented/HITL runs skipped (wakeEvented off), or runs already woken at this suspend point. */
+  /** Due waits whose run had moved on by the time this waker held it (woken by another, resumed, canceled). */
   skipped: number;
   /** Due runs another waker is resuming right now (it holds their wake lock): tried again on a later tick. */
   busy: number;
@@ -101,7 +85,7 @@ export interface WorkflowWakerTickResult {
 }
 
 export interface WorkflowWaker {
-  /** One scan+wake pass. Exposed directly for tests/manual driving (mirrors pollScheduler/poll). */
+  /** One pick+wake pass. `now`: the due test's clock (default: the store's). Exposed for tests/manual driving. */
   tick(now?: number): Promise<WorkflowWakerTickResult>;
   start(): void;
   stop(): void;
@@ -115,10 +99,8 @@ export interface WorkflowWaker {
 export function createWorkflowWaker(opts: WorkflowWakerOptions): WorkflowWaker {
   refuseUnknownNames('createWorkflowWaker', opts, CREATE_WORKFLOW_WAKER_NAMES);
   const { resume } = opts;
-  let { journal } = opts;
-  // The waker scans the ROOT registry and reaches organizations through `orgs` (R18): handed an
-  // organization's journal it would scan only that partition, and `orgs` would nest a scope inside it.
-  journal = rootJournal(journal, 'createWorkflowWaker');
+  // The waker reads the ROOT and reaches organizations through `orgs` (R18): handed an organization's journal it is refused.
+  const store = workflowWakerOf(rootJournal(opts.journal, 'createWorkflowWaker'), 'createWorkflowWaker');
   const intervalMs = opts.intervalMs ?? 5000;
   const jitterMs = opts.jitterMs ?? 0;
   const wakeEvented = opts.wakeEvented ?? false;
@@ -129,69 +111,48 @@ export function createWorkflowWaker(opts: WorkflowWakerOptions): WorkflowWaker {
   const failStreak = new Map<string, number>();
   const owner = `waker-${Math.random().toString(36).slice(2, 10)}`;
 
-  async function tick(now: number = Date.now()): Promise<WorkflowWakerTickResult> {
+  async function tick(now?: number): Promise<WorkflowWakerTickResult> {
     const out: WorkflowWakerTickResult = { resumed: 0, skipped: 0, busy: 0, errored: 0 };
-    // The root, then each organization's partition — its runs, and its wake tickets, live there.
     const orgList = typeof opts.orgs === 'function' ? await opts.orgs() : (opts.orgs ?? []);
-    const partitions: Array<{ j: JournalLike; orgId?: string }> = [
-      { j: journal },
-      ...orgList.map((orgId) => ({ j: withOrg(journal as never, orgId) as unknown as JournalLike, orgId })),
-    ];
-    for (const { j, orgId } of partitions) {
-      const runs = await listWorkflowRuns(j, { status: 'suspended' });
-      for (const run of runs) {
-        const reason = reasonKind(run.reason);
-        const due =
-          reason.kind === 'time'
-            ? reason.untilMs !== undefined && now >= reason.untilMs
-            : reason.kind === 'event' || reason.kind === 'resume'
-              ? wakeEvented
-              : false; // unknown reason shape — conservatively don't wake it
-        if (!due) {
+    // The due test's clock: `now` when given, else the store's (a `time` wait is due at or after its `untilMs`); an
+    // `event` or `resume` wait only with `wakeEvented`; only the waits of each run's CURRENT suspend point.
+    const due = await store.pick({ orgs: orgList, ...(now !== undefined ? { now } : {}), wakeEvented });
+    for (const d of due) {
+      // Per organization: two organizations may each have a run with this id.
+      const streakKey = `${d.orgId}\u0000${d.runId}`;
+      const token = randomUUID();
+      if (!(await store.hold(d.orgId, d.runId, owner, token, WAKE_HOLD_TTL_MS))) {
+        out.busy++;
+        continue;
+      }
+      try {
+        // Decided under the hold, never from the pick: another waker may have woken this suspend point since — the run
+        // has moved on.
+        const cur = (await store.status(d.orgId, d.runId)) as WorkflowRunStatus | undefined;
+        if (cur?.status !== 'suspended' || cur.suspendSeq !== d.suspendSeq) {
           out.skipped++;
           continue;
         }
-
-        // Cost/politeness optimization ONLY — correctness does NOT depend on this CAS. `runResumable`
-        // is idempotent by construction (completed steps replay from the journal), so even if two
-        // waker instances both win this race, both `resume()` calls are harmless — at most one of
-        // them actually advances the run.
-        // Per partition: two organizations may each have a run with this id.
-        const streakKey = `${orgId ?? ''}\u0000${run.runId}`;
-        const wokenKey = WOKEN(run);
-        const lock = await acquireRunLock(j as never, WAKE_LOCK(run.runId), owner, WAKE_LOCK_TTL_MS);
-        if (!lock) {
-          out.busy++;
-          continue;
-        }
-        // Decided under the lock, never from the scan: the scan is a snapshot, and another waker may have
-        // woken this suspend point since — the run has moved on, or its point is marked woken.
-        const cur = await getWorkflowRunStatus(j, run.runId);
-        if (cur?.status !== 'suspended' || cur.suspendSeq !== run.suspendSeq || (await j.get(wokenKey)) !== undefined) {
-          await lock.release();
-          out.skipped++;
-          continue;
-        }
-
         out.resumed++;
         try {
-          await (orgId === undefined ? resume(run.runId, run) : resume(run.runId, run, { orgId }));
-          await j.put(wokenKey, { at: now });
+          await (d.orgId === '' ? resume(d.runId, cur) : resume(d.runId, cur, { orgId: d.orgId }));
+          // "mark a wait woken": this suspend point was woken (a resume that threw marks nothing: woken again later).
+          await store.woken(d.orgId, d.runId, d.waitKey, d.suspendSeq);
           failStreak.delete(streakKey);
         } catch (err) {
           out.errored++;
           if (onError) {
-            onError(run.runId, err);
+            onError(d.runId, err);
           } else {
             const streak = (failStreak.get(streakKey) ?? 0) + 1;
             failStreak.set(streakKey, streak);
             if (streak === 1) {
-              console.warn(`@gnldev/scheduler: workflow-waker resume('${run.runId}') failed (chain continues):`, err);
+              console.warn(`@gnldev/scheduler: workflow-waker resume('${d.runId}') failed (chain continues):`, err);
             }
           }
-        } finally {
-          await lock.release();
         }
+      } finally {
+        await store.release(d.orgId, d.runId, token).catch(() => undefined);
       }
     }
     return out;

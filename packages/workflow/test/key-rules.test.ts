@@ -11,19 +11,11 @@
 //   FORK     — a fork copies what the steps before the fork point wrote, and nothing a later step wrote.
 import { describe, it, expect } from 'vitest';
 import {
-  workflow, step, asStep, retry, waitForResume, forkWorkflowRun, isEngineRecordKey, type JournalLike,
+  workflow, step, asStep, retry, waitForResume, forkWorkflowRun, isEngineRecordKey,
 } from '../src/index.js';
+import { storeJournal, stepsOf } from './fixtures/store-journal.js';
 
-function memJournal(): JournalLike & { map: Map<string, unknown> } {
-  const m = new Map<string, unknown>();
-  return {
-    map: m,
-    get: async <T,>(k: string) => (m.has(k) ? (structuredClone(m.get(k)) as T) : undefined),
-    put: async (k, v) => { m.set(k, structuredClone(v)); },
-    putIfAbsent: async (k, v) => (m.has(k) ? false : (m.set(k, structuredClone(v)), true)),
-    listKeys: async (p) => [...m.keys()].filter((k) => k.startsWith(p)).sort(),
-  };
-}
+const memJournal = storeJournal;
 const msg = (f: () => unknown) => { try { f(); return 'built'; } catch (e) { return (e as Error).message; } };
 
 describe('COST — building is linear in the step count', () => {
@@ -100,7 +92,7 @@ describe('ONE RULE — a step is refused exactly when its key is an engine recor
       .map((o) => o.a as number, 'pick')
       .foreach([1, 2], async (i: number) => i, 'items');
     await wf.runResumable(1, { runId: 'leg', journal });
-    const rests = [...journal.map.keys()].filter((k) => k.startsWith('leg:wf:')).map((k) => k.slice('leg:wf:'.length));
+    const rests = [...(await stepsOf(journal, 'leg')).keys()];
     const steps = rests.filter((r) => !isEngineRecordKey(r)).sort();
     expect(steps).toEqual(['P', 'P/a', 'P/b', 'attempts', 'flaky', 'items', 'items[0]', 'items[1]', 'pay-2', 'pay-2:charge_card', 'pay-2:check', 'pay:check', 'pick'].sort());
   });
@@ -165,8 +157,10 @@ describe("FORK — a fork copies what the steps before the fork point wrote, and
     const build = () => workflow<number>().then(step('a', bump('a'))).then(step('a:x', bump('a:x'))).then(step('a:x:y', bump('a:x:y')));
     await build().run(0, { runId: 'src', journal });
     await forkWorkflowRun(journal, build(), 'src', 'a:x', 'dst');
-    expect(journal.map.has('dst:wf:a:x')).toBe(false);
-    expect(journal.map.has('dst:wf:a:x:y')).toBe(false);
+    const copied = await stepsOf(journal, 'dst');
+    expect([...copied.keys()], 'the fork copied the prefix: a source with rows').toContain('a');
+    expect(copied.has('a:x')).toBe(false);
+    expect(copied.has('a:x:y')).toBe(false);
     await build().run(0, { runId: 'dst', journal });
     expect(counts).toEqual({ a: 1, 'a:x': 2, 'a:x:y': 2 });
   });
@@ -179,7 +173,7 @@ describe("FORK — a fork copies what the steps before the fork point wrote, and
       .then(step('b', async (n: number) => n * 10));
     await build().run(1, { runId: 's2', journal });
     await forkWorkflowRun(journal, build(), 's2', 'b', 'd2');
-    expect(journal.map.get('d2:wf:a:x')).toBe(2);
+    expect((await stepsOf(journal, 'd2')).get('a:x')).toBe(2);
     expect(await build().run(1, { runId: 'd2', journal })).toBe(20);
     expect(inner).toBe(1);
   });

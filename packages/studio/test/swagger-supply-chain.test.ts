@@ -19,7 +19,7 @@ describe('the swagger routes send the header the meta policy cannot', () => {
     // the route, so the statement now travels where browsers actually honour it.
     const { Hono } = await import('hono');
     const { createStudioApp } = await import('../src/server.js');
-    const app = createStudioApp({ reader: { listRuns: async () => [], readRun: async () => [] } as any });
+    const app = createStudioApp({ allowOpenAccess: true, reader: { listRuns: async () => [], readRun: async () => [] } as any });
     const res = await (app as unknown as Hono).fetch(new Request('http://s/swagger'));
     expect(res.status).toBe(200);
     expect(res.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");

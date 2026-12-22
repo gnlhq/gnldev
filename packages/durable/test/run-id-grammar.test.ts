@@ -12,7 +12,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  InMemoryJournal, STAFF, runKeys, RUN_RECORD_FAMILIES, RUN_ID_FAMILIES, RUN_KEYED_FAMILIES, admitRunId, assertRunIdSafe, claimRunOwner,
+  InMemoryJournal, STAFF, runKeys, RUN_RECORD_FAMILIES, RUN_ID_FAMILIES, RUN_KEYED_FAMILIES, admitRunId, assertRunIdSafe, claimRunOwner, runOwnerOf,
 } from '../src/index.js';
 import { LISTED_RUN_RECORD_FAMILIES, minted, mintOf, withMintOf } from '../src/run-id-grammar.js';
 
@@ -25,24 +25,34 @@ const refused: Array<[string, RegExp]> = [
   ['run1_deadbeef', /reserved for engine-derived ids/],
 ];
 
+/** Nothing was written: the store holds no run row (by the id, and by the listing) and the store's reads see no run. */
+async function expectNothingWritten(j: InMemoryJournal, runId: string): Promise<void> {
+  expect((await runOwnerOf(j, runId)).state).toBe('missing');
+  const listed: any = await j.listRuns();
+  expect(Array.isArray(listed) ? listed : listed.items).toEqual([]);
+}
+
 describe('the run-id gate is the birth: every refused family, refused where a run is born', () => {
   it.each(refused)('claimRunOwner refuses %s and writes nothing', async (runId, why) => {
     const j = new InMemoryJournal();
     await expect(claimRunOwner(j, runId, STAFF)).rejects.toThrow(why);
-    expect(await j.listKeys('')).toEqual([]);
+    await expectNothingWritten(j, runId);
   });
 
   it.each(refused)("a journal's beginRun (the birth a package without this one reaches) refuses %s and writes nothing", async (runId, why) => {
     const j = new InMemoryJournal();
     await expect((j as unknown as { beginRun(id: string): Promise<void> }).beginRun(runId)).rejects.toThrow(why);
-    expect(await j.listKeys('')).toEqual([]);
+    await expectNothingWritten(j, runId);
   });
 
   it('an engine-begun id is born with the engine\'s mark — bound to its id — and nothing writes the mark', async () => {
     const j = new InMemoryJournal();
     await expect(claimRunOwner(j, 'task:p:c', STAFF, withMintOf({}, minted({ runId: 'task:p:other' })))).rejects.toThrow(/composed by/);
     await claimRunOwner(j, 'task:p:c', STAFF, withMintOf({}, minted({ runId: 'task:p:c' })));
-    expect(Object.getOwnPropertySymbols(await j.get(runKeys.input('task:p:c')) as object)).toEqual([]);
+    // Born (its `runs` row), and its record (rebuilt from the row; 0.18 read the `:input` record) carries no mark.
+    const born = await runOwnerOf(j, 'task:p:c');
+    expect(born.state).toBe('owned');
+    expect(Object.getOwnPropertySymbols((born as { record?: object }).record ?? {})).toEqual([]);
     // continuing it (it exists) needs no mark; the owner gate judges who
     await expect(claimRunOwner(j, 'task:p:c', STAFF)).resolves.toBeDefined();
   });
@@ -67,7 +77,8 @@ describe('the run-id gate is the birth: every refused family, refused where a ru
     await expect(admitRunId('task:p:c', { journal: j, mint: (args as any)[Object.getOwnPropertySymbols(args)[0]!] })).resolves.toBeUndefined();
     // the mark is bound to its id: the args of one run do not begin another
     await expect(admitRunId('task:p:other', { journal: j, mint: (args as any)[Object.getOwnPropertySymbols(args)[0]!] })).rejects.toThrow(/composed by/);
-    await j.put(runKeys.input('task:p:c'), { at: 1 });
+    // Once the run exists (its `runs` row; 0.18: its `:input` record), continuing it needs no mark.
+    await claimRunOwner(j, 'task:p:c', STAFF, withMintOf({}, minted({ runId: 'task:p:c' })));
     await expect(admitRunId('task:p:c', { journal: j })).resolves.toBeUndefined();
   });
 });

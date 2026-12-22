@@ -13,7 +13,7 @@ describe('scoreRun on a run that does not exist', () => {
   it('is not found, and writes nothing under the id', async () => {
     const j = new InMemoryJournal();
     await expect(scoreRun(j, 'r-none', [contains('correct')])).rejects.toBeInstanceOf(RunNotFoundError);
-    expect(await j.listKeys('r-none')).toEqual([]);
+    expect(await j.readRun('r-none')).toEqual([]);
   });
 
   it('SIBLING — a run that exists is scored and memoized as before', async () => {
@@ -26,6 +26,6 @@ describe('scoreRun on a run that does not exist', () => {
   it('SIBLING — without a memo (nothing written) it is read-only, as before', async () => {
     const j = new InMemoryJournal();
     await expect(scoreRun(j, 'r-none2', [contains('correct')], { memo: false })).resolves.toBeDefined();
-    expect(await j.listKeys('r-none2')).toEqual([]);
+    expect(await j.readRun('r-none2')).toEqual([]);
   });
 });

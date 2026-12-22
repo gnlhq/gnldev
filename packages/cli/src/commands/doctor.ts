@@ -22,14 +22,14 @@
 // the SHAPE: which protections are on, which are off, and the two timestamps. That is what a person
 // asking for help needs to paste, and it is deliberately the whole of what this command knows how to
 // produce. There is no telemetry here to opt out of, because there is none to opt into.
-import { runRecordKey } from '@gnldev/durable';
 import type { Command } from './types.js';
 import type * as Durable from '@gnldev/durable';
 import { flag, flagBool } from '../args.js';
 import { loadConfig } from '../config.js';
 import type { GnlDevConfig } from '../config.js';
-import { getJournal } from '../journal-util.js';
-import { loadDurable, projectDirOf, registerInstalledUpgradeSteps } from '../runtime.js';
+import { getJournal, portJournal } from '../journal-util.js';
+import { loadDurable, projectDirOf, registerInstalledUpgradeSteps, resolveFromProject } from '../runtime.js';
+import { loadSchedulerStore } from './triggers.js';
 import { identityRow } from '../protections-view.js';
 import { bold, dim, yellow } from '../ansi.js';
 
@@ -96,61 +96,6 @@ export async function doctorStamps(journal: Durable.Journal & Durable.JournalRea
   return out;
 }
 
-/** A run row that no run ever wrote — see `doctorGhostRuns`. */
-export interface GhostRun {
-  runId: string;
-  /** What a sweep would delete under `${runId}:`, capped — enough to recognise whose data it is. */
-  wouldDelete: string[];
-  /** True when the listing was capped, so the operator reads "at least these" rather than "these". */
-  more: boolean;
-}
-
-/**
- * Run rows that were never runs — the read-only half of the key-schema collision.
- *
- * `parseJournalKey` claims any key with a `:model:`/`:tool:` SEGMENT as a run record, whatever
- * namespace it started in, and every adapter derives its run index from that on write. So a thread,
- * organization or resource named `model` mints a run row named after its own keyspace — `mem`,
- * `xthr`, `org` — and `sweepRuns` then purges that "run" by PREFIX. Measured: two unrelated users'
- * threads, one sweep, `listKeys('')` empty.
- *
- * THE POISON IS ALREADY WRITTEN. It froze into `gnl_runs` / `gnl_run_journal.run_id` at write time,
- * so no later code change reaches it — which is why this reports before anything repairs.
- *
- * THE RULE IS `:input`, and it is not a heuristic: `run.ts` writes that key unconditionally, before
- * the first model call, for every run — which is exactly why `runIdOfKey` leans on it. A run that
- * died at step 0 (an upstream 401, a guard rejection, a limit tripped early) therefore still has
- * one, and must not be reported. Naming that class wrongly would be worse than silence: an operator
- * who repairs a real run deletes a real run.
- *
- * READ-ONLY BY CONSTRUCTION. It lists and it gets. Nothing here writes, and nothing here deletes —
- * the report is for a person to read before deciding, not a repair that runs itself.
- */
-export async function doctorGhostRuns(
-  journal: Durable.Journal & Durable.JournalReader,
-  max = MAX_RUNS_SCANNED,
-): Promise<{ ghosts: GhostRun[]; runsScanned: number; truncated: boolean; keysUnavailable: boolean }> {
-  const out = { ghosts: [] as GhostRun[], runsScanned: 0, truncated: false, keysUnavailable: false };
-  const runs = await journal.listRuns();
-  const canList = typeof journal.listKeys === 'function';
-  out.keysUnavailable = !canList && runs.length > 0;
-
-  for (const summary of runs) {
-    if (out.runsScanned >= max) { out.truncated = true; break; }
-    out.runsScanned++;
-    // A failed read is not an absent key. Treating "I could not look" as "it is not there" is how a
-    // detector reports a healthy run as a ghost, so an unreadable input is left alone.
-    let input: unknown;
-    try { input = await journal.get(runRecordKey(summary.runId, 'input')); } catch { continue; }
-    if (input !== undefined) continue;
-
-    const CAP = 5;
-    const keys = canList ? await journal.listKeys!(`${summary.runId}:`).catch(() => [] as string[]) : [];
-    out.ghosts.push({ runId: summary.runId, wouldDelete: keys.slice(0, CAP), more: keys.length > CAP });
-  }
-  return out;
-}
-
 /** `3d 4h` / `12m` / `8s` — a duration a person reads, not a number of milliseconds. */
 export function humanDuration(ms: number): string {
   if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
@@ -187,6 +132,35 @@ export function shareBlock(rows: readonly { id: string; mark: string }[], stamps
   return lines;
 }
 
+/** The owner packages that hold a run (`held_by_owner`), as `gnl runs release-held` names them. */
+const HOLD_OWNERS = { queue: '@gnldev/queue', scheduler: '@gnldev/scheduler' } as const;
+
+/**
+ * THE HELD RUNS (design §4 "owner hold"): the runs an owner package holds, per owner, in total and per organization.
+ * Core retention skips them; a deployment that removed the owner package keeps them held with nobody to clear them, so
+ * an owner that is not installed is said with the command that releases them. A read: nothing is created or written.
+ */
+async function reportHeldRuns(config: GnlDevConfig, d: typeof Durable, projectDir: string): Promise<void> {
+  let s: Awaited<ReturnType<typeof loadSchedulerStore>>;
+  try { s = await loadSchedulerStore(projectDir); } catch { return; }
+  const lines: string[] = [];
+  for (const owner of ['queue', 'scheduler'] as const) {
+    let a: { total: number; byOrg: Readonly<Record<string, number>> };
+    try {
+      a = await s.schedulerOf(portJournal(config, d), 'gnl doctor').countHeldRuns({ owner });
+    } catch { return; }
+    if (!a.total) continue;
+    const installed = await resolveFromProject(HOLD_OWNERS[owner], projectDir).then(() => true, () => false);
+    const orgs = Object.entries(a.byOrg).sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0)).map(([o, n]) => `${o === '' ? 'root' : o} ${n}`).join(', ');
+    lines.push(`  ${owner}  ${a.total} run(s)  ${dim(`(${orgs})`)}`);
+    if (!installed) lines.push(dim(`      ${HOLD_OWNERS[owner]} is not installed, so nothing clears them: gnl runs release-held --owner ${owner} [--org <id>]`));
+  }
+  if (!lines.length) return;
+  console.log(bold('held runs'));
+  for (const l of lines) console.log(l);
+  console.log('');
+}
+
 export const doctorCommand: Command = {
   name: 'doctor',
   group: 'inspect',
@@ -216,13 +190,20 @@ export const doctorCommand: Command = {
     try {
       stamps = await doctorStamps(journal, d);
     } catch (e) {
-      // A store in a format this version refuses (its `run-status` step pending: 0.10's status flags)
-      // answers no journal question until `gnl upgrade` has run. Said as what it is — the pending steps
-      // and the refusal — not as a crash halfway through the report. Any other failure is the report's.
-      const steps = typeof config.storage?.upgrade === 'function' ? (await config.storage.upgrade({ dryRun: true }).catch(() => undefined))?.steps ?? [] : [];
-      if (!steps.some((s) => s.name === 'run-status' && s.pending)) throw e;
+      // A store this version does not serve yet — 0.18's tables not upgraded (its FORMAT steps pending), or a store
+      // an older version than 0.18 wrote ("upgrade to 0.18 first") — answers no journal question until `gnl upgrade`
+      // has run. Said as what it is — the pending steps and the refusal — not as a crash halfway through the report.
+      // Any other failure is the report's.
+      let steps: Durable.UpgradeStepReport[] = [];
+      let refusal: Error | undefined;
+      if (typeof config.storage?.upgrade === 'function') {
+        await config.storage.upgrade({ dryRun: true }).then((r) => { steps = r.steps; }, (x: unknown) => { refusal = x as Error; });
+      }
+      const format = steps.filter((s) => (d.FORMAT_STEPS as readonly string[]).includes(s.name) && s.pending);
+      if (!format.length && !/upgrade to 0\.18 first/i.test(refusal?.message ?? '')) throw e;
       console.log(bold('upgrade pending'));
-      for (const s of steps.filter((x) => x.pending)) console.log(`  ${s.name}  ${dim(`— ${s.description}`)}`);
+      for (const s of format) console.log(`  ${s.name}  ${dim(`— ${s.description}`)}`);
+      if (refusal) console.log(dim(`  ${refusal.message}`));
       console.log(dim(`  ${(e as Error).message}`));
       process.exitCode = 1;
       return;
@@ -286,13 +267,17 @@ export const doctorCommand: Command = {
       if (pending.length) {
         console.log(bold('upgrade pending'));
         for (const s of pending) {
-          console.log(`  ${s.name}  ${dim(`— ${s.description}`)}${typeof s.detail?.waits === 'string' ? dim('  (waits for every process of the earlier version to be gone)') : ''}`);
+          const after = Array.isArray(s.detail?.after) ? (s.detail.after as string[]) : [];
+          console.log(`  ${s.name}  ${dim(`— ${s.description}`)}${typeof s.detail?.waits === 'string' ? dim('  (waits for every process of the earlier version to be gone)') : ''}${after.length ? dim(`  (runs after ${after.join(', ')})`) : ''}`);
           // A debt no registered step answers is the one pending thing that stays pending whatever is run: say what fixes it.
           if (s.detail?.notRegistered === true) { console.log(dim(`      add where the store is built:  ${s.detail.register as string}`)); process.exitCode = 1; }
+          // A configured GNL_HMAC_KEY under 32 bytes (A4): the upgrade refuses it, and after the upgrade the store does.
+          if (s.detail?.shortKey === true) console.log(dim(`      generate one of 32 bytes:  ${s.detail.generate as string}`));
         }
         console.log(dim('  `gnl upgrade --list` shows what each step does; `gnl upgrade` runs them.'));
         console.log('');
       }
+      if (!pending.length) await reportHeldRuns(config, d, projectDirOf(configPath));
     }
     console.log(bold('this journal'));
 
@@ -300,24 +285,6 @@ export const doctorCommand: Command = {
       console.log('  no runs yet — nothing has been protected because nothing has run.');
       console.log(dim('  `gnl dev`, then ask the same thing twice in the Playground.'));
       return;
-    }
-
-    // Before the protection story, the thing that would DELETE it. A ghost run is not a warning
-    // about the future — the row is already in the index, and the next sweep is what spends it.
-    const ghostly = await doctorGhostRuns(journal).catch(() => null);
-    if (ghostly?.ghosts.length) {
-      console.log(`  ${bold('run rows that were never runs')}  ${ghostly.ghosts.length}`);
-      for (const g of ghostly.ghosts) {
-        console.log(`    ${g.runId}${dim(' — a sweep would delete everything under this prefix:')}`);
-        for (const k of g.wouldDelete) console.log(`      ${k}`);
-        if (g.more) console.log(dim('      …and more'));
-      }
-      console.log(dim('  These came from an id containing a `model` or `tool` segment (a thread, organization'));
-      console.log(dim('  or resource name). The rows are already written; upgrading alone does not remove them.'));
-      console.log(dim('  Do not delete anything by hand from this list — the prefixes hold real data.'));
-      console.log('');
-    } else if (ghostly?.keysUnavailable) {
-      console.log(dim('  ghost-run scan: this adapter cannot list keys, so the scan did not run'));
     }
 
     console.log(`  first run           ${stamps.timesUnavailable ? dim('unknown — this adapter records no write times') : iso(stamps.firstRunAt)}`);

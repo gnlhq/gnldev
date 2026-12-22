@@ -5,12 +5,20 @@
 // SUBSEQUENT side-effect tool call goes through the `limits.taintedSideEffects` action ladder in
 // durable-tool.ts (warn / reflect / block / suspend — the same machinery as the duplicate guard).
 //
-// The mark is JOURNALED (survives crash/resume — replay sees the same taint the live run saw) and
-// FIRST-WINS (claim): the recorded source is the FIRST untrusted content that entered, which is the
-// earliest point after which nothing downstream can be assumed clean.
-import { runRecordKey } from './run-id-grammar.js';
-import { claim } from './journal.js';
+// The mark is the STORE'S (survives crash/resume — replay sees the same taint the live run saw) and
+// FIRST-WINS: the recorded source is the FIRST untrusted content that entered, which is the
+// earliest point after which nothing downstream can be assumed clean. Where it lives (design §8 "record a
+// taint", §4.2 `run_taints`, §3 the `threads` taint columns; 0.18 kept them as journal records):
+//   - the run's mark: `run_taints` slot `first` (0.18 `<runId>:proc:__gnl_taint`);
+//   - "untrusted content DIRECTLY entered this run": slot `direct` (0.18 `<runId>:proc:__gnl_taint_direct`);
+//   - THE THREAD'S TAINT MARK (opt-in `taintScope: 'thread'`): the thread row's `taint_*` columns (0.18
+//     `thread:<t>:taint`), and its content provenance `taint_prov`/`taint_prov_overflow` (0.18 `thread:<t>:taintProv`).
+// The run's rows go with the run; the thread's columns go with the thread's row (design §3).
 import { argsHash } from './hash.js';
+import { displayMillis } from './store/time.js';
+import type { RunTaintRow } from './store/tool-calls/types.js';
+import { scopeOf } from './store-scope.js';
+import { birthBeforeStoreWrite } from './run-identity.js';
 import type { Journal } from './journal.js';
 
 /** Why this run is considered tainted — the FIRST untrusted content that entered the conversation. */
@@ -26,52 +34,12 @@ export interface RunTaint {
   reason?: string;
 }
 
-const taintKey = (runId: string): string => runRecordKey(runId, 'proc', '__gnl_taint');
-
-/**
- * (memory-recall half, opt-in `limits.taintScope: 'thread'`): the THREAD-scoped taint key.
- * Like `runKeys.toolCrossRun` ('xrun:' — see journal.ts), the key contains no `:tool:`/`:model:`
- * pattern → INVISIBLE to parseJournalKey (reader/time-travel/forkRun), and it has no `${runId}:`
- * prefix → run-retention/purge does NOT touch it (intentional: it isn't part of any single run's
- * timeline — it must outlive the run that wrote it). `withOrg` still prefixes it unconditionally →
- * organization isolation is automatic. Cleanup: purge explicitly via `journal.deletePrefix('thread:')`
- * (or a specific `thread:<id>:taint`) when a thread is deleted.
- */
-export const threadTaintKey = (threadId: string): string => `thread:${threadId}:taint`;
-
-/**
- * TAINT PHASE 3 (content-lifetime, opt-in `limits.taintLifetime: 'content-window'`): the thread's
- * taint PROVENANCE — stable content hashes of every message a DIRECTLY-tainted run (source 'tool' or
- * 'processor', NOT 'inherited') appended to memory. This is what lets a later run ask "is any
- * tainted-source content still present in what the model sees?" without touching the AI SDK message
- * shape (no metadata stamping — a separate record keyed by thread, least invasive by design).
- * Same key discipline as `threadTaintKey`: no `:tool:`/`:model:` pattern → invisible to
- * parseJournalKey; no `${runId}:` prefix → outside run retention; `withOrg` prefixes it → org-isolated;
- * shares the `thread:<id>:` prefix → a thread purge via `deletePrefix('thread:<id>:')` removes it too.
- */
-export const threadTaintProvenanceKey = (threadId: string): string => `thread:${threadId}:taintProv`;
-
-/**
- * PHASE 3: per-run "untrusted content DIRECTLY entered THIS run" mark. Needed because the run taint
- * key is FIRST-WINS: a run that inherited thread taint at start ('inherited') and THEN did a fresh
- * untrusted fetch keeps 'inherited' as its run record — but its appended messages DO carry new poison
- * and must be stamped into provenance. Runs that are only 'inherited'-tainted must NOT be stamped
- * (their messages are transitively suspect, but stamping them would make every later turn re-extend
- * the window and the taint could never expire — the documented transitive-echo bound). Written only
- * under `taintScope: 'thread'` (the sole consumer, content-window expiry, requires it).
- */
-const directTaintKey = (runId: string): string => runRecordKey(runId, 'proc', '__gnl_taint_direct');
-
 /** PHASE 3: the provenance record. `overflow` = the hash cap was hit — visibility can no longer be
  *  proven absent, so the expiry check treats the content as permanently visible (fail toward gating). */
 export interface TaintProvenance {
   hashes: string[];
   overflow?: true;
 }
-
-/** Cap on stored hashes — a runaway record must not grow the journal value unboundedly. Overflow flips
- *  the record to "never expire" (conservative) instead of dropping hashes (which could expire early). */
-const TAINT_PROVENANCE_MAX_HASHES = 512;
 
 /** Stable content hash of one message (order-independent JSON, sha256/16 — same scheme as argsHash).
  * CONTRACT: matching relies on the Memory implementation returning appended messages structurally
@@ -80,22 +48,10 @@ export function taintContentHash(message: unknown): string {
   return argsHash(message);
 }
 
-/** `claim` with the A3 retry-then-loud-error discipline (shared by the run and thread taint writes). */
-async function claimTaint(journal: Journal, key: string, rec: RunTaint, what: string): Promise<void> {
-  let lastErr: unknown;
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      await claim(journal, key, rec);
-      return;
-    } catch (e) {
-      lastErr = e;
-    }
-  }
-  console.error(
-    `@gnldev/durable: FAILED to persist ${what} after 3 attempts — the prompt-injection ` +
-      `defense may be DISARMED. Last error: ${String((lastErr as Error)?.message ?? lastErr)}`,
-  );
-}
+/** A stored mark as this module's published shape (its time in milliseconds, as 0.18's `at`). */
+const markOf = (r: RunTaintRow): RunTaint => ({
+  at: displayMillis(r.at), toolCallId: r.toolCallId, toolName: r.toolName, source: r.source, ...(r.reason !== undefined ? { reason: r.reason } : {}),
+});
 
 /**
  * Marks the run tainted (idempotent, first-wins — a later call never overwrites the original source).
@@ -103,6 +59,11 @@ async function claimTaint(journal: Journal, key: string, rec: RunTaint, what: st
  * tool-result processor (e.g. a prompt-injection detector) can set taint DYNAMICALLY for content its
  * heuristics flag even when the tool itself wasn't declared untrusted. Never throws (advisory-write
  * discipline, same as incidents) — but the ENFORCEMENT read is on the load-bearing path.
+ *
+ * The store's "record a taint" (one transaction: the run's row locked, the run's `first` slot, and with `threadId`
+ * the run's `direct` slot — not for an `inherited` source — and THE THREAD'S TAINT MARK, first wins). A store that
+ * fails is retried, then said LOUDLY (the mark is written at the untrusted tool's invocation: throwing would kill
+ * that tool itself). A run the store does not hold (no `runs` row) records nothing.
  * @internal — engine plumbing shared with the GNL door, memory and rag packages; gnl builds its argument, no host writes it.
  */
 export async function markRunTainted(
@@ -111,84 +72,87 @@ export async function markRunTainted(
   taint: Omit<RunTaint, 'at'>,
   opts?: { threadId?: string },
 ): Promise<void> {
-  const rec = { at: Date.now(), ...taint } satisfies RunTaint;
-  // The previous code SWALLOWED a write failure. But the common shape is a SINGLE untrusted
-  // fetch then act — there is no "next" untrusted output to retry the mark, so one transient blip left the
-  // run permanently un-tainted and the injection defense disarmed. Retry a few times, and on final failure
-  // surface it LOUDLY. We deliberately do NOT throw: the mark is written at the untrusted tool's
-  // invocation, so throwing would kill that tool itself — loud-but-continue is the safe middle (an
-  // operator can alert on the log line), still first-wins/idempotent.
-  await claimTaint(journal, taintKey(runId), rec, `run taint for '${runId}' (defense disarmed for the rest of this run)`);
-  // (opt-in): ALSO claim the thread key so later runs on the same thread inherit the taint at
-  // run start (see run.ts inheritThreadTaint). Callers pass `threadId` ONLY when
-  // `limits.taintScope === 'thread'` — without the opt-in this branch never runs (byte-for-byte
-  // current behavior). First-wins: the thread key keeps the EARLIEST source across all its runs.
-  if (opts?.threadId !== undefined) {
-    await claimTaint(journal, threadTaintKey(opts.threadId), rec, `thread taint for '${opts.threadId}' (cross-turn carry disarmed)`);
-    // PHASE 3: also mark "untrusted content DIRECTLY entered this run" — even when the run/thread
-    // claims above LOST first-wins (an inherited-tainted run doing a FRESH fetch), this key still
-    // claims, so the run's appended messages get stamped into content provenance (see run.ts).
-    // Skipped for 'inherited' (transitive echoes are deliberately not tracked — see directTaintKey).
-    if (taint.source !== 'inherited') {
-      await claimTaint(journal, directTaintKey(runId), rec, `direct-taint mark for '${runId}' (content-window provenance may under-record)`);
-    }
+  // `threadId` is passed ONLY when `limits.taintScope === 'thread'` — without the opt-in neither the thread's mark nor
+  // the run's `direct` slot is written. First-wins: the thread keeps the EARLIEST source across all its runs; the
+  // `direct` slot claims even when the run's own mark lost first-wins (an inherited-tainted run doing a FRESH fetch),
+  // so the run's appended messages get stamped into content provenance (see run.ts).
+  const s = await scopeOf(journal, 'markRunTainted');
+  // A primitive's run not yet born (an untrusted tool's mark at its invocation, before the call's own first write) is
+  // born now, as that write would have born it. A refused birth leaves the run unborn: the store answers `no-run`.
+  await birthBeforeStoreWrite(journal, runId).catch(() => undefined);
+  const out = await s.store.toolCalls.recordTaint({
+    ...s.at, runId, source: taint.source, toolCallId: taint.toolCallId, toolName: taint.toolName,
+    ...(taint.reason !== undefined ? { reason: taint.reason } : {}), ...(opts?.threadId !== undefined ? { threadId: opts.threadId } : {}),
+  });
+  // Said LOUDLY, never thrown, as a failed write (the store's `failed` already was).
+  if (out.run === 'no-run') {
+    console.error(`@gnldev/durable: run taint for '${runId}' was NOT recorded: the store holds no such run — the prompt-injection defense is DISARMED for it.`);
   }
+}
+
+/**
+ * Carry taint across the sub-agent runId boundary, DOWN. Taint is kept per run, so a nested run (`agent:…`) starts
+ * CLEAN even when its parent is tainted — a side effect inside the sub-agent would then bypass the parent's
+ * `taintedSideEffects` ladder. If the parent is tainted when the child starts, the child is marked tainted BEFORE it
+ * executes any tools, with the ORIGINAL provenance (the parent's source, tool and call) and a reason naming the
+ * parent. Only-stricter / fail-safe: an un-tainted parent changes nothing. First-wins/idempotent, so a resume re-marks
+ * harmlessly. Called by the child's own entry right after its admission (run.ts), because the store records a taint
+ * only on a run it holds: 0.18 marked the child from the delegating tool before the child was born.
+ * @internal — engine plumbing (run.ts).
+ */
+export async function inheritParentTaint(journal: Journal, parentRunId: string, childRunId: string): Promise<void> {
+  const parentTaint = await readRunTaint(journal, parentRunId);
+  if (!parentTaint) return;
+  await markRunTainted(journal, childRunId, {
+    toolCallId: parentTaint.toolCallId,
+    toolName: parentTaint.toolName,
+    source: parentTaint.source,
+    reason: `inherited from tainted parent run '${parentRunId}'${parentTaint.reason ? `: ${parentTaint.reason}` : ''}`,
+  });
 }
 
 /** The run's taint mark, if any (undefined = clean). */
 export async function readRunTaint(journal: Journal, runId: string): Promise<RunTaint | undefined> {
-  return journal.get<RunTaint>(taintKey(runId));
+  const s = await scopeOf(journal, 'readRunTaint');
+  const r = await s.store.toolCalls.readTaint({ ...s.at, runId });
+  return r ? markOf(r) : undefined;
 }
 
 /** The thread's taint mark (written only under `taintScope: 'thread'`), if any (undefined = clean). */
 export async function readThreadTaint(journal: Journal, threadId: string): Promise<RunTaint | undefined> {
-  return journal.get<RunTaint>(threadTaintKey(threadId));
+  const s = await scopeOf(journal, 'readThreadTaint');
+  const r = await s.store.toolCalls.readThreadTaint({ ...s.at, threadId });
+  return r?.mark ? markOf(r.mark) : undefined;
 }
 
-/** PHASE 3: did untrusted content DIRECTLY enter this run (vs only inherited)? See directTaintKey. */
+/** PHASE 3: did untrusted content DIRECTLY enter this run (vs only inherited)? The run's `direct` slot. */
 export async function readDirectRunTaint(journal: Journal, runId: string): Promise<RunTaint | undefined> {
-  return journal.get<RunTaint>(directTaintKey(runId));
+  const s = await scopeOf(journal, 'readDirectRunTaint');
+  const r = await s.store.toolCalls.readTaint({ ...s.at, runId, slot: 'direct' });
+  return r ? markOf(r) : undefined;
 }
 
 /** PHASE 3: the thread's content-provenance record (undefined = no directly-tainted run ever appended). */
 export async function readTaintProvenance(journal: Journal, threadId: string): Promise<TaintProvenance | undefined> {
-  return journal.get<TaintProvenance>(threadTaintProvenanceKey(threadId));
+  const s = await scopeOf(journal, 'readTaintProvenance');
+  const p = (await s.store.toolCalls.readThreadTaint({ ...s.at, threadId }))?.provenance;
+  return p ? { hashes: [...p.hashes], ...(p.overflow ? { overflow: true as const } : {}) } : undefined;
 }
 
 /**
  * PHASE 3: merge the appended messages' content hashes into the thread's provenance record (union —
- * a thread can accumulate poison from several directly-tainted runs). CAS when the journal supports it
- * (two concurrent tainted runs on one thread must not lose each other's hashes; a lost hash could
- * expire the taint EARLY — the unsafe direction), otherwise best-effort get→put (the same documented
- * narrow window as the other fallbacks, the core-hardening review). Never throws (advisory-write discipline);
- * on final failure it is LOUD: a MISSING record is the safe side (the expiry check treats it as
- * "cannot prove absence" and keeps the taint), but a PARTIAL record — this run's hashes lost while an
- * older run's survive — can expire the taint early, so we retry and surface the failure for operators.
+ * a thread can accumulate poison from several directly-tainted runs). The store merges it under the thread's
+ * row lock, so two concurrent tainted runs on one thread never lose each other's hashes (a lost hash could
+ * expire the taint EARLY — the unsafe direction); past 512 hashes the record is marked overflowed. Never throws
+ * (advisory-write discipline); on final failure it is LOUD: a MISSING record is the safe side (the expiry check
+ * treats it as "cannot prove absence" and keeps the taint), but a PARTIAL record — this run's hashes lost while an
+ * older run's survive — can expire the taint early, so the store retries and surfaces the failure for operators.
+ * A thread with no live row records nothing.
  */
 export async function recordTaintProvenance(journal: Journal, threadId: string, messages: unknown[]): Promise<void> {
   if (messages.length === 0) return;
-  const key = threadTaintProvenanceKey(threadId);
-  const incoming = messages.map(taintContentHash);
-  let lastErr: unknown;
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    try {
-      const cur = await journal.get<TaintProvenance>(key);
-      const merged = [...new Set([...(cur?.hashes ?? []), ...incoming])];
-      const next: TaintProvenance =
-        cur?.overflow || merged.length > TAINT_PROVENANCE_MAX_HASHES
-          ? { hashes: merged.slice(0, TAINT_PROVENANCE_MAX_HASHES), overflow: true }
-          : { hashes: merged };
-      // raced with a concurrent tainted run → re-read and re-merge
-      if (cur !== undefined ? await journal.putIfMatch(key, cur, next) : await journal.putIfAbsent(key, next)) return;
-    } catch (e) {
-      lastErr = e;
-    }
-  }
-  console.error(
-    `@gnldev/durable: FAILED to record taint content provenance for thread '${threadId}' after 3 attempts — ` +
-      `if an OLDER provenance record exists, the content-window taint may EXPIRE EARLY while this run's ` +
-      `poisoned content is still visible. Last error: ${String((lastErr as Error)?.message ?? lastErr ?? 'CAS contention')}`,
-  );
+  const s = await scopeOf(journal, 'recordTaintProvenance');
+  await s.store.toolCalls.mergeTaintProvenance({ ...s.at, threadId, hashes: messages.map(taintContentHash) });
 }
 
 /**

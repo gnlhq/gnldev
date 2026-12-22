@@ -1,21 +1,22 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { runRecordKey, runRecordPrefix, runIdFamilyOf, runIdentity, UNKNOWN, JOURNAL_GUARANTEES, missingGuarantees, readRunMemoryLayout, type MemoryLayoutReading } from '@gnldev/durable';
+import { runRecordKey, runRecordPrefix, runIdFamilyOf, runIdentity, UNKNOWN, readRunMemoryLayout, readRunInput, readRunMemoryContext, assertTombstoneTtl, recordsOf, type MemoryLayoutReading } from '@gnldev/durable';
 import { randomUUID } from 'node:crypto';
 import { toFetchHandler, type FetchHandler } from './handler.js';
 import { Hono, type Context } from 'hono';
+import type { SSEStreamingApi } from 'hono/streaming';
 import { sseResponse } from './sse.js';
 
 import { STUDIO_ERROR_CODES } from './error-codes.js';
-import { ORG_RECORD_PRE, withRootScope, ORG_KEY_PREFIX, parseOrganizationKey, orgPrefix, asReaderJournal, reconstructState, forkRun, beginFork, settleModelContent, getRunCost, withOrg, appendLog, listLog, countLog, purgeRun, isRealRun, purgeOrganization, orgPurgedKey, sweepRuns, sweepLog, listOrphanThreadState, POLICY_KEY, PRICING_KEY, effectivePricingTable, DEFAULT_PRICING, readPricing, BUDGET_PRE, readBudget, regressionReport, knownModelProviders, getNetworkTrace, RunLimitExceededError, ToolLoopDetectedError, WIRE_ERROR_STATUS, blockedErrorCode, upstreamFailure, upstreamWire, readProcessorReports, readIncidents, agentVisibleToOrg, readMetricsSummary, metricsRunKey, cancelAgentRun, listAgentRegistry, approveAgent, blockAgent, callerConflictCode, surfacedInterrupts, resolveApprovals as dResolveApprovals, hasRunProbe, runOwnerOf, LIMIT_ERROR_CODES, requestRefusal, splitMemoryForOrganization, MemoryNotSplittableError, eraseSubject, subjectRuns, toJournal, decodeStepRecord, readJsonObject, isRunCursor, pageRunsFromArray } from '@gnldev/durable';
-import type { PolicyDoc, PolicyRule, BudgetLimit, PricingDoc } from '@gnldev/durable';
-import type { JournalReader, Journal, Memory, WorkflowLike, MetricsRunRow, Caller, Storage, SubjectEraser, RunSummary, RunChange } from '@gnldev/durable';
+import { isOrganizationRegistered, withRootScope, ORG_KEY_PREFIX, parseOrganizationKey, orgPrefix, asReaderJournal, reconstructState, forkRun, beginFork, settleModelContent, getRunCost, withOrg, appendAuditLine, readAuditPage, purgeRun, isRealRun, purgeOrganization, OrganizationNotFoundError, registerOrganizationOnStore, listOrganizationsOnStore, sweepRuns, sweepLog, listOrphanThreadState, readPolicy, writePolicy, writePricing, effectivePricingTable, DEFAULT_PRICING, readPricing, readBudget, readOwnBudget, writeBudget, regressionReport, knownModelProviders, getNetworkTrace, RunLimitExceededError, ToolLoopDetectedError, WIRE_ERROR_STATUS, blockedErrorCode, upstreamFailure, upstreamWire, readProcessorReports, readIncidents, agentVisibleToOrg, readMetricsSummary, listRunMetrics, isRunRecorded, cancelAgentRun, listAgentRegistry, approveAgent, blockAgent, callerConflictCode, surfacedInterrupts, isOutcomeQuestion, resolveApprovals as dResolveApprovals, hasRunProbe, runOwnerOf, LIMIT_ERROR_CODES, requestRefusal, splitMemoryForOrganization, MemoryNotSplittableError, eraseSubject, subjectRuns, toJournal, decodeStepRecord, listWorkflowRunRows, cancelWorkflowRunFromStudio, forkWorkflowRunFromStudio, workflowStepOutputOf, listWorkflowStepRows, workflowRunStatusOf, InMemoryJournal, readJsonObject, isRunCursor, pageRunsFromArray, userIdOf, threadOwnerOf } from '@gnldev/durable';
+import type { PolicyDoc, PolicyRule, BudgetLimit, PricingDoc, AuditTargetKind } from '@gnldev/durable';
+import type { JournalReader, Journal, Memory, WorkflowLike, MetricsRunRow, Caller, Storage, SubjectEraser, RunSummary, RunChange, Interrupt } from '@gnldev/durable';
 import { makeGate, normalizeAuth, bindsIdentity, principalOf, isPlatformAdmin, principalScope, assertAssignablePrivileges, isPrincipalKind, callerKind, actorIdOf, engineCallerOf, answererOf, markRefusal, decisionNotRecorded, type AuthProvider, type Principal, type PrincipalKind, type RefusalReason, type EngineAnswerer } from '@gnldev/auth';
 import { listTriggers } from '@gnldev/scheduler';
 import { mountSpa, notBuiltHtml } from './spa.js';
 import { openapiSpec, swaggerHtml } from './swagger.js';
 import { pipeAgentStream } from './sse.js';
 import { refuseUnknownNames } from '@gnldev/options';
-import { CREATE_STUDIO_API_NAMES, CREATE_STUDIO_ADMIN_NAMES, CREATE_STUDIO_APP_NAMES, refuseStudioBagNames } from './option-names.js';
+import { CREATE_STUDIO_API_NAMES, CREATE_STUDIO_ADMIN_NAMES, CREATE_STUDIO_APP_NAMES, refuseStudioBagNames, RETENTION_NAMES } from './option-names.js';
 
 /**
  * The request body as a JSON object (@gnldev/durable `readJsonObject`), or the 400 that says it is not
@@ -642,7 +643,7 @@ export const PERMISSION_CATALOG: PermissionCatalogEntry[] = [
    *                                   rejected, so this field carries the payload by another route.
    *   - `TriggerInfo.input`/`.lastError` (`GET /scheduler/triggers`) — the scheduled workflow's own
    *                                   argument, and the same `String(err?.message ?? err)` about it
-   *                                   (@gnldev/scheduler writes it at `sched:fail:`).
+   *                                   (the store writes it on the trigger's row, `last_error`).
    * One permission covers all four because they are one thing: the payload a host's code was handed,
    * and the text that code produced from it. An admin who ticks "payloads and failure text" is not
    * surprised by either half.
@@ -792,15 +793,17 @@ export interface StudioApiOptions {
   /** Compiler to run a managed workflow with the real engine (@gnldev/studio/workflow → compileManagedWorkflow). */
   compileWorkflow?: CompileWorkflowFn;
   /**
-   * Optional auth (opt-in). If not given, all endpoints are open. Accepts either the backward-compatible
+   * Who may call Studio. If not given, Studio refuses to be built unless `allowOpenAccess: true`. Accepts either the backward-compatible
    * `StudioAuth` {read,write} or an `AuthProvider` (free @gnldev/auth `roleAuth` or paid @gnldev/auth-ee).
    */
   auth?: StudioAuth | AuthProvider;
   /**
-   * DELIBERATE opt-in to run Studio without a provider in production. Auth stays opt-in; but calling
-   * createStudioApi/createStudioApp without `auth` under NODE_ENV=production THROWS at setup — silent
-   * fail-open was removed (audit #2). Set this flag to true if open access is really intended.
-   * Outside production: just a single console.warn on the first request.
+   * The ONE named choice to serve callers with no identity. Without `auth`, `createStudioApi` /
+   * `createStudioApp` refuse to be built (`OpenAccessNotChosenError`) unless this is the literal `true` — in
+   * every environment; `NODE_ENV` plays no part. With it Studio is built and prints one startup warning.
+   * Beside an `auth` that binds identities it also serves a request that carries none (otherwise that
+   * request is answered 401), under the host rule and the cross-site check. (`gnl studio` decides this
+   * for itself: loopback and no auth serves open with a warning; see `decideExposure`.)
    */
   allowOpenAccess?: boolean;
   /**
@@ -871,8 +874,11 @@ export interface StudioApiOptions {
     auditOlderThanMs?: number;
     /** Cevapsız kalan bir askının koruma süresi — `keepSuspended` açıkken tek çıkış (retention.ts). */
     suspendedTtlMs?: number;
-    /** Silinen koşum için mezar taşı — geç gelen bir retry sessizce yeniden koşmasın. */
-    tombstones?: boolean;
+    /**
+     * The explicit horizon of the tombstones swept runs leave (ms; run-tombstone.ts). They are kept indefinitely
+     * unless this is set: only then are older ones removed, and ids older than it can run again.
+     */
+    tombstoneTtlMs?: number;
   };
   /**
    * Org budgets (GET /organizations): an org's limit is `perOrg[id] ?? default`; exceeded =
@@ -1127,27 +1133,14 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   // The host may hand back `storage.runs` (a RunJournal → Page) rather than a bridged reader — the
   // README's quickstart does exactly that. Every listRuns consumer below expects the array contract.
   const rawReader = asReaderJournal(rawReaderIn as object) as typeof rawReaderIn;
-  // A reader that can write is a store, and a store keeps every guarantee or none of Studio's writes are
-  // safe (a fork, a regression replay, an approval are run writes like any other): one that writes
-  // without them is refused here, naming what it lacks. A read-only reader (no `put`) stays welcome.
-  {
-    const r = rawReader as unknown as Record<string, unknown>;
-    const missing = typeof r.put === 'function' ? missingGuarantees(rawReader as object) : [];
-    if (missing.length) {
-      throw new TypeError(
-        `@gnldev/studio: the reader can write but has no ${missing.map((m) => `\`${m}\``).join(', ')} — Studio's writes are run writes, ` +
-          'and each of these is a guarantee they rest on. Hand Studio the store (`storage.runs`), or a reader without `put` for a read-only Studio.',
-      );
-    }
-  }
   const app = new Hono();
 
   // Opt-in auth: an AuthProvider (free roleAuth / paid @gnldev/auth-ee) or the backward-compatible {read,write}.
-  // If there's no provider, endpoints are open; in production that's only possible with allowOpenAccess: true
-  // (otherwise makeGate throws at setup), and outside production it's warned once. Since the org middleware
+  // Without a provider Studio refuses to be built unless `allowOpenAccess: true` (`makeGate` → closed-door.ts,
+  // in every environment). Since the org middleware
   // needs the identity-bound org (Principal.orgId), the gate is set up HERE, before the middleware.
   const authProvider = normalizeAuth(auth);
-  const { allow, allowP, deny, settle } = makeGate(authProvider, { allowOpenAccess: opts.allowOpenAccess, ...(opts.allowedHosts !== undefined ? { allowedHosts: opts.allowedHosts } : {}), ...(opts.allowCrossSite !== undefined ? { allowCrossSite: opts.allowCrossSite } : {}) });
+  const { allow, allowP, deny, settle } = makeGate(authProvider, { door: 'createStudioApi', allowOpenAccess: opts.allowOpenAccess, ...(opts.allowedHosts !== undefined ? { allowedHosts: opts.allowedHosts } : {}), ...(opts.allowCrossSite !== undefined ? { allowCrossSite: opts.allowCrossSite } : {}) });
   /**
    * THE OUTCOME, reported once per request when it has been answered (@gnldev/auth `onDecision`) —
    * registered FIRST, so it sees the answer of every middleware below as well as every route. The
@@ -1472,20 +1465,13 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   const reader: JournalReader = {
     listRuns: () => scopedNow().listRuns(),
     readRun: (id: string) => scopedNow().readRun(id),
-    // The writable surface is only bridged if the raw reader supports it (so writable detection stays intact).
-    ...(typeof (rawReader as any).get === 'function' ? { get: (k: string) => (scopedNow() as any).get(k) } : {}),
-    ...(typeof (rawReader as any).put === 'function' ? { put: (k: string, v: unknown) => (scopedNow() as any).put(k, v) } : {}),
-    // The birth (run-identity.ts `withBirth`) the scoped view offers: a managed workflow is born through it.
-    ...(typeof (rawReader as any).put === 'function' ? { beginRun: (id: string, ctx?: unknown) => (scopedNow() as any).beginRun?.(id, ctx) } : {}),
-    // Every guarantee the store gives, through the same scoped accessor (withOrg prefixes each key, so the
-    // isolation covers them as it covers get/put). Hand-picked before, this bridge forwarded four of the
-    // eight: a replay or a fork through Studio wrote by read-then-put and its metrics were never counted
-    // (measured on Postgres: a direct replay counted, the same replay through Studio did not).
-    ...Object.fromEntries(JOURNAL_GUARANTEES.filter((m) => typeof (rawReader as any)[m] === 'function')
+    // The birth (run-identity.ts `withBirth`) the scoped view offers: a managed workflow is born through it. A store's
+    // journal holds no key (K34), so the birth is offered whenever the raw reader has one, not by its `put`.
+    ...(typeof (rawReader as any).beginRun === 'function' ? { beginRun: (id: string, ctx?: unknown) => (scopedNow() as any).beginRun?.(id, ctx) } : {}),
+    // The members a journal keeps (K34: the counters and the clock), through the same scoped accessor, so an
+    // organization's counters are its own.
+    ...Object.fromEntries((['incrBy', 'getCounters', 'now'] as const).filter((m) => typeof (rawReader as any)[m] === 'function')
       .map((m) => [m, (...a: unknown[]) => (scopedNow() as any)[m](...a)])),
-    // P1.6b: getMany bridged the SAME way — withOrg mirrors it 1:1 with the underlying journal (every
-    // key inside is prefixed, just like get/put), so a plain delegation is safe here too.
-    ...(typeof (rawReader as any).getMany === 'function' ? { getMany: (ks: string[]) => (scopedNow() as any).getMany(ks) } : {}),
     // P1.6b: countRunsByStatus is NOT bridged 1:1 in withOrg (see organization.ts — an org-scoped view
     // would otherwise leak every organization's counts, since the engine-level aggregate has no per-org
     // filter). So unlike every other bridge here, this one uses optional chaining on the DELEGATE call
@@ -1614,7 +1600,70 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   }
 
   const rw = reader as Partial<Journal> & JournalReader;
-  const writable = typeof rw.get === 'function' && typeof rw.put === 'function';
+  // B2: the journal the store's port is read from for a whole-record family (the policy document): the host's own
+  // journal for the root scope, its `withOrg` view for an organization's request. `reader` above is a bridge object and
+  // `rawReader` may be a Proxy (`asReaderJournal`); neither carries the port, the host's journal does.
+  function storeJournalNow (): Journal {
+    const org = orgALS.getStore();
+    return org ? storeViewOf(org) as unknown as Journal : storeSource as Journal;
+  }
+  // The host's own journal, the object the store's port is read from. A host that hands `storage.runs` itself (a
+  // RunJournal: `listRuns` answers a page, no `listRunsPaged`) is adapted by `asReaderJournal` into a Proxy with no
+  // port; its `toJournal` bridge is the store-made object with both the port and the paged list the optimizer reads.
+  const storeSource: unknown = rawReader === rawReaderIn
+    ? rawReaderIn
+    : (() => { try { return toJournal(rawReaderIn as never); } catch { return rawReaderIn; } })();
+  /**
+   * Whether the host gave Studio a STORE: the host's own journal carries the store's port. Every write Studio makes (a
+   * managed workflow or agent version, an alert marker, a policy, a cancel, a purge) is a store operation through that
+   * port, so this is the one answer to "can Studio write". Decided from the port, never from which key-value members
+   * an object happens to have: a member that goes away must not turn a feature off, or a check on, silently.
+   */
+  const writable = hasStorePort(storeSource);
+  // B2: the store-made view of a scope, for whatever reads the store's records through its port behind a read of
+  // runs (the price table of `getRunCost`, the optimizer and the lab): an organization's `withOrg` view, and at the
+  // root the root's `withRootScope` view, so organizations' rows stay hidden there exactly as through `scopedNow()`.
+  // Made from the host's own journal, like `storeJournalNow()`: the bridge `reader` and the `asReaderJournal` Proxy
+  // carry no port.
+  const storeViews = new Map<string, JournalReader>();
+  function storeViewOf (org: string | undefined): JournalReader {
+    const k = org ?? '';
+    let v = storeViews.get(k);
+    if (!v) {
+      v = (org
+        ? withOrg(storeSource as Journal, org)
+        : withRootScope(storeSource as Journal & JournalReader)) as unknown as JournalReader;
+      storeViews.set(k, v);
+    }
+    return v;
+  }
+  /** The store-made view of this request's scope (`storeViewOf`): what a reader of the store's records is handed. */
+  function scopedStoreNow (): JournalReader {
+    return storeViewOf(orgALS.getStore());
+  }
+
+  /** Whether `e` is the store's refusal of a reader with no port (StorePortMissingError, matched by its fixed name). */
+  function isStorePortRefusal (e: unknown): boolean {
+    return (e as { name?: unknown } | null)?.name === 'StorePortMissingError';
+  }
+
+  /** Whether `given` carries a store port: the store's own refusal (StorePortMissingError) is "no", anything else is thrown. */
+  function hasStorePort (given: unknown): boolean {
+    try { recordsOf(given, 'studioApiApp'); return true; } catch (e) { if (isStorePortRefusal(e)) return false; throw e; }
+  }
+
+  /**
+   * A best-effort store read's `.catch`: a failed read answers `fallback` as before, but a reader with no store port is
+   * refused loudly (PL75d) — its "nothing there" would silently drop what the store holds (an owner, a seed, a name).
+   */
+  function unlessPortMissing<T> (fallback: T): (e: unknown) => T {
+    return (e) => { if (isStorePortRefusal(e)) throw e; return fallback; };
+  }
+
+  /** Runs a handler's store reads; a reader with no store port answers `storePortRefusal` (the reason and a code). */
+  async function refusingPortless (c: Context, answer: () => Promise<Response>): Promise<Response> {
+    try { return await answer(); } catch (e) { const refused = storePortRefusal(c, e); if (refused) return refused; throw e; }
+  }
 
   /**
    * The one way this server talks to an alert webhook.
@@ -1625,6 +1674,8 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
    * sites are identical in every respect that matters, and a third alert added later should not have
    * to rediscover that `fetch` waits forever by default.
    */
+  /** The alert markers (one per pending approval, one per organization over budget): the store's `studio:alert` records, at the root. */
+  const ALERT_NS = 'studio:alert';
   async function postAlert (payload: unknown): Promise<void> {
     const webhook = opts.alerts?.webhook;
     if (!webhook) return;
@@ -1693,19 +1744,21 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
    */
   const memoryIsOrgScoped = !memory || typeof memory === 'function';
 
-  const WF_STORE_PRE = '__studio_wf__';
+  // Managed workflow definitions: the store's `studio:workflow` records, keyed by the workflow's name, in the request's
+  // scope (an organization's view, or the root's), so an organization's definitions are its own.
+  const WF_NS = 'studio:workflow';
+  const wfRecords = () => recordsOf(scopedStoreNow(), 'workflowStore');
   const wfStoreSource: StudioScopedOption<StudioWorkflowStore> | undefined = _wfStoreOpt ?? (
     writable
       ? {
         async list () {
-          const keys = await rw.listKeys!(WF_STORE_PRE).catch(() => [] as string[]);
-          return (await Promise.all(keys.map((k) => rw.get!(k).catch(() => null)))).filter(Boolean) as WorkflowDef[];
+          return (await wfRecords().listRecords<WorkflowDef>(WF_NS)).map((r) => r.value).filter(Boolean);
         },
         async get (name: string) {
-          return ((await rw.get!(WF_STORE_PRE + name).catch(() => undefined)) ?? undefined) as WorkflowDef | undefined;
+          return (await wfRecords().getRecord<WorkflowDef>(WF_NS, name))?.value ?? undefined;
         },
-        async set (def: WorkflowDef) { await rw.put!(WF_STORE_PRE + def.name, def); },
-        async delete (name: string) { await rw.put!(WF_STORE_PRE + name, null); },
+        async set (def: WorkflowDef) { await wfRecords().putRecord(WF_NS, def.name, def); },
+        async delete (name: string) { await wfRecords().deleteRecord(WF_NS, name); },
       }
       : undefined
   );
@@ -1713,7 +1766,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   const wfStoreOf = perOrg(wfStoreSource);
 
   // Can a managed workflow run with the REAL engine? (compiler + agent.run + writable journal)
-  const canRunManaged = !!wfStoreSource && !!compileWorkflow && !!gnl?.run && writable && !!rw.get;
+  const canRunManaged = !!wfStoreSource && !!compileWorkflow && !!gnl?.run && writable;
 
   /**
    * The workflow store, for a REQUEST — `undefined` when this caller may not reach it.
@@ -1781,10 +1834,9 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
           return gnl!.run!(n2, { ...o, ...(mo?.model ? { model: mo.model } : {}), ...(mo?.system != null ? { system: mo.system } : {}) }, callCtx);
         };
     const wf = compileWorkflow!(def, runAgent as any, input);
-    const mem = dryRun ? new Map<string, unknown>() : null;
-    const journal: Journal = mem
-      ? ({ get: async (k: string) => mem.get(k), put: async (k: string, v: unknown) => { mem.set(k, v); } } as unknown as Journal)
-      : (rw as unknown as Journal);
+    // The workflow engine reads and writes the store through the journal's link (B8): a dry run runs on a store of its
+    // own, in memory, dropped with the call; a real run on the store-made view of the request's scope.
+    const journal: Journal = dryRun ? (new InMemoryJournal() as unknown as Journal) : (scopedStoreNow() as unknown as Journal);
     // The run acts for the request's caller: on a journal that keeps owners, the workflow is born for
     // them (`beginRun`) — or refused, if the id names a run they may not act on.
     const ctx = { runId, journal, identity: runIdentity(callCtx?.caller ?? UNKNOWN, runId) };
@@ -1803,12 +1855,12 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       output = await wf.run(input, ctx);
     }
     const steps: { id: string; kind: string; output: unknown }[] = [];
-    for (const s of wf.build()) steps.push({ id: s.id, kind: 'agent', output: decodeStepRecord(await ctx.journal.get(runRecordKey(runId, 'wf', s.id))) });
+    for (const s of wf.build()) steps.push({ id: s.id, kind: 'agent', output: await workflowStepOutputOf(ctx.journal, runId, s.id) });
     return { runId, output, suspended, paused, canceled, ...(dryRun ? { dryRun: true } : {}), stepId, reason, steps };
   }
 
   // ── Governance: audit log ────────────────────────────────────────
-  // Every successful WRITE action is logged to the journal as an `__audit__` entry (appendLog).
+  // Every successful WRITE action is logged as a line of the store's audit trail (`audit_log`, appendAudit).
   // Best-effort: only on a writable journal; errors are SWALLOWED — never breaks the main flow.
   type AuditAction =
     | 'approve' | 'deny' | 'fork'
@@ -1856,7 +1908,24 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     // is compared against run stamps a USER's id also lands in. See @gnldev/auth `actorIdOf`.
     return actorIdOf(p) ?? (p?.roles[0] ? `role:${p.roles[0]}` : 'anon');
   }
-  async function audit (c: Context, action: AuditAction, target: string, detail?: unknown): Promise<void> {
+  /** The line's target classification (§7d `target_kind`, CHOSEN BY THE WRITER, never returned): by the action's family. */
+  function auditTargetKind (action: AuditAction): AuditTargetKind {
+    if (action.startsWith('user.')) return 'user';
+    if (action.startsWith('org.')) return 'org';
+    if (action.startsWith('thread.')) return 'thread';
+    if (action === 'job.retry') return 'job';
+    if (action.startsWith('agent.')) return 'agent';
+    if (action.startsWith('run.') || action === 'approve' || action === 'deny' || action === 'fork' || action === 'workflow.cancel'
+      || action === 'lab.capsule' || action === 'lab.explain' || action === 'lab.prune' || action === 'lab.thread' || action === 'lab.words') return 'run';
+    return 'other';
+  }
+  /**
+   * `about`: the person the line is about and her organization, read by the route from the row it holds BEFORE the
+   * action deletes it (a run's owner before its purge, a thread's before its deletion, the user's record before her
+   * removal), never from the request. Absent, the audit writer reads the run's or thread's row itself (a line written
+   * while the row still exists).
+   */
+  async function audit (c: Context, action: AuditAction, target: string, detail?: unknown, kind?: AuditTargetKind, about?: { subjectId?: string; orgId?: string }): Promise<void> {
     if (!writable) return;
     try {
       const actor = actorOf(c);
@@ -1869,14 +1938,14 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       const orgFromTarget = action === 'org.create' || action === 'org.delete' || action === 'org.budget' ? target : undefined;
       const orgFromDetail = action === 'user.create' && detail && typeof detail === 'object'
         ? (detail as { orgId?: string }).orgId : undefined;
-      const org = p?.orgId ?? orgFromTarget ?? orgFromDetail;
-      // The ROOT journal, explicitly — the same choice GET /audit already documents and makes when it
-      // reads through `rawReader`. The organization is a FIELD on the record, not a key prefix, which is
-      // what lets an unbound operator see every org's actions in one list and a bound identity see only
-      // its own (filtered by that field). This used to be `rw` and happened to agree only because a
-      // write never had an org in the ALS; once writes became org-scoped, every bound identity's audit
-      // record landed under `org:<id>:__audit__` where the reader never looks — the log went silently
-      // empty for exactly the identities whose actions most need recording.
+      // (4) a line ABOUT A PERSON (`user.*`) is filed under the person's organization, never `''` when she has one, so
+      //     her erasure, which reads her lines by (organization, person), reaches it (§7d THE ORGANIZATION OF A LINE).
+      const orgOfPerson = !p?.orgId && !orgFromDetail && action.startsWith('user.') && opts.users
+        ? (await opts.users.list()).find((u) => u.id === target)?.orgId : undefined;
+      const org = p?.orgId ?? about?.orgId ?? orgFromTarget ?? orgFromDetail ?? orgOfPerson;
+      // The store's audit trail (B11, §7d `audit_log`), written through the ROOT journal's port: the line is filed
+      // under the organization it is about (`org`, the root `''` when none), never under the caller's view, so an
+      // unbound operator reads every organization's lines and a bound identity its own (GET /audit).
       /**
        * `reason` is whatever the caller sent in `x-gnl-reason`, so a review can ask "why" and not only
        * "who". Not required, deliberately: making it mandatory would break every existing operator
@@ -1889,11 +1958,13 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
        * `@gnldev/server`, which is where that field now lives.
        */
       const reason = c.req.header('x-gnl-reason')?.slice(0, 300);
-      await appendLog(rawReader as unknown as Journal, '__audit__', {
+      await appendAuditLine(rawReader, {
+        orgId: org ?? '',
         actor,
         action,
-        target,
-        ...(org ? { org } : {}),
+        targetKind: kind ?? auditTargetKind(action),
+        targetId: target,
+        ...(about?.subjectId !== undefined ? { subjectId: about.subjectId } : {}),
         ...(reason ? { reason } : {}),
         ...(detail !== undefined ? { detail } : {}),
       });
@@ -1904,12 +1975,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   // Each agent has a single journal record: version list + active (prod) version number. Versions are
   // IMMUTABLE (a new record = a new version); promote only moves the 'active' pointer → rollback = promoting
   // an older version. Every change is logged to audit.
-  const AGENT_STORE_PRE = '__studio_agent__:';
-  // Org record prefix: orgs that were EXPLICITLY created (may not have any runs yet) are kept here.
-  // ORG_RECORD_PRE from @gnldev/durable — the same literal lived here, in @gnldev/server, and (once
-  // `adoptIntoOrg` arrived) in the storage adapters. One source, since it decides whether an
-  // organization resolves at all.
-  const ORG_PRE = ORG_RECORD_PRE;
+  const AGENT_STORE_NS = 'studio:agent';
   const agentStoreEnabled = writable;
   type AgentStore = {
     list(): Promise<ManagedAgentRecord[]>;
@@ -1919,38 +1985,24 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
      *  tombstone/`put(key,null)` pattern — a real delete). */
     delete(name: string): Promise<void>;
   };
-  /** Agent version store (list/get/put/delete) over the given journal — a writable store, so it has them all. */
-  function makeAgentStore(store: Partial<Journal>): AgentStore | undefined {
+  /** Agent version store (list/get/put/delete): the store's `studio:agent` records, keyed by the agent's name, in the
+   *  scope of `view` (a store-made view: an organization's `withOrg`, or the root's). */
+  function makeAgentStore(view: unknown): AgentStore | undefined {
     if (!agentStoreEnabled) return undefined;
-    const j = store as Journal;
-    const lk = j.listKeys.bind(j); const g = j.get.bind(j); const p = j.put.bind(j);
-    const dp = j.deletePrefix.bind(j);
+    const records = () => recordsOf(view, 'agentStore');
     return {
       async list() {
-        const keys = await lk(AGENT_STORE_PRE).catch(() => [] as string[]);
         const out: ManagedAgentRecord[] = [];
-        for (const k of keys) {
-          const rec = (await g(k).catch(() => null)) as ManagedAgentRecord | null;
+        for (const r of await records().listRecords<ManagedAgentRecord>(AGENT_STORE_NS)) {
+          const rec = r.value;
           if (rec && typeof rec === 'object' && Array.isArray(rec.versions)) out.push(rec);
         }
         return out.sort((a, b) => a.name.localeCompare(b.name));
       },
-      get: async (name) => ((await g(AGENT_STORE_PRE + name).catch(() => undefined)) ?? undefined) as ManagedAgentRecord | undefined,
-      put: async (rec) => { await p(AGENT_STORE_PRE + rec.name, rec); },
-      async delete(name: string) {
-        const key = AGENT_STORE_PRE + name;
-        // deletePrefix is RANGE-based (key >= prefix && key < prefix+'￿') — in our key format
-        // (`AGENT_STORE_PRE + name`, with NO trailing separator) `name` can be an EXACT string
-        // prefix of another agent's name (e.g. deleting 'dd' also catches 'dd2' in the range —
-        // see run purge using a `${runId}:` separator against the same class of bug, retention.ts).
-        // First read the colliding sibling keys, write them back after the sweep — only the
-        // EXACTLY matching record is permanently deleted.
-        const hits = await lk(key).catch(() => [] as string[]);
-        const siblings = hits.filter((k) => k !== key);
-        const preserved = await Promise.all(siblings.map(async (k) => [k, await g(k).catch(() => null)] as const));
-        await dp(key);
-        for (const [k, v] of preserved) if (v != null) await p(k, v as ManagedAgentRecord);
-      },
+      get: async (name) => (await records().getRecord<ManagedAgentRecord>(AGENT_STORE_NS, name))?.value ?? undefined,
+      put: async (rec) => { await records().putRecord(AGENT_STORE_NS, rec.name, rec); },
+      // The exact record: a key, not a range, so an agent whose name begins with this one's ('dd2' for 'dd') is untouched.
+      async delete(name: string) { await records().deleteRecord(AGENT_STORE_NS, name); },
     };
   }
   /**
@@ -1965,9 +2017,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     // org resolution (when there's no auth binding) would make GET /managed-agents return the root store
     // for EVERY org (a leak) — see Phase 0.4.
     const bound = principalOf(c.req.raw)?.orgId ?? orgALS.getStore();
-    const base = rawReader as unknown as Journal;
-    const j = (bound ? (withOrg(base, bound) as unknown as Partial<Journal>) : (base as unknown as Partial<Journal>));
-    return makeAgentStore(j);
+    return makeAgentStore(storeViewOf(bound));
   }
 
   /** If an active (promoted) managed version exists, returns its model/system override (per the caller's org).
@@ -2074,9 +2124,9 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       // Manual invalidate button: on if the host implemented cache.invalidate (RBAC is again enforced
       // server-side via allow(c,'write') — this is only button visibility, same pattern as queueManage).
       cacheManage: hostHas(c, 'cache', 'invalidate') && reach('cache'),
-      // Scheduler (@gnldev/scheduler trigger introspection): the journal is READ-ONLY (see GET /scheduler/triggers),
-      // it needs neither a separate opts.scheduler surface nor a running instance — writable + listKeys
-      // is enough (same auto-detection pattern as audit/organizations; returns an empty list if the host doesn't use @gnldev/scheduler).
+      // Scheduler (@gnldev/scheduler trigger introspection): READ-ONLY store reads (see GET /scheduler/triggers),
+      // it needs neither a separate opts.scheduler surface nor a running instance — the writable journal's store
+      // is enough (returns an empty list if the host doesn't use @gnldev/scheduler: its tables are never created by a read).
       scheduler: writable,
       knowledge: !!vectors && reach('vectors'),
       workflowManage: !!wfStoreSource && reach('workflowStore'),
@@ -2202,7 +2252,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const statusRaw = c.req.query('status');
     // Same list-not-a-chain form as @gnldev/server's GET /runs — the two must accept the SAME
     // vocabulary or the Studio's own filter tabs 400 against a server that already understands them.
-    const RUN_STATUSES = ['completed', 'suspended', 'failed', 'running', 'canceled'] as const;
+    const RUN_STATUSES = ['completed', 'suspended', 'failed', 'running', 'canceled', 'pending'] as const;
     if (statusRaw != null && !(RUN_STATUSES as readonly string[]).includes(statusRaw)) {
       return c.json({ error: `invalid status '${statusRaw}' (expected one of ${RUN_STATUSES.join(', ')})` }, 400);
     }
@@ -2258,11 +2308,13 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const entries = await reader.readRun(id);
     const q = Number(c.req.query('step'));
     const step = Number.isFinite(q) ? q : entries.length;
-    const seed = writable ? await rw.get!(runRecordKey(id, 'input')) : undefined;
-    return c.json(reconstructState(entries, step, seed as any));
+    return refusingPortless(c, async () => {
+      const seed = await readRunInput(scopedStoreNow(), id).catch(unlessPortMissing(undefined));
+      return c.json(reconstructState(entries, step, seed as any));
+    });
   });
 
-  // Memory-context provenance (':memctx', frozen next to ':input' by durable's persistMemoryContext):
+  // Memory-context provenance (frozen with the run's input on the store, `run_details.memory_layout`):
   // the frozen input says WHAT the model saw; this says WHERE each part came from — recall hits with
   // similarity, recent-window count, OM observations, WM injection, echo-trim. `null` for runs
   // without memory, pre-provenance runs, or a read-only journal — the UI renders that honestly as
@@ -2271,18 +2323,19 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   // before layouts existed, of another version, or broken reads absent, and the route still answers.
   app.get('/runs/:id/memory-context', async (c) => {
     if (!(await allowP(c.req.raw, 'threads:read'))) return deny(c.req.raw, 'read');
-    if (!writable) return c.json({ context: null, layout: { status: 'absent', reason: 'no-record' } });
     const id = decodeURIComponent(c.req.param('id'));
-    const ctx = await rw.get!(runRecordKey(id, 'memctx')).catch(() => undefined);
-    const layout: MemoryLayoutReading = await readRunMemoryLayout({ get: (k: string) => rw.get!(k) } as never, id)
-      .catch(() => ({ status: 'absent' as const, reason: 'malformed' as const }));
-    return c.json({ context: ctx ?? null, layout });
+    return refusingPortless(c, async () => {
+      const ctx = await readRunMemoryContext(scopedStoreNow(), id).catch(unlessPortMissing(undefined));
+      const layout: MemoryLayoutReading = await readRunMemoryLayout(scopedStoreNow() as unknown as Journal, id)
+        .catch(unlessPortMissing({ status: 'absent' as const, reason: 'malformed' as const }));
+      return c.json({ context: ctx ?? null, layout });
+    });
   });
 
   // Cost/token (getRunCost).
   app.get('/runs/:id/cost', async (c) => {
     if (!(await allowP(c.req.raw, 'money:read'))) return deny(c.req.raw, 'read');
-    return c.json(await getRunCost(reader, decodeURIComponent(c.req.param('id'))));
+    return c.json(await getRunCost(scopedStoreNow(), decodeURIComponent(c.req.param('id'))));
   });
 
   // Runtime scorer results: the registry (AgentConfig.scorers) and the `${runId}:proc:eval:<name>`
@@ -2291,13 +2344,8 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
     if (!writable) return c.json({ scores: {} });
     const id = decodeURIComponent(c.req.param('id'));
-    const prefix = `${runRecordPrefix(id, 'proc')}eval:`;
-    const keys = await rw.listKeys!(prefix).catch(() => [] as string[]);
     const scores: Record<string, unknown> = {};
-    for (const k of keys) {
-      const rec = (await rw.get!(k).catch(() => undefined)) as { v?: unknown } | undefined;
-      if (rec && typeof rec === 'object' && 'v' in rec) scores[k.slice(prefix.length)] = rec.v;
-    }
+    for (const m of await recordsOf(scopedStoreNow(), 'GET /runs/:id/scores').readScoreMemos(id).catch(() => [])) scores[m.scorer] = m.v;
     return c.json({ scores });
   });
 
@@ -2308,8 +2356,10 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
     if (!writable) return c.json({ reports: [] });
     const id = decodeURIComponent(c.req.param('id'));
-    const reports = await readProcessorReports(rw as any, id).catch(() => []);
-    return c.json({ reports });
+    return refusingPortless(c, async () => {
+      const reports = await readProcessorReports(scopedStoreNow() as any, id).catch(unlessPortMissing([]));
+      return c.json({ reports });
+    });
   });
 
   // The run's guard incidents (duplicate guard / loop detection /
@@ -2319,7 +2369,9 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
     if (!writable) return c.json({ incidents: [] });
     const id = decodeURIComponent(c.req.param('id'));
-    const incidents = await readIncidents(rw as any, id).catch(() => []);
+    // The incidents are the store's rows of the run (`steps` of kind `incident`): read through the scope's store-made
+    // view (the bridge `rw` carries no port), the organization's for an organization's request, as `scopedNow()`.
+    const incidents = await readIncidents(storeViewOf(orgALS.getStore()) as unknown as Journal, id).catch(() => []);
     return c.json({ incidents });
   });
 
@@ -2329,8 +2381,10 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
     if (!writable) return c.json({ routes: [], steps: [] });
     const id = decodeURIComponent(c.req.param('id'));
-    // rw is Partial<Journal>; writable + listKeys was checked → the surface getNetworkTrace uses is complete.
-    return c.json(await getNetworkTrace(rw as any, id).catch(() => ({ routes: [], steps: [] })));
+    // The trace is the store's network records: read through this request's store-made view (the bridge `rw` carries
+    // no port, and its refusal read as an empty trace for the run's own organization).
+    // A reader with no store port is refused with the reason, not read as an empty trace.
+    return refusingPortless(c, async () => c.json(await getNetworkTrace(scopedStoreNow() as unknown as Journal, id).catch(unlessPortMissing({ routes: [], steps: [] }))));
   });
 
   // OTEL-like trace: durations from entries' ts + cost (for the waterfall).
@@ -2340,7 +2394,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
     const id = decodeURIComponent(c.req.param('id'));
     const entries = await reader.readRun(id);
-    const cost = await getRunCost(reader, id);
+    const cost = await getRunCost(scopedStoreNow(), id);
     const first = entries.find((e) => e.ts != null)?.ts ?? 0;
     const last = [...entries].reverse().find((e) => e.ts != null)?.ts ?? first;
     // toolCallId → toolName from model steps' content (the journal's tool record has no name).
@@ -2385,10 +2439,12 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const id = decodeURIComponent(c.req.param('id'));
     const entries = await reader.readRun(id);
     const step = Math.max(1, Number(c.req.query('step') ?? entries.length));
-    const seed = writable ? await rw.get!(runRecordKey(id, 'input')) : undefined;
-    const cur = reconstructState(entries, step, seed as any);
-    const prev = reconstructState(entries, step - 1, seed as any);
-    return c.json({ step, added: cur.messages.slice(prev.messages.length), pendingBefore: prev.pending, pendingAfter: cur.pending });
+    return refusingPortless(c, async () => {
+      const seed = await readRunInput(scopedStoreNow(), id).catch(unlessPortMissing(undefined));
+      const cur = reconstructState(entries, step, seed as any);
+      const prev = reconstructState(entries, step - 1, seed as any);
+      return c.json({ step, added: cur.messages.slice(prev.messages.length), pendingBefore: prev.pending, pendingAfter: cur.pending });
+    });
   });
 
   // Aggregate metrics (dashboard): run counts + total cost/tokens.
@@ -2403,7 +2459,8 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     // journal while listing runs through the scoped one breaks BOTH ways — an org caller gets the
     // empty-success lie (org keys are prefixed, root lookups miss them), and a key collision reads
     // across the tenant boundary.
-    const kj = rw as unknown as import('@gnldev/durable').Journal;
+    // The incidents are the store's rows: read through the scope's store-made view (the bridge `rw` carries no port).
+    const kj = storeViewOf(orgALS.getStore()) as unknown as import('@gnldev/durable').Journal;
     const totals = { suspend: 0, warn: 0 };
     const byTool: Record<string, { suspend: number; warn: number }> = {};
     const recent: { runId: string; at?: number; action: string; toolName: string; message: string; source?: string }[] = [];
@@ -2541,10 +2598,11 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     return out;
   }
 
-  app.get('/approvals', async (c) => {
+  // A reader with no store port answers its refusal with the reason and a code (storePortRefusal), never a silent inbox.
+  app.get('/approvals', async (c) => refusingPortless(c, async () => {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
     const runs = await suspendedRuns();
-    const items: { runId: string; toolCallId: string; toolName: string; args?: unknown; reason?: string; suspendedAt?: number; owner?: string; ownerActor?: string; workKey?: string }[] = [];
+    const items: { runId: string; toolCallId: string; toolName: string; args?: unknown; reason?: string; outcome?: { key: string }; suspendedAt?: number; owner?: string; ownerActor?: string; workKey?: string }[] = [];
     for (const r of runs) {
       if (r.status !== 'suspended') continue;
       const entries = await reader.readRun(r.runId);
@@ -2571,9 +2629,8 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       //
       // Identity-only records (workflow/network/batch, written by claimIdentityInput) carry these
       // fields in exactly the same place as a frozen request does; nothing here needs to tell them apart.
-      const frozen = writable
-        ? await rw.get!<{ resourceId?: string; actor?: string; workKey?: string }>(runRecordKey(r.runId, 'input')).catch(() => undefined)
-        : undefined;
+      // A reader with no store port is refused loudly (PL75d): read as "no record", it silently dropped `ownerActor`.
+      const frozen = (await readRunInput(scopedStoreNow(), r.runId).catch(unlessPortMissing(undefined))) as { resourceId?: string; actor?: string; workKey?: string } | undefined;
       const ownerResource = frozen?.resourceId ?? r.resourceId;
       // WHICH JOB the question is about, riding the same `:input` blob as WHOSE it is. An
       // engine-derived runId is a 32-hex digest, so the id on this row stopped being able to say
@@ -2587,7 +2644,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
         ...(workKey ? { workKey } : {}),
       };
       // the sentinel in a suspended tool record carries args/reason → shows context in the inbox
-      const meta = new Map<string, { args?: unknown; reason?: string; toolName?: string }>();
+      const meta = new Map<string, { args?: unknown; reason?: string; toolName?: string; outcome?: { key: string } }>();
       // VEKİL ASKI KAYITLARININ KENDİ ID'LERİ — satır üretmezler (aşağıya bak).
       const proxied = new Set<string>();
       for (const e of entries) {
@@ -2602,10 +2659,11 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
         // yok sayılan kimliği gösteriyordu — görünen ama işlemeyen bir "Onayla" düğmesi.
         // Dönüşüm motorun kendi fonksiyonundan geçer; sıradan bir askıda `[sus]` döner, yani bu
         // satırların davranışı değişmez.
-        const surfaced = surfacedInterrupts(sus) as Array<{ toolCallId?: string; toolName?: string; args?: unknown; reason?: string }>;
+        const surfaced = surfacedInterrupts(sus) as Array<{ toolCallId?: string; toolName?: string; args?: unknown; reason?: string; needs?: Interrupt['needs']; outcome?: { key: string } }>;
         if (sus.toolCallId && !surfaced.some((i) => i.toolCallId === sus.toolCallId)) proxied.add(sus.toolCallId);
         for (const i of surfaced) {
-          if (i.toolCallId) meta.set(i.toolCallId, { args: i.args, reason: i.reason, toolName: i.toolName });
+          // An OUTCOME question ("did this call's effect happen?") is marked on its row: no approval answers it, `gnl pending` does.
+          if (i.toolCallId) meta.set(i.toolCallId, { args: i.args, reason: i.reason, toolName: i.toolName, ...(isOutcomeQuestion(i) ? { outcome: i.outcome } : {}) });
         }
       }
       const st = reconstructState(entries, entries.length);
@@ -2625,17 +2683,17 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
         // Sahiplik İKİ push noktasına da girer: bu satırlar `pending`den değil sentinel'den türüyor
         // (modelsiz batch item-run'ları), ve yalnız birine eklenirse gelen kutusunun yarısı sessizce
         // sahipsiz görünürdü — tam da kapatılan delik.
-        items.push({ runId: r.runId, toolCallId: tc, toolName: (m as { toolName?: string }).toolName ?? 'tool', ...(suspendedAt !== undefined ? { suspendedAt } : {}), ...owner, args: m.args, reason: m.reason });
+        items.push({ runId: r.runId, toolCallId: tc, toolName: (m as { toolName?: string }).toolName ?? 'tool', ...(suspendedAt !== undefined ? { suspendedAt } : {}), ...owner, args: m.args, reason: m.reason, ...(m.outcome ? { outcome: m.outcome } : {}) });
       }
     }
     // Approval webhook: the SAME pattern as the budget alert — a SINGLE POST per pending approval via a
     // first-write-wins __alert__ marker (webhook errors are swallowed, never breaks the inbox flow).
     // Lazy trigger: since the UI polls /approvals every 5s, a suspension is reported within ~5s.
     if (opts.alerts?.webhook && writable) {
-      const rootRw = rawReader as Partial<Journal> & JournalReader;
+      const alerts = recordsOf(storeSource, 'GET /approvals (alert)');
       for (const it of items) {
         try {
-          if ((await rootRw.get!(`__alert__:approval:${it.runId}:${it.toolCallId}`)) === undefined) {
+          {
             const payload = { type: 'approval-pending', ...it };
             // KALICI İZ YALIN, GİDEN PAYLOAD TAM. İkisi aynı nesneydi ve sonucu şuydu: ham tool
             // argümanları (sipariş, tutar, müşteri) KÖK ad alanına, `__alert__:approval:<runId>:<tcid>`
@@ -2646,67 +2704,40 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
             // İşaretin argümanlara ihtiyacı yok; webhook'un var (operatörün kararı için). Yani
             // veriyi ikinci bir yerde kalıcılaştırmak hiçbir şey kazandırmıyordu.
             const marker = { type: payload.type, runId: it.runId, toolCallId: it.toolCallId, toolName: it.toolName, at: Date.now() };
-            await appendLog(rootRw as Journal, '__alert__', marker, `approval:${it.runId}:${it.toolCallId}`);
-            await postAlert(payload);
+            // First write wins, in one store operation: only the request that inserted the marker posts.
+            const id = `approval:${it.runId}:${it.toolCallId}`;
+            if ((await alerts.appendRecord(ALERT_NS, id, { id, payload: marker, at: Date.now() })) === 'inserted') await postAlert(payload);
           }
         } catch { /* alert is best-effort — swallow */ }
       }
     }
     return c.json({ items, serverNow: Date.now() });
-  });
+  }));
 
-  // Audit trail: the __audit__ log — NEWEST FIRST; exact-match action + substring q filters.
-  // Org filter: a bound identity (Principal.orgId) sees ONLY its own context (?org= is ignored — it
-  // can't read anyone else's record); an unbound (operator) identity can optionally filter with ?org=.
-  // NOTE: __audit__ lives in the ROOT (non-org-prefixed) journal → the raw `rawReader` is used instead
-  // of the ALS-scoped `rw` (otherwise a bound identity's GET would be scoped by the org middleware to a
-  // non-existent prefix like org:<id>:__audit__: and always return empty — see the rootRw pattern in /organizations).
+  // Audit trail: the store's `audit_log` lines (B11) — NEWEST FIRST; exact-match action + substring q filters.
+  // Org filter: a bound identity (Principal.orgId, or the ALS-resolved organization) sees ONLY its own organization's
+  // lines (?org= is ignored — it can't read anyone else's); an unbound (operator) identity can name one with ?org=,
+  // and without it reads every organization's lines and the root's, merged. Read through the ROOT journal's port
+  // (`rawReader`): the organization is named here, never taken from the org middleware's scoped view.
   app.get('/audit', async (c) => {
     if (!(await allowP(c.req.raw, 'audit:read'))) return deny(c.req.raw, 'read');
-    const rootRw = rawReader as Partial<Journal> & JournalReader;
     if (!writable) return c.json({ items: [] });
     const limit = Math.max(1, Math.min(1000, Number(c.req.query('limit') ?? 200)));
     const action = c.req.query('action');
-    const q = c.req.query('q')?.toLowerCase();
+    const q = c.req.query('q');
     // The ALS-resolved org counts too, not just the identity-bound one. `opts.org.resolve` / `x-gnl-org`
     // put the caller's organization in the ALS without touching the principal, and reading only
     // `principalOf(...).orgId` here meant that supported setup got EVERY organization's records back.
-    // Line ~796 already resolves it this way, with a comment saying the alternative "would make GET
-    // /managed-agents return the root store for EVERY org (a leak)" — the same leak, two endpoints over.
     const bound = principalOf(c.req.raw)?.orgId ?? orgALS.getStore();
     const org = bound ?? (c.req.query('org') || undefined);
-    // Bounded read, newest first. Every organization's writes land in this single root log, so an
-    // unbounded read meant one organization's `limit=1` cost one `get` per record in the PLATFORM's entire
-    // history — measured at 2001 gets for a 2000-record log, which on Postgres is 2000 round trips to
-    // return one row. The scan window is generous relative to the page so filters still have material
-    // to work with, and when it does cut the history short the response says so rather than presenting
-    // a partial answer as a complete one.
-    const scan = Math.max(limit * 20, 500);
-    const total = await countLog(rootRw as Journal, '__audit__');
-    const logs = await listLog<{ actor: string; action: string; target: string; org?: string; detail?: unknown }>(
-      rootRw as Journal, '__audit__', { limit: scan },
-    );
-    // An ORG-scoped view starts at that org's current tenancy. `__audit__` is not org-prefixed, so it
-    // survives purgeOrganization by design — an audit log erased by the operation it records is not an
-    // audit log — but org ids are human-chosen strings ('acme', a company slug), and the same id going
-    // to a different customer later is ordinary. Without this cutoff the next holder of an id opened
-    // /audit and read who did what in the previous tenancy. The OPERATOR's unscoped view is unchanged
-    // and still shows everything, including the purge itself.
-    const purgedAt = org
-      ? ((await rootRw.get?.(orgPurgedKey(org))) as { at?: number } | undefined)?.at ?? 0
-      : 0;
-    const items = logs
-      .map((l) => ({ id: l.id, at: l.at, ...l.payload }))
-      .filter((i) => !action || i.action === action)
-      .filter((i) => !org || i.org === org)
-      .filter((i) => !org || (i.at ?? 0) > purgedAt)
-      .filter((i) => !q || i.target.toLowerCase().includes(q) || i.actor.toLowerCase().includes(q))
-      .sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
-      .slice(0, limit);
-    // `scanned`/`truncated` rather than a quietly short list: a filter that matches nothing inside the
-    // window is indistinguishable from a filter that matches nothing at all, and only one of those is
-    // worth changing the query over.
-    return c.json({ items, scanned: Math.min(scan, total), total, truncated: total > scan });
+    // The store reads the newest `max(limit × 20, 500)` lines of the reader's scope and says so when that window cut
+    // the history short (`scanned`/`truncated`), as before. An organization's view starts at its current tenancy:
+    // the lines from before its last purge are not shown (an org id going to a different customer later is
+    // ordinary); the operator's unscoped view still shows everything, including the purge itself.
+    const page = await readAuditPage(rawReader, {
+      limit, ...(org !== undefined ? { orgId: org } : {}), ...(action ? { action } : {}), ...(q ? { q } : {}),
+    });
+    return c.json(page);
   });
 
   // Organizations: listed from `org:<id>:` prefixes + usage/cost + budget status (opts.budgets).
@@ -2716,28 +2747,21 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!writable) return c.json({ organizations: [] });
     // The scan always happens on the ROOT journal (org: prefixes aren't visible in the org-scoped view);
     // an identity-bound org sees ONLY itself — the global list is open only to unbound (operator) identities.
-    const rootRw = rawReader as Partial<Journal> & JournalReader;
-    const keys = await rootRw.listKeys!(ORG_KEY_PREFIX).catch(() => [] as string[]);
     // The ALS-resolved org counts too, not just the identity-bound one. `opts.org.resolve` / `x-gnl-org`
     // put the caller's organization in the ALS without touching the principal, and reading only
     // `principalOf(...).orgId` here meant that supported setup got EVERY organization's records back.
     // Line ~796 already resolves it this way, with a comment saying the alternative "would make GET
     // /managed-agents return the root store for EVERY org (a leak)" — the same leak, two endpoints over.
     const bound = principalOf(c.req.raw)?.orgId ?? orgALS.getStore();
-    // Merge DISCOVERED orgs (with org:<id>: prefixed data) with EXPLICITLY REGISTERED ones (__org__:<id>) →
-    // a newly created org with no runs yet also shows up in the list.
-    const discovered = keys.map((k) => parseOrganizationKey(k)?.orgId).filter((id): id is string => id !== undefined);
-    // listKeys also returns tombstones (put(__org__:id, null) — see DELETE /organizations); the codebase's
-    // general convention is `get(...) != null` = "exists" (see ~line 972, ~1029). A deleted org would
-    // otherwise stay in the list (the "0 records deleted but still shows on screen" bug) → skip records with a null value.
-    const registered: string[] = [];
-    for (const k of await rootRw.listKeys!(ORG_PRE).catch(() => [] as string[])) {
-      if ((await rootRw.get!(k).catch(() => undefined)) != null) registered.push(k.slice(ORG_PRE.length));
-    }
-    const ids = [...new Set([...discovered, ...registered])].filter((id) => !bound || id === bound).sort();
+    // The organizations the STORE holds: registered ones (a newly created org with no runs yet included) and those a
+    // run was admitted under; a purged one is not there — an organization's runs are its rows on the store, never
+    // `org:<id>:` keys of the journal. The registration and its label are the store's `organizations` row.
+    const onStore = await listOrganizationsOnStore(storeSource).catch(() => [] as Array<{ id: string; label?: string }>);
+    const storeLabels = new Map(onStore.map((o) => [o.id, o.label]));
+    const ids = [...new Set(onStore.map((o) => o.id))].filter((id) => !bound || id === bound).sort();
     const orgs: { id: string; label?: string; runs: number; tokens: number; costUsd: number; source?: 'materialized' | 'scan'; budget?: { usdLimit?: number; tokenLimit?: number; exceeded: boolean; inherited: boolean } }[] = [];
     for (const id of ids) {
-      const view = withOrg(rootRw as Journal, id) as unknown as Partial<Journal> & JournalReader;
+      const view = storeViewOf(id) as unknown as Partial<Journal> & JournalReader;
       const runsList = typeof view.listRuns === 'function' ? await view.listRuns() : [];
       let tokens = 0;
       let costUsd = 0;
@@ -2768,42 +2792,41 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       // readRun) in both the fast and the scan path, so it's unaffected either way.
       if (source === 'scan') {
         for (const r of runsList) {
-          const rc = await getRunCost(view, r.runId);
+          const rc = await getRunCost(storeViewOf(id), r.runId);
           tokens += rc.totalTokens;
           costUsd += rc.costUsd;
         }
       }
-      // Label: from the __org__:<id> record document (collected via POST /organizations) — GET used to
-      // never read it, so the label was collected but never shown in the UI (see bug report #1). An
-      // implicit/discovered org (not yet registered) has no label.
-      const orgRec = (await rootRw.get!(ORG_PRE + id).catch(() => undefined)) as { label?: string } | undefined;
-      const label = orgRec?.label;
-      // Effective limit: the journal's __budget__ document (managed from Studio, enforced by @gnldev/server)
+      // Label: the store's `organizations` row (collected via POST /organizations) — GET used to never read it, so
+      // the label was collected but never shown in the UI (see bug report #1). An implicit/discovered org (not yet
+      // registered) has no label.
+      const label = storeLabels.get(id);
+      // Effective limit: the store's budget settings (managed from Studio, enforced by @gnldev/server)
       // > the host config fallback (opts.budgets). readBudget resolves the same way as @gnldev/server's enforcement.
-      // inherited: true if the ORG'S OWN __budget__:<id> document is missing/unlimited (inherited from the
+      // inherited: true if the ORG'S OWN budget settings are missing/unlimited (inherited from the
       // default) — distinguished so the UI doesn't pre-fill these inherited values on edit and accidentally
-      // create a per-org override (see bug report #3).
-      const ownBudgetDoc = (await rootRw.get!(BUDGET_PRE + id).catch(() => undefined)) as { usdLimit?: number; tokenLimit?: number } | null | undefined;
+      // create a per-org override (see bug report #3). Read through the host's own journal (the root scope):
+      // the bridge object `rw` carries no store port.
+      const ownBudgetDoc = await readOwnBudget(rawReaderIn as Partial<Journal>, id).catch(() => undefined);
       const hasOwnBudget = !!ownBudgetDoc && (ownBudgetDoc.usdLimit != null || ownBudgetDoc.tokenLimit != null);
-      const lim = (await readBudget(rootRw, id)) ?? opts.budgets?.perOrg?.[id] ?? opts.budgets?.default;
+      const lim = (await readBudget(rawReaderIn as Partial<Journal>, id)) ?? opts.budgets?.perOrg?.[id] ?? opts.budgets?.default;
       let budget: { usdLimit?: number; tokenLimit?: number; exceeded: boolean; inherited: boolean } | undefined;
       if (lim && (lim.usdLimit != null || lim.tokenLimit != null)) {
         const exceeded = (lim.usdLimit != null && costUsd > lim.usdLimit) || (lim.tokenLimit != null && tokens > lim.tokenLimit);
         budget = { ...lim, exceeded, inherited: !hasOwnBudget };
         if (exceeded && opts.alerts?.webhook) {
           try {
-            if ((await rootRw.get!(`__alert__:budget:${id}`)) === undefined) {
-              const payload = { type: 'budget-exceeded', org: id, costUsd, tokens, limits: lim };
-              await appendLog(rootRw as Journal, '__alert__', payload, `budget:${id}`);
-              await postAlert(payload);
-            }
+            const payload = { type: 'budget-exceeded', org: id, costUsd, tokens, limits: lim };
+            const key = `budget:${id}`;
+            // First write wins, in one store operation: only the request that inserted the marker posts.
+            if ((await recordsOf(storeSource, 'GET /organizations (alert)').appendRecord(ALERT_NS, key, { id: key, payload, at: Date.now() })) === 'inserted') await postAlert(payload);
           } catch { /* alert is best-effort — swallow */ }
         }
       }
       orgs.push({ id, ...(label ? { label } : {}), runs: runsList.length, tokens, costUsd, source, ...(budget ? { budget } : {}) });
     }
     // The default budget is also included in the response so the panel can edit it (journal > opts fallback).
-    const defaultBudget = (await readBudget(rootRw, undefined)) ?? opts.budgets?.default ?? null;
+    const defaultBudget = (await readBudget(rawReaderIn as Partial<Journal>, undefined)) ?? opts.budgets?.default ?? null;
     return c.json({ organizations: orgs, defaultBudget });
   };
   app.get('/organizations', listOrganizations);
@@ -2822,9 +2845,13 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (id.includes(':')) return c.json({ error: "invalid org: cannot contain ':'" }, 400);
     if (id === 'default') return c.json({ error: "'default' is reserved (default budget fallback)" }, 400);
     const rootJ = rawReader as unknown as Journal;
-    if ((await rootJ.get(ORG_PRE + id)) != null) return c.json({ error: `org '${id}' is already registered` }, 409);
-    const rec = { id, ...(body.label ? { label: String(body.label) } : {}), createdAt: Date.now() };
-    await rootJ.put(ORG_PRE + id, rec);
+    // The registration is the store's `organizations` row, and only that: an id already registered answers 409; an id
+    // whose deletion is still running is refused (its fence holds); one whose deletion finished is registered again
+    // and starts empty.
+    const r = await registerOrganizationOnStore(rootJ, id, body.label ? String(body.label) : undefined);
+    if (r.kind === 'already-registered') return c.json({ error: `org '${id}' is already registered` }, 409);
+    if (r.kind === 'purging') return c.json({ error: `org '${id}' is still being deleted; try again when the deletion has finished` }, 409);
+    const rec = r.organization;
     await audit(c, 'org.create', id, { label: rec.label });
     return c.json({ ok: true, organization: rec });
   };
@@ -2858,7 +2885,14 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const { storage, erasers, memory } = opts.userErasure;
     // Its registration and budget records go last, inside the plan: a failed deletion leaves an
     // organization the operator can still see and delete again.
-    const report = await purgeOrganization(storage, id, { ...(erasers ? { erasers } : {}), ...(memory ? { memory } : {}) });
+    // An id the store holds no organization for: nothing to delete, told as such (404), not a server error.
+    let report: Awaited<ReturnType<typeof purgeOrganization>>;
+    try {
+      report = await purgeOrganization(storage, id, { ...(erasers ? { erasers } : {}), ...(memory ? { memory } : {}) });
+    } catch (e) {
+      if (e instanceof OrganizationNotFoundError) return c.json({ error: `organization '${id}' not found`, code: STUDIO_ERROR_CODES.organizationNotFound }, 404);
+      throw e;
+    }
     const deleted = report.deleted;
     // Prevent orphaned EE users: if members bound to the org aren't also deleted when the org is
     // deleted, their tokens still validate (a ghost of the deleted org remains). Remove members too if opts.users is given.
@@ -2934,7 +2968,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     // deployment cares about: anyone running a model they were not born knowing has to price it for
     // maxCostUsd to mean anything, so the ids are there for free and stay current without a second
     // place to edit.
-    const doc = await readPricing(rw as never).catch(() => undefined);
+    const doc = await readPricing(storeJournalNow()).catch(() => undefined);
     const priced = doc?.models ? Object.keys(doc.models) : [];
     const models = [...new Set([...(opts.modelSuggestions ?? []), ...priced])];
     return c.json({ providers: knownModelProviders(), models });
@@ -2946,13 +2980,15 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   //  • Operator (org-less admin): creates/deletes members in any org + can create org-less (operator) users.
   //  • Org-admin (bound admin): manages ONLY its OWN org's members (orgId is forced to its own org).
   //  • Member assignment is validated against an EXISTING org (a member cannot be added to a ghost org).
+  //  An existing org: registered on the store (its `organizations` row, `registered_at`), or one with data — a run of
+  //  it on the store (a deployment that admits runs into organizations nobody registered). Read through the host's own
+  //  journal (the port), never `org:<id>:` journal keys; a store that cannot be asked refuses loudly.
   async function orgExists(id: string): Promise<boolean> {
-    const rootRw = rawReader as Partial<Journal> & JournalReader;
-    if ((await rootRw.get?.(ORG_PRE + id)) != null) return true; // explicitly registered
-    let prefix: string;
-    try { prefix = orgPrefix(id); } catch { return false; } // no organization can have this id
-    const keys = await rootRw.listKeys?.(prefix).catch(() => [] as string[]);
-    return !!keys?.length; // or an org with (implicit) data
+    try { orgPrefix(id); } catch { return false; } // no organization can have this id
+    if (await isOrganizationRegistered(storeSource, id)) return true;
+    const view = withOrg(storeSource as Journal, id) as unknown as Partial<JournalReader>;
+    if (typeof view.listRunsPaged !== 'function') return false;
+    return (await view.listRunsPaged({ limit: 1 })).items.length > 0;
   }
 
   app.get('/users', async (c) => {
@@ -3056,6 +3092,8 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       return c.json({ error: `you can only delete members of your own org ('${own}')` }, 403);
     }
     if (!target) return c.json({ error: `user '${id}' not found` }, 404);
+    // Whom the lines below are about, from the directory's record read now (the entry goes before the last line).
+    const person = { subjectId: id, ...(target.orgId ? { orgId: target.orgId } : {}) };
     /**
      * Deleting a user deletes the PERSON, not just the directory entry.
      *
@@ -3107,7 +3145,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
           const runsJournal = target.orgId ? withOrg(toJournal(storage.runs), target.orgId) : toJournal(storage.runs);
           for (const r of running) await cancelAgentRun(runsJournal, r.runId, { reason: 'user deleted' });
           const runs = running.map((r) => r.runId);
-          await audit(c, 'user.delete', id, { refused: 'runs in flight', runs });
+          await audit(c, 'user.delete', id, { refused: 'runs in flight', runs }, undefined, person);
           return c.json({
             error: `${runs.length} run(s) of this user were still running after ${settleMs} ms. The user is revoked and the ` +
               'runs are cancelled (they stop at their next model step); nothing was erased. Delete again once they have ' +
@@ -3130,11 +3168,12 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
             unreachedThreads: [...new Set([...erased.unreachedThreads, ...again.unreachedThreads])].sort(),
             byEraser: Object.fromEntries([...new Set([...Object.keys(erased.byEraser), ...Object.keys(again.byEraser)])]
               .map((k) => [k, (erased!.byEraser[k] ?? 0) + (again.byEraser[k] ?? 0)])),
+            ...(again.erasureId !== undefined ? { erasureId: again.erasureId } : erased.erasureId !== undefined ? { erasureId: erased.erasureId } : {}),
           };
           stillWriting = late.filter((r) => r.inFlight).map((r) => r.runId);
         }
       } catch (e) {
-        await audit(c, 'user.delete', id, { failed: String((e as Error)?.message ?? e) });
+        await audit(c, 'user.delete', id, { failed: String((e as Error)?.message ?? e) }, undefined, person);
         return c.json({ error: `erasing the user's data failed; the user was revoked, not deleted: ${String((e as Error)?.message ?? e)}` }, 500);
       }
     }
@@ -3144,7 +3183,16 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     // still writing after it (`runsInFlight`). The counts alone would read as success.
     const complete = erased ? erased.unreachedThreads.length === 0 && stillWriting.length === 0 : undefined;
     const report = erased ? { erased, complete, ...(stillWriting.length ? { runsInFlight: stillWriting } : {}) } : { keptData: true };
-    await audit(c, 'user.delete', id, report);
+    if (erased?.erasureId !== undefined) {
+      // The line after an erasure names its RECEIPT and holds counts only (§7d, P7-4): never the person's id, nor her
+      // thread or run ids, which would outlive the erasure in clear. "Was she erased?" is `gnl erasures find <id>`.
+      const { unreachedThreads, byEraser, erasureId, ...counts } = erased;
+      await audit(c, 'user.delete', erasureId, {
+        ...counts, byEraser, unreachedThreads: unreachedThreads.length, complete, ...(stillWriting.length ? { runsInFlight: stillWriting.length } : {}),
+      }, 'erasure', target.orgId ? { orgId: target.orgId } : {});
+    } else {
+      await audit(c, 'user.delete', id, report, undefined, person);
+    }
     return c.json({ ok: true, id, ...report });
   });
 
@@ -3219,7 +3267,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     }
   });
 
-  // Write/clear an org's budget (management — admin): the `__budget__:<id>` document in the journal.
+  // Write/clear an org's budget (management — admin): the budget settings in the store.
   // id='default' is the fallback for all orgs. Empty body/null values → the budget is deleted.
   // @gnldev/server's write path reads this document LIVE → changes take effect without a redeploy.
   const putOrganizationBudget = async (c: Context) => {
@@ -3250,32 +3298,47 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
         return c.json({ error: `${k} must be a non-negative number` }, 400);
       }
     }
-    const rootJ = rawReader as unknown as Journal;
-    const budget: BudgetLimit | null = (usd == null && tok == null)
-      ? null
-      : { ...(usd != null ? { usdLimit: usd } : {}), ...(tok != null ? { tokenLimit: tok } : {}) };
-    await rootJ.put(BUDGET_PRE + id, budget);
+    // The store's budget settings, written through the host's own journal (the root scope; `rawReader` carries no port).
+    // `budget` is what the store kept (what is enforced; `null`: no limit).
+    const budget: BudgetLimit | null = await writeBudget(rawReaderIn as Partial<Journal>, id, { usdLimit: usd, tokenLimit: tok });
     await audit(c, 'org.budget', id, { budget });
     return c.json({ ok: true, id, budget });
   };
   app.put('/organizations/:id/budget', putOrganizationBudget);
 
-  // P1.6 fast path — if the (org-scoped) journal has materialized counters
-  // (`getCounters` bridged above + `__metrics__:all` has data), byStatus is STILL a cheap listRuns()
-  // summary pass (no readRun/getRunCost per run), and costUsd/tokens/byDay come straight off the
-  // counters (O(1 + days), see readMetricsSummary) — no per-run scan at all. `source` tells the caller
-  // which path served the response (materialized vs the legacy full scan) so Studio's UI/tests can tell.
+  /**
+   * A reader with no store behind it (a wrapper, a copy, a hand-made journal) has nothing to read the metrics from: the
+   * store's port refuses it (StorePortMissingError), and so does this answer, with the reason and a code — never a
+   * silent per-run scan, which itself read the store and could not answer either.
+   */
+  function storePortRefusal(c: Context, e: unknown): Response | undefined {
+    if (!isStorePortRefusal(e)) return undefined;
+    return c.json({ error: (e as Error).message, code: 'store_port_missing' }, 500);
+  }
+
+  // The store's materialized counters (readMetricsSummary: `daily_stats`/`daily_scores`) serve costUsd/tokens/byDay,
+  // and byStatus is a cheap status count — no per-run scan at all. `source` is always 'materialized'.
   app.get('/metrics', async (c) => {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
-    if (typeof rw.getCounters === 'function') {
+    {
       const daysParam = Number(c.req.query('days'));
       // Clamped to at least one bucket HERE rather than inside `readMetricsSummary`, which now
       // accepts 0 so an internal caller can ask for the running totals alone. `?days=0` has always
       // answered with today's bucket, and this endpoint is published — the widening is for callers
       // in this process, not a change to what the URL means.
       const days = Number.isFinite(daysParam) ? Math.max(1, Math.trunc(daysParam)) : undefined;
-      const summary = await readMetricsSummary(rw as unknown as Journal, { days });
-      if (summary.all) {
+      // The store's counters (`daily_stats`, `daily_scores`) serve it: every run's ending counted itself there. A store
+      // with no ended run yet reads zeros from the same rows — still `materialized`. A journal with no store port is refused.
+      let summary: Awaited<ReturnType<typeof readMetricsSummary>>;
+      try {
+        summary = await readMetricsSummary(scopedStoreNow() as unknown as Journal, { days });
+      } catch (e) {
+        const refused = storePortRefusal(c, e);
+        if (refused) return refused;
+        throw e;
+      }
+      {
+        const all = summary.all ?? {};
         // P1.6b: when the (org-scoped) reader exposes `countRunsByStatus`, use the ENGINE-LEVEL push-down
         // aggregate (O(distinct statuses), see journal.ts JournalReader.countRunsByStatus) instead of
         // materializing every RunSummary via listRuns() just to count them. Falls back to the listRuns
@@ -3308,27 +3371,19 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
         return c.json({
           total,
           byStatus,
-          costUsd: summary.all.costUsd ?? 0,
-          tokens: summary.all.tokens ?? 0,
+          costUsd: all.costUsd ?? 0,
+          tokens: all.tokens ?? 0,
           source: 'materialized',
           byDay: summary.byDay,
         });
       }
     }
-    // Legacy full scan (no materialized counters yet — pre-P1.6 data, or a read-only reader without getCounters).
-    const runs = await reader.listRuns();
-    const byStatus: Record<string, number> = {};
-    let costUsd = 0, tokens = 0;
-    for (const r of runs) byStatus[r.status] = (byStatus[r.status] ?? 0) + 1;
-    for (const r of runs) { const rc = await getRunCost(reader, r.runId); costUsd += rc.costUsd; tokens += rc.totalTokens; }
-    return c.json({ total: runs.length, byStatus, costUsd, tokens, source: 'scan' });
   });
 
   // Per-run metric rows (Observability: time-series + latency percentiles + a rich table).
-  // P1.6: for a finalized run, the `__metrics__run:<runId>` row (written once at completion — see
-  // registry.ts's post-run hook / metrics.ts recordRunMetrics) is read directly — no readRun/getRunCost.
-  // Only runs WITHOUT that row (in-flight, or older than this feature) fall
-  // back to the readRun+getRunCost scan. Response shape is UNCHANGED (same field names as before).
+  // Every run's metrics row is its own row on the store (metrics.ts `listRunMetrics`): its counts, cost, tokens, start
+  // and duration, in ONE store read for the scope — no readRun/getRunCost per run. A journal with no store behind it is
+  // refused (storePortRefusal). Response shape is UNCHANGED.
   app.get('/metrics/runs', async (c) => {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
     let runs = await reader.listRuns();
@@ -3339,41 +3394,25 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       const limit = Math.min(Math.max(Math.floor(Number(limitRaw)) || 0, 1), 1000);
       runs = runs.slice(0, limit);
     }
-    // P1.6b: ONE getMany round-trip for every fast-path row instead of N sequential rw.get calls, when
-    // the (org-scoped) reader exposes it; falls back to the per-run rw.get loop otherwise (custom
-    // journal, or a journal without getMany at all).
-    const fastRows: (MetricsRunRow | undefined)[] = typeof rw.getMany === 'function'
-      ? await rw.getMany<MetricsRunRow>(runs.map((r) => metricsRunKey(r.runId))).catch(() => runs.map(() => undefined))
-      : [];
+    const stored = new Map<string, MetricsRunRow>();
+    try {
+      for (const m of await listRunMetrics(scopedStoreNow() as unknown as Journal)) stored.set(m.runId, m);
+    } catch (e) {
+      const refused = storePortRefusal(c, e);
+      if (refused) return refused;
+      throw e;
+    }
     const rows = [];
     for (let i = 0; i < runs.length; i++) {
       const r = runs[i]!;
-      const row = fastRows[i] ?? (typeof rw.getMany !== 'function' && typeof rw.get === 'function'
-        ? await rw.get<MetricsRunRow>(metricsRunKey(r.runId)).catch(() => undefined)
-        : undefined);
+      const row = stored.get(r.runId);
+      // A run listed but with no row read a moment later was removed in between: it is not reported.
       if (row) {
         rows.push({
           runId: r.runId,
-          // D5: STATUS COMES FROM THE LIVE LIST, NEVER FROM THE ROW. The row is written once, the first
-          // time a run finishes successfully (metrics.ts recordRunMetrics, exactly-once per runId) — so a
-          // run that succeeded, was re-run and FAILED (or was canceled) kept a row saying 'completed'
-          // while GET /runs, reading the same journal, said 'failed'. The aggregate contradicted the list
-          // directly above it in Observability, and the row's `status` could never even hold three of the
-          // five values its type claimed (see MetricsRunRow.status).
-          // Fixed at READ time, not write time: making the row truthful when written does not keep it
-          // truthful — the D5 scenario is precisely a verdict that changes AFTER the write — and
-          // recording metrics on the failure path too would put failed runs into the day/cost aggregates
-          // that /metrics reports as spend. So STATUS is served from the journal, which is its one source
-          // of truth, and COST/tokens stay materialized in the row, which is the whole point of the fast
-          // path: one owner each for living state and for settled history.
-          // Free, not an N+1: `r` is the RunSummary this handler ALREADY fetched via listRuns() above,
-          // and every adapter derives its status from the current `:outcome` record (deriveRunStatus).
-          // No per-row outcome get, no extra round-trip, unchanged under ?limit=.
+          // STATUS COMES FROM THE LIVE LIST (D5): `r` is the RunSummary this handler already fetched, the same source
+          // GET /runs reads; the row gives the run's counts, cost and tokens.
           status: r.status,
-          // Same reasoning as `status` directly above, one step further: the materialized row is
-          // about COST, and the caller's name for the work is not cost — it lives in the run's
-          // `:input` and reaches here on the RunSummary this handler already fetched. Free on both
-          // paths, absent on every run whose caller never declared one.
           ...(r.workKey ? { workKey: r.workKey } : {}),
           modelSteps: row.modelSteps,
           toolCalls: row.toolCalls,
@@ -3382,24 +3421,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
           costUsd: row.costUsd,
           totalTokens: row.totalTokens,
         });
-        continue;
       }
-      const entries = await reader.readRun(r.runId);
-      const ts = entries.map((e) => e.ts).filter((t): t is number => t != null);
-      const startTs = ts.length ? Math.min(...ts) : null;
-      const endTs = ts.length ? Math.max(...ts) : null;
-      const rc = await getRunCost(reader, r.runId);
-      rows.push({
-        runId: r.runId,
-        status: r.status,
-        ...(r.workKey ? { workKey: r.workKey } : {}),
-        modelSteps: r.modelSteps,
-        toolCalls: r.toolCalls,
-        startTs,
-        durationMs: startTs != null && endTs != null ? endTs - startTs : null,
-        costUsd: rc.costUsd,
-        totalTokens: rc.totalTokens,
-      });
     }
     return c.json({ runs: rows });
   });
@@ -3481,7 +3503,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   async function readCheapEventsSignal(): Promise<string | undefined> {
     if (typeof rw.countRunsByStatus !== 'function') return undefined;
     let counted: Record<string, number> | undefined;
-    try { counted = await rw.countRunsByStatus(); } catch { counted = undefined; }
+    try { counted = await rw.countRunsByStatus(); } catch (e) { if (isStorePortRefusal(e)) throw e; counted = undefined; }
     if (!counted) return undefined;
     const total = Object.values(counted).reduce((a, b) => a + b, 0);
     let newest: [string, string, number, number] | null = null;
@@ -3490,7 +3512,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
         const page = await reader.listRunsPaged({ limit: 1, order: 'desc' });
         const r = page.items[0];
         if (r) newest = [r.runId, r.status, r.modelSteps, r.toolCalls];
-      } catch { newest = null; }
+      } catch (e) { if (isStorePortRefusal(e)) throw e; newest = null; }
     }
     return JSON.stringify([counted, newest]);
   }
@@ -3540,7 +3562,16 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     } else if (!(await allowP(c.req.raw, 'runs:read'))) {
       return deny(c.req.raw, 'read');
     }
+    // A reader with no store port (PL75d) is refused loudly here too: one `error` event carrying
+    // `{ error, code: 'store_port_missing' }`, then the stream ends — never an open stream that announces
+    // nothing. Any other failure ends the stream as before (the SSE layer's own error handling).
     const run = () => sseResponse(c, async (stream) => {
+      try { await feed(stream); } catch (e) {
+        if (!isStorePortRefusal(e)) throw e;
+        await stream.writeSSE({ event: 'error', data: JSON.stringify({ error: (e as Error).message, code: 'store_port_missing' }) });
+      }
+    });
+    const feed = async (stream: SSEStreamingApi): Promise<void> => {
       // API-04: the event body is now INFORMATIVE — `{"runIds":[...],"at":<epoch ms>}` naming exactly
       // which runs changed, instead of the old signal-only `data:'runs'` — so the client can patch just
       // those rows (see studio-ui/api.ts's useLiveRuns) instead of refetching every loaded page.
@@ -3637,7 +3668,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
         }
         await stream.sleep(EVENTS_POLL_MS);
       }
-    });
+    };
     return ticketOrg ? orgALS.run(ticketOrg, run) : run();
   });
 
@@ -3655,7 +3686,9 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     // for the identical situation. It is also the second line of defence for the org boundary: `reader`
     // is org-scoped, so another organization's run reads as absent here rather than as an empty fork.
     if (!(await runVisible(id))) return c.json({ error: `run '${id}' not found` }, 404);
-    const fork = await forkRun(reader as any, id, body.step ?? 0, body.newRunId);
+    // The fork is the store's (`lineage.forkRun`): it is handed this request's store-made view, the organization's for an
+    // organization's request. The bridge `reader` carries no port, so it was refused before anything was copied.
+    const fork = await forkRun(scopedStoreNow() as unknown as Journal & JournalReader, id, body.step ?? 0, body.newRunId);
     // ORG KAPSAMI DÜŞÜYORDU: kardeş çağrı (`:3117`) ctx'i geçiriyor, bu geçirmiyordu — org'a bağlı
     // bir host köprüsü fork'lanan koşumu YANLIŞ kapsamda sürüyordu. Aktör de aynı sebeple geçiyor:
     // fork edilen koşum yeni bir runId'dir ve onu kim başlattıysa damgası odur.
@@ -3695,10 +3728,13 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     // başlayamaz, yani türetilmiş bir koşumun onayı ASLA bu dala düşüp "batch kararı kaydedildi"
     // cevabıyla geri dönmez — dönseydi operatör resume beklerken hiç koşmayan bir işi onaylamış olurdu.
     if (runIdFamilyOf(id) === 'batch') {
-      if (typeof rw.put !== 'function') return c.json({ error: 'journal is read-only — decisions cannot be recorded' }, 501);
-      // Görünürlük: item-run'ın :input'u yok; herhangi bir tool kaydı varlığı yeter (org-scoped rw → sızıntı yok).
-      const anyKey = typeof rw.listKeys === 'function' ? (await rw.listKeys(`${id}:`).catch(() => [] as string[])).length > 0 : true;
-      if (!anyKey) return c.json({ error: `run '${id}' not found` }, 404);
+      if (!writable) return c.json({ error: 'journal is read-only — decisions cannot be recorded' }, 501);
+      // Visibility: the item run's row on the store (every item is born through admitRun), read through the
+      // request's scope (an organization's view, or the root's) — another organization's run reads as missing (404,
+      // no existence leak). Not knowing is not permission: an unreadable owner fails the request, as the fork does.
+      const owner = await runOwnerOf(scopedStoreNow() as unknown as Journal, id);
+      if (owner.state === 'unreadable') throw owner.error;
+      if (owner.state === 'missing') return c.json({ error: `run '${id}' not found` }, 404);
       // TEK kaynak (denetçi bloker — K9): run.ts'in resolveApprovals'ı; spent-slot CAS'ı ve
       // first-decision-wins inceliği oradadır, ham claim kopyası ikisini de düşürüyordu. Dönen map
       // JOURNAL'DAKİ GERÇEK kararlardır — cevap ve audit onu raporlar, dileği değil.
@@ -3712,9 +3748,11 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       // Sonda motorun KENDİ yardımcısı (hasRunProbe), kopyası değil: "terminal" sözlüğü ve taze
       // 'running' inceliği orada yaşıyor, ve bir kuralın iki tanımı iki farklı karar demektir.
       const answerer = callbackCtx(c).answerer;
-      const recorded = await dResolveApprovals(rw as never, id, body.approvals, {
+      // The store-made view of the request's scope (`scopedStoreNow`): the bridge `rw` carries no port.
+      const scoped = scopedStoreNow() as unknown as Journal;
+      const recorded = await dResolveApprovals(scoped, id, body.approvals, {
         actor: verifiedActorOf(c),
-        hasRun: hasRunProbe(rw as never, id),
+        hasRun: hasRunProbe(scoped, id),
         // Who clicked, from the request's principal — the engine decides whether they may (an operator may).
         ...(answerer ? { answerer } : {}),
       });
@@ -3758,7 +3796,9 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     // audit entirely (a missing line hides the decision completely).
     let recorded: Record<string, boolean> = body.approvals ?? {};
     try {
-      const real = await dResolveApprovals(rw as never, id, undefined);
+      // Read through the store-made view of the request's scope: the bridge `rw` carries no port, and handed it the
+      // engine refused every read (StorePortMissingError), so this always fell back to the wish.
+      const real = await dResolveApprovals(scopedStoreNow() as unknown as Journal, id, undefined);
       if (real) {
         const asked = Object.keys(body.approvals ?? {});
         recorded = Object.fromEntries(asked.filter((k) => k in real).map((k) => [k, real[k]!]));
@@ -3796,8 +3836,9 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
    * per-run endpoint should call this rather than re-deriving the rule.
    */
   async function runVisible (id: string): Promise<boolean> {
-    if (typeof rw.get !== 'function') return true; // read-only journal: presence cannot be established
-    return (await rw.get(runRecordKey(id, 'input')).catch(() => undefined)) !== undefined;
+    // The run's row on the store, through this caller's (organization's) view: a run of another organization is not there.
+    // A reader with no store port is refused (thrown), never read as "not this caller's run".
+    return isRunRecorded(scopedStoreNow() as unknown as Journal, id).catch(unlessPortMissing(false));
   }
 
   app.post('/runs/:id/cancel', async (c) => {
@@ -3805,7 +3846,8 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!writable) return c.json({ error: 'cancel requires a writable journal' }, 501);
     const id = decodeURIComponent(c.req.param('id'));
     if (!(await runVisible(id))) return c.json({ error: `run '${id}' not found` }, 404);
-    await cancelAgentRun(rw as unknown as Journal, id, { reason: 'studio-cancel' });
+    // The cancel is the store's: this request's store-made view (the bridge `rw` carries no port).
+    await cancelAgentRun(scopedStoreNow() as unknown as Journal, id, { reason: 'studio-cancel' });
     await audit(c, 'run.cancel', id, { durable: true });
     return c.json({ ok: true, durable: true });
   });
@@ -3838,26 +3880,35 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     // Root-level management: run purge runs ORG-UNSCOPED (rw = raw journal) → a bound identity could
     // otherwise also delete another org's run. Only an unbound operator can do this.
     { const denied = requirePlatformAdmin(c, 'an org-bound identity cannot purge a run (operator required)'); if (denied) return denied; }
-    if (typeof (rw as Partial<Journal>).deletePrefix !== 'function') {
-      return c.json({ error: 'purge requires journal deletePrefix support (Sqlite/Postgres/InMemory provide it)' }, 501);
+    if (!writable) {
+      return c.json({ error: 'purge requires a store (the host gave Studio no store)' }, 501);
     }
     const id = decodeURIComponent(c.req.param('id'));
-    // A row in the index is not proof a run wrote it: `parseJournalKey` claims any key with a
+    // A row in the index is not proof a run wrote it: `RECORD_KEY_RE` claims any key with a
     // `:model:`/`:tool:` SEGMENT, so a thread named `model` mints a run row called `mem` — and it
     // lists here as an ordinary completed run, one click from a purge that deletes by PREFIX.
     // Measured: two unrelated users' threads, one click. 409 rather than 404: the row is really
     // there, it just is not a run, and telling the operator "not found" about something they can
     // see on screen is its own kind of lie.
-    // `rawReader`, not `rw`: at the root `rw` hides organizations' runs, and a purge by a platform admin
-    // names a run by its physical id, an organization's included.
-    if (typeof isRealRun === 'function' && !(await isRealRun(rawReader as unknown as Journal, id))) {
+    // A purge by a platform admin may name an organization's run by its physical id `org:<org>:<runId>`.
+    // The root view hides organizations' rows (the store keeps that run as `<runId>` under `<org>`), so the
+    // physical form is resolved to that organization's store-made view and the bare run id: both the
+    // run check and the purge go there. `requirePlatformAdmin` above already refused an org-bound caller,
+    // and a write carrying `x-gnl-org` is refused by the org middleware, so this only ever runs at the root.
+    const physical = parseOrganizationKey(id);
+    const target = physical ? storeViewOf(physical.orgId) as unknown as Journal : undefined;
+    const runId = physical ? physical.rest : id;
+    if (typeof isRealRun === 'function' && !(await isRealRun(target ?? scopedStoreNow() as unknown as Journal, runId))) {
       return c.json({
-        error: `'${id}' is a run row that no run ever wrote — it has no '${id}:input'. Purging it would delete every key under '${id}:', which is not a run's keyspace. See \`gnl doctor\`.`,
+        error: `'${id}' is a run row that no run ever wrote — no run was admitted under it. Purging it would delete every key under '${id}:', which is not a run's keyspace. See \`gnl doctor\`.`,
         code: STUDIO_ERROR_CODES.runNotARun,
       }, 409);
     }
-    const deleted = await purgeRun(rawReader as unknown as Journal, id);
-    await audit(c, 'run.purge', id, { deleted });
+    // The run's owner, read from its row before the purge deletes it (the line is about that person).
+    const owner = await runOwnerOf((target ?? rawReader) as unknown as Parameters<typeof runOwnerOf>[0], runId);
+    const ownerId = owner.state === 'owned' ? userIdOf(owner.owner) : undefined;
+    const deleted = await purgeRun(target ?? rawReader as unknown as Journal, runId);
+    await audit(c, 'run.purge', id, { deleted }, undefined, { ...(ownerId !== undefined ? { subjectId: ownerId } : {}), ...(physical ? { orgId: physical.orgId } : {}) });
     return c.json({ ok: true, deleted });
   });
 
@@ -3884,8 +3935,8 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     return c.json(result);
   });
 
-  // Cost optimizer (host-provided, see StudioApiOptions.optimizer). Reads go through `reader`, this
-  // request's org-scoped view; a replay calls a model (it costs money), so it takes 'write' and is audited.
+  // Cost optimizer (host-provided, see StudioApiOptions.optimizer). Reads go through `scopedStoreNow()`, this
+  // request's org-scoped view, made by the store (the price table is read through its port); a replay calls a model (it costs money), so it takes 'write' and is audited.
   const OPTIMIZER_OFF = { error: 'the optimizer is not enabled (the host must provide optimizer)' };
   const MAX_REPLAY_RUNS = 50;
   app.get('/optimizer', async (c) => {
@@ -3898,7 +3949,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!opts.optimizer) return c.json(OPTIMIZER_OFF, 501);
     const agent = await optimizerAgent(c);
     if (typeof agent !== 'string') return agent;
-    return c.json(await opts.optimizer.diagnose(reader, agent));
+    return c.json(await opts.optimizer.diagnose(scopedStoreNow(), agent));
   });
   /** The `agent` query parameter, checked against what the host offers; a Response when it is not usable. */
   async function optimizerAgent(c: Context): Promise<string | Response> {
@@ -3913,14 +3964,14 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!opts.optimizer) return c.json(OPTIMIZER_OFF, 501);
     const agent = await optimizerAgent(c);
     if (typeof agent !== 'string') return agent;
-    return c.json({ items: await opts.optimizer.history(reader, agent) });
+    return c.json({ items: await opts.optimizer.history(scopedStoreNow(), agent) });
   });
   app.get('/optimizer/report', async (c) => {
     if (!(await allowP(c.req.raw, 'money:read'))) return deny(c.req.raw, 'read');
     if (!opts.optimizer) return c.json(OPTIMIZER_OFF, 501);
     const agent = await optimizerAgent(c);
     if (typeof agent !== 'string') return agent;
-    return c.json(await opts.optimizer.report(reader, agent));
+    return c.json(await opts.optimizer.report(scopedStoreNow(), agent));
   });
   app.post('/optimizer/replay', async (c) => {
     if (!(await allow(c.req.raw, 'write'))) return deny(c.req.raw, 'write');
@@ -3935,24 +3986,24 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const keepLast = body.keepLast === undefined ? undefined : Number(body.keepLast);
     if (keepLast !== undefined && (!Number.isInteger(keepLast) || keepLast < 0)) return c.json({ error: 'keepLast must be a non-negative integer' }, 400);
     const request = { agent: body.agent, model: body.model, limit, ...(keepLast !== undefined ? { keepLast } : {}) };
-    const result = await opts.optimizer.replay(reader, request);
+    const result = await opts.optimizer.replay(scopedStoreNow(), request);
     await audit(c, 'optimizer.replay', body.agent, request);
     return c.json(result);
   });
 
   // Lab (host-provided, see StudioApiOptions.lab). A run is looked up through `reader`, this request's
-  // org-scoped view, and must be visible to the caller; an explanation calls a model many times (it
+  // org-scoped view, and must be visible to the caller; the lab itself is handed `scopedStoreNow()`, the same scope
+  // made by the store (the price table is read through its port); an explanation calls a model many times (it
   // costs money), so it takes 'write' and is audited. The plan calls no model.
   const LAB_OFF = { error: 'the lab is not enabled (the host must provide lab)' };
-  // An experiment ON A RUN (explain, capsule, thread) is kept under that run — `<runId>:derived:lab:exp:` — so
+  // An experiment ON A RUN (explain, capsule, thread) is kept as a `lab:exp` record labelled with that run — so
   // whatever deletes the run (purgeRun, sweepRuns, eraseSubject) deletes it too: it holds the person's
   // prompt and the model's answers about it. Only best-form, which is an agent's and reads no run, is
-  // kept at the organization's `__lab__:exp:`.
-  const LAB_EXPERIMENT_PRE = '__lab__:exp:';
-  const LAB_RUN_EXPERIMENT = 'lab:exp:';
-  const labExperimentPrefix = (kind: LabKept['kind'], target?: string) => kind === 'best-form'
-    ? LAB_EXPERIMENT_PRE + `${kind}:` + (target !== undefined ? `${encodeURIComponent(target)}:` : '')
-    : runRecordPrefix(target!, 'derived') + LAB_RUN_EXPERIMENT + `${kind}:`;
+  // kept as the organization's own `lab:exp` record.
+  // Each kept experiment is a `lab:exp` record keyed `<kind>:<target>:<stamp>` (its own `id`); one on a run carries
+  // the run's id as its label, so whatever purges the run purges it.
+  const LAB_EXPERIMENT_NS = 'lab:exp';
+  const labExperimentPrefix = (kind: LabKept['kind'], target?: string) => `${kind}:` + (target !== undefined ? `${encodeURIComponent(target)}:` : '');
   const MAX_LAB_TRIALS = 10;
   app.get('/lab', async (c) => {
     if (!(await allowP(c.req.raw, 'catalog:read'))) return deny(c.req.raw, 'read');
@@ -3998,7 +4049,11 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const at = Date.now();
     const stamp = `${String(at).padStart(15, '0')}-${Math.random().toString(36).slice(2, 8)}`;
     const id = `${kept.kind}:${encodeURIComponent(kept.target)}:${stamp}`;
-    try { await rw.put!(labExperimentPrefix(kept.kind, kept.target) + stamp, { v: 1, id, at, actor: actorOf(c), ...kept, result }); }
+    try {
+      const records = recordsOf(scopedStoreNow(), 'keepLabExperiment');
+      // The labels come from the run's own row, so its purge and its person's erasure reach the record.
+      await records.putRecord(LAB_EXPERIMENT_NS, id, { v: 1, id, at, actor: actorOf(c), ...kept, result }, kept.kind === 'best-form' ? undefined : await records.labelsOfRun(kept.target));
+    }
     catch { /* a lost record must not lose the result the person waited for */ }
   }
   /** A lab refusal as the response body: its message, and its code (and the agent it names) when the lab gave one — what the tab says it in the reader's language with. */
@@ -4041,7 +4096,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!opts.lab) return c.json(LAB_OFF, 501);
     const req = await labRequest(c, { runId: c.req.query('runId'), model: c.req.query('model'), trials: c.req.query('trials') });
     if (req instanceof Response) return req;
-    try { return c.json(await opts.lab.plan(reader, req)); }
+    try { return c.json(await opts.lab.plan(scopedStoreNow(), req)); }
     catch (e) { if (e instanceof RangeError) return c.json(labRefusal(e), 422); throw e; }
   });
   // The organization's kept experiments, newest first — for its admins (the write permission: a record
@@ -4050,15 +4105,15 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   app.get('/lab/experiments', async (c) => {
     if (!(await allow(c.req.raw, 'write'))) return deny(c.req.raw, 'write');
     if (!opts.lab) return c.json(LAB_OFF, 501);
-    if (!writable || typeof rw.listKeys !== 'function') return c.json({ items: [] });
+    if (!writable) return c.json({ items: [] });
     const kind = c.req.query('kind'), target = c.req.query('target');
     if (kind === undefined || !['explain', 'capsule', 'best-form', 'thread'].includes(kind)) return c.json({ error: 'kind must be explain, capsule, thread or best-form' }, 400);
     if (kind !== 'best-form' && !target) return c.json({ error: `an experiment on a run is listed by its run: ${kind} needs target (the run id)` }, 400);
     const limit = Math.min(50, Math.max(1, Number(c.req.query('limit') ?? 20) || 20));
     const prefix = labExperimentPrefix(kind as LabKept['kind'], target);
     const stamp = (k: string) => k.slice(k.lastIndexOf(':') + 1);
-    const keys = (await rw.listKeys(prefix)).sort((a, b) => stamp(b).localeCompare(stamp(a))).slice(0, limit);
-    const items = (await Promise.all(keys.map((k) => rw.get!(k)))).filter((x) => x && typeof x === 'object' && (x as { v?: unknown }).v === 1);
+    const rows = (await recordsOf(scopedStoreNow(), 'GET /lab/experiments').listRecords(LAB_EXPERIMENT_NS, prefix)).sort((a, b) => stamp(b.key).localeCompare(stamp(a.key))).slice(0, limit);
+    const items = rows.map((x) => x.value).filter((x) => x && typeof x === 'object' && (x as { v?: unknown }).v === 1);
     return c.json({ items });
   });
   app.get('/lab/capsule', async (c) => {
@@ -4067,7 +4122,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const runId = c.req.query('runId');
     if (!runId) return c.json({ error: 'runId is required' }, 400);
     if (!(await runVisible(runId))) return c.json({ error: `run '${runId}' not found` }, 404);
-    try { return c.json(await opts.lab.capsuleBase(reader, { runId })); }
+    try { return c.json(await opts.lab.capsuleBase(scopedStoreNow(), { runId })); }
     catch (e) { if (e instanceof RangeError) return c.json(labRefusal(e), 422); throw e; }
   });
   // A capsule play: the run's copy, changed, played again. The answers the person wrote for calls the
@@ -4108,7 +4163,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       ...(Array.isArray(overrides) ? { overrides: [...new Set(overrides.map((o) => (o as { toolName: string }).toolName))] } : {}),
     });
     const { answers: given, overrides: put, ...asked } = capsule;
-    return labResponse(c, (control) => opts.lab!.capsule(reader, capsule, control), { kind: 'capsule', target: req.runId, request: { ...asked, answers: given?.length ?? 0, ...(put ? { overrides: put.length } : {}) } });
+    return labResponse(c, (control) => opts.lab!.capsule(scopedStoreNow(), capsule, control), { kind: 'capsule', target: req.runId, request: { ...asked, answers: given?.length ?? 0, ...(put ? { overrides: put.length } : {}) } });
   });
   app.post('/lab/explain', async (c) => {
     if (!(await allow(c.req.raw, 'write'))) return deny(c.req.raw, 'write');
@@ -4117,7 +4172,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const req = await labRequest(c, parsedBody.value as { runId?: unknown; model?: unknown; trials?: unknown });
     if (req instanceof Response) return req;
     await audit(c, 'lab.explain', req.runId, req);
-    return labResponse(c, (control) => opts.lab!.explain(reader, req, control), { kind: 'explain', target: req.runId, request: req });
+    return labResponse(c, (control) => opts.lab!.explain(scopedStoreNow(), req, control), { kind: 'explain', target: req.runId, request: req });
   });
 
   // A thread's diagnosis. The plan reads the thread's runs through `reader` and calls no model ('runs:read');
@@ -4159,7 +4214,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       ...(correctionNames.length ? { corrections: correctionNames } : {}), ...(q('suggest') === '1' ? { suggest: true } : {}), ...(q('guess') === '1' ? { guess: true } : {}),
     };
     try {
-      const plan = await opts.lab.threadPlan(reader, {
+      const plan = await opts.lab.threadPlan(scopedStoreNow(), {
         threadId, model, ...(trials !== undefined ? { trials } : {}), ...(offset !== undefined ? { offset } : {}), ...(limit !== undefined ? { limit } : {}),
         ...(expect !== undefined ? { expect: expect as StudioLabExpectation } : {}),
         ...(Object.keys(hypotheses).length ? { hypotheses } : {}),
@@ -4214,7 +4269,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       ...Object.keys(req.corrections ?? {}).map((id) => `correct:${id}`), ...(req.suggest ? ['suggested corrections'] : []), ...(req.guess ? ['guessed parts first'] : [])];
     await audit(c, 'lab.thread', req.runId, { runId: req.runId, model: req.model, trials: trials ?? 'planned', eliminationTrials: eliminationTrials ?? 2, arms, answers: answers?.length ?? 0 });
     const { overrides: put, answers: given, corrections: wrote, ...asked } = req;
-    return labResponse(c, (control) => opts.lab!.thread(reader, req, control), {
+    return labResponse(c, (control) => opts.lab!.thread(scopedStoreNow(), req, control), {
       kind: 'thread', target: req.runId, request: { ...asked, overrides: put?.length ?? 0, answers: given?.length ?? 0, ...(wrote ? { corrections: Object.keys(wrote) } : {}) },
     });
   });
@@ -4230,8 +4285,8 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!opts.lab.savedScenarios) return c.json(SCENARIOS_OFF, 501);
     const agent = c.req.query('agent');
     if (!agent) return c.json({ error: 'agent is required' }, 400);
-    if (!writable || typeof rw.listKeys !== 'function') return c.json({ items: [] });
-    return c.json({ items: await opts.lab.savedScenarios(reader, agent) });
+    if (!writable) return c.json({ items: [] });
+    return c.json({ items: await opts.lab.savedScenarios(scopedStoreNow(), agent) });
   });
   app.post('/lab/saved-scenarios', async (c) => {
     if (!(await allow(c.req.raw, 'write'))) return deny(c.req.raw, 'write');
@@ -4254,7 +4309,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       ...(body.system !== undefined ? { system: body.system as string } : {}),
     };
     try {
-      const s = await opts.lab.saveScenario(reader, req, actorOf(c));
+      const s = await opts.lab.saveScenario(scopedStoreNow(), req, actorOf(c));
       await audit(c, 'lab.scenario-save', s.agent, { runId: req.runId, scenario: s.id, title: req.title });
       return c.json(s, 201);
     } catch (e) { if (e instanceof RangeError) return c.json(labRefusal(e), 422); throw e; }
@@ -4277,7 +4332,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (Object.keys(edit).length === 0) return c.json({ error: 'nothing to change: title, expect, results or answers' }, 400);
     const agent = c.req.param('agent'), id = c.req.param('id');
     try {
-      const s = await opts.lab.updateScenario(reader, agent, id, edit);
+      const s = await opts.lab.updateScenario(scopedStoreNow(), agent, id, edit);
       if (s === undefined) return c.json({ error: `no scenario '${id}' for agent '${agent}'` }, 404);
       await audit(c, 'lab.scenario-edit', agent, { scenario: id, changed: Object.keys(edit) });
       return c.json(s);
@@ -4288,7 +4343,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!opts.lab) return c.json(LAB_OFF, 501);
     if (!opts.lab.deleteScenario) return c.json(SCENARIOS_OFF, 501);
     const agent = c.req.param('agent'), id = c.req.param('id');
-    if (!(await opts.lab.deleteScenario(reader, agent, id))) return c.json({ error: `no scenario '${id}' for agent '${agent}'` }, 404);
+    if (!(await opts.lab.deleteScenario(scopedStoreNow(), agent, id))) return c.json({ error: `no scenario '${id}' for agent '${agent}'` }, 404);
     await audit(c, 'lab.scenario-delete', agent, { scenario: id });
     return c.json({ deleted: id });
   });
@@ -4308,7 +4363,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     await audit(c, 'lab.scenario-run', req.agent, { model: req.model, trials, ids: req.ids?.length ?? 'all' });
     // Not kept: a play's failures quote the calls it made, and those carry the people's data — a record at
     // the organization's level would outlive their erasure. The scenarios themselves are what is kept.
-    return labResponse(c, (control) => opts.lab!.runScenarios!(reader, req, control), null);
+    return labResponse(c, (control) => opts.lab!.runScenarios!(scopedStoreNow(), req, control), null);
   });
 
   // The playground: an agent written on the page, talked to and measured. The definition and the
@@ -4389,7 +4444,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!isConversation(body.messages)) return c.json({ error: "messages must be the conversation, ending with the user's message" }, 400);
     if (!isExpectation(body.expect) || Object.keys(body.expect as object).length === 0) return c.json({ error: 'expect is required: what a right answer does' }, 400);
     try {
-      const s = await opts.lab.savePlaygroundScenario(reader, { agent: body.agent, title: body.title, definition: body.definition, messages: body.messages, expect: body.expect as StudioLabExpectation }, actorOf(c));
+      const s = await opts.lab.savePlaygroundScenario(scopedStoreNow(), { agent: body.agent, title: body.title, definition: body.definition, messages: body.messages, expect: body.expect as StudioLabExpectation }, actorOf(c));
       await audit(c, 'lab.scenario-save', s.agent, { from: 'playground', scenario: s.id, title: body.title });
       return c.json(s, 201);
     } catch (e) { if (e instanceof RangeError) return c.json(labRefusal(e), 422); throw e; }
@@ -4411,7 +4466,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const req = { agent: body.agent, definition: body.definition, model: body.model, trials, ...(Array.isArray(body.ids) && body.ids.length ? { ids: body.ids as string[] } : {}) };
     await audit(c, 'lab.scenario-run', req.agent, { from: 'playground', model: req.model, trials, tools: req.definition.tools.length, ids: req.ids?.length ?? 'all' });
     // Not kept, as a play of the agent's scenarios is not: its failures quote the calls made.
-    return labResponse(c, (control) => opts.lab!.runPlaygroundScenarios!(reader, req, control), null);
+    return labResponse(c, (control) => opts.lab!.runPlaygroundScenarios!(scopedStoreNow(), req, control), null);
   });
 
   // A new agent's best form: built from the agent's code and a scenario set with fake tools — no journal
@@ -4491,7 +4546,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (req instanceof Response) return req;
     const prompts = whole(c, c.req.query('prompts'), 'prompts', 1, MAX_PRUNE_PROMPTS); if (prompts instanceof Response) return prompts;
     const trials = whole(c, c.req.query('trials'), 'trials', 10, MAX_PRUNE_TRIALS); if (trials instanceof Response) return trials;
-    try { return c.json(await opts.lab.prunePlan(reader, { runId: req.runId, model: req.model, prompts, trials, control: c.req.query('control') === '1' })); }
+    try { return c.json(await opts.lab.prunePlan(scopedStoreNow(), { runId: req.runId, model: req.model, prompts, trials, control: c.req.query('control') === '1' })); }
     catch (e) { if (e instanceof RangeError) return c.json(labRefusal(e), 422); throw e; }
   });
   app.post('/lab/prune', async (c) => {
@@ -4517,7 +4572,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       ...(otherwise !== undefined ? { otherwise: otherwise as Record<string, unknown> } : {}),
     };
     await audit(c, 'lab.prune', req.runId, { runId: req.runId, model: req.model, remove, control: control ?? null, prompts: prune.prompts.length, trials, answers: Array.isArray(answers) ? answers.length : 0 });
-    return labResponse(c, (ctl) => opts.lab!.prune!(reader, prune, ctl), null);
+    return labResponse(c, (ctl) => opts.lab!.prune!(scopedStoreNow(), prune, ctl), null);
   });
   app.get('/lab/words-plan', async (c) => {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
@@ -4529,7 +4584,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     let words: unknown;
     const raw = c.req.query('words');
     if (raw !== undefined && raw !== '') { try { words = JSON.parse(raw); } catch { return c.json({ error: 'words must be JSON' }, 400); } if (!wordsOk(words)) return c.json({ error: `words must be 1 to ${MAX_WORDS} groups of at most ${MAX_WORD_CHARS} characters` }, 400); }
-    try { return c.json(await opts.lab.wordsPlan(reader, { runId: req.runId, model: req.model, samples, ...(words ? { words: words as string[] } : {}) })); }
+    try { return c.json(await opts.lab.wordsPlan(scopedStoreNow(), { runId: req.runId, model: req.model, samples, ...(words ? { words: words as string[] } : {}) })); }
     catch (e) { if (e instanceof RangeError) return c.json(labRefusal(e), 422); throw e; }
   });
   app.post('/lab/words', async (c) => {
@@ -4546,7 +4601,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const words = { runId: req.runId, model: req.model, tool: body.tool, words: body.words, samples };
     // The words are the person's message: the audit says how many, not which.
     await audit(c, 'lab.words', req.runId, { runId: req.runId, model: req.model, tool: body.tool, words: body.words.length, samples });
-    return labResponse(c, (ctl) => opts.lab!.words!(reader, words, ctl), null);
+    return labResponse(c, (ctl) => opts.lab!.words!(scopedStoreNow(), words, ctl), null);
   });
 
   // Retention sweep: PERMANENTLY clean up old runs per the policy (or the request body).
@@ -4555,26 +4610,28 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     // Root-level management: the sweep scans runs across ALL orgs (org-unscoped) → a bound identity could
     // otherwise also delete other orgs' data. Only an unbound operator can do this.
     { const denied = requirePlatformAdmin(c, 'an org-bound identity cannot run a retention sweep (operator required)'); if (denied) return denied; }
-    if (typeof (rw as Partial<Journal>).deletePrefix !== 'function') {
-      return c.json({ error: 'retention requires journal deletePrefix support' }, 501);
+    if (!writable) {
+      return c.json({ error: 'retention requires a store (the host gave Studio no store)' }, 501);
     }
     const parsedBody = await jsonBody(c); if (!parsedBody.ok) return parsedBody.response;
-    const body = parsedBody.value as { olderThanMs?: number; keepSuspended?: boolean; auditOlderThanMs?: number; suspendedTtlMs?: number; tombstones?: boolean };
+    const body = parsedBody.value as { olderThanMs?: number; keepSuspended?: boolean; auditOlderThanMs?: number; suspendedTtlMs?: number; tombstoneTtlMs?: number };
+    // A name this sweep does not take (the removed `tombstones` among them) is refused by name, not ignored.
+    try { refuseUnknownNames('POST /retention/sweep', body, RETENTION_NAMES); assertTombstoneTtl(body.tombstoneTtlMs, 'POST /retention/sweep'); } catch (e) { return c.json({ error: String((e as Error).message) }, 400); }
     const olderThanMs = body.olderThanMs ?? opts.retention?.olderThanMs;
     if (olderThanMs == null) return c.json({ error: 'olderThanMs is required (body or the retention option)' }, 400);
     const keepSuspended = body.keepSuspended ?? opts.retention?.keepSuspended ?? true;
     // `suspendedTtlMs` motorda VARDI ama bu uç onu `sweepRuns`'a hiç geçirmiyordu: kurulu ama
     // ulaşılamaz bir katman. `keepSuspended` varsayılan olarak açık olduğu için cevapsız kalan her
     // askı ölümsüzdü — ve askıdaki `args` kişisel veri taşıyor. TTL, "kimse onaylamaya gelmeyecek"
-    // hâlinin tek çıkışı; `tombstones` ise silinen koşumun geç gelen bir retry'sinin sessizce
-    // yeniden koşmasını engelliyor (silme, iz bırakmadan yapılırsa ayrı bir sorun doğurur).
+    // hâlinin tek çıkışı. Silinen her koşum mezar taşı bırakır (geç gelen bir retry sessizce yeniden koşmasın);
+    // `tombstoneTtlMs` onların AÇIK ömrü: verilmezse süresiz kalırlar.
     const suspendedTtlMs = body.suspendedTtlMs ?? opts.retention?.suspendedTtlMs;
-    const tombstones = body.tombstones ?? opts.retention?.tombstones;
+    const tombstoneTtlMs = body.tombstoneTtlMs ?? opts.retention?.tombstoneTtlMs;
     // `rawReader`: the sweep is defined over every organization's runs (see the platform-admin check above).
     const result = await sweepRuns(rawReader as any, {
       olderThanMs, keepSuspended,
       ...(suspendedTtlMs != null ? { suspendedTtlMs } : {}),
-      ...(tombstones != null ? { tombstones } : {}),
+      ...(tombstoneTtlMs != null ? { tombstoneTtlMs } : {}),
     });
     // The audit log is swept only when a retention period was chosen for it, and against the ROOT
     // journal because that is where it lives (see the audit endpoint). The record written just below
@@ -4602,19 +4659,22 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   //
   // No `requirePlatformAdmin` here, unlike the sweep above: that one scans runs across every org and
   // DELETES, so a bound identity could reach another tenant's data. This one only reads, and it reads
-  // through `rw` — which `withOrg` has already prefixed, so an org-bound caller sees its own scope and
-  // nothing else (organization.ts bridges listKeys with the prefix, then strips it back off).
+  // through the store-made view of the request's scope (`scopedStoreNow()`: an organization's `withOrg` view, the
+  // root's `withRootScope` view), so an org-bound caller sees its own scope and nothing else. The report reads the
+  // store's threads and thread-scope rows through the view's port: the bridge `rw` carries no port, and handed that
+  // the scan was refused on every store.
   app.get('/retention/orphans', async (c) => {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
-    if (typeof rw.listKeys !== 'function') {
-      return c.json({ error: 'listing orphaned thread state requires journal listKeys support' }, 501);
+    const view = scopedStoreNow() as unknown as Partial<Journal>;
+    if (!writable) {
+      return c.json({ error: 'listing orphaned thread state requires a store (the host gave Studio no store)' }, 501);
     }
     // A failed scan must not read as `count: 0`. This endpoint exists to say "nothing can reach this
     // data" — and "the read failed" answering with the same number as "there is none" is the exact
     // ambiguity the field was added to remove.
     let report: Awaited<ReturnType<typeof listOrphanThreadState>>;
     try {
-      report = await listOrphanThreadState(rw as never);
+      report = await listOrphanThreadState(view as Journal);
     } catch (err) {
       return c.json({ error: `could not scan thread state: ${(err as Error)?.message ?? 'unknown'}` }, 500);
     }
@@ -4628,11 +4688,11 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     });
   });
 
-  // ── Guard/policy editor: rules live in the journal (__policy__), policyGuard reads them live ──────────
+  // ── Guard/policy editor: rules live in the store (`registry:policy`), policyGuard reads them live ──────────
   app.get('/policy', async (c) => {
     if (!(await allowP(c.req.raw, 'catalog:read'))) return deny(c.req.raw, 'read');
     if (!writable) return c.json({ policy: null });
-    return c.json({ policy: (await rw.get!(POLICY_KEY)) ?? null });
+    return c.json({ policy: (await readPolicy(storeJournalNow())) ?? null });
   });
 
   app.put('/policy', async (c) => {
@@ -4650,7 +4710,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
         return c.json({ error: "every rule must be { tool: string, action: 'allow'|'deny'|'confirm'|'approve'|'require-approval', reason? }" }, 400);
       }
     }
-    const prev = (await rw.get!(POLICY_KEY)) as PolicyDoc | undefined;
+    const prev = await readPolicy(storeJournalNow());
     // Optimistic lock (API-08): if the caller tells us which version it edited, refuse a silent
     // lost update when another admin has since saved. Omitted `ifVersion` → old behavior (backward
     // compat for existing clients / @gnldev/server, which never sends it).
@@ -4665,7 +4725,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       }
     }
     const doc: PolicyDoc = { version: (prev?.version ?? 0) + 1, rules: body.rules, updatedAt: Date.now() };
-    await rw.put!(POLICY_KEY, doc);
+    await writePolicy(storeJournalNow(), doc);
     // The FULL rule set is in the audit detail → past versions can be read back from the audit trail.
     await audit(c, 'policy.update', 'policy', { version: doc.version, rules: doc.rules });
     return c.json({ ok: true, version: doc.version });
@@ -4688,8 +4748,9 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     // Reading it through the org-scoped `rw` meant a bound org admin was shown an empty override list
     // AND lost the operator's corrections from `effective` — the price their runs are actually billed
     // at, reported as the shipped default. Measured: operator sets x/y to 9, bound admin sees neither.
-    const rootJ = rawReader as Partial<Journal> & JournalReader;
-    const doc = (await rootJ.get!(PRICING_KEY)) as PricingDoc | undefined;
+    // B2: the store's port is read from the host's own journal (`rawReader` may be a Proxy, which carries none).
+    const rootJ = rawReaderIn as unknown as Journal;
+    const doc = await readPricing(rootJ);
     return c.json({
       version: doc?.version ?? 0,
       overrides: doc?.models ?? {},
@@ -4764,7 +4825,8 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
         clean[id].cachedInputPer1M = cached;
       }
     }
-    const prev = (await rw.get!(PRICING_KEY)) as PricingDoc | undefined;
+    // The root's document (the caller is an unbound platform operator, checked above).
+    const prev = await readPricing(rawReaderIn as unknown as Journal);
     if (body.ifVersion != null) {
       const current = prev?.version ?? 0;
       if (body.ifVersion !== current) {
@@ -4780,7 +4842,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       updatedAt: Date.now(),
       ...(body.replace ? { replace: true } : {}),
     };
-    await rw.put!(PRICING_KEY, doc);
+    await writePricing(rawReaderIn as unknown as Journal, doc);
     // The VALUES, not just the model names. A price is a spend ceiling: taking gpt-4o to $0.0001
     // effectively turns maxCostUsd off for it, and a record saying only "gpt-4o changed" cannot tell
     // an auditor whether that happened. Before/after per model, so the record answers the question it
@@ -4938,7 +5000,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
 
   // ── Agent approval registry (governance) ────────────────────────────────────────────────────
   // @gnldev/server RECORDS each `config.agents` entry (fingerprinted) into the ROOT journal at its own
-  // boot — Studio only EXPOSES those same `__agent_registry__:<name>` records for review/approve/block;
+  // boot — Studio only EXPOSES those same `registry:agent` store records for review/approve/block;
   // it never computes a fingerprint itself (the playground runner is duck-typed via StudioAgentRunner
   // and doesn't carry the real AgentConfig — see its JSDoc above). Platform-level (never per-org, same
   // as /organizations) → gated by requirePlatformAdmin regardless of the org middleware.
@@ -4947,7 +5009,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     { const denied = requirePlatformAdmin(c, 'an org-bound identity cannot view the agent registry (operator required)'); if (denied) return denied; }
     if (!writable) return c.json([]);
     try {
-      return c.json(await listAgentRegistry(rawReader as unknown as Journal));
+      return c.json(await listAgentRegistry(rawReaderIn as unknown as Journal));
     } catch (e: any) {
       return c.json({ error: String(e?.message ?? e) }, 501);
     }
@@ -4960,7 +5022,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const name = decodeURIComponent(c.req.param('name'));
     const parsedBody = await jsonBody(c); if (!parsedBody.ok) return parsedBody.response;
     const body = parsedBody.value as { note?: string };
-    const rec = await approveAgent(rawReader as unknown as Journal, name, actorOf(c), body.note);
+    const rec = await approveAgent(rawReaderIn as unknown as Journal, name, actorOf(c), body.note);
     await audit(c, 'agent.approve', name, body.note !== undefined ? { note: body.note } : undefined);
     return c.json({ ok: true, record: rec });
   });
@@ -4972,7 +5034,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const name = decodeURIComponent(c.req.param('name'));
     const parsedBody = await jsonBody(c); if (!parsedBody.ok) return parsedBody.response;
     const body = parsedBody.value as { note?: string };
-    const rec = await blockAgent(rawReader as unknown as Journal, name, actorOf(c), body.note);
+    const rec = await blockAgent(rawReaderIn as unknown as Journal, name, actorOf(c), body.note);
     await audit(c, 'agent.block', name, body.note !== undefined ? { note: body.note } : undefined);
     return c.json({ ok: true, record: rec });
   });
@@ -5154,9 +5216,12 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const resolvedMemory = memoryFor(c);
     if (!resolvedMemory?.deleteThread) return c.json({ error: 'deleteThread is not supported' }, 501);
     try {
+      const threadId = decodeURIComponent(c.req.param('id'));
+      // The thread's owner, read from its row before the deletion takes it (the line is about that person).
+      const owner = (await threadOwnerOf(scopedStoreNow() as unknown as Journal, undefined, threadId)).owner;
       // Takes the thread's runs with it (`AgentMemory.deleteThread` → `purgeThread`, @gnldev/durable's model).
-      await resolvedMemory.deleteThread(decodeURIComponent(c.req.param('id')));
-      await audit(c, 'thread.delete', decodeURIComponent(c.req.param('id')));
+      await resolvedMemory.deleteThread(threadId);
+      await audit(c, 'thread.delete', threadId, undefined, undefined, owner !== undefined ? { subjectId: owner } : {});
       return c.json({ ok: true });
     } catch (e) {
       // A run on the thread is still writing: nothing was deleted. Matched by name, as every typed error
@@ -6071,16 +6136,16 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     return c.json({ ok: true, deleted });
   });
 
-  // ── Scheduler (@gnldev/scheduler trigger introspection): the journal is READ-ONLY, it needs NO separate
-  // running scheduler instance (see @gnldev/scheduler's `listTriggers` — reads the SAME sched:def:/
-  // sched:state:/sched:fail: keys as pollScheduler, never MUTATES any state). Returns an empty list if
-  // the journal isn't writable + doesn't support listKeys (or the host doesn't use @gnldev/scheduler at all) (same pattern as queue/jobs).
+  // ── Scheduler (@gnldev/scheduler trigger introspection): a READ of the store's trigger rows, it needs NO separate
+  // running scheduler instance (see @gnldev/scheduler's `listTriggers` — the SAME `triggers` rows pollScheduler
+  // fires, never MUTATED here). Returns an empty list if the journal isn't writable, or the host doesn't use
+  // @gnldev/scheduler at all (its tables were never created; the read creates none).
   /*
    * TWO OF ITS FIELDS ARE NOT CONFIGURATION, and they are the same two the dead-letter route gates.
    * `TriggerInfo.input` is the scheduled workflow's own argument, verbatim — the exact analogue of
    * `StudioDeadEvent.payload`, and per-customer whenever a trigger is. `TriggerInfo.lastError` is
-   * `String(err?.message ?? err)` from the host's own workflow (@gnldev/scheduler writes it to
-   * `sched:fail:<id>`), which ran ON that input, so it can quote it the same way a handler's does.
+   * `String(err?.message ?? err)` from the host's own workflow (the trigger row's `last_error`), which
+   * ran ON that input, so it can quote it the same way a handler's does.
    *
    * This route used to return `listTriggers()` VERBATIM under `catalog:read` alone. Gating the event
    * body while a scheduled body walked out of the next endpoint would be a patch, not a rule — the
@@ -6093,8 +6158,13 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
    */
   app.get('/scheduler/triggers', async (c) => {
     if (!(await allowP(c.req.raw, 'catalog:read'))) return deny(c.req.raw, 'read');
-    if (!writable || typeof rw.get !== 'function') return c.json([]);
-    const triggers = await listTriggers(rw as unknown as Journal);
+    if (!writable) return c.json([]);
+    // The store-made object (its port): the bridge `reader` and the `asReaderJournal` Proxy carry none.
+    // Triggers live in the root (the poller reads them there) and the store lists them fleet-wide: an organization's
+    // request sees its own (`orgId`), never another's; the root sees them all, as the root journal's listing did.
+    const org = orgALS.getStore();
+    const all = await listTriggers(storeSource as Journal);
+    const triggers = org === undefined ? all : all.filter((t) => t.orgId === org);
     if (await allowP(c.req.raw, 'payloads:read')) return c.json(triggers);
     return c.json(triggers.map(({ input: _input, lastError, ...rest }) => ({
       ...rest,
@@ -6206,7 +6276,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   // counterpart of the agent fork (forkRun) — "what-if" analysis that can't be copied without a journal.
   app.post('/workflows/:name/runs/:id/fork', async (c) => {
     if (!(await allow(c.req.raw, 'write'))) return deny(c.req.raw, 'write');
-    if (!writable) return c.json({ error: 'fork requires a writable journal (listKeys)' }, 501);
+    if (!writable) return c.json({ error: 'wf run fork requires a store (the host gave Studio no store)' }, 501);
     const name = decodeURIComponent(c.req.param('name'));
     const src = decodeURIComponent(c.req.param('id'));
     const parsedBody = await jsonBody(c); if (!parsedBody.ok) return parsedBody.response;
@@ -6223,38 +6293,23 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
 
     const upto = Math.max(0, Math.min(body.upto ?? stepIds.length, stepIds.length));
     const keep = new Set(stepIds.slice(0, upto));
-    // The fork is BORN its source's — its id admitted and its owner record written before a single row
-    // is copied (the engine's `beginFork`, the birth every fork path takes). A copy with no owner record
-    // read as an ownerless run: nobody's to continue but staff's, and never the source owner's. The id is
-    // the engine's to build: a fork of a workflow tool's run (`wf:<p>:<c>`) keeps a family only the
-    // engine may begin.
-    const source = await runOwnerOf(rw as Journal, src);
-    if (source.state === 'unreadable') throw source.error;
-    if (source.state === 'missing') return c.json({ error: `run '${src}' not found` }, 404);
-    const dst = await beginFork(rw as Journal, src, body.newRunId, { workflow: name, forkedFrom: src });
-    const prefix = runRecordPrefix(src, 'wf');
-    const keys = await rw.listKeys!(prefix).catch(() => [] as string[]);
-    let copied = 0;
-    // Composite sub-keys travel with their step (foreach[0], loop#2, nested:child …); which keys those
-    // are is the engine's rule, pinned (`forkedWorkflowStepKeys`), not decided here.
-    // Asked twice, as the engine does: a listed key holding nothing is not a record, and a fallback
-    // marker whose output is gone must stay behind.
-    const held = new Map<string, unknown>();
-    for (const rest of forkedWorkflowStepKeys(keys.map((k) => k.slice(prefix.length)), stepIds, keep)) {
-      const v = await rw.get!(prefix + rest);
-      if (v !== undefined) held.set(rest, v);
-    }
-    for (const rest of forkedWorkflowStepKeys(held.keys(), stepIds, keep)) {
-      await rw.put!(runRecordKey(dst, 'wf', rest), held.get(rest));
-      copied++;
-    }
+    // On the store (B8, "fork a workflow run from Studio"): the source (a run of another kind is not found), the fork
+    // BORN its source's (its id the caller's or the engine's pick, through the run-id gate) before a single row is
+    // copied, then each kept step's rows (its nested, parallel, branch, loop and foreach rows with it; no counter, no
+    // claim). Through the request's store-made view (its organization).
+    const r = await forkWorkflowRunFromStudio(scopedStoreNow() as unknown as Journal, {
+      sourceRunId: src, workflowName: name, keptStepIds: [...keep], topLevelStepIds: stepIds, ...(body.newRunId !== undefined ? { newRunId: body.newRunId } : {}),
+    });
+    if (r.outcome === 'not-found') return c.json({ error: `run '${src}' not found` }, 404);
+    const dst = r.newRunId;
+    const copied = r.copied;
     await audit(c, 'fork', src, { workflow: name, upto, newRunId: dst });
     return c.json({ ok: true, newRunId: dst, copied, keptSteps: [...keep] });
   });
 
   app.post('/workflows/:name/run-stream', async (c) => {
     if (!(await allow(c.req.raw, 'write'))) return deny(c.req.raw, 'write');
-    if (!rw.listKeys || !rw.get) return c.json({ error: 'streaming requires a writable journal (listKeys+get)' }, 501);
+    if (!writable) return c.json({ error: 'streaming requires a store (the host gave Studio no store)' }, 501);
     const name = decodeURIComponent(c.req.param('name'));
     const parsedBody = await jsonBody(c); if (!parsedBody.ok) return parsedBody.response;
     const body = parsedBody.value as { input?: unknown; runId?: string };
@@ -6281,22 +6336,19 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       return c.json({ error: `workflow '${name}' not found` }, 404);
     }
 
-    const pre = runRecordPrefix(runId, 'wf');
-    const jkeys = rw.listKeys.bind(rw);
-    const jget = rw.get.bind(rw);
+    // The run's recorded steps are its rows on the store (B8), read through the request's store-made view (taken here,
+    // in the request's scope, before the stream's callback runs).
+    const view = scopedStoreNow();
     const start = begin;
     return sseResponse(c, async (stream) => {
       await stream.writeSSE({ event: 'start', data: JSON.stringify({ runId }) });
       const seen = new Set<string>();
       const emitNew = async () => {
-        const keys = await jkeys(pre).catch(() => [] as string[]);
-        for (const k of keys) {
-          if (seen.has(k)) continue;
-          seen.add(k);
-          const stepId = k.slice(pre.length);
-          if (!isWorkflowStepKey(stepId)) continue;
-          const output = decodeStepRecord(await jget(k).catch(() => undefined));
-          await stream.writeSSE({ event: 'step', data: JSON.stringify({ stepId, output, ts: Date.now() }) });
+        const rows = await listWorkflowStepRows(view, runId).catch(unlessPortMissing<{ stepId: string; output: unknown; at: number }[]>([]));
+        for (const r of rows) {
+          if (seen.has(r.stepId)) continue;
+          seen.add(r.stepId);
+          await stream.writeSSE({ event: 'step', data: JSON.stringify({ stepId: r.stepId, output: r.output, ts: Date.now() }) });
         }
       };
       let settled = false;
@@ -6317,18 +6369,14 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   // The status of a workflow RUN (step outputs + suspend, from the journal) — open a past run / replay.
   app.get('/workflows/run/:runId', async (c) => {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
-    if (!rw.listKeys || !rw.get) return c.json({ error: 'wf run state requires listKeys+get' }, 501);
+    if (!writable) return c.json({ error: 'wf run state requires a store (the host gave Studio no store)' }, 501);
     const runId = decodeURIComponent(c.req.param('runId'));
-    const pre = runRecordPrefix(runId, 'wf');
-    const keys = await rw.listKeys(pre);
-    const steps: { stepId: string; output: unknown }[] = [];
-    let suspend: unknown = null;
-    for (const k of keys) {
-      const stepId = k.slice(pre.length);
-      const v = await rw.get(k);
-      if (stepId === '_suspend') suspend = v;
-      else if (isWorkflowStepKey(stepId)) steps.push({ stepId, output: decodeStepRecord(v) });
-    }
+    // On the store (B8): the run's recorded steps in the order they were written, and its suspend when its status is
+    // `suspended` (the step, the waitId and the reason it suspended with).
+    const view = scopedStoreNow();
+    const steps = (await listWorkflowStepRows(view, runId)).map((r) => ({ stepId: r.stepId, output: r.output }));
+    const st = await workflowRunStatusOf(view, runId);
+    const suspend = st?.status === 'suspended' ? { stepId: st.stepId, waitId: st.waitId, reason: st.reason } : null;
     return c.json({ runId, steps, suspended: !!suspend, suspend });
   });
 
@@ -6336,55 +6384,40 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   // Extracts `wf-<name>-` prefixed runIds from the journal (pure-wf runs don't land in listRuns → listKeys).
   app.get('/workflows/:name/runs', async (c) => {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
-    if (!rw.listKeys || !rw.get) return c.json({ error: 'wf run listing requires listKeys+get' }, 501);
+    if (!writable) return c.json({ error: 'wf run listing requires a store (the host gave Studio no store)' }, 501);
     const name = decodeURIComponent(c.req.param('name'));
     const limit = Math.max(1, Math.min(500, Number(c.req.query('limit')) || 100));
     const prefix = `wf-${name}-`;
     // Disambiguate sibling workflow prefix collisions (wf-order-… ⊃ wf-order-fulfillment-…).
     const siblings = gnl?.listWorkflows ? (await gnl.listWorkflows()).map((w) => w.name) : [];
     const longerSibs = siblings.filter((s) => s !== name && s.startsWith(name + '-'));
-    const keys = await rw.listKeys(prefix);
-    const byRun = new Map<string, { steps: Set<string>; suspend: boolean }>();
-    for (const k of keys) {
-      const sep = k.indexOf(':wf:');
-      if (sep < 0) continue;
-      const runId = k.slice(0, sep);
+    // On the store (B8): the scope's workflow runs (each with its status) whose id is this workflow's `wf-<name>-…`,
+    // each with its recorded steps counted.
+    const view = scopedStoreNow();
+    const { items } = await listWorkflowRunRows(view);
+    const runs: { runId: string; startedAt?: number; steps: number; status: 'completed' | 'suspended'; suspended: boolean }[] = [];
+    for (const r of items) {
+      const runId = r.runId;
       if (!runId.startsWith(prefix)) continue;
       if (longerSibs.some((s) => runId.startsWith(`wf-${s}-`))) continue;
-      const rest = k.slice(sep + ':wf:'.length);
-      let e = byRun.get(runId);
-      if (!e) { e = { steps: new Set(), suspend: false }; byRun.set(runId, e); }
-      if (rest === '_suspend') e.suspend = true;
-      else if (isWorkflowStepKey(rest)) e.steps.add(rest);
-    }
-    const runs: { runId: string; startedAt?: number; steps: number; status: 'completed' | 'suspended'; suspended: boolean }[] = [];
-    for (const [runId, e] of byRun) {
-      let status: 'completed' | 'suspended' = 'completed';
-      if (e.suspend) {
-        // _suspend is sticky: if the suspended step's output now exists, the run was resumed and completed.
-        const s = (await rw.get(runRecordKey(runId, 'wf', '_suspend')).catch(() => null)) as { stepId?: string } | null;
-        status = s?.stepId && e.steps.has(s.stepId) ? 'completed' : 'suspended';
-      }
+      const n = (await listWorkflowStepRows(view, runId)).length;
+      const status: 'completed' | 'suspended' = r.status === 'suspended' ? 'suspended' : 'completed';
       const tail = runId.slice(prefix.length);
-      runs.push({ runId, startedAt: /^\d+$/.test(tail) ? Number(tail) : undefined, steps: e.steps.size, status, suspended: status === 'suspended' });
+      runs.push({ runId, startedAt: /^\d+$/.test(tail) ? Number(tail) : undefined, steps: n, status, suspended: status === 'suspended' });
     }
     runs.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0) || (a.runId < b.runId ? 1 : -1));
     return c.json(runs.slice(0, limit));
   });
 
   /**
-   * P0.4 the suspended/completed/canceled workflow-run REGISTRY query — every run
-   * (code OR managed) in ONE `wfrun:` prefix scan. Deliberately reimplemented INLINE against `rw` rather
-   * than importing @gnldev/workflow's `listWorkflowRuns`: the studio CORE stays decoupled from @gnldev/workflow
-   * (see WorkflowLike/managed-workflow.ts — only the optional `./workflow` compiler subpath depends on
-   * it), and `rw` here already goes through the org-scoped ALS bridge on GET (same isolation guarantee
-   * every other listKeys-based route in this file gets — see `reader`'s `scopedNow()` above). The
-   * `wfrun:<runId>` key shape is a documented contract of @gnldev/workflow's workflow.ts (statusKey),
-   * stable to read directly without importing the package.
+   * P0.4 the suspended/completed/canceled workflow-run query — every workflow run (code OR managed) of the request's
+   * scope, by its status on the store (B8: "a workflow's status by `runs_kind`"), in the runs' birth order, newest
+   * first. Read through the request's store-made view (its organization), as every store read here; the studio CORE
+   * stays decoupled from @gnldev/workflow (the store's doors are @gnldev/durable's).
    */
   app.get('/workflows/runs', async (c) => {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
-    if (!rw.listKeys || !rw.get) return c.json({ error: 'workflow run listing requires listKeys+get' }, 501);
+    if (!writable) return c.json({ error: 'wf run listing requires a store (the host gave Studio no store)' }, 501);
     const statusRaw = c.req.query('status');
     if (statusRaw != null && statusRaw !== 'suspended' && statusRaw !== 'completed' && statusRaw !== 'canceled') {
       return c.json({ error: `invalid status '${statusRaw}' (expected 'suspended', 'completed', or 'canceled')` }, 400);
@@ -6393,7 +6426,6 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       runId: string; status: string; stepId?: string; waitId?: string; reason?: unknown; updatedAt: number;
       workflowName?: string; workKey?: string;
     };
-    const keys = await rw.listKeys('wfrun:');
     const limitRaw = c.req.query('limit');
 
     /**
@@ -6415,20 +6447,12 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
      * anahtar başına döngü YOK" çivisi eksiksiz duruyor), ve okuma başarısızsa satır adsız döner:
      * fail-open, çünkü bir etiket yüzünden gelen kutusu boş kalmaz.
      */
-    // Bound here rather than read inside the closure: the route's own `if (!rw.get) → 501` guard
-    // narrows the optional away at THIS statement, and a nested arrow would lose that narrowing.
-    const getOne = rw.get.bind(rw);
     const withRecordedName = async (rows: WfRunRow[]): Promise<WfRunRow[]> => {
       const need = rows.filter((r) => r.runId && (!r.workflowName || !r.workKey));
       if (need.length === 0) return rows;
       type InputRec = { workflow?: unknown; workKey?: unknown } | undefined;
-      const keys = need.map((r) => runRecordKey(r.runId, 'input'));
-      let recs: InputRec[] = [];
-      try {
-        recs = typeof rw.getMany === 'function'
-          ? await rw.getMany<NonNullable<InputRec>>(keys)
-          : await Promise.all(keys.map((k) => (getOne(k) as Promise<InputRec>).catch(() => undefined)));
-      } catch { recs = []; }
+      // The run's record on the store (its `runs` row: the workflow's name, its work key), one read per unnamed row.
+      const recs: InputRec[] = await Promise.all(need.map((r) => (readRunInput(scopedStoreNow(), r.runId) as Promise<InputRec>).catch(unlessPortMissing<InputRec>(undefined))));
       const byRunId = new Map<string, InputRec>();
       need.forEach((r, i) => byRunId.set(r.runId, recs[i]));
       // A COPY, never a mutation: `r` may be the very object an adapter handed back from its own
@@ -6445,92 +6469,37 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       });
     };
 
+    const status = statusRaw as 'suspended' | 'completed' | 'canceled' | undefined;
     // API-03: `limit` omitted → the legacy flat-array contract, UNCHANGED (older callers — e.g.
     // packages/server — never send `limit` and must keep getting a bare array back).
     if (limitRaw === undefined) {
-      const out: WfRunRow[] = [];
-      for (const k of keys) {
-        const st = (await rw.get(k)) as WfRunRow | undefined;
-        if (st && (!statusRaw || st.status === statusRaw)) out.push(st);
-      }
-      out.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-      return c.json(await withRecordedName(out));
+      const { items } = await listWorkflowRunRows(scopedStoreNow(), status ? { status } : {});
+      return c.json(await withRecordedName(items));
     }
-
-    // API-03: `limit` given → a paged `{items,nextCursor}` envelope (same shape GET /runs above uses)
-    // AND a bounded scan. This route used to `get` EVERY `wfrun:*` key on every poll regardless of how
-    // few rows the caller actually wanted (Workflows.tsx refetches it repeatedly for the suspended-runs
-    // inbox) — a 20k-run registry meant ~20k reads just to show 3 suspended rows. `listKeys` returns keys
-    // oldest-first (created_at ASC — see journal.ts/postgres-storage.ts), so reversing gives newest-first;
-    // `cursor` is an offset into that reversed order, and the scan stops as soon as `limit` matches are
-    // found (the `status` filter still can't be pushed into the key shape itself, so this is the cheapest
-    // bound available without changing the `wfrun:` record format).
+    // API-03: `limit` given → a paged `{items,nextCursor}` envelope (same shape GET /runs above uses); the page is the
+    // store's (`cursor` an offset into the newest-first order).
     const limit = Math.min(Math.max(Math.floor(Number(limitRaw)) || 0, 1), 500);
     const start = Math.max(Math.floor(Number(c.req.query('cursor'))) || 0, 0);
-    const window = [...keys].reverse().slice(start);
-
-    const out: WfRunRow[] = [];
-    let scanned = 0;
-    if (typeof rw.getMany === 'function') {
-      // ONE batched round-trip for the whole remaining window instead of a `get` call per key (same
-      // pattern as /metrics/runs above) — the early exit below still keeps the RESPONSE bounded even
-      // though the batch itself already happened.
-      const values = await rw.getMany<WfRunRow>(window);
-      for (; scanned < values.length; scanned++) {
-        const st = values[scanned];
-        if (st && (!statusRaw || st.status === statusRaw)) out.push(st);
-        if (out.length >= limit) { scanned++; break; }
-      }
-    } else {
-      for (; scanned < window.length; scanned++) {
-        const st = (await rw.get(window[scanned]!)) as WfRunRow | undefined;
-        if (st && (!statusRaw || st.status === statusRaw)) out.push(st);
-        if (out.length >= limit) { scanned++; break; }
-      }
-    }
-    out.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-    const nextCursor = scanned < window.length ? String(start + scanned) : undefined;
-    return c.json({ items: await withRecordedName(out), nextCursor });
+    const page = await listWorkflowRunRows(scopedStoreNow(), { ...(status ? { status } : {}), limit, cursor: start });
+    return c.json({ items: await withRecordedName(page.items), nextCursor: page.nextCursor !== undefined ? String(page.nextCursor) : undefined });
   });
 
   /**
-   * D3-A durably cancels a workflow run — studio's counterpart of
-   * @gnldev/server's POST /workflows/runs/:id/cancel (P0.4). Reimplemented INLINE against `rw` rather than
-   * importing @gnldev/workflow's `cancelWorkflowRun` — same reason GET /workflows/runs above is inline
-   * (the studio CORE stays decoupled from @gnldev/workflow; only the optional `./workflow` compiler
-   * subpath depends on it). Writes the SAME two keys `cancelWorkflowRun` does: the per-run
-   * `${runId}:wf:_canceled` flag (checked by runResumable before every step — reaches a run in flight
-   * on ANOTHER worker at its next step boundary) and the `wfrun:<runId>` registry record with
-   * `status:'canceled'` (so it moves out of the suspended-runs inbox and GET /workflows/runs?status=canceled
-   * picks it up) — see workflow-p04.test.ts's own comment on this exact key shape. A run whose registry
-   * record already reports `completed` is a no-op (nothing left to cancel); visibility follows the SAME
-   * pattern GET /workflows/runs/:id (fork) uses elsewhere: EITHER the registry record OR the `_suspend`
-   * marker must exist, otherwise this is a cross-org/nonexistent runId → 404 (no existence leak).
+   * D3-A durably cancels a workflow run — studio's counterpart of @gnldev/server's POST /workflows/runs/:id/cancel
+   * (P0.4), on the store (B8, "cancel a workflow run from Studio"): VISIBLE when the run has a status, or a wait not
+   * yet ahead of it, in the request's scope (else 404, no existence leak); a `completed` run is a no-op; otherwise the
+   * run's cancel (its flag, checked by runResumable before every step — reaching a run in flight on ANOTHER worker at
+   * its next step boundary — the cancel of the runs it delegated to, its ending) and its status `canceled`.
    */
   app.post('/workflows/runs/:id/cancel', async (c) => {
     if (!(await allow(c.req.raw, 'write'))) return deny(c.req.raw, 'write');
-    if (!writable || typeof rw.get !== 'function' || typeof rw.put !== 'function') {
-      return c.json({ error: 'workflow cancel requires a writable journal (listKeys+get+put)' }, 501);
-    }
+    // A reader with no store behind it cannot cancel: 501, as the other workflow-run routes answer.
+    if (!writable) return c.json({ error: 'wf run cancel requires a store (the host gave Studio no store)' }, 501);
     const runId = decodeURIComponent(c.req.param('id'));
-    const statusKey = `wfrun:${runId}`;
-    const existing = (await rw.get!(statusKey).catch(() => undefined)) as
-      { status?: string; stepId?: string; waitId?: string } | undefined;
-    const visible = existing !== undefined || (await rw.get!(runRecordKey(runId, 'wf', '_suspend')).catch(() => undefined)) !== undefined;
-    if (!visible) return c.json({ error: `workflow run '${runId}' not found` }, 404);
-    if (existing?.status === 'completed') {
-      await audit(c, 'workflow.cancel', runId, { cancelled: false });
-      return c.json({ ok: true, cancelled: false, note: 'run already completed' });
-    }
-    const now = Date.now();
-    await rw.put!(runRecordKey(runId, 'wf', '_canceled'), { at: now });
-    await rw.put!(statusKey, {
-      runId, status: 'canceled', updatedAt: now,
-      ...(existing?.stepId ? { stepId: existing.stepId } : {}),
-      ...(existing?.waitId ? { waitId: existing.waitId } : {}),
-    });
-    await audit(c, 'workflow.cancel', runId, { cancelled: true });
-    return c.json({ ok: true, cancelled: true });
+    const r = await cancelWorkflowRunFromStudio(scopedStoreNow(), runId);
+    if (r.outcome === 'not-found') return c.json({ error: `workflow run '${runId}' not found` }, 404);
+    await audit(c, 'workflow.cancel', runId, { cancelled: r.cancelled });
+    return c.json(r.cancelled ? { ok: true, cancelled: true } : { ok: true, cancelled: false, note: 'run already completed' });
   });
 
   // ── Workflow CRUD (managed; if wfStoreSource exists) ─────────────────────────

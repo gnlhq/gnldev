@@ -7,7 +7,7 @@
  * than a check, so a route that forgets to ask still gets nothing foreign — the reader it holds cannot
  * produce it.
  *
- * OWNERLESS IS FAIL-CLOSED. A run with no `resourceId` in its `:input`, or a thread whose store cannot
+ * OWNERLESS IS FAIL-CLOSED. A run whose store row names no end user, or a thread whose store cannot
  * say who owns it (`getThreadResource` absent), belongs to nobody the view can prove is this user, so
  * it is not this user's. That is the difference from the gates, which pass on an unknown owner — and
  * the reason an operator-started run was readable by any end user who guessed its id.
@@ -25,19 +25,17 @@
  *
  * Staff never get this view: operators work across their scope by design.
  */
-import { leafSuffix } from './run-id-grammar.js';
-import { runRecordKey } from './run-id-grammar.js';
 import type { Journal, JournalReader, RunSummary } from './journal.js';
 import type { Memory } from './memory.js';
-import { recordOwner, userIdOf, type SubjectViewBrand } from './run-identity.js';
+import { userIdOf, type SubjectViewBrand } from './run-identity.js';
+import { storeRunOwnerOf } from './store-run-view.js';
+import { StoreValueError } from './store/errors.js';
 import { threadOwnerOf } from './thread-owner.js';
 import { isOrganizationKey } from './organization.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { SUBJECT_JOURNAL_NAMES, SUBJECT_MEMORY_NAMES } from './option-names.js';
-import { hidingView, type Listed } from './journal-view.js';
-
-/** @gnldev/workflow's run registry: one `wfrun:<runId>` row per workflow run. */
-const WF_REGISTRY = 'wfrun:';
+import { hidingView } from './journal-view.js';
+import { linkMarkOf, linkPersonView } from './bundled-store.js';
 
 export interface SubjectViewOptions {
   /** The wrapped store is the unscoped root, which physically holds every organization's rows. */
@@ -71,14 +69,18 @@ export function withSubjectJournal<J extends Journal & Partial<JournalReader>>(j
   if (!subject) throw new Error('@gnldev/durable: withSubjectJournal needs a non-empty subject');
   const foreignKey = (key: string) => opts.root === true && isOrganizationKey(key);
   // ONE owner lookup per run for the view's lifetime (a view is built per request): the key rule
-  // below asks about every ':'-prefix of every key, and a 400-key listing used to cost 400×N reads.
-  // The record's owner is read by `recordOwner` (run-identity.ts) — the same reading, `_v` rule
-  // included, that `runOwnerOf` gives every gate: an unstamped record names nobody this view can trust.
+  // below asks about every ':'-prefix of every key. The owner is the STORE's (`storeRunOwnerOf`,
+  // store-run-view.ts — the same `runs` row `runOwnerOf` gives every gate); the journal no longer holds
+  // a run's `:input`. A store that cannot answer is 'error' (fail closed); a prefix no run can be named
+  // (the store refuses it as an id) is no run.
   const owners = new Map<string, Promise<{ owner: string | undefined } | undefined | 'error'>>();
   const inputOf = (runId: string) => {
     let p = owners.get(runId);
     if (!p) {
-      p = journal.get(runRecordKey(runId, 'input')).then((v) => (v === undefined ? undefined : { owner: userIdOf(recordOwner(v)) }), () => 'error' as const);
+      p = storeRunOwnerOf(journal, runId).then(
+        (o) => (o.state === 'missing' ? undefined : o.state === 'unreadable' ? ('error' as const) : { owner: userIdOf(o.owner) }),
+        (e) => (e instanceof StoreValueError ? undefined : ('error' as const)),
+      );
       owners.set(runId, p);
     }
     return p;
@@ -88,24 +90,14 @@ export function withSubjectJournal<J extends Journal & Partial<JournalReader>>(j
     return v === 'error' ? undefined : v?.owner;
   };
   const mine = async (runId: string) => !foreignKey(runId) && (await ownerOf(runId)) === subject;
-  // Every run `key` could belong to: each ':'-bounded prefix that has a frozen input. A registry row
-  // (`wfrun:<runId>`) is its run's, so it is read as if it were `<runId>:`.
-  // `listed`: a whole listing already in hand. A candidate run whose `:input` key falls inside the listed
-  // range EXISTS only if the listing holds that key — answered without a read, so a 400-key listing of
-  // one run costs one owner read, not one per key per ':'.
-  const inputsOf = new WeakMap<Listed, Set<string>>();
-  const listedInputs = (listed: Listed) => {
-    let set = inputsOf.get(listed);
-    if (!set) inputsOf.set(listed, (set = new Set(listed.keys.filter((k) => k.endsWith(leafSuffix('input'))).map((k) => k.slice(0, -leafSuffix('input').length)))));
-    return set;
-  };
-  const keyIsMine = async (key: string, listed?: Listed): Promise<boolean> => {
+  // Every run `key` could belong to: each ':'-bounded prefix the store holds a run row for. (A workflow run's status is
+  // its run's row on the store, read through this view's person port, B8: no `wfrun:` key is written.)
+  const keyIsMine = async (key: string): Promise<boolean> => {
     if (foreignKey(key)) return false;
-    const base = key.startsWith(WF_REGISTRY) ? `${key.slice(WF_REGISTRY.length)}:` : key;
+    const base = key;
     let claimed = false;
     for (let i = base.indexOf(':'); i > 0; i = base.indexOf(':', i + 1)) {
       const runId = base.slice(0, i);
-      if (listed && runRecordKey(runId, 'input').startsWith(listed.prefix) && !listedInputs(listed).has(runId)) continue;
       const input = await inputOf(runId);
       if (input === 'error') return false;
       if (input === undefined) continue;
@@ -114,23 +106,30 @@ export function withSubjectJournal<J extends Journal & Partial<JournalReader>>(j
     }
     return claimed;
   };
-  const visible = (r: RunSummary) => r.resourceId === subject && !foreignKey(r.runId);
+  // A listing's summary does not carry its owner (the journal no longer holds `:input`): each listed run
+  // is kept only when the store says it is this user's.
+  const visible = async (runs: RunSummary[]) => {
+    const out: RunSummary[] = [];
+    for (const r of runs) if (await mine(r.runId)) out.push(r);
+    return out;
+  };
   // Every read by key follows `keyIsMine` (journal-view.ts); the reads by run are answered here.
-  return hidingView(journal, {
-    hides: async (key, listed) => !(await keyIsMine(key, listed)),
+  const out = hidingView(journal, {
+    hides: async (key) => !(await keyIsMine(key)),
     hidesPrefix: foreignKey,
-    // The brand: decisions (run-identity.ts, cancelWorkflowRun) refuse a view at runtime too.
-    marks: { __gnlSubjectView: true },
+    // The brand: decisions (run-identity.ts, cancelWorkflowRun) refuse a view at runtime too. The link's own
+    // property is the source's (a Proxy must report it as its target does); the port is the view's own (below).
+    marks: { __gnlSubjectView: true, ...linkMarkOf(journal) },
     runs: {
       readRun: journal.readRun ? async (runId: string) => ((await mine(runId)) ? journal.readRun!(runId) : []) : undefined,
       readRunStats: journal.readRunStats
         ? async (runId: string) => ((await mine(runId)) ? journal.readRunStats!(runId) : { entries: 0, bytes: 0 })
         : undefined,
-      listRuns: journal.listRuns ? async () => (await journal.listRuns!()).filter(visible) : undefined,
+      listRuns: journal.listRuns ? async () => visible(await journal.listRuns!()) : undefined,
       listRunsPaged: journal.listRunsPaged
         ? async (q?: Parameters<NonNullable<JournalReader['listRunsPaged']>>[0]) => {
             const page = await journal.listRunsPaged!({ ...q, resourceId: subject });
-            return { ...page, items: page.items.filter(visible) };
+            return { ...page, items: await visible(page.items) };
           }
         : undefined,
       // A count across every owner is exactly what this view withholds — and so is a feed of every
@@ -138,9 +137,12 @@ export function withSubjectJournal<J extends Journal & Partial<JournalReader>>(j
       countRunsByStatus: undefined,
       countRuns: undefined,
       listRunsChangedSince: undefined,
-      listStaleRuns: undefined,
     },
   }) as J & SubjectViewBrand;
+  // The store's reads through this view are the PERSON view's (`personView`): only this subject's runs, so a run
+  // of another person reads as absent, never as a refusal for want of a port.
+  linkPersonView(out, journal, subject, { root: opts.root === true });
+  return out;
 }
 
 export function withSubjectMemory<M extends Memory>(memory: M, subject: string, opts: SubjectMemoryOptions): M {
@@ -166,6 +168,10 @@ export function withSubjectMemory<M extends Memory>(memory: M, subject: string, 
       ((await mine(threadId)) ? memory.getMessages(threadId, o?.resourceId !== undefined ? { ...o, resourceId: subject } : o) : []),
     getWorkingMemory: memory.getWorkingMemory
       ? async (threadId: string) => ((await mine(threadId)) ? memory.getWorkingMemory!(threadId) : undefined)
+      : undefined,
+    // The paged reader too (`Memory.getMessagesPage`): another person's thread reads as empty, as `getMessages` does.
+    getMessagesPage: memory.getMessagesPage
+      ? async (threadId: string, o?: Parameters<NonNullable<Memory['getMessagesPage']>>[1]) => ((await mine(threadId)) ? memory.getMessagesPage!(threadId, o) : { items: [] })
       : undefined,
     listThreads: async () => own(),
     listAllThreads: async () => own(),

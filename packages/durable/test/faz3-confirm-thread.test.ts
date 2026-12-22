@@ -9,13 +9,35 @@
 // 4) toolPolicy 'strict-critical': a side-effect tool without recover() OR idempotencyKey is refused
 //    before the run starts; either one satisfies it.
 // 5) purgeThread sweeps the thread's `xthr:` dedup state (records + markers die WITH the thread).
+import { windowCountOnStore, windowScopesOnStore } from './store-window-rows.js';
 import { describe, it, expect, vi } from 'vitest';
 import { stepCountIs } from 'ai';
 import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { scopeOf } from '../src/store-scope.js';
+import { engineOf } from '../src/store/port.js';
+import type { SqlEngine } from '../src/store/sql-dialect/dialect.js';
 import { runDurable } from '../src/run.js';
 import { mintCallId } from '../src/call-identity.js';
 import { purgeThread } from '../src/retention.js';
+import { readToolEntry } from './store-seed.js';
+import { ageSideRows } from './store-side-rows.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
+
+/**
+ * Withdraws the approval a person gave to a run's questions: each answered question goes back to pending, its answer columns
+ * cleared (the store's `questions` rows, what a journaled approval record was). Returns how many answers it took back.
+ */
+async function withdrawApprovals(journal: object, runId: string): Promise<number> {
+  const s = await scopeOf(journal, 'withdrawApprovals');
+  const e = engineOf(s.store) as SqlEngine;
+  if (e.family !== 'sql') throw new Error('withdrawApprovals: a SQL store only');
+  const d = e.dialect;
+  const r = await e.query(
+    `UPDATE ${d.table('questions')} SET status = 'pending', answer_decision = NULL, answered_by = NULL, answered_as = NULL, answer = NULL, answer_request_hash = NULL, answer_grants = NULL, answered_at = NULL WHERE org_id = $1 AND run_id = $2 AND answer_decision IS NOT NULL`,
+    [s.at.orgId ?? '', runId],
+  );
+  return r.rowCount ?? 0;
+}
 
 const chargeModel = (callId = 'call-c', args: unknown = { amount: 50 }) => () =>
   createMockModel(async ({ prompt }: any) =>
@@ -44,13 +66,13 @@ describe('FAZ-3 confirm gate', () => {
     const mk = chargeModel();
     await runDurable(baseOpts(journal, 'cf1', { model: mk(), tools }) as any);
     expect(counter.n).toBe(0); // suspended BEFORE the effect
-    const rec = await journal.get<any>(runKeys.tool('cf1', mintCallId('call-c', 'cf1', 0, 0)));
+    const rec = await readToolEntry(journal, 'cf1', runKeys.tool('cf1', mintCallId('call-c', 'cf1', 0, 0)));
     expect(rec.status).toBe('suspended');
     expect(rec.output.__gnl_suspend.reason).toBe('charge 50 — confirm?'); // args-derived reason
 
     await runDurable(baseOpts(journal, 'cf1', { model: mk(), tools, approvals: { 'call-c': true } }) as any);
     expect(counter.n).toBe(1); // approval executes exactly once
-    expect((await journal.get<any>(runKeys.tool('cf1', mintCallId('call-c', 'cf1', 0, 0)))).status).toBe('succeeded');
+    expect((await readToolEntry(journal, 'cf1', runKeys.tool('cf1', mintCallId('call-c', 'cf1', 0, 0)))).status).toBe('succeeded');
 
     await runDurable(baseOpts(journal, 'cf1', { model: mk(), tools, approvals: { 'call-c': true } }) as any);
     expect(counter.n).toBe(1); // replay, not a re-execution
@@ -64,7 +86,7 @@ describe('FAZ-3 confirm gate', () => {
     await runDurable(baseOpts(journal, 'cf2', { model: mk(), tools }) as any); // suspends
     await runDurable(baseOpts(journal, 'cf2', { model: mk(), tools, approvals: { 'call-c': false } }) as any);
     expect(counter.n).toBe(0);
-    expect((await journal.get<any>(runKeys.tool('cf2', mintCallId('call-c', 'cf2', 0, 0)))).status).toBe('denied');
+    expect((await readToolEntry(journal, 'cf2', runKeys.tool('cf2', mintCallId('call-c', 'cf2', 0, 0)))).status).toBe('denied');
   });
 
   it('a pre-supplied approval does NOT skip the gate (d25 step 1: an answer needs a question): the call stops at its question, and the yes to THAT question runs it once', async () => {
@@ -107,7 +129,7 @@ describe("FAZ-3 idempotencyWindow: 'thread'", () => {
     await runDurable(baseOpts(journal, 'r3', { model: model('call-3')(), tools, threadId: 'th-B' }) as any);
     expect(counter.n).toBe(2);
     // The record lives under the thread key family (purgeThread's contract).
-    expect((await journal.listKeys('xthr:th-A:')).length).toBeGreaterThan(0);
+    expect(await windowCountOnStore(journal, { scopeKind: 'thread', scopeId: 'th-A' })).toBeGreaterThan(0);
   });
 
   it('missing threadId → LOUD warn + run-window fallback (still executes, still exactly-once per run)', async () => {
@@ -119,7 +141,7 @@ describe("FAZ-3 idempotencyWindow: 'thread'", () => {
       await runDurable(baseOpts(journal, 'r4', { model: model('call-4')(), tools }) as any); // no threadId
       expect(counter.n).toBe(1);
       expect(warn.mock.calls.some((c) => String(c[0]).includes('thread-scoped idempotencyWindow'))).toBe(true);
-      expect(await journal.listKeys('xthr:')).toEqual([]); // nothing landed in the thread family
+      expect(await windowScopesOnStore(journal, { scopeKind: 'thread' })).toEqual([]); // nothing landed in the thread family
     } finally {
       warn.mockRestore();
     }
@@ -130,9 +152,9 @@ describe("FAZ-3 idempotencyWindow: 'thread'", () => {
     const counter = { n: 0 };
     const tools = mkTools(counter);
     await runDurable(baseOpts(journal, 'r5', { model: model('call-5')(), tools, threadId: 'th-C' }) as any);
-    expect((await journal.listKeys('xthr:th-C:')).length).toBeGreaterThan(0);
+    expect(await windowCountOnStore(journal, { scopeKind: 'thread', scopeId: 'th-C' })).toBeGreaterThan(0);
     await purgeThread(journal, 'th-C');
-    expect(await journal.listKeys('xthr:th-C:')).toEqual([]);
+    expect(await windowScopesOnStore(journal, { scopeKind: 'thread', scopeId: 'th-C' })).toEqual([]);
     // After the purge the same thread may create again — the window died with the thread.
     await runDurable(baseOpts(journal, 'r6', { model: model('call-6')(), tools, threadId: 'th-C' }) as any);
     expect(counter.n).toBe(2);
@@ -158,7 +180,7 @@ describe('FAZ-3 thread-scoped duplicate marker', () => {
     // NEW run, NEW toolCallId, same thread + args ('call' mode) — the per-run marker is blind here.
     await runDurable(baseOpts(journal, 'd2', { model: model('call-b')(), tools, threadId: 'th-X', limits }) as any);
     expect(counter.n).toBe(1); // suspended, not re-fired
-    const rec = await journal.get<any>(runKeys.tool('d2', mintCallId('call-b', 'd2', 0, 0)));
+    const rec = await readToolEntry(journal, 'd2', runKeys.tool('d2', mintCallId('call-b', 'd2', 0, 0)));
     expect(rec.status).toBe('suspended');
     expect(rec.output.__gnl_suspend.reason).toContain('earlier in this conversation'); // d25 P5/16: was "thread 'th-X'"
     expect(rec.output.__gnl_suspend.reason).not.toContain('call-a'); // d25 P5/16: no internal id in the sentence
@@ -227,30 +249,31 @@ describe('FAZ-3 audit fixes', () => {
       },
     };
     const mk = chargeModel();
-    // approvalScope 'attempt': the approval is SPENT before the effect — the audit's exact
-    // scenario (a standing journaled approval would legitimately allow the ladder's retry instead).
-    const limits = { approvalScope: 'attempt' as const };
+    // The audit's exact scenario resumes with no live approval (a standing journaled approval would
+    // legitimately allow the ladder's retry instead). It was produced by `approvalScope: 'attempt'`, which
+    // is removed; the approval row is withdrawn by hand below instead.
+    const limits = {};
     await runDurable(baseOpts(journal, 'cf4', { model: mk(), tools, limits }) as any); // confirm suspends
     await runDurable(baseOpts(journal, 'cf4', { model: mk(), tools, limits, approvals: { [mintCallId('call-c', 'cf4', 0, 0)]: true } }) as any).catch(() => {});
     expect(counter.n).toBe(1);
-    const afterCrash = await journal.get<any>(runKeys.tool('cf4', mintCallId('call-c', 'cf4', 0, 0)));
+    const afterCrash = await readToolEntry(journal, 'cf4', runKeys.tool('cf4', mintCallId('call-c', 'cf4', 0, 0)));
     expect(afterCrash.status).toBe('failed'); // the crash window is RECORDED
 
     explode = false;
-    // Resume WITHOUT a live approval (spent): the old confirm arm overwrote 'failed' with a fresh
+    expect(await withdrawApprovals(journal, 'cf4'), 'setup: the person had answered the question').toBe(1);
+    // Resume WITHOUT a live approval: the old confirm arm overwrote 'failed' with a fresh
     // 'suspended' ("confirm before it RUNS" — hiding that it may HAVE run) and bypassed the ladder.
     await runDurable(baseOpts(journal, 'cf4', { model: mk(), tools, limits }) as any).catch(() => {});
-    const rec = await journal.get<any>(runKeys.tool('cf4', mintCallId('call-c', 'cf4', 0, 0)));
+    const rec = await readToolEntry(journal, 'cf4', runKeys.tool('cf4', mintCallId('call-c', 'cf4', 0, 0)));
     expect(rec.status).toBe('failed'); // NOT re-suspended over — the ladder (recover/approval) owns this state
     expect(counter.n).toBe(1); // and nothing re-fired
   });
 
   it('windowExpired decides by the STORAGE clock — both stamp and decision (K2 both ends)', async () => {
-    const base = new InMemoryJournal();
-    const clock = { t: 1_000_000 }; // storage clock, far from Date.now()
-    const journal: any = new Proxy(base, {
-      get: (t, p) => (p === 'now' ? async () => clock.t : (t as any)[p] instanceof Function ? (t as any)[p].bind(t) : (t as any)[p]),
-    });
+    // The marker's time is the STORE's clock, written on its row: the passage of time is written on that row (as the
+    // store's own tests age a row), and the wall clock plays no part in either decision.
+    const journal = new InMemoryJournal();
+    const marker = { kinds: ['dup'] as const, scopeKind: 'thread', scopeId: 'th-K2', toolName: 'sendMail' };
     const counter = { n: 0 };
     const tools = { sendMail: { sideEffect: true, execute: async () => { counter.n++; return { ok: 1 }; } } };
     const model = (callId: string) => () =>
@@ -259,14 +282,16 @@ describe('FAZ-3 audit fixes', () => {
     const limits = { sideEffectDuplicates: { action: 'block' as const, scope: 'thread' as const, ttlMs: 100 } };
 
     await runDurable(baseOpts(journal, 'w1', { model: model('call-a')(), tools, threadId: 'th-K2', limits }) as any);
-    expect(counter.n).toBe(1); // marker stamped at storage-clock 1_000_000
-    clock.t += 50; // inside the window by the STORAGE clock (wall clock has moved arbitrarily)
+    expect(counter.n).toBe(1); // marker stamped by the store's clock
+    expect(await ageSideRows(journal, marker, 50), 'setup: the marker is on the store').toBe(1);
+    // inside the window by the STORAGE clock (wall clock has moved arbitrarily)
     // Run() THROWS on a block (stream() masks it as a sentinel instead) — the rejection IS the assert.
     await expect(
       runDurable(baseOpts(journal, 'w2', { model: model('call-b')(), tools, threadId: 'th-K2', limits }) as any),
     ).rejects.toThrow(/duplicate blocked/);
     expect(counter.n).toBe(1); // still a duplicate
-    clock.t += 200; // past the window by the STORAGE clock
+    expect(await ageSideRows(journal, marker, 200)).toBe(1);
+    // past the window by the STORAGE clock
     await runDurable(baseOpts(journal, 'w3', { model: model('call-c')(), tools, threadId: 'th-K2', limits }) as any);
     expect(counter.n).toBe(2); // expired → executes (Date.now() played no part in either decision)
   });

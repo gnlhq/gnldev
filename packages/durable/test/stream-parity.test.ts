@@ -6,10 +6,16 @@ import { describe, it, expect } from 'vitest';
 import { stepCountIs, tool } from 'ai';
 import { z } from 'zod';
 import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { readRunInput } from '../src/store-run-view.js';
+import { halfBatch } from './append-marks.js';
+import { seedRun } from './store-seed.js';
+import { freezeInput } from './store/admission/fixture.js';
 import { BasicMemory } from '../src/memory.js';
 import { streamDurable } from '../src/run.js';
 import type { Processor } from '../src/processor.js';
 import { createMockStreamAgent } from './mock.js';
+import { readRunOutcome } from '../src/outcome.js';
+import { scopeOf } from '../src/store-scope.js';
 import { stampFormat } from '../src/format.js';
 
 const usage = { inputTokens: 5, outputTokens: 5, totalTokens: 10 };
@@ -71,7 +77,7 @@ describe('stream-parity: processor pipeline within streamDurable', () => {
     await r1.text;
     expect(runs.input).toBe(1);
     // Transformed input was journaled → resume is self-contained + redacted
-    const input = await journal.get<{ prompt?: string }>(runKeys.input('sp1'));
+    const input = await readRunInput(journal, 'sp1');
     expect(input?.prompt).toBe('[REDACTED] charge');
     // The model saw the transformed prompt
     expect(JSON.stringify(seen1.prompts[0])).toContain('[REDACTED]');
@@ -82,7 +88,7 @@ describe('stream-parity: processor pipeline within streamDurable', () => {
     // skipped" and "gate ran" (it passed both ways once; that is a flake, not a guarantee). Once
     // 'completed' stands, a redelivery is exempt from the gate: nothing fresh runs, and a throw
     // would clobber the verdict (see resume-input-gate.test.ts, rg-7).
-    await waitFor(async () => (await journal.get<{ status?: string }>('sp1:outcome'))?.status === 'completed');
+    await waitFor(async () => (await readRunOutcome(journal, 'sp1'))?.status === 'completed');
     const seen2 = { prompts: [] as any[], tools: [] as any[] };
     const r2 = await streamDurable({
       runId: 'sp1', journal, model: textStreamModel('ok', seen2),
@@ -92,7 +98,7 @@ describe('stream-parity: processor pipeline within streamDurable', () => {
     expect(runs.input).toBe(1); // finished run → the chain is not consulted at all
     // The frozen input is still attempt 1's, and the model is not consulted either — this run
     // replays from the journal, so the caller's raw 'SECRET charge' has no path to the provider.
-    expect((await journal.get<{ prompt?: string }>(runKeys.input('sp1')))?.prompt).toBe('[REDACTED] charge');
+    expect((await readRunInput(journal, 'sp1'))?.prompt).toBe('[REDACTED] charge');
     expect(seen2.prompts).toEqual([]);
 
     // UNFINISHED-run resume — the shape a crash leaves: frozen `:input`, no verdict. THIS is where
@@ -103,7 +109,11 @@ describe('stream-parity: processor pipeline within streamDurable', () => {
       name: 'gate-spy',
       processInput: (pin, ctx) => { if (ctx.resume) gatePasses++; return { ...pin, prompt: String(pin.prompt).replace('SECRET', '[REDACTED]') }; },
     };
-    await journal.put(runKeys.input('sp1b'), stampFormat({ prompt: '[REDACTED] wire', ownerKind: 'unknown' })); // froze input, died before any outcome
+    // froze input, died before any outcome: an admitted run whose input is frozen on the store (no step, no outcome).
+    // Its limits recorded with its admission, as every frozen input's are (ruling O-1: a frozen input with none is refused).
+    await seedRun(journal, 'sp1b', { entityName: 'agent', caller: { kind: 'unknown', runId: 'sp1b' } as never, details: { limits: { limitsSource: 'birth' } } });
+    const sp = await scopeOf(journal, 'test');
+    await freezeInput(sp.store, sp.at.orgId ?? '', 'sp1b', { prompt: '[REDACTED] wire' });
     const seen3 = { prompts: [] as any[], tools: [] as any[] };
     const r3 = await streamDurable({
       runId: 'sp1b', journal, model: textStreamModel('ok', seen3),
@@ -111,7 +121,7 @@ describe('stream-parity: processor pipeline within streamDurable', () => {
     });
     await r3.text;
     expect(gatePasses).toBe(1); // the gate ran on the stream path
-    expect((await journal.get<{ prompt?: string }>(runKeys.input('sp1b')))?.prompt).toBe('[REDACTED] wire'); // and rewrote nothing
+    expect((await readRunInput(journal, 'sp1b'))?.prompt).toBe('[REDACTED] wire'); // and rewrote nothing
     expect(JSON.stringify(seen3.prompts[0] ?? '')).not.toContain('SECRET'); // the model got the frozen prompt, not the caller's raw one
   });
 
@@ -188,11 +198,12 @@ describe('stream-parity: processor pipeline within streamDurable', () => {
     });
     await r1.text; // drain the stream (triggers onFinish)
     await new Promise((r) => setTimeout(r, 30)); // onFinish is async — let it run
-    expect(await journal.get(runKeys.memAppended('sp4'))).toBeUndefined(); // marker NOT locked
+    expect(await halfBatch(journal, 't4', 'sp4', 'produced')).toBeUndefined(); // the produced half is NOT written
     // WRITE-AHEAD: the user's QUESTION is persisted pre-model (see run.ts writeAheadIncoming) — a
     // suspended turn shows what was asked; only the PRODUCED half waits for the approved resume.
     expect(await memory.getMessages('t4')).toEqual([{ role: 'user', content: 'pay' }]);
-    expect(await journal.get('sp4:usage-counted')).toBeUndefined(); // usage NOT counted while suspended
+    const usageRow = await (await scopeOf(journal, 'usage')).store.metrics.readOrgUsage({ ...(await scopeOf(journal, 'usage')).at });
+    expect(usageRow?.runs ?? 0).toBe(0); // usage NOT counted while suspended (the run has not ended)
 
     // Run 2 — approved resume: step-0 stream replays from the journal, the tool ACTUALLY runs, the final is live.
     const r2 = await streamDurable({
@@ -207,6 +218,6 @@ describe('stream-parity: processor pipeline within streamDurable', () => {
     expect(flat4).toContain('Charged'); // FINAL answer is in memory — impossible under the old behavior
     // The resume's tail-dedupe saw the write-ahead'ed question → exactly ONE user row, never two.
     expect(saved4.filter((m: any) => m?.role === 'user').length).toBe(1);
-    expect(await journal.get(runKeys.memAppended('sp4'))).toBeDefined();
+    expect(await halfBatch(journal, 't4', 'sp4', 'produced')).toBeDefined();
   });
 });

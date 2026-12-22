@@ -17,7 +17,15 @@ import { InMemoryJournal } from '../src/journal.js';
 import { runDurable, resumeRun, streamDurable } from '../src/run.js';
 import { createBatch } from '../src/batch.js';
 import { createGnl } from '../src/registry.js';
+import { runOwnerOf, frozenRequestOf } from '../src/run-identity.js';
 import { createMockModel, finalTextResult } from './mock.js';
+
+// PL135: the identity record of a batch item or a workflow run is the store's `runs` row (it was `<runId>:input`);
+// `runOwnerOf` rebuilds the same record from its columns, and `frozenRequestOf` says whether a request was frozen.
+const identityRecordOf = async (journal: InMemoryJournal, runId: string) => {
+  const o = await runOwnerOf(journal as never, runId);
+  return o.state === 'owned' ? (o.record as { workflow?: string; batch?: string; prompt?: unknown } | undefined) : undefined;
+};
 
 const model = () => createMockModel(async () => finalTextResult('bitti'));
 
@@ -47,15 +55,15 @@ describe('kimlik-amaçlı :input ajan koşumu girdisi sayılmaz', () => {
     const journal = new InMemoryJournal();
     const runId = await seedBatchItem(journal);
     // Kimlik kaydı gerçekten orada (test yanlış sebepten yeşil yanmasın).
-    expect(await journal.get(`${runId}:input`)).toBeDefined();
+    expect(await identityRecordOf(journal, runId)).toBeDefined();
 
     await expect(resumeRun(runId, { journal, model: model(), tools: {} } as never))
       .rejects.toThrow(/batch/);
 
     // Sessiz düşmek yerine adresli ret: bu id'nin altına AJAN koşum kayıtları karışmadı.
-    const keys = await journal.listKeys!(`${runId}:`);
-    expect(keys.filter((k) => /:model:\d+$/.test(k)), 'ajan model adımı bu id\'nin altına yazıldı').toEqual([]);
-    expect(keys).not.toContain(`${runId}:outcome`);
+    const keys = (await journal.readRun(runId)).map((e) => e.key);
+    expect(keys.filter((k) => /model:\d+$/.test(k)), 'ajan model adımı bu id\'nin altına yazıldı').toEqual([]);
+    expect(keys.some((k) => k.endsWith(':outcome') || k === 'outcome')).toBe(false);
   });
 
   it('iş akışı id ile runDurable REDDEDİLİR — sessizce ilk-yazım gibi devam etmez', async () => {
@@ -68,7 +76,7 @@ describe('kimlik-amaçlı :input ajan koşumu girdisi sayılmaz', () => {
       .rejects.toMatchObject({ name: 'RunOwnerMismatchError', message: expect.not.stringMatching(/workflow/) });
     // `:input` claim'i zaten kayıtlı olduğu için kimlik kaydı EZİLEMEZ — iki tür kayıt tek anahtarda
     // yarışamaz, ve kimlik kaydı olduğu gibi kalır.
-    const input = await journal.get<{ workflow?: string; prompt?: unknown }>(`${runId}:input`);
+    const input = await identityRecordOf(journal, runId);
     expect(input?.workflow).toBe('w');
     expect(input?.prompt).toBeUndefined();
   });
@@ -94,7 +102,7 @@ describe('kimlik-amaçlı :input ajan koşumu girdisi sayılmaz', () => {
     // koşumun kaydında prompt yoktur. Tek başına "prompt yok" ölçütü bu meşru şekli de reddederdi.
     const journal = new InMemoryJournal();
     await runDurable({ runId: 'msg-1', journal, model: model(), messages: [{ role: 'user', content: 'merhaba' }] } as never);
-    const frozen = await journal.get<{ prompt?: unknown; messages?: unknown }>('msg-1:input');
+    const frozen = (await frozenRequestOf(journal, 'msg-1'))?.input;
     expect(frozen?.prompt).toBeUndefined();
     expect(frozen?.messages).toBeDefined();
     const r = await resumeRun('msg-1', { journal, model: model(), tools: {} } as never);

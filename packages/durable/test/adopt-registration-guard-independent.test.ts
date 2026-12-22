@@ -14,38 +14,51 @@
 // check is there or not. Measured: removing `assertOrgRegistered` from the in-memory adapter left the
 // durable suite at 1284 passed, 0 failed. A guard nothing can see is a guard nobody will keep.
 import { describe, it, expect } from 'vitest';
-import { newDb } from 'pg-mem';
 import { InMemoryStorage } from '../src/in-memory-storage.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import type { Storage } from '../src/storage.js';
+import { registerOrganizationOnStore, purgeOrganization, toJournal, withOrgStorage } from '../src/index.js';
+import { freshPostgresDatabase } from './real-backends.js';
+import { seedModelStep, modelRecord } from './store-seed.js';
 
-const pgmemPool = () => new (newDb().adapters.createPg().Pool)();
+// pg-mem cannot hold the store (CHANGELOG: "this Postgres pool is pg-mem, which cannot hold the store"): the Postgres cell is a real
+// database on the server (GNL_PG_URL), a fresh one per case.
+const PG_URL = process.env.GNL_PG_URL;
 
-const ADAPTERS: Array<[string, () => Storage]> = [
-  ['InMemoryStorage', () => new InMemoryStorage()],
-  ['SqliteStorage', () => new SqliteStorage(':memory:')],
-  ['PostgresStorage', () => new PostgresStorage({ pool: pgmemPool() } as never)],
+const ADAPTERS: Array<[string, () => Promise<Storage>]> = [
+  ['InMemoryStorage', async () => new InMemoryStorage()],
+  ['SqliteStorage', async () => new SqliteStorage(':memory:')],
+  ...(PG_URL ? [['PostgresStorage (real)', async () => new PostgresStorage({ connectionString: await freshPostgresDatabase(PG_URL) }) as Storage] as [string, () => Promise<Storage>]] : []),
 ];
 
-/** A store with one ordinary row, and `__org__:acme` set to whatever the case under test needs. */
-async function withRegistration(make: () => Storage, record: unknown | undefined) {
-  const s = make();
+/**
+ * A store with one ordinary row, and `acme` in the state the case under test needs: `undefined` (never registered), `'registered'`
+ * (the store's `organizations` row), `'deleted'` (registered, then purged: the purge clears the registration) or
+ */
+async function withRegistration(make: () => Promise<Storage>, state: 'registered' | 'deleted' | undefined) {
+  const s = await make();
   await s.init?.();
-  await s.runs.put('r-1:model:0', { x: 1 });
-  if (record !== undefined) await s.runs.put('__org__:acme', record);
+  await seedModelStep(s.runs, 'r-1', modelRecord(2)); // a finished run at the root (a run still executing there blocks adoption)
+  if (state === 'registered' || state === 'deleted') await registerOrganizationOnStore(toJournal(s.runs), 'acme');
+  if (state === 'deleted') await purgeOrganization(s, 'acme');
   return s;
 }
 
-const keysUnder = async (s: Storage, prefix: string) =>
-  (await s.runs.listKeys!('')).filter((k) => k.startsWith(prefix));
+/** The run ids the store lists at the root, and in organization `org`'s own view. */
+const idsOf = async (runs: unknown): Promise<string[]> => {
+  const page = (await (runs as any).listRuns({ limit: 1000 })) as Array<{ runId: string }> | { items: Array<{ runId: string }> };
+  return (Array.isArray(page) ? page : page.items).map((r) => r.runId);
+};
+const rootRuns = (s: Storage) => idsOf(s.runs);
+const orgRuns = (s: Storage, org: string) => idsOf(withOrgStorage(s, org).runs);
 
 describe('an unregistered organization is refused', () => {
   it.each(ADAPTERS)('%s refuses it', async (_name, make) => {
     const s = await withRegistration(make, undefined);
     await expect(s.adoptIntoOrg!('acme'),
       'a typo in the organization name would move every row somewhere nothing reads them, irreversibly')
-      .rejects.toThrow(/not registered/);
+      .rejects.toThrow(/found no organization/);
     await s.close?.();
   }, 60_000);
 
@@ -55,8 +68,8 @@ describe('an unregistered organization is refused', () => {
     const s = await withRegistration(make, undefined);
     await s.adoptIntoOrg!('acme').catch(() => undefined);
 
-    expect(await keysUnder(s, 'org:'), 'rows were moved before the registration check ran').toEqual([]);
-    expect(await s.runs.listKeys!(''), 'the original row was disturbed').toContain('r-1:model:0');
+    expect(await orgRuns(s, 'acme'), 'rows were moved before the registration check ran').toEqual([]);
+    expect(await rootRuns(s), 'the original row was disturbed').toContain('r-1');
     await s.close?.();
   }, 60_000);
 
@@ -65,18 +78,19 @@ describe('an unregistered organization is refused', () => {
     await expect(s.adoptIntoOrg!('acme', { dryRun: true }),
       'the dry run reported a plan for an unregistered organization — which is exactly how a typo reads '
       + 'as an ordinary success before it is run for real')
-      .rejects.toThrow(/not registered/);
+      .rejects.toThrow(/found no organization/);
     await s.close?.();
   }, 60_000);
 });
 
 describe('a registered organization is unaffected', () => {
   it.each(ADAPTERS)('%s adopts normally', async (_name, make) => {
-    const s = await withRegistration(make, { id: 'acme', createdAt: 1 });
+    const s = await withRegistration(make, 'registered');
     const result = await s.adoptIntoOrg!('acme');
 
     expect(result.moved.runs, 'a registered organization was not adopted').toBeGreaterThan(0);
-    expect(await keysUnder(s, 'org:acme:'), 'the row did not move').toContain('org:acme:r-1:model:0');
+    expect(await orgRuns(s, 'acme'), 'the row did not move').toContain('r-1');
+    expect(await rootRuns(s), 'the row was copied rather than moved').not.toContain('r-1');
     await s.close?.();
   }, 60_000);
 });
@@ -93,7 +107,7 @@ describe('allowUnregistered is the explicit way out', () => {
 
   it.each(ADAPTERS)('%s still refuses without it, so the opt-out is what carries it', async (_name, make) => {
     const s = await withRegistration(make, undefined);
-    await expect(s.adoptIntoOrg!('acme', { allowUnregistered: false })).rejects.toThrow(/not registered/);
+    await expect(s.adoptIntoOrg!('acme', { allowUnregistered: false })).rejects.toThrow(/found no organization/);
     await s.close?.();
   }, 60_000);
 });
@@ -101,12 +115,10 @@ describe('allowUnregistered is the explicit way out', () => {
 /**
  * The half you asked about: a DELETED organization must be refused as firmly as one that never existed.
  *
- * Studio marks a deletion by writing `__org__:<id>` as `null` rather than removing the row — its own
- * `listOrganizations` filters on `get(...) != null` for that reason. So the guard's `rec != null` has to
- * treat a tombstone as absent, and it does. Measured across every shape the key can hold:
+ * A deleted organization's registration is cleared by its purge (the store's `organizations` row), so the guard sees it as absent:
  *
- *   absent / undefined / null (tombstone)  -> refused
- *   { id: 'acme' }                         -> adopted
+ *   never registered / registered then purged  -> refused
+ *   registered                                 -> adopted
  *
  * Adopting into a deleted organization would put every row under a prefix whose registration record
  * says the organization is gone — invisible to studio's list, and irreversible by the same argument as
@@ -114,47 +126,24 @@ describe('allowUnregistered is the explicit way out', () => {
  */
 describe('a deleted organization is refused like an absent one', () => {
   it.each(ADAPTERS)('%s refuses a deletion tombstone', async (_name, make) => {
-    const s = await withRegistration(make, null);
+    const s = await withRegistration(make, 'deleted');
     await expect(s.adoptIntoOrg!('acme'),
       'adoption into a DELETED organization was allowed — the rows land under a prefix studio no longer '
       + 'lists, which is the typo failure with a registration record attached')
-      .rejects.toThrow(/not registered/);
+      .rejects.toThrow(/is purged/);
     await s.close?.();
   }, 60_000);
-
-  /**
-   * A boundary, recorded rather than reported: the guard tests `!= null`, so a record holding a FALSY
-   * SCALAR (`false`, `0`, `''`) passes as registered. None of those are shapes the product writes —
-   * studio writes a record object or `null` — so this is unreachable rather than a defect. Pinned so
-   * that if the guard is ever tightened to "a valid record", the change is visible here.
-   */
-  it('but a falsy scalar record still counts as registered', async () => {
-    for (const scalar of [false, 0, '']) {
-      const s = await withRegistration(() => new InMemoryStorage(), scalar);
-      await expect(s.adoptIntoOrg!('acme'),
-        `__org__:acme holding ${JSON.stringify(scalar)} is now refused — the guard was tightened beyond `
-        + '`!= null`, which is fine, but this boundary moved')
-        .resolves.toBeTruthy();
-    }
-  }, 30_000);
 });
 
 /**
- * ORDERING ON POSTGRES: the `connect()` check must come BEFORE the registration read.
- *
- * A pool that cannot give a transaction is a CONFIGURATION error, and reporting "organization not
- * registered" for it would send the operator to create an organization that already exists — or worse,
- * to create one and then run a non-atomic migration. My existing limits test asserts the message; this
- * asserts the ORDER, by putting the two failures in conflict: an unregistered organization AND a pool
- * with no `connect()`. The configuration error must win.
+ * A configuration error outranks a data error. CHANGELOG: "Neither a connection string nor a usable pool (one with `query` and
+ * `connect`) is refused at construction": a pool that cannot give a transaction never reaches the registration read — the
+ * operator is told about the pool, at the first place it is wrong, not that an organization is missing.
  */
 describe('a configuration error outranks a data error', () => {
-  it('a pool without connect() reports the pool, not the missing registration', async () => {
-    const s = new PostgresStorage({ pool: { query: async () => ({ rows: [] }) } } as never);
-
-    await expect(s.adoptIntoOrg!('never-registered'),
-      'the registration read ran first, so an operator with a mis-configured pool is told to create an '
-      + 'organization instead of to fix the pool')
-      .rejects.toThrow(/connect\(\)/);
-  }, 30_000);
+  it('a pool without connect() is refused at construction, so no registration message can stand in its place', () => {
+    expect(() => new PostgresStorage({ pool: { query: async () => ({ rows: [] }) } } as never),
+      'the pool was accepted, so a mis-configured pool would be met later as "organization not registered"')
+      .toThrow(/usable pool/);
+  });
 });
