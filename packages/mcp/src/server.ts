@@ -24,9 +24,9 @@
 // over what the transport authenticated — and the runId is derived from it through the same
 // `resolveWorkIdentity` the HTTP surfaces use. The client's key is demoted to what it honestly is: a
 // label for the work, unique only within one caller.
-import { durableTool, resolveWorkIdentity, sealRequestContext, sealFieldsOf, blockedErrorCode, withOrg, admitRun, runIdentity, toolContextFor } from '@gnldev/durable';
+import { durableTool, refuseBadMaxRetries, readRunOutcome, completeRunOnStore, currentAttemptEpoch, warnSameIdDifferentContent, mcpCallKind, resolveWorkIdentity, sealRequestContext, sealFieldsOf, blockedErrorCode, withOrg, admitRun, runIdentity, toolContextFor } from '@gnldev/durable';
 import type { Journal, WorkScope, RequestContext, Caller, GnlToolContext } from '@gnldev/durable';
-import { doorGate, actorIdOf, type Identify, type Principal } from '@gnldev/auth';
+import { doorGate, actorIdOf, OpenAccessNotChosenError, refusesSignedOut, opensToSignedOut, type DoorAccessHandle, type Identify, type Principal } from '@gnldev/auth';
 import { asSchema } from 'ai';
 import type { McpToolDef } from './index.js';
 import { createRateWindow, type RateWindow } from './rate-window.js';
@@ -215,6 +215,18 @@ export interface McpServerOptions {
    * rule keeps `allowedHosts`.
    */
   allowCrossSite?: boolean;
+  /**
+   * `true` is the ONE named choice to serve this server over HTTP with callers that carry no identity.
+   * Over stdio, or called in process, the client spawned this process and its boundary is the trust
+   * boundary: no identity is needed and this option changes nothing. Over any other transport (HTTP,
+   * a wrapper, a hand-written one), a server with no `identify` and without this option refuses — `serveMcp`
+   * throws `OpenAccessNotChosenError` for every transport it does not positively know is local (the SDK's
+   * stdio and in-memory transports), and a message that still arrives in an HTTP request is refused the same
+   * way — in every environment; `NODE_ENV` plays no part. With `identify` and without this option, a
+   * message `identify` names nobody for is refused. With it, `serveMcp` warns once through `console.warn`
+   * and such messages are served under the host rule and the cross-site check. Only the literal `true` counts.
+   */
+  allowOpenAccess?: boolean;
   /** Print this door's protections when it is built (default `true`); `false` when something else already prints them. */
   protectionsBanner?: boolean;
 }
@@ -373,6 +385,12 @@ async function announcedSchema(schema: any): Promise<any> {
 export function createMcpServer(opts: McpServerOptions): McpServer {
   refuseUnknownNames('createMcpServer', opts, CREATE_MCP_SERVER_NAMES, REMOVED_MCP_SERVER_NAMES);
   if (typeof opts.rateLimit === 'object') refuseUnknownNames('createMcpServer: rateLimit', opts.rateLimit, RATE_LIMIT_NAMES);
+  // A tool's `maxRetries` is refused where the server is built, like every other door that defines tools (X6, AC9): a
+  // server that came up with `Infinity` refused every call to that tool instead. A tool set built per caller (a
+  // function) is checked by durableTool when the call is made, as before.
+  if (opts.tools && typeof opts.tools === 'object') {
+    for (const [name, t] of Object.entries(opts.tools)) refuseBadMaxRetries('createMcpServer', t as { maxRetries?: unknown }, name);
+  }
   // Said once per server, not per call: a warning printed on every request is a warning nobody reads.
   let warnedAboutIdentity = false;
   const warnMissingIdentity = (toolName: string) => {
@@ -429,13 +447,16 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
   // Who is calling, and the open-surface checks for a message with no identity: @gnldev/auth's
   // `doorGate`, the one preamble every door runs. The checks read the headers of the HTTP request the
   // message arrived in; over stdio, or called in process, `requestOf` carries none, so they pass.
-  const admit = doorGate({ door: 'createMcpServer', identify: opts.identify, allowedHosts: opts.allowedHosts, allowCrossSite: opts.allowCrossSite, protectionsBanner: opts.protectionsBanner, uncheckedWhen: 'a message with no HTTP request (stdio, in process) — there the process boundary is the trust boundary' });
+  const admit = doorGate({ door: 'createMcpServer', identify: opts.identify, allowOpenAccess: opts.allowOpenAccess, processBoundary: true, allowedHosts: opts.allowedHosts, allowCrossSite: opts.allowCrossSite, protectionsBanner: opts.protectionsBanner, uncheckedWhen: 'a message with no HTTP request (stdio, in process) — there the process boundary is the trust boundary' });
   async function prepare(caller: McpCallerContext | undefined, named: string | undefined): Promise<Prepared | { refused: string }> {
     const c = caller ?? {};
     let who;
     try {
-      who = await admit(requestOf(c), { named });
+      // `http`: the message arrived in an HTTP request (or carries what an HTTP transport validated). Only
+      // such a message is held to the K-8 rule; over stdio or in process no identity is needed.
+      who = await admit(requestOf(c), { named, http: c.request !== undefined || c.authInfo !== undefined });
     } catch (err) {
+      if (err instanceof OpenAccessNotChosenError) throw err;
       throw hookFailure('identify', err);
     }
     if ('refused' in who) {
@@ -485,7 +506,8 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
     // an unknown caller: measured with an unknown token, `{"charged":9,"for":null}`. That is Claude
     // Desktop's default path, since it sends no `_meta`. The tool is hidden from listing too, so a
     // model never tries a tool it cannot call. A user and staff are attributable; `unknown` is not.
-    if (opts.identify && p.runsAs.kind === 'unknown') return false;
+    // (Unless the server chose open access, `allowOpenAccess: true`: serving a caller with no identity is then the point.)
+    if (opts.identify && refusesSignedOut(admit.access, p.principal)) return false;
     if (!opts.allowTool) {
       warnMissingAllowTool();
       return true;
@@ -540,7 +562,7 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
     }
   }
 
-  return {
+  const server: McpServer = {
     async listTools(req) {
       const p = await prepare(req?.caller, req?.resourceId);
       // A refused caller (an application that named nobody) sees nothing — the same as an unknown one.
@@ -602,7 +624,9 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
       }
 
       // ── the caller resolved server-side → derive the id, and record whose it is ──────────────────
-      if (opts.identify) {
+      // (A caller `identify` named nobody for, at a server that chose open access, is served like a caller of
+      // a server with no `identify`: the branch below.)
+      if (opts.identify && !opensToSignedOut(admit.access, p.principal)) {
         // NO WORK NAMED, so there is nothing to dedupe against and nothing to journal — this call runs
         // exactly as it did before. Refusing instead was the first version of this branch, and it broke
         // every third-party client: measured over a real SDK Client, three ordinary `tools/call`
@@ -647,9 +671,10 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
           ...(actor ? { actor } : {}),
           ...(resolved.work ? { workKey: resolved.work.workKey, workScope: resolved.work.workScope } : {}),
         });
-        const dt = durableTool({ ...t, execute }, { journal, runId, identity: runIdentity(acting, runId) }, req.name);
+        // The same key with other arguments is the K-7b warning, naming the key the caller sent (not the derived id), in place of the general divergence line.
+        const dt = durableTool({ ...t, execute }, { journal, runId, identity: runIdentity(acting, runId), onArgsDivergence: () => warnSameIdDifferentContent(journal, mcpCallKind, runId, workKey) }, req.name);
         try {
-          return await dt.execute(checked.value, { toolCallId: 'mcp' });
+          return await asOpenRun(journal, runId, async () => dt.execute(checked.value, { toolCallId: 'mcp' }));
         } catch (err) {
           const blocked = blockedToolError(err, req.name);
           if (blocked) return blocked;
@@ -660,9 +685,14 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
       // ── no resolver: the previous behaviour, kept working and no longer silent ──────────────────
       if (workKey !== undefined) {
         warnMissingIdentity(req.name);
-        const dt = durableTool({ ...t, execute }, { journal: opts.journal, runId: workKey, identity: runIdentity(runsAs, workKey) }, req.name);
+        // THE RUN IS BORN `running` here as on the identified path (admitRun with a birth): a call whose outcome is
+        // unknown leaves its run open, so pendingWork lists it and a person can answer it (asOpenRun). Without the
+        // admission the tool's claim births the row, which reads completed — refused on every retry, listed nowhere.
+        // A plain call has no owner by design: the run is recorded for whoever this door serves (unknown).
+        const { acting } = await admitRun(opts.journal, workKey, runsAs, {});
+        const dt = durableTool({ ...t, execute }, { journal: opts.journal, runId: workKey, identity: runIdentity(acting, workKey), onArgsDivergence: () => warnSameIdDifferentContent(opts.journal!, mcpCallKind, workKey, workKey) }, req.name);
         try {
-          return await dt.execute(checked.value, { toolCallId: 'mcp' });
+          return await asOpenRun(opts.journal, workKey, async () => dt.execute(checked.value, { toolCallId: 'mcp' }));
         } catch (err) {
           const blocked = blockedToolError(err, req.name);
           if (blocked) return blocked;
@@ -672,6 +702,74 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
       return execute(checked.value);
     },
   };
+  // Read by `serveMcp`: whether this server may be served over HTTP, and the warning of an open one.
+  serverAccess.set(server, admit.access);
+  return server;
+}
+
+/** What `doorGate` decided for each server, for `serveMcp` (the transport kind is known only there). */
+const serverAccess = new WeakMap<object, DoorAccessHandle['access']>();
+const warnedOpen = new WeakSet<object>();
+
+/**
+ * Is this transport POSITIVELY known to be local — the client spawned this process, or it is in this process —
+ * so that the process boundary is the trust boundary? Only the SDK's own stdio and in-memory transports are.
+ * Everything else (the streamable-HTTP and SSE transports, a wrapper around one, a hand-written transport over a
+ * socket) is not known local, and so is held to the rule: without `identify` or `allowOpenAccess: true`,
+ * `serveMcp` refuses it. "Unknown" means "closed".
+ *
+ * Recognised by `instanceof` the SDK's classes, imported where this is asked, or — for a second copy of the SDK
+ * that `instanceof` cannot match — by class name plus the SDK's private fields (`looksLikeSdkLocalTransport`). If
+ * the SDK renames or moves them, neither matches, nothing is recognised as local, and a server with no `identify`
+ * refuses every transport, including stdio — closed, never open. A wrapper is not recognised either, on purpose.
+ */
+async function isKnownLocalTransport(transport: unknown): Promise<boolean> {
+  try {
+    const [{ StdioServerTransport }, { InMemoryTransport }] = await Promise.all([
+      import('@modelcontextprotocol/sdk/server/stdio.js') as Promise<any>,
+      import('@modelcontextprotocol/sdk/inMemory.js') as Promise<any>,
+    ]);
+    if ((typeof StdioServerTransport === 'function' && transport instanceof StdioServerTransport)
+      || (typeof InMemoryTransport === 'function' && transport instanceof InMemoryTransport)) return true;
+  } catch {
+    /* the SDK moved or renamed them: fall through to the shape check, which can only say yes to the real thing */
+  }
+  return looksLikeSdkLocalTransport(transport);
+}
+
+/**
+ * The same transports from ANOTHER copy of the SDK (the CommonJS build, another version, another path), where
+ * `instanceof` cannot match. The SDK's stdio transport is a class named `StdioServerTransport` that holds its two
+ * streams in `_stdin` and `_stdout`; its in-memory transport is `InMemoryTransport` and holds its peer in
+ * `_otherTransport`. Both must also have the transport methods `start`, `send`, `close`. A hand-written or wrapping
+ * transport satisfies this only by copying the SDK's class name AND its private field names — never by accident.
+ */
+function looksLikeSdkLocalTransport(transport: any): boolean {
+  if (!transport || typeof transport !== 'object') return false;
+  const name = transport.constructor?.name;
+  const hasMethods = ['start', 'send', 'close'].every((m) => typeof transport[m] === 'function');
+  if (!hasMethods) return false;
+  if (name === 'StdioServerTransport') return '_stdin' in transport && '_stdout' in transport;
+  if (name === 'InMemoryTransport') return '_otherTransport' in transport;
+  return false;
+}
+
+/**
+ * A call this door runs has no run around it (no model step, no run outcome), and a run with no recorded outcome reads
+ * as completed — so a call whose outcome is unknown (its side-effecting body threw: `[outcome_unknown]`) was refused
+ * on every retry while `pendingWork` listed nothing a person could answer (R20, Y8(a); measured). Its run is recorded
+ * open (`running`) when the engine asks the outcome question, and completed once the call answers — a retry after
+ * "it happened" or after a new attempt that succeeded.
+ */
+async function asOpenRun<T>(journal: Journal, runId: string, call: () => Promise<T>): Promise<T> {
+  // The call's run is admitted `running` on the store; an OutcomeUnknownError leaves it so (open, listed by pendingWork).
+  // Once the call answers, the run's "complete" (fenced by its current attempt) records it ended.
+  const out: T = await call();
+  if ((await readRunOutcome(journal, runId))?.status === 'running') {
+    const epoch = await currentAttemptEpoch(journal, runId);
+    if (epoch !== undefined && epoch >= 1) await completeRunOnStore(journal, runId, epoch);
+  }
+  return out;
 }
 
 /** The SDK's `extra.requestInfo` (headers, url) as a web Request — what `identify` reads. */
@@ -690,6 +788,21 @@ function requestFromInfo(info: { headers?: Record<string, string | string[] | un
  */
 export async function serveMcp(server: McpServer, transport: any, info: { name?: string; version?: string } = {}): Promise<void> {
   refuseUnknownNames('serveMcp', info, SERVE_MCP_INFO_NAMES);
+  // The K-8 rule, at the moment the transport is known: only a transport positively known to be local is served with
+  // no `identify` and no opt-in; any other is refused here. (A message that still arrives in an HTTP request is
+  // held to the rule again, in `createMcpServer`'s admit.)
+  const access = serverAccess.get(server);
+  if (access && !(await isKnownLocalTransport(transport))) {
+    if (access.refusal) {
+      throw new OpenAccessNotChosenError(
+        `this transport is not one gnl recognises as local (the SDK's stdio and in-memory transports are), so it is held to the rule for a door others can reach. ${access.refusal.message}`,
+      );
+    }
+    if (access.open && !warnedOpen.has(server)) {
+      warnedOpen.add(server);
+      access.warn();
+    }
+  }
   const [{ Server }, { ListToolsRequestSchema, CallToolRequestSchema }] = await Promise.all([
     import('@modelcontextprotocol/sdk/server/index.js') as Promise<any>,
     import('@modelcontextprotocol/sdk/types.js') as Promise<any>,

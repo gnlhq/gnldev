@@ -45,7 +45,7 @@ describe.each(BACKENDS)('a trigger under an erased run id — %s', (_name, make)
     const s = make();
     const j = toJournal(s.runs) as any;
     const { r, fired } = runner(j);
-    const t0 = 1_800_000_000_000;
+    const t0 = Date.now() - 50; // due by the store's clock, a moment before the poll
     await scheduleWorkflow(j, { id: 'digest', name: 'wf', at: t0, resourceId: 'ayse' }, t0);
     await pollScheduler(j, r, t0 + 1);
     expect(fired).toHaveLength(1);
@@ -58,7 +58,7 @@ describe.each(BACKENDS)('a trigger under an erased run id — %s', (_name, make)
     const s = make();
     const j = toJournal(s.runs) as any;
     const { r, fired } = runner(j);
-    const t0 = 1_800_000_000_000;
+    const t0 = Date.now() - 50; // due by the store's clock, a moment before the poll
     await scheduleWorkflow(j, { id: 'digest', name: 'wf', at: t0, resourceId: 'ayse' }, t0);
     await pollScheduler(j, r, t0 + 1);
     await eraseSubject(s, 'ayse', { erasers: [triggerEraser(j)] } as any);
@@ -67,22 +67,34 @@ describe.each(BACKENDS)('a trigger under an erased run id — %s', (_name, make)
     expect(fired).toHaveLength(2);
   });
 
-  it('a fire whose run is deleted before its retry fails the trigger as erased, with no further attempt', async () => {
+  it('a fire whose run is deleted before its retry ends as deleted (run_deleted), with no further attempt', async () => {
     const s = make();
     const j = toJournal(s.runs) as any;
     let calls = 0;
     const { r } = runner(j, async () => { calls++; throw new Error('transient'); });
-    const t0 = 1_800_000_000_000;
+    const t0 = Date.now() - 50; // due by the store's clock, a moment before the poll
     await scheduleWorkflow(j, { id: 'export', name: 'wf', at: t0, resourceId: 'ayse' }, t0);
+    // The retry is due by the store's clock, which a test cannot move (CHANGELOG: "A trigger's error, deferral and retry
+    // times are the store's clock"): the test waits, in real time, until the stored retry time has passed (the retry
+    // backoff itself is unchanged), in place of a `now` argument 10 000 s ahead that the poll no longer reads.
     expect((await pollScheduler(j, r, t0 + 1)).rescheduled).toBe(1);
     await purgeResource(j, 'ayse');
-    const out = await pollScheduler(j, r, t0 + 10_000_000);
+    const [pending] = await listTriggers(j);
+    expect(pending.status).toBe('pending');
+    expect(pending.attempts).toBe(1);
+    await new Promise((res) => setTimeout(res, Math.max(0, pending.nextRunAt - Date.now()) + 100));
+    const out = await pollScheduler(j, r, Date.now());
     expect(calls).toBe(1);
-    expect(out.failed).toBe(1);
+    // CHANGELOG: "A fire whose run was deleted, erased or swept ends `run_deleted` (D5)", and "A canceled fire ends and the
+    // calendar goes on": the fire ends, it is not retried and not failed, and a one-shot has no next slot (`done`).
+    expect(out.failed).toBe(0);
     const [t] = await listTriggers(j);
-    expect(t.status).toBe('failed');
-    expect(t.attempts).toBe(2);
-    expect(t.lastError).toMatch(/deleted/);
-    expect(t.lastError).not.toMatch(/while it was running/);
+    expect(t.status).toBe('done');
+    expect(t.fireCount).toBe(1);
+    expect(t.lastError).toBeUndefined();
+    // No further attempt: a later poll runs nothing again.
+    await new Promise((res) => setTimeout(res, 50));
+    expect((await pollScheduler(j, r, Date.now())).fired).toBe(0);
+    expect(calls).toBe(1);
   });
 });

@@ -18,6 +18,16 @@ export function getJournal(config: GnlDevConfig, d: typeof Durable): Journal & J
   throw new Error("gnl.config has no 'storage' or 'journal' — this command needs one to read/write runs.");
 }
 
+/**
+ * The journal the store's port is read from (the pricing document, the price table a cost is computed with): what
+ * the host configured, not `getJournal`'s reader. `asReaderJournal` may wrap a configured journal in a Proxy, which
+ * is not a made object and carries no port; the configured journal (or `toJournal(storage.runs)`) does.
+ */
+export function portJournal(config: GnlDevConfig, d: typeof Durable): Journal & JournalReader {
+  const reader = getJournal(config, d);
+  return (config.storage ? reader : config.journal) as unknown as Journal & JournalReader;
+}
+
 const DURATION_UNITS: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
 
 /** Parses '30d' / '24h' / '90m' / '45s' / '500ms' into milliseconds. */

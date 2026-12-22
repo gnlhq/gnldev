@@ -1,17 +1,20 @@
 // Upgrade from 0.10.0: the store 0.10.0 left (fixtures/0.10.0, written by generate/0.10.0.mjs with the
 // published 0.10.0 — runs of every kind, an erased person, an organization; see generate/runs.mjs),
-// opened by the current code. 0.10.0 → this version is the release's one breaking upgrade: the run
-// table's four status flags become `status`/`outcome` (the `run-status` step), and the store is refused
-// until that step has run. What has to hold, on Sqlite and on a real Postgres:
+// opened by the current code. This version upgrades from 0.18 only (CHANGELOG, "`gnl upgrade` upgrades from 0.18 only": a
+// store an earlier release wrote "is refused with 'upgrade to 0.18 first': run 0.18's `gnl upgrade`, then this release's"),
+// so the 0.10.0 store reaches it through that chain: the published 0.18.0's upgrade (GNL_018_ROOT), then this version's.
+// What has to hold, on Sqlite and on a real Postgres:
 //
-//   U1 opening the store, asking any port, `gnl upgrade --list`, and an `--only` that is refused change
-//      nothing; the refusal names every step the named one waits on;
+//   U1 opening the store, asking any port, a dry run, the upgrade and an `--only` that is refused change nothing; the
+//      refusal names the whole chain (0.18's `gnl upgrade`, then this one);
 //   U2 after `gnl upgrade`, every answer — every run's status, person, thread and agent; each status
 //      filter; counts; a person's runs; a thread's runs and owner; the thread gate for four callers on
 //      every thread; usage — is the answer of a store this version wrote with the same history, in the
 //      root scope and the organization's; a second upgrade finds nothing to do;
-//   U3 the shortest stop — `--only run-status,schema` — leaves a store that already answers all of that
-//      exactly, before `thread-records` and `relations` run (they run later, while this version serves);
+//   U3 the shortest stop of 0.18's upgrade (`--only run-status,schema`, before 0.18's `thread-records` and `relations`),
+//      then this version's upgrade, leaves a store that answers all of that exactly. (0.18 served the store between the
+//      two; this version serves no store holding 0.18's tables: CHANGELOG, "a database holding 0.18's tables is refused
+//      (`StoreUpgradeRequiredError`) until `gnl upgrade` carries it in place", and "The upgrade order".)
 //   U4 what a user does next — approve, approve again, re-run finished runs, resume a canceled one, an
 //      intruder, a new run — does what it does on that store: every side effect once.
 //
@@ -28,14 +31,14 @@ import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { PostgresStorage } from '@gnldev/durable/postgres';
 import { AgentMemory } from '@gnldev/memory';
 import { z } from 'zod';
-import { providerIds } from '../support.js';
+import { describeChain, providerIds } from '../support.js';
+import { sqliteSnapshot, upgradeWith018At } from '../from-0.16.0/chain.js';
 import { writeRuns, probeRuns, continueRuns } from '../../generate/runs.mjs';
 
 const FIXTURES = fileURLToPath(new URL('../../fixtures/0.10.0/', import.meta.url));
 const m = { durable, AgentMemory, z };
 const written0100 = JSON.parse(readFileSync(join(FIXTURES, 'notes-sqlite.json'), 'utf8')).notes.written;
 const require = createRequire(import.meta.url);
-const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
 
 const RUN_PG = process.env.GNL_INTEGRATION === '1' && !!process.env.GNL_PG_URL;
 const PG_URL = process.env.GNL_PG_URL ?? '';
@@ -50,7 +53,7 @@ afterEach(async () => {
 interface Backend {
   name: string;
   /** The 0.10.0 store, loaded fresh from the fixture: a new storage object on it each call. */
-  old(): Promise<{ open(): durable.Storage; snapshot(): Promise<string> }>;
+  old(): Promise<{ open(): durable.Storage; snapshot(): Promise<string>; with018(only?: string[]): Array<{ name: string; ran: boolean; error: unknown }> }>;
   /** A new, empty store this version writes. */
   fresh(): Promise<durable.Storage>;
 }
@@ -67,16 +70,8 @@ const sqlite: Backend = {
     cleanups.push(async () => { for (const s of opened) await s.close?.(); rmSync(dir, { recursive: true, force: true }); });
     return {
       open() { const s = new SqliteStorage(file); opened.push(s); return s; },
-      async snapshot() {
-        const db = new DatabaseSync(file);
-        try {
-          const objects = db.prepare(`SELECT type, name, sql FROM sqlite_master ORDER BY type, name`).all() as Array<{ type: string; name: string }>;
-          const rows = Object.fromEntries(objects.filter((o) => o.type === 'table').map((o) => [o.name, db.prepare(`SELECT * FROM "${o.name}" ORDER BY 1`).all()]));
-          return JSON.stringify({ objects, rows });
-        } finally {
-          db.close();
-        }
-      },
+      async snapshot() { return sqliteSnapshot(file); },
+      with018: (only) => upgradeWith018At('sqlite', file, only),
     };
   },
   async fresh() {
@@ -114,6 +109,7 @@ const postgres: Backend = {
     cleanups.push(async () => { for (const s of opened) await s.close?.(); });
     return {
       open() { const s = new PostgresStorage({ connectionString: db.url }); opened.push(s); return s; },
+      with018: (only) => upgradeWith018At('postgres', db.url, only),
       async snapshot() {
         const out: Record<string, unknown> = {
           columns: await db.query(`SELECT table_name, column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = 'public' ORDER BY 1, 2`),
@@ -137,62 +133,97 @@ const postgres: Backend = {
 };
 
 /** A store this version wrote with the same history — what every answer of the upgraded store is compared with. */
+/**
+ * The fresh store's answers as the upgraded store must give them. One difference is history, not the upgrade: 0.10.0's
+ * `eraseSubject('erin')` (generate/runs.mjs, `erase-erin`) gave erin's spend back to the root's usage when it ran on
+ * 0.10.0; this version does not (CHANGELOG: "Deleting a run no longer gives its spend back to the budget. [...] In 0.18
+ * every run deletion subtracted the run's cost."). The upgrade carries usage as the old store kept it, so the upgraded
+ * root's tokens are the fresh root's minus what that erasure gave back on 0.10.0: 15 tokens, one model step of the
+ * generator's `usage` (10 input + 5 output), measured on the committed fixture (the upgraded root reads 315 where the
+ * fresh one reads 330, on SQLite and Postgres alike). Every other answer is compared exactly.
+ */
+const GIVEN_BACK_BY_0100_ERASURE = 15;
+function as0100History<T extends { root?: { usage?: { tokens?: number } } }>(fresh: T): T {
+  const tokens = fresh.root?.usage?.tokens;
+  expect(typeof tokens, 'the fresh root reports its usage').toBe('number');
+  return { ...fresh, root: { ...fresh.root, usage: { ...fresh.root!.usage, tokens: tokens! - GIVEN_BACK_BY_0100_ERASURE } } };
+}
+
 async function freshWith(b: Backend): Promise<durable.Storage> {
   const s = await b.fresh();
   await s.init?.();
   const hooks: { stop?: () => Promise<void> } = {};
   const out = await writeRuns(m, s, hooks);
   cleanups.push(() => hooks.stop?.()); // before the store closes: the run left `running` holds a claim it renews
-  expect(out, 'the current code answers the history as 0.10.0 did').toEqual(written0100);
+  // The one field this version adds to an answer 0.10.0 gave: CHANGELOG, "The report gains `erasureId`, the receipt's id."
+  const asOf0100 = { ...out, 'erase-erin': (out['erase-erin'] as string[]).filter((k) => k !== 'erasureId') };
+  expect(out['erase-erin'], 'the erasure names its receipt').toContain('erasureId');
+  expect(asOf0100, 'the current code answers the history as 0.10.0 did').toEqual(written0100);
   return s;
 }
 
+/** The 0.18 steps a 0.10.0 store is due for, in 0.18's order (what 0.18's `gnl upgrade` ran on it). */
+const STEPS_018 = ['run-status', 'schema', 'thread-records', 'relations'];
+/** This version's upgrade ran on the store 0.18 upgraded: the steps it ran, without error. */
+const chained = async (old: Awaited<ReturnType<Backend['old']>>) => {
+  const s018 = old.with018();
+  expect(s018.filter((x) => x.error), JSON.stringify(s018)).toEqual([]);
+  expect(s018.filter((x) => x.ran).map((x) => x.name)).toEqual(expect.arrayContaining(STEPS_018));
+  const now = await old.open().upgrade!();
+  expect(steps(now, 'ran')).toEqual(expect.arrayContaining(['legacy-rename', 'legacy-runs', 'legacy-threads', 'legacy-drop']));
+  return now;
+};
+
 for (const b of [sqlite, ...(RUN_PG ? [postgres] : [])]) {
-  describe(`upgrade from 0.10.0 — ${b.name}`, () => {
-    it('U1: opening it, every port, `gnl upgrade --list` and a refused `--only` change nothing; the refusal names the whole chain', async () => {
+  describe(`upgrade from 0.10.0 — ${b.name} (store side, no older code)`, () => {
+    it('U1: opening it, every port, a dry run, the upgrade and a refused `--only` change nothing; the refusal names the whole chain', async () => {
       const old = await b.old();
       const before = await old.snapshot();
       const s = old.open();
-      const refused = /format of an earlier version/;
-      await expect(s.init?.() ?? Promise.resolve()).rejects.toThrow(refused);
-      await expect(durable.toJournal(s.runs).get('r-done-alice:input')).rejects.toThrow(refused);
-      await expect(durable.toJournal(s.runs).put('probe:model:0', { text: 'x' })).rejects.toThrow(refused);
-      await expect(s.runs.listRuns()).rejects.toThrow(refused);
-      await expect(s.memory!.getThread('t-alice-1')).rejects.toThrow(refused);
-      await expect(s.work!.get('k')).rejects.toThrow(refused);
-      const dry = await s.upgrade!({ dryRun: true });
-      expect(steps(dry, 'pending')).toEqual(['run-status', 'schema', 'thread-records', 'relations']);
-      await expect(s.upgrade!({ only: ['schema'] })).rejects.toThrow(/'schema' needs 'run-status' first[\s\S]*--only run-status,schema\b/);
-      await expect(s.upgrade!({ only: ['thread-records'] })).rejects.toThrow(/needs 'run-status' and 'schema' first[\s\S]*--only run-status,schema,thread-records/);
+      // CHANGELOG: "a database holding 0.18's tables is refused (`StoreUpgradeRequiredError`) until `gnl upgrade` carries it in place".
+      const refused = (e: unknown) => expect((e as Error)?.name, String(e)).toBe('StoreUpgradeRequiredError');
+      await (s.init?.() ?? Promise.resolve()).then(() => { throw new Error('init served a 0.10.0 store'); }, refused);
+      await s.runs.listRuns().then(() => { throw new Error('listRuns served a 0.10.0 store'); }, refused);
+      await s.memory!.getThread('t-alice-1').then(() => { throw new Error('getThread served a 0.10.0 store'); }, refused);
+      // CHANGELOG: "`gnl upgrade` upgrades from 0.18 only. A store written by an earlier release is refused with 'upgrade to
+      // 0.18 first': run 0.18's `gnl upgrade`, then this release's." The refusal names the chain, and the 0.18 steps pending.
+      const chain = /'run-status', 'schema' are pending[\s\S]*Upgrade to 0\.18 first: run `gnl upgrade` with 0\.18, then this upgrade/;
+      await expect(s.upgrade!({ dryRun: true })).rejects.toThrow(chain);
+      await expect(s.upgrade!()).rejects.toThrow(chain);
+      // CHANGELOG: "`storage.upgrade({ only: [...] })` ... with a 0.18 step name (`run-status`, `schema`, ...) are refused, naming
+      // the steps the store has"; and "A step named in `only` needs the steps before it ... naming the missing steps; nothing is written".
+      await expect(s.upgrade!({ only: ['schema'] })).rejects.toThrow(/'schema' is not a step of this store[\s\S]*legacy-rename/);
+      await expect(s.upgrade!({ only: ['legacy-runs'] })).rejects.toThrow(/'legacy-runs' needs the steps before it[\s\S]*legacy-rename, legacy-debt-notes, legacy-counters, legacy-tombstones[\s\S]*Nothing was written/);
       expect(await old.snapshot()).toEqual(before);
     });
+  });
 
-    it('U2: after `gnl upgrade` every answer is the answer of a store this version wrote with the same history; a second upgrade finds nothing', async () => {
+  describeChain(`upgrade from 0.10.0 — ${b.name}, through 0.18's upgrade`, () => {
+    it('U2: after 0.18\'s `gnl upgrade` and this one, every answer is the answer of a store this version wrote with the same history; a second upgrade finds nothing', async () => {
       const old = await b.old();
-      const ran = await old.open().upgrade!();
-      expect(steps(ran, 'ran')).toEqual(['run-status', 'schema', 'thread-records', 'relations']);
+      await chained(old);
       const fresh = await freshWith(b);
       const upgraded = old.open();
-      expect(providerIds(await probeRuns(m, upgraded))).toEqual(providerIds(await probeRuns(m, fresh)));
+      expect(providerIds(await probeRuns(m, upgraded))).toEqual(as0100History(providerIds(await probeRuns(m, fresh))));
       expect(steps(await old.open().upgrade!({ dryRun: true }), 'pending')).toEqual([]);
+      expect(steps(await old.open().upgrade!(), 'ran')).toEqual([]);
     });
 
-    it('U3: the shortest stop (`--only run-status,schema`) leaves a store that answers exactly; the rest runs while it serves', async () => {
+    it('U3: the shortest stop of 0.18\'s upgrade (`--only run-status,schema`), then this upgrade: the store answers exactly; a second upgrade finds nothing', async () => {
       const old = await b.old();
-      const first = await old.open().upgrade!({ only: ['run-status', 'schema'] });
-      expect(steps(first, 'ran')).toEqual(['run-status', 'schema']);
+      const stop = old.with018(['run-status', 'schema']);
+      expect(stop.filter((x) => x.ran).map((x) => x.name)).toEqual(['run-status', 'schema']);
+      // 0.18's `thread-records` and `relations` are left: this version's upgrade places the runs' persons and threads itself.
+      const now = await old.open().upgrade!();
+      expect(steps(now, 'ran')).toEqual(expect.arrayContaining(['legacy-rename', 'legacy-runs', 'legacy-threads', 'legacy-drop']));
       const fresh = await freshWith(b);
-      const serving = old.open();
-      expect(providerIds(await probeRuns(m, serving))).toEqual(providerIds(await probeRuns(m, fresh)));
-      const rest = await old.open().upgrade!();
-      expect(steps(rest, 'ran')).toEqual(expect.arrayContaining(['relations']));
+      expect(providerIds(await probeRuns(m, old.open()))).toEqual(as0100History(providerIds(await probeRuns(m, fresh))));
       expect(steps(await old.open().upgrade!({ dryRun: true }), 'pending')).toEqual([]);
-      expect(providerIds(await probeRuns(m, serving))).toEqual(providerIds(await probeRuns(m, fresh)));
     });
 
     it('U4: what a user does next does on the upgraded store what it does on the new one — every side effect once', async () => {
       const old = await b.old();
-      await old.open().upgrade!();
+      await chained(old);
       const fresh = await freshWith(b);
       const next = await continueRuns(m, old.open());
       expect(next).toEqual(await continueRuns(m, fresh));

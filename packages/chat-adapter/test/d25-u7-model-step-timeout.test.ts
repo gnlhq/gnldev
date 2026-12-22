@@ -34,7 +34,7 @@ describe('U7 model step time limit', () => {
     expect(await settled(gnl.run('a', { runId: 'u7-win', prompt: 'x', timeouts: { modelStepMs: 200 } } as any))).toBe('rejected');
   });
   it('the chat route inherits the config limit: the frozen turn ends with an error frame instead of hanging', async () => {
-    const app = createChatRoute({ journal: new InMemoryJournal(), timeouts: { modelStepMs: 200 }, agents: { chat: { model: hangFirstByte } } } as any);
+    const app = createChatRoute({ journal: new InMemoryJournal(), timeouts: { modelStepMs: 200 }, agents: { chat: { model: hangFirstByte } } } as any, { allowOpenAccess: true });
     const res = await app.request('/agents/chat/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: 'c', messages: [{ id: 'm1', role: 'user', parts: [{ type: 'text', text: 'hi' }] }] }) });
     expect(await settled(res.text())).toBe('settled');
   });

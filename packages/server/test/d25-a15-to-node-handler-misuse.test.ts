@@ -23,7 +23,7 @@ async function serve(handler: unknown, path = '/health'): Promise<{ status: numb
   return { status: res.status, body: await res.text() };
 }
 const thrown = (f: () => unknown) => { try { f(); return undefined; } catch (e) { return String((e as Error)?.message ?? e); } };
-const api = () => createRestApi({ journal: new InMemoryJournal(), agents: {} }, { protectionsBanner: false } as any);
+const api = () => createRestApi({ journal: new InMemoryJournal(), agents: {} }, { allowOpenAccess: true, protectionsBanner: false } as any);
 
 describe('A15: toNodeHandler accepts a function', () => {
   it('control (green) — the createRestApi handler answers 200', async () => {

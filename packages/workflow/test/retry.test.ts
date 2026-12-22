@@ -3,16 +3,9 @@
 // attempt counter surviving crash-resume, suspension not consuming an attempt, backoff invocation, replay.
 import { describe, it, expect } from 'vitest';
 import { workflow, step, retry, RetryExhaustedError, sleep as wfSleep } from '../src/index.js';
+import { storeJournal, stepsOf, stepRowOf } from './fixtures/store-journal.js';
 
-/** Test journal (JournalLike): Map-based. */
-function mkJournal() {
-  const m = new Map<string, unknown>();
-  return {
-    map: m,
-    async get<T>(k: string) { return m.get(k) as T | undefined; },
-    async put(k: string, v: unknown) { m.set(k, v); },
-  };
-}
+const mkJournal = storeJournal;
 
 const flaky = (failTimes: number, counter: { runs: number }) =>
   step('is', async (n: number) => {
@@ -28,7 +21,7 @@ describe('retry', () => {
     const wf = workflow<number>().then(retry(flaky(1, c), { attempts: 3 }));
     expect(await wf.run(5, { runId: 'r1', journal })).toBe(10);
     expect(c.runs).toBe(2);
-    expect(journal.map.get('r1:wf:is:attempts')).toBe(1); // 1 failed attempt recorded
+    expect((await stepRowOf(journal, 'r1', 'is'))?.attempts).toBe(1); // 1 failed attempt recorded
 
     expect(await wf.run(5, { runId: 'r1', journal })).toBe(10); // replay
     expect(c.runs).toBe(2); // the step did NOT run again
@@ -47,7 +40,7 @@ describe('retry', () => {
     expect(await wf.run(7, { runId: 'r2', journal })).toBe(-7);
     expect(c.runs).toBe(2); // tried exactly `attempts` times
     expect(fb.runs).toBe(1);
-    expect(journal.map.get('r2:wf:backup')).toBe(-7); // fallback journaled separately
+    expect((await stepsOf(journal, 'r2')).get('backup')).toBe(-7); // fallback journaled separately
 
     expect(await wf.run(7, { runId: 'r2', journal })).toBe(-7); // replay: neither runs again
     expect(c.runs).toBe(2);
@@ -67,8 +60,10 @@ describe('retry', () => {
     );
     await wf.run(7, { runId: 'r3', journal });
 
-    expect(journal.map.get('r3:wf:is')).toBe(-7);
-    expect(journal.map.get('r3:wf:is:_fallback')).toEqual({ __gnlFallback: true, attempts: 2, stepId: 'backup' });
+    expect((await stepsOf(journal, 'r3')).get('is')).toBe(-7);
+    const row = await stepRowOf(journal, 'r3', 'is');
+    expect(row?.attempts).toBe(2);
+    expect(row?.fallbackStepKey).toBe('wf:backup');
   });
 
   it('a step that succeeded on its own carries no fallback marker — including after a retry', async () => {
@@ -79,7 +74,7 @@ describe('retry', () => {
       retry(flaky(1, c), { attempts: 3, fallback: step('backup', async (n: number) => -n) }),
     );
     expect(await wf.run(5, { runId: 'r4', journal })).toBe(10);
-    expect(journal.map.get('r4:wf:is:_fallback'), 'a retry is not a substitution').toBeUndefined();
+    expect((await stepRowOf(journal, 'r4', 'is'))?.fallbackStepKey, 'a retry is not a substitution').toBeUndefined();
   });
 
   it('without a fallback, throws RetryExhaustedError (stepId + attempts + cause)', async () => {
@@ -122,7 +117,7 @@ describe('retry', () => {
     const wf = workflow<number>().then(retry(wfSleep('wait', Date.now() + 60_000) as any, { attempts: 2 }));
     const res = await wf.runResumable(1, { runId: 'r6', journal });
     expect(res.status).toBe('suspended');
-    expect(journal.map.get('r6:wf:wait:attempts')).toBeUndefined(); // counter was NEVER written
+    expect((await stepRowOf(journal, 'r6', 'wait'))?.attempts ?? 0).toBe(0); // counter was NEVER written
   });
 
   it('backoff: the function is called with the attempt index after each failed attempt (except the last)', async () => {

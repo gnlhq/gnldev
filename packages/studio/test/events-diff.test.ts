@@ -6,8 +6,36 @@
 // without that capability keeps the exact pre-fix behavior (full scan, uninformative payload).
 import { describe, it, expect, vi } from 'vitest';
 import { InMemoryJournal } from '@gnldev/durable';
+import { hidingView } from '../../durable/src/journal-view.js';
+import { linkJournalBridge, linkMarkOf } from '../../durable/src/bundled-store.js';
+import { seedModelStep } from '../../durable/test/store-seed.js';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the journal made here (and the helper that seeds it) and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
+/** A model step of `runId`, written through the store (the run stays open: its steps are what the events watch). */
+const step = (journal: object, runId: string, n: number, text: string) =>
+  seedModelStep(journal, runId, { content: [{ type: 'text', text }], finishReason: 'stop' }, { step: n, end: 'none' });
+
+/**
+ * The same store, read through a view that serves every run read BUT the change feed (`listRunsChangedSince`): still the
+ * store's own (it carries the store's port), so the counts and the listing are the store's.
+ */
+function withoutFeed(journal: any): any {
+  const j = journal;
+  const view = hidingView(j, {
+    hides: () => false,
+    runs: {
+      readRun: j.readRun.bind(j), readRunStats: j.readRunStats?.bind(j), listRuns: j.listRuns.bind(j), listRunsPaged: j.listRunsPaged?.bind(j),
+      countRuns: j.countRuns?.bind(j), countRunsByStatus: j.countRunsByStatus?.bind(j), listRunsChangedSince: undefined,
+    },
+    marks: linkMarkOf(j),
+  });
+  linkJournalBridge(view, j);
+  return view;
+}
 
 /** nextEvent's cross-call state: the decoded buffer, plus a `read()` call that may still be in
  *  flight when a previous call timed out — MUST be reused (never re-issued) so its eventual result
@@ -53,9 +81,9 @@ describe('GET /events (API-04 informative diff)', () => {
     '(a) no event while nothing changes; a run advancing produces exactly its own runId',
     async () => {
       const journal = new InMemoryJournal(); // implements countRunsByStatus + listRunsPaged (the cheap path)
-      await journal.put('run-1:model:0', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
-      await journal.put('run-2:model:0', { content: [{ type: 'text', text: 'b' }], finishReason: 'stop' });
-      const app = createStudioApi({ reader: journal });
+      await step(journal, 'run-1', 0, 'a');
+      await step(journal, 'run-2', 0, 'b');
+      const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
       const res = await call(app, '/events');
       expect(res.status).toBe(200);
@@ -72,7 +100,7 @@ describe('GET /events (API-04 informative diff)', () => {
       // (see readCheapEventsSignal's JSDoc) is what catches this without a full listRuns() scan; an
       // OLDER run advancing while a newer one exists is the documented gap, deliberately not exercised
       // here (see the KNOWN GAP note in server.ts).
-      await journal.put('run-2:model:1', { content: [{ type: 'text', text: 'c' }], finishReason: 'stop' });
+      await step(journal, 'run-2', 1, 'c');
       const changed = await nextEvent(reader, bufRef, 6000);
       expect(changed).not.toBeNull();
       expect(changed!.event).toBe('change');
@@ -89,8 +117,8 @@ describe('GET /events (API-04 informative diff)', () => {
     '(b) a NON-newest run advancing is missed by the cheap signal alone, but caught by the periodic full scan',
     async () => {
       const journal = new InMemoryJournal();
-      await journal.put('run-1:model:0', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
-      await journal.put('run-2:model:0', { content: [{ type: 'text', text: 'b' }], finishReason: 'stop' });
+      await step(journal, 'run-1', 0, 'a');
+      await step(journal, 'run-2', 0, 'b');
       // run-2 is the NEWEST run (created after run-1) — the cheap fingerprint only tracks per-status
       // totals + the newest run's own tuple, so run-1 advancing alone can't move it (the documented
       // KNOWN GAP in server.ts). __fullScanEveryTicks is an internal-only override (NOT part of
@@ -99,11 +127,8 @@ describe('GET /events (API-04 informative diff)', () => {
       // 2nd tick (~4s) instead.
       // The change feed (listRunsChangedSince) would see run-1 directly; this pins the path a journal
       // WITHOUT the feed still takes — cheap signal plus the periodic full scan.
-      const noFeed = new Proxy(journal, {
-        get: (t, p) => (p === 'listRunsChangedSince' ? undefined : typeof (t as any)[p] === 'function' ? (t as any)[p].bind(t) : (t as any)[p]),
-        has: (t, p) => p !== 'listRunsChangedSince' && Reflect.has(t, p),
-      });
-      const app = createStudioApi({ reader: noFeed, __fullScanEveryTicks: 2 } as any);
+      const noFeed = withoutFeed(journal);
+      const app = createStudioApi({ allowOpenAccess: true, reader: noFeed, __fullScanEveryTicks: 2 } as any);
 
       const res = await call(app, '/events');
       expect(res.status).toBe(200);
@@ -111,13 +136,13 @@ describe('GET /events (API-04 informative diff)', () => {
       const bufRef: SseReadState = { buf: '', pending: null };
 
       // First tick establishes the baseline silently.
-      const none = await nextEvent(reader, bufRef, 3500);
+      const none = await nextEvent(reader, bufRef, 3500); 
       expect(none).toBeNull();
 
       // Advance the OLDER run only. The cheap signal (countRunsByStatus totals + the newest run's own
       // tuple) does not observe run-1 at all, so this is only picked up by the periodic full-scan tick —
       // give it a generous window (well past the shortened ~4s full-scan period) to land.
-      await journal.put('run-1:model:1', { content: [{ type: 'text', text: 'c' }], finishReason: 'stop' });
+      await step(journal, 'run-1', 1, 'c');
       const changed = await nextEvent(reader, bufRef, 9000);
       expect(changed).not.toBeNull();
       expect(changed!.event).toBe('change');
@@ -134,11 +159,11 @@ describe('GET /events (API-04 informative diff)', () => {
     '(c) a journal without countRunsByStatus keeps the pre-API-04 behavior (full scan, plain "runs" payload)',
     async () => {
       const journal = new InMemoryJournal();
-      await journal.put('run-1:model:0', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
+      await step(journal, 'run-1', 0, 'a');
       // A bare reader: only the mandatory JournalReader methods — no countRunsByStatus/listRunsPaged.
       const bareReader = { listRuns: journal.listRuns.bind(journal), readRun: journal.readRun.bind(journal) };
       const listSpy = vi.spyOn(bareReader, 'listRuns');
-      const app = createStudioApi({ reader: bareReader as any });
+      const app = createStudioApi({ allowOpenAccess: true, reader: bareReader as any });
 
       const res = await call(app, '/events');
       const reader = res.body!.getReader();

@@ -1,13 +1,17 @@
 // A memory run's parts, named by where they came from — as the run's own layout proves it, never from its
 // counts — and the capsule's view of the same run: the working memory told apart from the system prompt,
 // a tool memory gave the run answered from the recording, and what a right answer does checked per play.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { tool, type ModelMessage } from 'ai';
 import { z } from 'zod';
-import { runDurable, gnlTool, InMemoryJournal, runKeys } from '@gnldev/durable';
+import { runDurable, gnlTool, InMemoryJournal } from '@gnldev/durable';
 import { createMockModel } from '../../durable/test/mock.js';
+import { rewriteMemoryLayout } from '../../durable/test/run-details-tamper.js';
 import { studioLab, proposeParts } from '../src/studio.js';
 import { runCapsule } from '../src/capsule.js';
+
+// ONE copy of durable: the journal this file makes, the tamper helper and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const usage = { inputTokens: 100, outputTokens: 10 };
 const recalled = { role: 'user', content: 'Last month my order 4411 was a desk lamp.' };
@@ -75,9 +79,7 @@ describe("a memory run's parts are named by its layout", () => {
 
   it('the same run with its layout taken away: plain turns, every one of unknown source, and the reason', async () => {
     const { journal, lab } = await setup();
-    const rec: any = await journal.get(runKeys.memoryContext('r1'));
-    const { layout: _l, systemSpans: _s, ...legacy } = rec;
-    await journal.put(runKeys.memoryContext('r1'), legacy);
+    await rewriteMemoryLayout(journal, 'r1', ({ layout: _l, systemSpans: _s, ...legacy }) => legacy);
     const p = await lab.plan(journal, { runId: 'r1', model: 'cheap' });
     expect(p.layout).toEqual({ status: 'absent', reason: 'no-layout', detail: expect.stringMatching(/no memory layout/) });
     expect(new Set(p.parts.map((x) => x.source))).toEqual(new Set(['unknown']));

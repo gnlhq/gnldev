@@ -14,6 +14,9 @@ import { InMemoryJournal } from '../src/journal.js';
 import { runDurable, resumeRun, assertRunIdSafe } from '../src/run.js';
 import { createMockModel, finalTextResult } from './mock.js';
 import { minted } from '../src/run-id-grammar.js';
+import { scopeOf } from '../src/store-scope.js';
+import { engineOf } from '../src/store/port.js';
+import { runOwnerOf } from '../src/run-identity.js';
 
 const run = (journal: InMemoryJournal, runId: string) =>
   runDurable({ runId, journal, model: createMockModel(async () => finalTextResult('ok')), prompt: 'x' } as any);
@@ -71,7 +74,12 @@ describe('runId anahtar ailesi koruması', () => {
     // birth), so there is nothing to continue — and nothing is written under it.
     const journal = new InMemoryJournal();
     await expect(resumeRun('mem', { journal, model: createMockModel(async () => finalTextResult('ok')) } as any)).rejects.toThrow();
-    expect(await journal.listKeys('')).toEqual([]);
+    // The store holds no run at all (the gate is before the birth), and no rows under the spelling in any run table.
+    const engine = engineOf((await scopeOf(journal, 'test')).store) as unknown as { dialect: { table(n: string): string }; query: (sql: string, p?: readonly unknown[]) => Promise<{ rows: Array<{ n: unknown }> }> };
+    for (const t of ['runs', 'run_details', 'steps', 'tool_calls', 'run_events', 'run_holds']) {
+      expect(Number((await engine.query(`SELECT COUNT(*) AS n FROM ${engine.dialect.table(t)}`)).rows[0]!.n), t).toBe(0);
+    }
+    expect(await runOwnerOf(journal, 'mem')).toEqual({ state: 'missing' });
   });
 
   it('assertRunIdSafe dışa açık — hostlar aynı kuralı kendi ucunda uygulayabilsin', () => {

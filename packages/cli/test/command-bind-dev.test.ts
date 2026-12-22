@@ -48,7 +48,7 @@ beforeEach(() => { served.length = 0; });
 describe('gnl dev hands the bind decision to serve()', () => {
   it('binds loopback by default — serve() receives an explicit hostname, never undefined', async () => {
     const { serveDev } = await import('../src/dev-server.js');
-    await serveDev(baseConfig(), '.', { port: 39901 });
+    await serveDev(baseConfig(), '.', { port: 39901, allowOpenAccess: true });
     expect(served).toHaveLength(1);
     // `undefined` is the whole bug: @hono/node-server then binds every interface while the printed
     // line says localhost. Measured with the hostname dropped: `ss` shows `LISTEN *:39901`.

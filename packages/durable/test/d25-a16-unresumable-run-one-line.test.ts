@@ -8,7 +8,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { InMemoryStorage, DetachedRuns, inMemoryLiveness, type Journal } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
-import { execKey } from '../src/exec-record.js';
+import { seedExec } from './fixtures/exec-store.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -23,8 +23,7 @@ async function boots(make: () => any, resume: () => unknown) {
   const storage = make();
   const journal = storage.runs as unknown as Journal;
   const runId = `old-${Math.random().toString(36).slice(2)}`;
-  await journal.put(execKey(undefined, runId), { v: 1, runId, owner: 'dead', status: 'running', at: Date.now() - 60_000, from: 0, meta: { agent: 'rental' } });
-  await journal.put(`${runId}:outcome`, { status: 'running', at: Date.now() - 60_000 });
+  await seedExec(journal, runId, { owner: 'dead', agent: 'rental', past: true });
   const perBoot: unknown[][][] = [];
   for (let i = 1; i <= 3; i++) {
     warn.mockClear();

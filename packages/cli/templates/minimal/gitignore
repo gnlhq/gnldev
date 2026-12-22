@@ -1,8 +1,8 @@
 node_modules
 dist
 
-# Ordinary hygiene: src/auth.ts and the model setup read provider keys and tokens from
-# process.env, and a .env is the usual way to supply them. The scaffold does not create one.
+# The scaffold writes a .env with a generated GNL_ADMIN_TOKEN (the project starts closed), and the model setup
+# reads provider keys from process.env too. .env holds secrets: it is never committed.
 .env
 .env.*
 !.env.example

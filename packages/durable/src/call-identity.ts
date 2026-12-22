@@ -21,7 +21,7 @@ import { createHash } from 'node:crypto';
  * Pure functions, no state, nothing journaled by itself.
  */
 
-const GNL_SUFFIX = /^(.*)\.gnl-[0-9a-z]{8}-\d+-\d+$/s;
+const GNL_SUFFIX = /^(.*)\.gnl-[0-9a-z]{8}-\d+-\d+(?:~q\d+)?$/s;
 
 /** 8 base-36 characters of sha256(runId): what tells two runs' ids apart without carrying the run id. */
 export function runTag(runId: string): string {
@@ -31,6 +31,29 @@ export function runTag(runId: string): string {
 /** The GNL id of the `index`-th distinct provider id of model step `step` of `runId`. */
 export function mintCallId(providerId: string, runId: string, step: number, index: number): string {
   return `${providerId}.gnl-${runTag(runId)}-${step}-${index}`;
+}
+
+const ASKED_AGAIN = '~q';
+
+/**
+ * THE IDENTITY OF A QUESTION ASKED AGAIN (K-12 A7). A call's open question is answered under the call's own id —
+ * until the situation it asked about changed before it was answered (the same work finished since): an approval
+ * answers the question AS IT WAS ASKED, so the call is asked again, and the new question carries a new identity
+ * (`<call id>~q<n>`) the old approval does not name. The old approval is spent: it can never let the call run.
+ * `previous`: the identity the question being replaced was answered under.
+ */
+export function askedAgainId(callId: string, previous: string = callId): string {
+  const n = previous.startsWith(callId + ASKED_AGAIN) ? Number(previous.slice(callId.length + ASKED_AGAIN.length)) : 1;
+  return `${callId}${ASKED_AGAIN}${(Number.isInteger(n) ? n : 1) + 1}`;
+}
+
+/** Whether `id` is the identity of a question asked again (`<call id>~q<n>`). */
+export const isAskedAgainId = (id: string): boolean => /~q\d+$/.test(id);
+
+/** The identity the open question `suspend` (a suspended record's sentinel) is answered under: the call's id, or the one it was asked again under. */
+export function questionIdOf(callId: string, suspend: { toolCallId?: unknown } | null | undefined): string {
+  const id = suspend?.toolCallId;
+  return typeof id === 'string' && id.startsWith(callId + ASKED_AGAIN) && /^\d+$/.test(id.slice(callId.length + ASKED_AGAIN.length)) ? id : callId;
 }
 
 /** The id the provider issued: the GNL suffix removed; an id GNL never minted comes back as it is. */

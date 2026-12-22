@@ -31,7 +31,7 @@ async function serve(onRequest: (req: IncomingMessage, res: ServerResponse) => v
 }
 
 function api() {
-  return toNodeHandler(createRestApi({ journal: new InMemoryJournal(), agents: {} }));
+  return toNodeHandler(createRestApi({ journal: new InMemoryJournal(), agents: {} }, { allowOpenAccess: true }));
 }
 
 /** Drains the request first — precisely what express.json() and koa-bodyparser do to us. */
@@ -89,7 +89,7 @@ describe('@gnldev/server/node — binding to a Node server', () => {
     // The two bridges are copies. This is the assertion that notices when one of them is edited and
     // the other is not — a caller behind a body parser must not get one story from the REST API and
     // a different story from Studio.
-    const studioBase = await serve(behindABodyParser(studioToNodeHandler(createStudioApi({ reader: new InMemoryJournal() }))));
+    const studioBase = await serve(behindABodyParser(studioToNodeHandler(createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() }))));
     const apiBase = await serve(behindABodyParser(api()));
     const body = JSON.stringify({ runId: 'r1', prompt: 'selam' });
     const init = { method: 'POST', headers: { 'content-type': 'application/json' }, body } as const;

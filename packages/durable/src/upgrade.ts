@@ -1,68 +1,34 @@
 // One way to bring a store written by an earlier version up to this one: `storage.upgrade()`.
 //
-// Before this, each upgrade had its own name on its own adapter — `migrateSchema()` on Sqlite and
-// Postgres, `upgradeThreadRecords(journal)` everywhere — and the developer had to know each, and
-// which applied. Now a store lists the steps it has, says which
-// are pending, and runs them — all of them, or the ones named in `only`.
+// B18 (plan A15, PL19, PL76f, PL79l, PL79m): the upgrade is THE UPGRADE FROM 0.18 (`store/upgrade/upgrade.ts`,
+// `upgradeFrom018`), run on the database the bundled class is configured on. Its steps are this module's
+// `UPGRADE_STEPS` (the names A15 fixed); 0.18's own chain (`run-status`, `schema`, `thread-records`,
+// `run-tombstones`, `relations`, `verify-relations`) is gone, and an `only` naming one of them is refused, naming
+// the steps the store has. A store an older version than 0.18 wrote is refused with "upgrade to 0.18 first" (A13).
+// The published names stay: `registerUpgradeSteps` (a door package hands its step of A15's list, `legacy-jobs`
+// from `queueUpgrade`, `legacy-triggers` from `schedulerUpgrade`; a `<package>/<step>` step of another package
+// runs after the store's), `isPackageStep`, `markUpgradeDue`, `clearUpgradeDue`, `UpgradeFailedError`.
 
 import type { Storage } from './storage.js';
 import type { Journal } from './journal.js';
-import { toJournal, threadRecordOwner } from './storage.js';
-import { withOrg, withRootScope, registeredOrganizations } from './organization.js';
-import { withOrgStorage } from './org-storage.js';
-import { threadRecordsComplete, writeThreadRecords } from './thread-owner.js';
-import type { Memory } from './memory.js';
-import type { MemoryStore } from './storage.js';
+import { scopeOf } from './store-scope.js';
+import { upgradeTargetOf } from './bundled-store.js';
+import { OLD_STEP_LIST, STORE_UPGRADE_STEPS, type StoreUpgradeStep } from './store/upgrade/names.js';
+// Static (U1): a dynamic import of a module that imported this one back could hand a half-evaluated namespace, and
+// `instanceof` over an undefined class then hid the upgrade's real failure behind a TypeError.
+import { storeHeld, upgradeFrom018, UpgradeFailedFrom018Error } from './store/upgrade/upgrade.js';
+import type { UpgradeOptions, UpgradeStepReport, UpgradeReport, UpgradeStep, UpgradeStepFactory } from './contract/upgrade.js';
+export type { UpgradeOptions, UpgradeStepReport, UpgradeReport, UpgradeStep, UpgradeStepFactory } from './contract/upgrade.js';
 
-/** Every upgrade step a first-party store can have, in the order `upgrade()` runs them. */
-export const UPGRADE_STEPS = ['run-status', 'schema', 'thread-records', 'relations', 'verify-relations'] as const;
-export type UpgradeStepName = (typeof UPGRADE_STEPS)[number];
 
-export interface UpgradeOptions {
-  /**
-   * Run only these steps (default: every pending step). A step this store does not have is refused. A
-   * store step is one of `UPGRADE_STEPS`; a step a package registered is `<package>/<step>`.
-   */
-  only?: readonly string[];
-  /** Report what is pending and what each step would do; write nothing. */
-  dryRun?: boolean;
-}
-
-export interface UpgradeStepReport {
-  /** A store step (`UPGRADE_STEPS`), or `<package>/<step>` for one a package registered. */
-  name: string;
-  /** What the step does, in one line — what `gnl upgrade --list` prints. */
-  description: string;
-  /**
-   * Whether the store still needs it, before this call. `undefined` when it was not asked: a step left
-   * out of `only` that no chosen step needs.
-   */
-  pending?: boolean;
-  /** Whether this call ran it. */
-  ran: boolean;
-  /**
-   * What it did, or under `dryRun` what it would do. A step that waits for the earlier version's
-   * processes to be gone carries `waits`; a debt no registered step answers carries `notRegistered` and
-   * the line that registers it (`register`).
-   */
-  detail?: Record<string, unknown>;
-  /** The step waits for the earlier version's processes to be gone (`UpgradeStep.afterOlderGone`). */
-  afterOlderGone?: true;
-  /** The step threw: its message. The steps after it were not attempted. */
-  failed?: { message: string };
-  /** An earlier step failed, so this one was not tried. */
-  notAttempted?: true;
-}
-
-export interface UpgradeReport {
-  dryRun: boolean;
-  steps: UpgradeStepReport[];
-}
+/** Every step of the upgrade from 0.18, in the order `upgrade()` runs them (the names A15 fixed; CHANGELOG A21). */
+export const UPGRADE_STEPS = STORE_UPGRADE_STEPS;
+export type UpgradeStepName = StoreUpgradeStep;
 
 /**
  * Thrown by `storage.upgrade()` when it stops: a step threw (the first one to, the rest are not tried),
  * or a package left a debt no registered step answers. The report the call built is not lost with it:
- * `report` says what ran, what failed, what was not attempted. Each step is idempotent, so running
+ * `report` says what ran, what failed, what was not attempted. Each step is resumable, so running
  * `upgrade()` again after the cause is fixed completes the rest.
  */
 export class UpgradeFailedError extends Error {
@@ -73,46 +39,54 @@ export class UpgradeFailedError extends Error {
 }
 
 /**
- * One step of a store's upgrade. Each is idempotent: run again, it finds nothing pending and does
- * nothing. A package contributes steps through `registerUpgradeSteps`.
+ * The steps that put a store into this version's format; until they have run, the store is not served (a database
+ * holding 0.18's tables is refused, `StoreUpgradeRequiredError`). Every step of the upgrade from 0.18 is one: the
+ * store's rows are read only once all of them have moved. The one list: `gnl upgrade` runs these first, before it
+ * reads the store.
  */
-export interface UpgradeStep {
-  /** A store step (`UPGRADE_STEPS`). A package step is `'<package>/<step>'`, e.g. `'queue/lanes'`. */
-  name: string;
-  description: string;
-  /** Steps that must be done before this one can run — only ones that come BEFORE it in the order. */
-  requires?: readonly string[];
-  pending(): Promise<boolean>;
-  /**
-   * Never pending on its own: it runs only when named in `only`, and `upgrade()` with no `only` leaves
-   * it out. For a step an operator asks for after an event the store cannot see (`verify-relations`).
-   */
-  explicit?: true;
-  /**
-   * The step cannot run while a process of the earlier version still runs. `upgrade()` with no `only`
-   * asks it, reports it as waiting, and does not run it; `only` names the moment the operator says the
-   * earlier processes are gone. Unlike `explicit`, a pending one never reads as done.
-   */
-  afterOlderGone?: true;
-  /**
-   * What it would do, without writing — for `dryRun`. Required of a package step. By convention the
-   * answer may carry `dataVersion` (what the store's data is at) and `packageVersion` (what the package
-   * expects): `gnl upgrade --dry-run` prints them as "data vX → package vY".
-   */
-  plan?(): Promise<Record<string, unknown>>;
-  run(): Promise<Record<string, unknown>>;
-}
+export const FORMAT_STEPS: readonly UpgradeStepName[] = STORE_UPGRADE_STEPS;
 
-/** Builds the step or steps a package contributes to one store. Called once, at registration. */
-export type UpgradeStepFactory = (storage: Storage) => UpgradeStep | readonly UpgradeStep[];
+/** One line per step: what `gnl upgrade --list` prints (the steps themselves: `store/upgrade/names.ts`). */
+const DESCRIPTIONS: Readonly<Record<StoreUpgradeStep, string>> = {
+  'legacy-rename': "moves 0.18's nine clashing tables (gnl_runs, gnl_threads, …) out of the way, under the gnl_legacy018_ prefix",
+  'legacy-debt-notes': "carries 0.18's package notes (`__upgrade_due__:`) as blocked steps",
+  'legacy-counters': "copies the developer's counters and the suggestion counters into `counters`",
+  'legacy-tombstones': "copies 0.18's run tombstones, so every id 0.18 refused stays refused",
+  'legacy-runs': "moves each run's own records (status, steps, calls, limits, counters) into the run tables",
+  'legacy-windows': 'moves the cross-run windows (request, thread, run) and their owners',
+  'legacy-sides': 'moves the side and mark rows beside the calls and windows, and the semantic pairs',
+  'legacy-executions': "moves the executor's records onto their runs",
+  'legacy-questions': 'moves the questions of suspended calls and their answers',
+  'legacy-request-totals': "moves each request's spend",
+  'legacy-threads': 'moves the threads, their owners, messages, observations and their vectors',
+  'legacy-vectors': 'moves the other vectors',
+  'legacy-working-memory': 'moves working memory',
+  'legacy-cache': 'moves the cache entries',
+  'legacy-jobs': "moves the queue's jobs and lanes (@gnldev/queue's step: `queueUpgrade`)",
+  'legacy-triggers': "moves the scheduler's triggers and their fires (@gnldev/scheduler's step: `schedulerUpgrade`)",
+  'legacy-events': "moves the events' logs, consumers and deliveries",
+  'legacy-metrics': "moves today's metrics counters and each run's metric marks",
+  'legacy-organizations': 'moves the organization registrations and purge marks',
+  'legacy-budget': 'moves the budget documents',
+  'legacy-pricing': 'moves the pricing documents',
+  'legacy-policy': 'moves the policy documents',
+  'legacy-agents': "moves the agent registry's records",
+  'legacy-mcp-pins': 'moves the MCP pins',
+  'legacy-idem-ledger': "moves the idempotency ledger's refusal records",
+  'legacy-suggestions': "moves the suggestions, lessons and learning memos, and the packages' kept records (the lab's scenarios and experiments, the evals' datasets and experiments, the optimizer's replays, Studio's managed workflows, agent versions and alert markers)",
+  'legacy-staff': "moves the staff directory and its audit trail",
+  'legacy-journal-delete': "deletes the 0.18 journal and work-store rows the steps above moved (one copy of a person's data)",
+  'legacy-drop': 'drops the renamed 0.18 tables, last, once every row of them was placed',
+};
 
-/**
- * The steps that put a store into this version's format; until they have run, reading the store is refused or
- * creates tables. They decide no run. The one list: `gnl upgrade` runs these first, before it reads the store.
- */
-export const FORMAT_STEPS: readonly UpgradeStepName[] = ['run-status', 'schema'];
+const isStoreStep = (name: string): name is StoreUpgradeStep => (STORE_UPGRADE_STEPS as readonly string[]).includes(name);
 
 const REGISTRY = Symbol.for('gnl.upgradeSteps');
+/**
+ * What a registered step of A15's list hands the upgrade (`schedulerUpgrade`: today's cron grid, `slotAfterCron`).
+ * A registered-symbol key, so the door package needs no import for it and the published `UpgradeStep` type is unchanged.
+ */
+const UPGRADE_OPTIONS = Symbol.for('gnl.upgradeOptions');
 interface UpgradeRegistry { factories: Set<UpgradeStepFactory>; steps: UpgradeStep[] }
 const registryOf = (storage: object): UpgradeRegistry | undefined => (storage as Record<symbol, UpgradeRegistry | undefined>)[REGISTRY];
 /** Whether a step name is a package's (`<package>/<step>`) rather than one of the store's own. */
@@ -125,19 +99,21 @@ const PACKAGE_STEP = /^[A-Za-z][A-Za-z0-9-]*\/[A-Za-z][A-Za-z0-9-]*$/;
  *
  *   export const storage = registerUpgradeSteps(new PostgresStorage({ connectionString }), [queueUpgrade]);
  *
- * Registration is an explicit call, never a side effect of importing a package. Steps run after the
- * store's own, in registration order. Everything wrong with a step is refused here, before it can fail
- * mid-upgrade, and nothing is registered then: a name that is not `<package>/<step>`, a name already
- * taken, a `requires` that is not a step of the store or one registered before it, a step with no `plan`,
- * a step that is not `afterOlderGone` requiring one that is. The same factory given twice is registered
- * once.
+ * Registration is an explicit call, never a side effect of importing a package. A door package hands its step of the
+ * upgrade's own list (`queueUpgrade`: `legacy-jobs`; `schedulerUpgrade`: `legacy-triggers`), which the upgrade runs in
+ * its place; any other package's step is named `<package>/<step>` and runs after the store's, in registration order.
+ * Everything wrong with a step is refused here, before it can fail mid-upgrade, and nothing is registered then: a
+ * name that is neither, a name already taken, a `requires` that is not a step of the store or one registered before
+ * it, a step with no `plan`, a step that is not `afterOlderGone` requiring one that is. The same factory given twice
+ * is registered once.
  */
 export function registerUpgradeSteps<S extends Storage>(storage: S, factories: readonly UpgradeStepFactory[]): S {
   if (typeof storage.upgrade !== 'function') {
     throw new TypeError(`@gnldev/durable: registerUpgradeSteps: ${storage.name} has no upgrade(), so it has nowhere to run package steps.`);
   }
   const reg = registryOf(storage) ?? { factories: new Set<UpgradeStepFactory>(), steps: [] };
-  const known = new Map<string, UpgradeStep | undefined>(UPGRADE_STEPS.map((n) => [n, undefined]));
+  const known = new Map<string, UpgradeStep | undefined>(STORE_UPGRADE_STEPS.map((n) => [n, undefined]));
+  const taken = new Set<string>(reg.steps.map((s) => s.name));
   for (const s of reg.steps) known.set(s.name, s);
   const added: UpgradeStep[] = [];
   const addedFactories: UpgradeStepFactory[] = [];
@@ -147,14 +123,15 @@ export function registerUpgradeSteps<S extends Storage>(storage: S, factories: r
     const made = f(storage);
     for (const s of Array.isArray(made) ? made : [made as UpgradeStep]) {
       const bad = (why: string): never => { throw new TypeError(`@gnldev/durable: registerUpgradeSteps: step '${s.name}' ${why}. Nothing was registered.`); };
-      if (!PACKAGE_STEP.test(s.name)) bad("is not named '<package>/<step>' (letters, digits and '-', one '/')");
-      if (known.has(s.name)) bad('is already registered');
+      if (!PACKAGE_STEP.test(s.name) && !isStoreStep(s.name)) bad(`is neither a step of the upgrade (${STORE_UPGRADE_STEPS.join(', ')}) nor named '<package>/<step>' (letters, digits and '-', one '/')`);
+      if (taken.has(s.name)) bad('is already registered');
       if (typeof s.plan !== 'function') bad('has no plan(): a dry run must be able to say what the step would do without writing');
       for (const r of s.requires ?? []) {
         if (!known.has(r)) bad(`requires '${r}', which is not a step of this store or one registered before it`);
         if (known.get(r)?.afterOlderGone && !s.afterOlderGone) bad(`requires '${r}', which waits for the earlier version's processes to be gone, while this one does not`);
       }
       known.set(s.name, s);
+      taken.add(s.name);
       added.push(s);
     }
   }
@@ -175,328 +152,237 @@ export interface UpgradeDue {
   packageVersion?: string | number;
 }
 
-const DUE_PREFIX = '__upgrade_due__:';
 /**
- * Where the notes are kept: the store's run journal, given as the storage or as a journal on it (a
- * scheduler holds only its journal). Always the unscoped root's — `storage.upgrade()` reads them there.
+ * Where the notes are kept: the store a storage or a journal on it belongs to (a scheduler holds only its journal) —
+ * its `schema_migrations` rows (the store's "a debt note"), the whole store's, read by `storage.upgrade()`.
  */
-export type UpgradeDueTarget = Pick<Storage, 'runs'> | Pick<Journal, 'putIfAbsent' | 'deletePrefix'>;
-const dueJournal = (target: UpgradeDueTarget): Pick<Journal, 'putIfAbsent' | 'deletePrefix'> =>
-  'runs' in target ? toJournal(target.runs) : target;
+export type UpgradeDueTarget = Pick<Storage, 'runs'> | Journal;
+/** The store the notes of `target` are kept in: its storage's, or its journal's. */
+const dueScope = (target: UpgradeDueTarget, where: string) => scopeOf('runs' in target ? target.runs : target, where);
 
 /**
  * A package's note that this store holds data its step has not moved yet. Written the first time the
- * package sees such data; the step clears it (`clearUpgradeDue`) as its last act. While it stands,
- * `storage.upgrade()` on a store where no step of that name is registered reports it and fails with the
- * line to add — the package, not durable, says what to register.
+ * package sees such data (the store's "a debt note": first wins); the step clears it (`clearUpgradeDue`) as its
+ * last act. While it stands, `storage.upgrade()` on a store where no step of that name is registered reports it and
+ * fails with the line to add — the package, not durable, says what to register.
  */
 export async function markUpgradeDue(target: UpgradeDueTarget, step: string, due: UpgradeDue): Promise<void> {
-  await dueJournal(target).putIfAbsent(`${DUE_PREFIX}${step}`, due);
-}
-
-/** Removes the note `markUpgradeDue` left for `step`. */
-export async function clearUpgradeDue(target: UpgradeDueTarget, step: string): Promise<void> {
-  await dueJournal(target).deletePrefix(`${DUE_PREFIX}${step}`);
-}
-
-async function dueNotes(storage: Pick<Storage, 'runs'>): Promise<Array<{ step: string; due: UpgradeDue }>> {
-  const j = toJournal(storage.runs);
-  const out: Array<{ step: string; due: UpgradeDue }> = [];
-  for (const k of await j.listKeys(DUE_PREFIX)) {
-    const due = (await j.get(k)) as UpgradeDue | undefined;
-    if (due) out.push({ step: k.slice(DUE_PREFIX.length), due });
-  }
-  return out;
+  const s = await dueScope(target, 'markUpgradeDue');
+  await s.store.schema.recordDebtNote({
+    step, blockedBy: due.by, register: due.register,
+    ...(due.dataVersion !== undefined ? { dataVersion: String(due.dataVersion) } : {}),
+    ...(due.packageVersion !== undefined ? { packageVersion: String(due.packageVersion) } : {}),
+  });
 }
 
 /**
- * Runs a store's steps — its own, then those registered on it (`host`): every pending one, or those in
- * `only`, in that order (the adapter's `upgrade` has already refused a misspelled option). Refuses before
- * running anything when `only` names a step this store does not have, or leaves out a step another
- * needs that is still pending — a step is never run behind the caller's back. The refusal names every
- * such step, the prerequisites of prerequisites too, so the command it suggests is one that runs.
- *
- * The first step to throw stops the run: the steps after it are not tried (one may build on it), and the
- * call throws `UpgradeFailedError` carrying the report so far. A step waiting for the earlier version's
- * processes to be gone (`afterOlderGone`) is asked but left unrun unless named. A package's note of data
- * no registered step answers (`markUpgradeDue`) is reported when no `only` was given, and fails a real run
- * once the steps have run.
- *
- * `exists` (an adapter with tables): whether the store has been created at all. One that has not has
- * nothing to upgrade — its first boot creates it as this version's — so every step reads not pending
- * and none is asked: asking would create it (Postgres creates its tables on first use).
- * @internal — what each adapter's `upgrade()` calls.
+ * Clears the note `markUpgradeDue` left for `step`: its row moves from `blocked` to `done` (the store's "record a
+ * schema step"), so it is no longer read as a note. No note, nothing written.
  */
-export async function runUpgrade(
-  who: string,
-  own: readonly UpgradeStep[],
-  opts: UpgradeOptions = {},
-  exists?: () => Promise<boolean>,
-  host?: Storage,
-): Promise<UpgradeReport> {
-  const steps = [...own, ...(host ? registryOf(host)?.steps ?? [] : [])];
-  const has = new Set(steps.map((s) => s.name));
+export async function clearUpgradeDue(target: UpgradeDueTarget, step: string): Promise<void> {
+  const s = await dueScope(target, 'clearUpgradeDue');
+  if ((await s.store.schema.readSteps()).some((x) => x.step === step && x.state === 'blocked')) {
+    await s.store.schema.recordStepEnd({ step, outcome: 'done' });
+  }
+}
+
+/** The notes the packages left (`markUpgradeDue`): the store's debt notes still `blocked`, by step. */
+async function dueNotes(storage: Pick<Storage, 'runs'>): Promise<Array<{ step: string; due: UpgradeDue }>> {
+  const s = await dueScope(storage, 'upgrade');
+  return (await s.store.reads.readUpgradeNotes({ via: s.at.via })).map((n) => ({ step: n.step, due: { ...n.due } }));
+}
+
+/**
+ * THE PREREQUISITES OF A NAMED STEP: each package step named in `only` whose `requires` holds a step that is still
+ * pending and not named too — a store step the upgrade from 0.18 has not done, or a package step whose `pending()` says
+ * so — is refused, nothing written, naming what it needs and the `only` that runs them in order.
+ */
+async function refuseUnmetRequires(who: string, only: readonly string[], extra: readonly UpgradeStep[], target: ReturnType<typeof upgradeTargetOf>): Promise<void> {
+  const asked = extra.filter((s) => only.includes(s.name) && (s.requires ?? []).some((q) => !only.includes(q)));
+  if (!asked.length) return;
+  let storeOpen: Set<string> | undefined;
+  const storeStepOpen = async (name: string): Promise<boolean> => {
+    if (!target) return false;
+    if (!storeOpen) {
+      const plan = await upgradeFrom018({ store: target, dryRun: true });
+      storeOpen = new Set(plan.from === '0.18' ? STORE_UPGRADE_STEPS.filter((x) => plan.steps.find((y) => y.step === x)?.state !== 'done') : []);
+    }
+    return storeOpen.has(name);
+  };
+  for (const s of asked) {
+    const unmet: string[] = [];
+    for (const q of s.requires ?? []) {
+      if (only.includes(q)) continue;
+      const pkg = extra.find((x) => x.name === q);
+      if (pkg ? await pkg.pending() : await storeStepOpen(q)) unmet.push(q);
+    }
+    if (!unmet.length) continue;
+    const together = [...unmet, ...only.filter((n) => !unmet.includes(n))];
+    throw new TypeError(
+      `${who}.upgrade: '${s.name}' needs ${unmet.map((n) => `'${n}'`).join(', ')} first, which ${unmet.length > 1 ? 'are' : 'is'} not done and not named; nothing was written. ` +
+        `Run them together: upgrade({ only: [${together.map((n) => `'${n}'`).join(', ')}] }) (gnl upgrade --only ${together.join(',')}).`,
+    );
+  }
+}
+
+/**
+ * What each bundled store's `upgrade()` runs (B18): THE UPGRADE FROM 0.18 (A15) on the database the class is
+ * configured on, then the `<package>/<step>` steps registered on it. `only` names steps of either; a 0.18 step name
+ * (`relations`, `verify-relations`, …) or any other is refused before anything is read, naming the store's steps
+ * (CHANGELOG A20). A class with nothing to upgrade (an in-memory database) reports every step as not pending. The
+ * first step to throw stops the call with `UpgradeFailedError` carrying the report so far; a store an older version
+ * than 0.18 wrote is refused with "upgrade to 0.18 first" (A13), and a configured `GNL_HMAC_KEY` under 32 bytes is
+ * reported by the dry run (a row named after it) and refused by a real run before anything is written (A4).
+ * @internal
+ */
+export async function runStoreUpgrade(who: string, host: Storage, opts: UpgradeOptions = {}): Promise<UpgradeReport> {
+  const registered = registryOf(host)?.steps ?? [];
+  const extra = registered.filter((s) => !isStoreStep(s.name));
+  const names = [...STORE_UPGRADE_STEPS, ...extra.map((s) => s.name)];
+  const has = new Set<string>(names);
   for (const name of opts.only ?? []) {
     if (!has.has(name)) {
-      const note = host && (!exists || await exists()) ? (await dueNotes(host)).find((d) => d.step === name) : undefined;
+      const old = (OLD_STEP_LIST as readonly string[]).includes(name) ? ` '${name}' is a step of the 0.18 upgrade, which this upgrade replaces.` : '';
+      const note = old ? undefined : (await dueNotes(host).catch(() => [])).find((d) => d.step === name);
       throw new TypeError(
-        `${who}.upgrade: '${name}' is not a step of this store. Its steps: ${steps.map((s) => s.name).join(', ') || '(none)'}.` +
+        `${who}.upgrade: '${name}' is not a step of this store. Its steps: ${names.join(', ')}.${old}` +
           (note ? ` ${note.due.by} left it due; register it where the store is built: ${note.due.register}` : ''),
       );
     }
   }
-  if (exists && !(await exists())) {
-    return { dryRun: !!opts.dryRun, steps: steps.map((s) => ({ name: s.name, description: s.description, pending: false, ran: false })) };
-  }
-  const selected = new Set(opts.only ?? steps.filter((s) => !s.explicit && !s.afterOlderGone).map((s) => s.name));
-  const needed = new Set<string>(selected);
-  for (const s of [...steps].reverse()) if (needed.has(s.name)) for (const r of s.requires ?? []) if (has.has(r)) needed.add(r);
-  // A step waiting for the earlier version is asked when nothing was named, so it can say it waits.
-  const asked = new Set(needed);
-  if (!opts.only) for (const s of steps) if (s.afterOlderGone) asked.add(s.name);
-  // Asked in order. A step whose prerequisite is still pending is pending too, and is NOT asked: asking
-  // can touch what the prerequisite would create (Postgres creates its tables on first use), which a
-  // dry run must not do and which would leave the prerequisite nothing to report.
-  const pending = new Map<string, boolean>();
-  /** Taken as pending, unasked, because a prerequisite was: asked once that prerequisite is done. */
-  const assumed = new Set<string>();
-  const blockedBy = (s: UpgradeStep) => (s.requires ?? []).filter((r) => pending.get(r) === true);
-  for (const s of steps) {
-    // An explicit step not named has nothing to do: reported as not pending rather than as not asked.
-    if (s.explicit && !needed.has(s.name)) { pending.set(s.name, false); continue; }
-    if (!asked.has(s.name)) continue;
-    if (!s.explicit && blockedBy(s).length > 0) assumed.add(s.name);
-    pending.set(s.name, s.explicit ? selected.has(s.name) : assumed.has(s.name) ? true : await s.pending());
-  }
-  // Every pending step a step waits on, through the prerequisites of its prerequisites: `thread-records`
-  // waits on `schema`, which waits on `run-status`. Naming only the direct one suggested a command that was
-  // refused in turn. Not run on the caller's behalf: `run-status` is the moment every process of the
-  // earlier version must be gone, and an operator who asked for `schema` has not chosen that moment.
-  const waitsOn = (s: UpgradeStep, out = new Set<string>()): Set<string> => {
-    for (const r of blockedBy(s)) if (!out.has(r)) { out.add(r); waitsOn(steps.find((x) => x.name === r)!, out); }
-    return out;
-  };
-  for (const s of steps) {
-    if (!selected.has(s.name) || !pending.get(s.name)) continue;
-    const all = waitsOn(s);
-    const missing = steps.map((x) => x.name).filter((n) => all.has(n) && !selected.has(n));
-    if (missing.length) {
-      const together = steps.map((x) => x.name).filter((n) => missing.includes(n) || selected.has(n));
-      throw new Error(
-        `${who}.upgrade: '${s.name}' needs ${missing.map((m) => `'${m}'`).join(' and ')} first, which ${missing.length > 1 ? 'are' : 'is'} still pending. ` +
-          `Run them together — upgrade({ only: [${together.map((m) => `'${m}'`).join(', ')}] }), \`gnl upgrade --only ${together.join(',')}\` — or run upgrade() for every pending step.`,
+  const dryRun = opts.dryRun === true;
+  const named = (n: string) => !opts.only || opts.only.includes(n);
+  const onlyStore = opts.only?.filter(isStoreStep);
+  const report: UpgradeStepReport[] = [];
+  const result = (): UpgradeReport => ({ dryRun, steps: report });
+  const row = (name: string, more: Partial<UpgradeStepReport> = {}): UpgradeStepReport => ({ name, description: DESCRIPTIONS[name as StoreUpgradeStep] ?? '', ran: false, ...more });
+  const target = upgradeTargetOf(host);
+  // A step named in `only` whose prerequisites are not done, and not named with it, is refused before anything is
+  // written, naming them and the call that runs them together (a dry run reports them as `after` instead).
+  if (opts.only && !dryRun) await refuseUnmetRequires(who, opts.only, extra, target);
+  // THE STORE'S STEPS (A15).
+  let storePending = false;
+  if (!target) {
+    for (const n of STORE_UPGRADE_STEPS) report.push(row(n, { pending: false }));
+  } else if (dryRun) {
+    const plan = await upgradeFrom018({ store: target, dryRun: true });
+    const rows = Object.entries(plan.legacyRows).filter(([, n]) => n > 0);
+    for (const s of STORE_UPGRADE_STEPS) {
+      const st = plan.steps.find((x) => x.step === s)?.state;
+      const pending = plan.from === '0.18' && st !== 'done';
+      storePending ||= pending;
+      report.push(row(s, { pending, ...(pending && s === 'legacy-rename' && rows.length ? { detail: { legacyRows: Object.fromEntries(rows) } } : {}) }));
+    }
+    if (plan.hmacKey.short) {
+      report.push({
+        name: plan.hmacKey.source!, description: `is ${plan.hmacKey.bytes} bytes; the store needs at least 32: after the upgrade a shorter key refuses to boot`,
+        pending: true, ran: false, detail: { shortKey: true, bytes: plan.hmacKey.bytes, generate: plan.hmacKey.generate },
+      });
+    }
+  } else if (!opts.only || onlyStore!.length > 0) {
+    const options = Object.assign({}, ...registered.map((s) => (s as unknown as Record<symbol, object | undefined>)[UPGRADE_OPTIONS] ?? {})) as { slotAfterCron?: (expr: string, slot: number, tz?: string) => number };
+    const toRows = (steps: ReadonlyArray<{ step: StoreUpgradeStep; state: string; detail?: Record<string, unknown> }>, from: string) => {
+      for (const s of STORE_UPGRADE_STEPS) {
+        const o = steps.find((x) => x.step === s);
+        if (from === 'none') { report.push(row(s, { pending: false })); continue; }
+        if (!o) { report.push(row(s)); continue; }
+        const pending = o.state === 'skipped' ? (named(s) ? true : undefined) : o.state === 'ran';
+        if (pending) storePending = o.state === 'skipped' || storePending;
+        report.push(row(s, { ...(pending !== undefined ? { pending } : {}), ran: o.state === 'ran', ...(o.detail ? { detail: o.detail } : {}) }));
+      }
+    };
+    try {
+      const done = await upgradeFrom018({ store: target, ...(onlyStore ? { only: onlyStore } : {}), ...(options.slotAfterCron ? { slotAfterCron: options.slotAfterCron } : {}) });
+      toRows(done.steps, done.from);
+    } catch (error) {
+      if (!(error instanceof UpgradeFailedFrom018Error)) throw error;
+      const ranBefore = error.report.steps.filter((x) => x.state === 'ran').length;
+      const at = STORE_UPGRADE_STEPS.indexOf(error.step);
+      for (const [i, s] of STORE_UPGRADE_STEPS.entries()) {
+        const o = error.report.steps.find((x) => x.step === s);
+        if (o) report.push(row(s, { pending: o.state === 'ran' || o.state === 'skipped', ran: o.state === 'ran', ...(o.detail ? { detail: o.detail } : {}) }));
+        else if (s === error.step) report.push(row(s, { pending: true, failed: { message: error.cause instanceof Error ? error.cause.message : String(error.cause) } }));
+        else if (i > at && named(s)) report.push(row(s, { pending: true, notAttempted: true }));
+        else report.push(row(s));
+      }
+      for (const s of extra) report.push(row(s.name, { ...(named(s.name) ? { notAttempted: true as const } : {}) }));
+      throw new UpgradeFailedError(
+        `${who}.upgrade: step '${error.step}' failed: ${error.cause instanceof Error ? error.cause.message : String(error.cause)}. ` +
+          `${ranBefore} step(s) ran before it; the ones after it were not tried. Each step is resumable: fix the cause and run upgrade() again.`,
+        result(), error.step, { cause: error.cause },
       );
     }
+  } else {
+    for (const n of STORE_UPGRADE_STEPS) report.push(row(n));
   }
-  const report: UpgradeStepReport[] = [];
-  const ran = new Set<string>();
-  const WAITS = "every process of the earlier version is gone — then `gnl upgrade --only <step>`";
+  // THE OTHER PACKAGES' STEPS (`<package>/<step>`), after the store's, in registration order.
+  const WAITS = 'every process of the earlier version is gone — then `gnl upgrade --only <step>`';
   let failure: { step: string; error: unknown } | undefined;
-  for (const s of steps) {
-    const isPending = pending.get(s.name);
-    const row: UpgradeStepReport = { name: s.name, description: s.description, ...(isPending !== undefined ? { pending: isPending } : {}), ...(s.afterOlderGone ? { afterOlderGone: true as const } : {}), ran: false };
-    report.push(row);
-    if (failure) { if (isPending) row.notAttempted = true; continue; }
-    if (isPending && selected.has(s.name)) {
-      const waiting = blockedBy(s);
-      if (opts.dryRun) {
-        if (waiting.length) row.detail = { after: waiting };
-        else if (s.plan) row.detail = await s.plan();
-      } else {
-        try {
-          // Assumed pending behind its prerequisite: asked now that the prerequisite ran — or turned out to
-          // have nothing to do, which a chain of steps meets (`schema` behind `run-status`, `thread-records`
-          // behind `schema`): a step found done no longer holds back the ones after it.
-          const still = waiting.every((w) => ran.has(w)) && (s.explicit || !assumed.has(s.name) || await s.pending());
-          if (still) { row.detail = await s.run(); row.ran = true; ran.add(s.name); } else { row.pending = false; pending.set(s.name, false); }
-        } catch (error) {
-          row.failed = { message: error instanceof Error ? error.message : String(error) };
-          failure = { step: s.name, error };
-        }
-      }
-    } else if (isPending && s.afterOlderGone) {
-      row.detail = { waits: WAITS, ...(opts.dryRun && s.plan && blockedBy(s).length === 0 ? await s.plan() : {}) };
+  const ran: string[] = [];
+  for (const s of extra) {
+    const r: UpgradeStepReport = { name: s.name, description: s.description, ran: false, ...(s.afterOlderGone ? { afterOlderGone: true as const } : {}) };
+    report.push(r);
+    if (!named(s.name) || (s.explicit && !opts.only?.includes(s.name))) { if (s.explicit) r.pending = false; continue; }
+    if (failure) { r.notAttempted = true; continue; }
+    const blocked = (s.requires ?? []).filter((q) => report.find((x) => x.name === q)?.pending === true && !report.find((x) => x.name === q)?.ran);
+    const pending = s.explicit || (s.whenNamed && opts.only?.includes(s.name)) ? true : blocked.length ? true : await s.pending();
+    r.pending = pending;
+    if (!pending) continue;
+    // Both facts, when both hold: it runs after the steps it requires, AND it waits for the earlier version's processes.
+    const waits = s.afterOlderGone && !opts.only?.includes(s.name);
+    if (blocked.length) { r.detail = { after: blocked, ...(waits ? { waits: WAITS } : {}) }; continue; }
+    if (waits) { r.detail = { waits: WAITS, ...(dryRun && s.plan ? await s.plan() : {}) }; continue; }
+    if (dryRun) { if (s.plan) r.detail = await s.plan(); continue; }
+    try { r.detail = await s.run(); r.ran = true; ran.push(s.name); } catch (error) {
+      r.failed = { message: error instanceof Error ? error.message : String(error) };
+      failure = { step: s.name, error };
     }
   }
-  const result: UpgradeReport = { dryRun: !!opts.dryRun, steps: report };
   if (failure) {
-    const row = report.find((r) => r.name === failure!.step)!;
     throw new UpgradeFailedError(
-      `${who}.upgrade: step '${failure.step}' failed: ${row.failed!.message}. ` +
-        `${ran.size} step(s) ran before it; the ones after it were not tried. Each step is idempotent: fix the cause and run upgrade() again.`,
-      result, failure.step, { cause: failure.error },
+      `${who}.upgrade: step '${failure.step}' failed: ${report.find((x) => x.name === failure!.step)!.failed!.message}. ` +
+        `${ran.length} package step(s) ran before it; the ones after it were not tried. Each step is idempotent: fix the cause and run upgrade() again.`,
+      result(), failure.step, { cause: failure.error },
     );
   }
   // Debts no registered step answers: a package found older data and left a note, and nothing here runs its step.
-  // Read when the caller asked for every pending step — a call naming steps (`only`) is about those, and
-  // reading the notes boots the store, which the out-of-band `only: ['schema']` has chosen not to. Not read
-  // while the store is still in an earlier version's format either: its adapter refuses the read
-  // (`run-status`) or creates what is missing (`schema`), and no package has written a note there.
-  const readable = !opts.only && !FORMAT_STEPS.some((n) => pending.get(n) === true && !ran.has(n));
-  const unregistered = host && readable ? (await dueNotes(host)).filter((d) => !has.has(d.step)) : [];
+  // Read when the caller asked for every pending step and the store is in this version's format (its rows are read
+  // only once every step of the upgrade from 0.18 has moved them).
+  // A database that holds no store has no notes: it is not opened to read them (opening it would create the store).
+  const held = async () => target === undefined || (await storeHeld(target));
+  const unregistered = !opts.only && !storePending && (await held()) ? (await dueNotes(host)).filter((d) => !has.has(d.step)) : [];
   for (const { step, due } of unregistered) {
     report.push({
       name: step, description: `${due.by} found data an earlier version wrote, and no step for it is registered`, pending: true, ran: false,
       detail: { notRegistered: true, register: due.register, by: due.by, ...(due.dataVersion !== undefined ? { dataVersion: due.dataVersion } : {}), ...(due.packageVersion !== undefined ? { packageVersion: due.packageVersion } : {}) },
     });
   }
-  if (unregistered.length && !opts.dryRun) {
+  if (unregistered.length && !dryRun) {
     throw new UpgradeFailedError(
       `${who}.upgrade: ${unregistered.map((u) => `'${u.step}'`).join(', ')} ${unregistered.length > 1 ? 'are' : 'is'} due, and no step for ${unregistered.length > 1 ? 'them' : 'it'} is registered. ` +
         `Register where the store is built: ${[...new Set(unregistered.map((u) => u.due.register))].join('; ')}`,
-      result, unregistered[0]!.step,
+      result(), unregistered[0]!.step,
     );
   }
-  return result;
-}
-
-/** Asks a memory store who owns a thread — the shape `threadOwnerOf` reads. */
-const ownerAsker = (store: MemoryStore): Memory =>
-  ({ getThreadResource: async (id: string) => threadRecordOwner(await store.getThread(id)) }) as unknown as Memory;
-
-/** The scopes a step goes through: the root, and every registered organization. */
-async function upgradeScopes(storage: Storage): Promise<Array<{ name: string; journal: Journal; memory?: Memory }>> {
-  const j = toJournal(storage.runs);
-  const out: Array<{ name: string; journal: Journal; memory?: Memory }> = [];
-  const orgs = await registeredOrganizations(j);
-  out.push({ name: '(root)', journal: orgs.length ? withRootScope(j) : j, ...(storage.memory ? { memory: ownerAsker(storage.memory) } : {}) });
-  for (const org of orgs) {
-    const view = withOrgStorage(storage, org);
-    out.push({ name: org, journal: withOrg(j, org), ...(view.memory ? { memory: ownerAsker(view.memory) } : {}) });
-  }
-  return out;
-}
-
-/**
- * The `thread-records` step every store with runs has: gives each thread from an earlier version its
- * owner record or `seen` mark, in the root scope and in every registered organization, then marks each
- * scope complete (ADR-0006). Until a scope is complete its gate still reads runs for a thread it has
- * no record or mark for, so correctness never waits for this step.
- * @internal
- */
-export function threadRecordsStep(storage: Storage, requires?: readonly string[]): UpgradeStep {
-  const scopes = () => upgradeScopes(storage);
-  return {
-    name: 'thread-records',
-    description: "writes the mark older threads lack, so a new thread's first run stops reading the store's runs",
-    ...(requires ? { requires } : {}),
-    async pending() {
-      for (const s of await scopes()) if (!(await threadRecordsComplete(s.journal))) return true;
-      return false;
-    },
-    async plan() {
-      const left: string[] = [];
-      for (const s of await scopes()) if (!(await threadRecordsComplete(s.journal))) left.push(s.name);
-      return { scopes: left, reads: 'every run of each scope once, one page at a time' };
-    },
-    async run() {
-      const done: Record<string, { threads: number; recorded: number; marked: number }> = {};
-      for (const s of await scopes()) {
-        if (await threadRecordsComplete(s.journal)) continue;
-        done[s.name] = await writeThreadRecords(s.journal, s.memory);
-      }
-      return { scopes: done };
-    },
-  };
-}
-
-/**
- * What a store that keeps a run's person and thread in columns hands its `relations` step (Sqlite,
- * Postgres): whether any row written before the columns can be placed now, and the pass that places them.
- * @internal
- */
-export interface RelationPlacer {
-  relationsPending(): Promise<boolean>;
-  placeRelations(): Promise<{ runs: number; owners: number }>;
-  /** Marks every placement for verification (RELATIONS_VERIFY_KEY): no column is trusted until `placeRelations` has placed every row again. */
-  requestRelationsVerify(): Promise<void>;
+  return result();
 }
 
 /**
  * What a Sqlite or Postgres process prints once at boot while runs written before the relation columns
  * are still unplaced: every lookup by person or thread reads all of them, so those queries are slow
- * until the `relations` step has run — the answers stay complete, only the speed waits. Measured, 1 000
+ * until `gnl upgrade` has moved them — the answers stay complete, only the speed waits. Measured, 1 000
  * 000 unplaced runs on Postgres: erasing a person 31 s (5 s placed), a person's run list 30 s (1 ms).
- * During a rolling deploy the older processes keep writing unplaced runs, so run the step once they
- * are gone; a process that boots before then says this again.
+ * A process that boots before then says this again.
  */
 export const RELATIONS_PENDING_ADVICE =
   '@gnldev/durable: this store has runs written before the person/thread columns (an older version), ' +
   'not placed in them yet. Answers stay complete, but every lookup by person or thread reads all of ' +
   'those runs until they are placed: erasing a person, a person\'s run list ("my runs"), deleting a ' +
   "thread with its runs — slow queries (1 000 000 runs on Postgres: ~30 s instead of milliseconds). " +
-  "Place them once no older process writes here: `gnl upgrade --only relations` " +
-  "(or `await storage.upgrade({ only: ['relations'] })`).";
+  "`gnl upgrade` (or `await storage.upgrade()`) moves them to this version's tables, where each of those lookups reads an index.";
 
 /**
- * The `relations` step of a store with relation columns: fills `gnl_runs.resource_id`/`thread_id` and
- * `gnl_run_journal.owner` for the rows written before them (an earlier version, or a process of one
- * still running), from their own records, one page at a time. For SPEED only: every lookup by person
- * or thread already reads the rows not placed yet and decides them from the record, so an erasure or a
- * run list is complete before this step, during it, and if it never runs. Rows go store-wide, every
- * organization's with the root's: a column is a property of the row, not of a scope.
- * @internal
- */
-export function relationsStep(store: RelationPlacer, requires?: readonly string[]): UpgradeStep {
-  return {
-    name: 'relations',
-    description: "places each older run's person and thread, and each older thread owner record, in their columns, so lookups by person or thread read an index",
-    ...(requires ? { requires } : {}),
-    pending: () => store.relationsPending(),
-    async plan() {
-      return { reads: "every run with no person placed yet (with its `:input`) and every owner record with none, a page at a time" };
-    },
-    run: () => store.placeRelations(),
-  };
-}
-
-/**
- * The `verify-relations` step: every placement cleared and placed again from its record. For after a
- * write the triggers never saw — `pg_restore --disable-triggers`, a logical-replication apply worker
- * (`session_replication_role = replica`), triggers disabled or dropped and re-created by hand between two
- * boots. The store cannot tell such a write from any other afterwards, so it is never pending on its
- * own: an operator names it (`gnl upgrade --only verify-relations`). Until it finishes no relation column
- * is trusted, so answers stay exact while it runs; it takes as long as the `relations` step on a store
- * whose rows were never placed (1 000 000 runs on Postgres: ~6 min).
- * @internal
- */
-export function verifyRelationsStep(store: RelationPlacer, requires?: readonly string[]): UpgradeStep {
-  return {
-    name: 'verify-relations',
-    description: 'clears every person/thread placement and places it again from its record — after a restore or replication that bypassed the triggers',
-    explicit: true,
-    ...(requires ? { requires } : {}),
-    pending: async () => false,
-    async plan() {
-      return { reads: 'every run and owner record: clears their placements, then places each again from its record' };
-    },
-    async run() {
-      await store.requestRelationsVerify();
-      return store.placeRelations();
-    },
-  };
-}
-
-/**
- * The four status flags `gnl_runs` had up to 0.10 (and on the C+ step-B code): `suspended`, `failed`,
- * `running`, `canceled`. Replaced by `status` and `outcome`, which this version's adapter writes in the
- * same statement as the run's counter (`runStatusOf`) — see the `run-status` step.
- * @internal — the Sqlite and Postgres adapters.
- */
-export const RUN_STATUS_FLAGS = ['suspended', 'failed', 'running', 'canceled'] as const;
-
-/**
- * Whether a `gnl_runs` with these columns still needs the `run-status` step: it has any of the flags,
- * or lacks `status`/`outcome`. No table at all needs nothing: the schema creates it as this version's.
- * @internal — the Sqlite and Postgres adapters.
- */
-export function runStatusPending(columns: ReadonlySet<string>): boolean {
-  if (columns.size === 0) return false;
-  return RUN_STATUS_FLAGS.some((f) => columns.has(f)) || !columns.has('status') || !columns.has('outcome');
-}
-
-/**
- * Why a store whose `run-status` step is pending refuses to run, and the one way through. Refused
+ * Why a store whose 0.18 `run-status` step is pending refuses to run, and the one way through (A13: through 0.18). Refused
  * rather than migrated on open: the step drops the columns every process of the earlier version writes
  * on each journal write, so it is the moment those processes must be gone — an open that migrated by
  * itself would make the first new process that boots during a rolling deploy break every old one. And
@@ -506,40 +392,6 @@ export function runStatusPending(columns: ReadonlySet<string>): boolean {
 export const RUN_STATUS_PENDING_MESSAGE =
   '@gnldev/durable: this store\'s run table (gnl_runs) is in the format of an earlier version (0.10 or before): ' +
   'run status is kept in four flag columns this version no longer reads or writes. Nothing was read or written. ' +
-  'Stop every process of the earlier version, run `gnl upgrade --only run-status,schema` ' +
-  "(or `await storage.upgrade({ only: ['run-status', 'schema'] })`), start this version, then run `gnl upgrade` " +
-  'for the remaining steps while it serves. The stop lasts as long as `run-status`, which grows with the runs ' +
-  'a flag marks (suspended, failed, running or canceled) — on Postgres, 1 000 000 runs: 0.6 s with 167 of them ' +
-  'flagged, 20 s with 500 167. `gnl upgrade --list` shows what each step will do.';
+  'This version upgrades from 0.18 only: upgrade to 0.18 first (run `gnl upgrade` with 0.18), then run ' +
+  "this version's `gnl upgrade`.";
 
-/**
- * What a store with a `gnl_runs` table hands its `run-status` step (Sqlite, Postgres): whether the flags
- * are still there, what migrating them would run, and the migration itself.
- * @internal
- */
-export interface RunStatusMigrator {
-  runStatusPending(): Promise<boolean>;
-  runStatusPlan(): Promise<string[]>;
-  migrateRunStatus(): Promise<Record<string, unknown>>;
-}
-
-/**
- * The `run-status` step (breaking, 0.11): fills `gnl_runs.status` and `gnl_runs.outcome` from the four
- * flags an earlier version wrote, rebuilds the open-runs index on `status`, and drops the flags. Until it
- * has run this version refuses the store (RUN_STATUS_PENDING_MESSAGE); once it has, a process of the
- * earlier version fails on its first journal write with Postgres's or Sqlite's own "column does not
- * exist" error — loudly, nothing written — instead of writing flags nobody reads. First of the steps:
- * every other one reads runs through the adapter, which refuses the store until this has run.
- * @internal
- */
-export function runStatusStep(store: RunStatusMigrator): UpgradeStep {
-  return {
-    name: 'run-status',
-    description: "replaces gnl_runs' four status flags (0.10 and before) with the status and outcome columns this version writes — stop every older process first",
-    pending: () => store.runStatusPending(),
-    async plan() {
-      return { statements: await store.runStatusPlan() };
-    },
-    run: () => store.migrateRunStatus(),
-  };
-}

@@ -86,8 +86,8 @@ export { handle as GET, handle as POST, handle as PUT, handle as PATCH, handle a
 Measured on Next.js 16.4 with `next build` and `next start`, no `next.config` entry: the agent list, a
 run, and a `/stream` read as server-sent events, on memory and on Postgres (raporlar/2026-10-21-frameworks).
 That is the Node runtime, a route handler's default; the Edge runtime was not tried, and the stores need
-Node (a process liveness, a driver). As everywhere, production refuses to start
-without `auth` (or a deliberate `allowOpenAccess: true`).
+Node (a process liveness, a driver). As everywhere, `createRestApi` refuses to start
+without `auth` (or a deliberate `allowOpenAccess: true`), in every environment.
 
 ## Endpoints (per agent)
 | Method | Path | Description |
@@ -218,7 +218,7 @@ same request is correct, only early.
 with `Retry-After`, the tool a run is executing finishes and is recorded, then the process exits and
 another one continues the run. Give your process manager more time than the drain's 25 s.
 
-**Auth (opt-in, but no silent openness in production):** `createRestApi(config, { auth })` accepts an `AuthProvider` (the free `@gnldev/auth` `roleAuth`, or the paid `@gnldev/auth-ee`) or a backward-compatible `{read, write}` pair. If `auth` is not given, endpoints are open; but under `NODE_ENV=production` this is only possible DELIBERATELY, via `allowOpenAccess: true` — without the flag, setup throws a clear error ("auth required in production"). Outside production, a setup without auth works, with a one-time `console.warn` on the first request, so a silent fail-open cannot survive unnoticed.
+**Auth (closed by default, in every environment):** `createRestApi(config, { auth })` accepts an `AuthProvider` (the free `@gnldev/auth` `roleAuth`, or the paid `@gnldev/auth-ee`) or a backward-compatible `{read, write}` pair. If `auth` is not given, setup throws `OpenAccessNotChosenError` naming both ways out — whatever `NODE_ENV` says. Open access is one named choice, `allowOpenAccess: true`: the API is built and prints a warning at startup. With an `auth` that names identities, a request that carries none is answered 401 unless `allowOpenAccess: true` is also set.
 
 Without auth (or with only a `{read, write}` pair, which has no identity), the API answers only requests addressed to it as `localhost`, a `*.localhost` name or an IP address; any other `Host` gets 403 [`host_not_allowed`](../../docs/errors/host_not_allowed.md), reads included — a DNS-rebinding page's requests are same-origin to the browser, so only the name it used gives it away. List your own names with `allowedHosts: ['mybox.test', '.ngrok-free.app']` (leading dot: every name under it; `true`: every name), or `GNL_ALLOWED_HOSTS=mybox.test` in the environment. With an identity-binding provider, a request it resolves to a caller is answered under any name; one that resolved to nobody and that the provider allowed anyway is held to the same rule. A state-changing request from a page on another site that carries no identity is refused 403 [`cross_site_refused`](../../docs/errors/cross_site_refused.md); `allowCrossSite: true` lifts that check alone, for a public widget.
 

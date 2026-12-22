@@ -1,0 +1,5 @@
+{
+ "note": "The ONLY hand-written input of the B-map that is edited at the gate (plan 2.3 THE B-MAP GATE). Each entry names its ruling (kararlar-ek.md). Empty at the first cut: the revisions the plan text itself states (revisions 7-10, 24: executePlan by branch, readRunEvents to B5, getWorkingMemory to B12, purgeTracesTo to B12, markUpgradeDue and dueNotes to B7, the scheduler upgrade step to B18, ...) are already in the lists of 2.12 as approved and are read as they stand.",
+ "moves": [],
+ "assign": []
+}

@@ -3,7 +3,7 @@
 // decision recorded first, and a replay returns it too. A later writer replacing it made the run act
 // on one verdict while its history said another.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
 import { durableProcessorStep } from '../src/processor.js';
 
 const gate = () => { let open!: () => void; const p = new Promise<void>((r) => { open = r; }); return { p, open }; };
@@ -18,7 +18,8 @@ describe('a processor decision is made once', () => {
     releaseA.open();
     expect(b).toBe('block');
     expect(await a).toBe('block');
-    expect(await journal.get(runKeys.proc('r1', 'verdict'))).toEqual({ v: 'block' });
+    // The record the run holds is the first one: a replay returns it without computing (a compute that throws is never called).
+    expect(await durableProcessorStep(journal, 'r1', 'verdict', async () => { throw new Error('the record exists: no compute'); })).toBe('block');
     expect(await durableProcessorStep(journal, 'r1', 'verdict', async () => 'allow')).toBe('block');
   });
 

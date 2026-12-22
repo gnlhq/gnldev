@@ -11,7 +11,7 @@
 // run, say) is kept under the agent. Nothing here runs a tool: every call is answered from the copy, and
 // a call it does not hold stops the play, which is then judged only where what it did already settles it.
 import { generateText, stepCountIs, type LanguageModel, type ModelMessage, type ToolSet } from 'ai';
-import { argsHash, restoreProviderIds, personRecordKey, runKeys, threadOwnerKey, priceFor, type ModelPricing } from '@gnldev/durable';
+import { argsHash, restoreProviderIds, readRunInput, priceFor, recordsOf, type ModelPricing } from '@gnldev/durable';
 import { refuseUnknownNames } from '@gnldev/options';
 import { recordedResults, runTrials, wilson, readerOf, type Expectation, type Interval, type JournalSource, type ToolAnswer, type TracedCall, type TrialsProgress } from '@gnldev/experiment';
 import { judgePlay } from './judge.js';
@@ -38,16 +38,17 @@ export interface SavedScenario {
   answers: ToolAnswer[];
 }
 
-/** The journal's view the scenarios are kept in: Studio's organization-scoped one. */
-type Store = { get: <T>(k: string) => Promise<T | undefined>; put: (k: string, v: unknown) => Promise<void>; listKeys: (p: string) => Promise<string[]>; deletePrefix?: (p: string) => Promise<number> };
+/** What the scenarios are kept in: the store behind a handle or a journal; Studio's is its organization-scoped view. */
+type Store = JournalSource;
 
-const OWNERLESS = '__lab__:scenario:';
+/** A scenario is the store's `lab:scenario` record: a person's under that person, an agent's own in the organization's records. */
+const SCENARIO_NS = 'lab:scenario';
 /** A playground agent's name: what its scenarios are kept under. */
 export const AGENT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const tail = (agent: string, id: string) => `lab:scenario:${encodeURIComponent(agent)}:${id}`;
-/** Where a scenario is kept: under its person when it has one, else under the agent. */
-export function scenarioKey(s: Pick<SavedScenario, 'owner' | 'agent' | 'id'>): string {
-  return s.owner ? personRecordKey(s.owner, tail(s.agent, s.id)) : `${OWNERLESS}${encodeURIComponent(s.agent)}:${s.id}`;
+const agentPrefix = (agent: string) => `${encodeURIComponent(agent)}:`;
+/** A scenario's record key inside `lab:scenario`; its person (`owner`) files it under them, else it stays the agent's. */
+export function scenarioKey(s: Pick<SavedScenario, 'agent' | 'id'>): string {
+  return `${agentPrefix(s.agent)}${s.id}`;
 }
 
 export interface SaveScenarioOptions {
@@ -72,12 +73,12 @@ export async function scenarioOfRun(opts: SaveScenarioOptions): Promise<SavedSce
     throw new RangeError('@gnldev/lab: a scenario needs `expect` — what a right answer does; without it a play can be neither right nor wrong');
   }
   const j = readerOf(opts.journal);
-  const input = await j.get<{ system?: unknown; messages?: unknown; prompt?: unknown; resourceId?: unknown; threadId?: unknown }>(runKeys.input(opts.runId));
+  const input = await readRunInput(j, opts.runId);
   if (!input) throw new RangeError(`@gnldev/lab: run '${opts.runId}' has no recorded input`);
   const threadId = typeof input.threadId === 'string' ? input.threadId : undefined;
   // The person: the run's own record names them; a thread's owner record when it does not.
   const owner = typeof input.resourceId === 'string' && input.resourceId ? input.resourceId
-    : threadId ? (await j.get<{ resourceId?: string }>(threadOwnerKey(threadId)))?.resourceId : undefined;
+    : threadId ? (await recordsOf(j, 'scenarioOfRun').readThreadOwner(threadId)).owner : undefined;
   const replaced = new Map((opts.overrides ?? []).map((o) => [`${o.toolName}:${argsHash(o.args)}`, o.output]));
   const results = (await recordedResults(j, opts.runId)).map((r) => {
     const k = `${r.toolName}:${argsHash(r.args)}`;
@@ -110,20 +111,26 @@ export function scenarioOfPlayground(opts: { agent: string; title: string; by: s
   };
 }
 
+async function keep(store: Store, s: SavedScenario, where: string): Promise<void> {
+  const records = recordsOf(store, where);
+  if (s.owner) await records.putPersonRecord(s.owner, SCENARIO_NS, scenarioKey(s), s);
+  else await records.putRecord(SCENARIO_NS, scenarioKey(s), s);
+}
+
 export async function saveScenario(store: Store, s: SavedScenario): Promise<SavedScenario> {
-  await store.put(scenarioKey(s), s);
+  await keep(store, s, 'saveScenario');
   return s;
 }
 
 /** Every scenario of an agent in this store, newest first: those kept under a person and those under the agent. */
 export async function listScenarios(store: Store, agent: string): Promise<SavedScenario[]> {
-  const mine = `:${tail(agent, '')}`;
-  const keys = [...(await store.listKeys('kept:res:')).filter((k) => k.includes(mine)), ...(await store.listKeys(`${OWNERLESS}${encodeURIComponent(agent)}:`))];
+  const records = recordsOf(store, 'listScenarios');
+  const kept = [
+    ...(await records.listPersonRecords<SavedScenario>(SCENARIO_NS, agentPrefix(agent))).map((r) => r.value),
+    ...(await records.listRecords<SavedScenario>(SCENARIO_NS, agentPrefix(agent))).map((r) => r.value),
+  ];
   const out: SavedScenario[] = [];
-  for (const k of keys) {
-    const s = await store.get<SavedScenario>(k);
-    if (s?.v === 1 && s.agent === agent) out.push(s);
-  }
+  for (const s of kept) if (s?.v === 1 && s.agent === agent) out.push(s);
   return out.sort((a, b) => b.at - a.at);
 }
 
@@ -156,14 +163,14 @@ export async function updateScenario(store: Store, s: SavedScenario, edit: Scena
     ...(edit.results !== undefined ? { results: [...edit.results] } : {}),
     ...(edit.answers !== undefined ? { answers: [...edit.answers] } : {}),
   };
-  await store.put(scenarioKey(next), next);
+  await keep(store, next, 'updateScenario');
   return next;
 }
 
 export async function deleteScenario(store: Store, s: SavedScenario): Promise<void> {
-  if (typeof store.deletePrefix !== 'function') throw new Error('@gnldev/lab: this journal cannot delete, so a scenario cannot be removed');
-  // The key ends in the scenario's own uuid: no other key starts with it.
-  await store.deletePrefix(scenarioKey(s));
+  const records = recordsOf(store, 'deleteScenario');
+  if (s.owner) await records.deletePersonRecord(s.owner, SCENARIO_NS, scenarioKey(s));
+  else await records.deleteRecord(SCENARIO_NS, scenarioKey(s));
 }
 
 export interface RunScenariosOptions {

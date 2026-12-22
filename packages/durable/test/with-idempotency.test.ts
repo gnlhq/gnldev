@@ -6,6 +6,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { withIdempotency, releaseFailedClaim } from '../src/idempotent-tools.js';
 import { z } from 'zod';
+import { crossRunWindow, seedFailedWindow, windowScopesOnStore } from './store-window-rows.js';
 
 describe('withIdempotency — default window ("cross-run")', () => {
   it('two SEPARATE calls (different toolCallIds, same args) → underlying execute runs EXACTLY once', async () => {
@@ -96,8 +97,10 @@ describe('withIdempotency — control: an UNWRAPPED plain tool has no dedup', ()
 
 // A refusal must name a remedy the caller can actually reach.
 //
-// The side-effect retry block is correct — a failed side effect is not re-run on its own — but the
-// message told the caller what to do next, and for two callers that instruction was a dead end.
+// A failed side effect is not re-run on its own (R12: a side-effecting body that threw is an unknown
+// outcome — OutcomeUnknownError). The message tells the caller what to do next; it once sent two callers
+// to a dead end (approvals), and now names only answers every caller can reach: declareInDoubtDone /
+// declareInDoubtNotDone, recover(), idempotent, ToolDidNotRunError. An approval is no answer.
 //
 // `withIdempotency` runs OUTSIDE runDurable and has no approvals channel at all, and the toolCallId it
 // names is a fresh one on every attempt, so `approvals[id] = true` could never have been pre-supplied.
@@ -109,7 +112,7 @@ describe('withIdempotency — control: an UNWRAPPED plain tool has no dedup', ()
 // run-window key `xrun:tool:args-…`, which startsWith('xrun:') — so it was told to call
 // releaseFailedClaim, which looks for `xrun:args-<tool>-<hash>`, finds nothing, and returns false
 // without saying why.
-describe('the remedy named when a failed side effect is refused', () => {
+describe('the remedy named when a failed side effect asks the outcome question', () => {
   const failing = (fail: boolean) => ({
     description: 'charge',
     inputSchema: z.object({ o: z.string() }),
@@ -132,14 +135,15 @@ describe('the remedy named when a failed side effect is refused', () => {
       withIdempotency({ charge: failing(fail) } as never, { journal, runId: 'R1', window: 'run' }) as never);
 
     expect(msg, 'the caller was sent to a channel it does not have').not.toMatch(/approvals\['c2'\]=true/);
-    expect(msg).toMatch(/no approvals channel/);
+    expect(msg, 'the question is asked, not a silent re-run').toMatch(/declareInDoubtNotDone/);
+    expect(msg).toMatch(/An earlier approval does not answer it/);
     expect(msg, 'the reachable remedies must still be named').toMatch(/recover\(\)/);
   });
 
-  it('still offers approvals to a run that HAS them, even when its runId looks like a key prefix', async () => {
+  it('does not offer approvals to a run that HAS them either, even when its runId looks like a key prefix', async () => {
     // `xrun-1` is a legal runId whose keys start like the cross-run family's (`xrun` itself is a
     // reserved key root, refused at the run's birth). Keyed off the window rather than the key text,
-    // this is an ordinary run-scoped claim and approvals are exactly the right answer.
+    // this is an ordinary run-scoped claim — and an approval is no answer to the outcome question.
     const { durableTool } = await import('../src/durable-tool.js');
     const journal = new InMemoryJournal();
     const make = (fail: boolean) => ({
@@ -148,12 +152,13 @@ describe('the remedy named when a failed side effect is refused', () => {
     const msg = await refusalFrom(make as never);
 
     expect(msg, 'a run-scoped claim was described as a permanent cross-run one').not.toMatch(/cross-run claim/);
-    expect(msg).toMatch(/approvals\['c2'\]=true/);
+    expect(msg).not.toMatch(/approvals\['c2'\]=true/);
+    expect(msg).toMatch(/declareInDoubtNotDone/);
   });
 
-  it('still names releaseFailedClaim for a genuine cross-run claim', async () => {
-    // The branch that was right all along, kept honest: this remedy IS reachable here, because the
-    // claim key really is run-independent.
+  it('a genuine cross-run claim asks the same question, and the answer works from the journal alone', async () => {
+    // The old remedy (releaseFailedClaim) is no longer the message's answer; the question's answers are
+    // reachable here because the claim key is run-independent and the record is readable from the journal.
     const { durableTool } = await import('../src/durable-tool.js');
     const journal = new InMemoryJournal();
     const crossRun = (fail: boolean) => ({ ...failing(fail), idempotencyWindow: 'cross-run' as const });
@@ -162,8 +167,11 @@ describe('the remedy named when a failed side effect is refused', () => {
     });
     const msg = await refusalFrom(make as never);
 
-    expect(msg).toMatch(/cross-run claim/);
-    expect(msg).toMatch(/releaseFailedClaim/);
+    expect(msg).toMatch(/declareInDoubtNotDone/);
+    expect(msg).not.toMatch(/approvals\['c2'\]=true/);
+    const [claim] = await windowScopesOnStore(journal, { scopeKind: 'org', toolName: 'charge' });
+    expect(claim, 'the claim is run-independent: the organization\'s window, under no run').toBeDefined();
+    expect(claim!.scopeId).toBe('');
   });
 });
 
@@ -191,12 +199,15 @@ describe('releaseFailedClaim when it finds nothing', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       const journal = new InMemoryJournal();
-      await journal.put('xrun:args-charge-deadbeefdeadbeef', { status: 'failed' });
+      await seedFailedWindow(journal, crossRunWindow('charge', 'deadbeefdeadbeef'));
 
       expect(await releaseFailedClaim(journal, { toolName: 'charge', args: { o: 'other' } })).toBe(false);
       const said = warn.mock.calls.map((c) => String(c[0])).join('\n');
       expect(said, 'a sibling claim went unmentioned').toMatch(/DOES have 1 other claim/);
-      expect(said).toContain('xrun:args-charge-deadbeefdeadbeef');
+      // The distinction: the sibling claim is of THIS tool ('charge') and is 'failed'. (The store keeps the digest as a hash, so the
+      // sibling is not named by it.)
+      expect(said).toMatch(/xrun:args-charge-\([^)]*failed[^)]*\)/);
+      expect(said).toContain("found no claim at 'xrun:args-charge-");
     } finally { warn.mockRestore(); }
   });
 
@@ -206,8 +217,7 @@ describe('releaseFailedClaim when it finds nothing', () => {
     try {
       const journal = new InMemoryJournal();
       const { argsHash } = await import('../src/hash.js');
-      const key = `xrun:args-charge-${argsHash({ o: 'X' })}`;
-      await journal.put(key, { status: 'failed', toolName: 'charge' });
+      await seedFailedWindow(journal, crossRunWindow('charge', argsHash({ o: 'X' })));
 
       expect(await releaseFailedClaim(journal, { toolName: 'charge', args: { o: 'X' } })).toBe(true);
       expect(warn.mock.calls.map((c) => String(c[0])).join('\n')).not.toContain('found no claim');

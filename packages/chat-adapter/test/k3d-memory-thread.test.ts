@@ -32,7 +32,7 @@ describe('k3d S15 — two turns of one conversation, memory on', () => {
     it(`ids=${ids}: memory holds two distinct calls, each with its own result; the provider is sent its own ids`, async () => {
       const storage = new InMemoryStorage(); const prompts: any[] = [];
       const config: any = { storage, preset: 'assistant', memoryFactory: (st: any) => new AgentMemory({ storage: st }), agents: { a: { model: model(ids, prompts), system: 's', tools: { look: { description: 'look', inputSchema: z.object({ q: z.string() }), execute: async (a: any) => ({ saw: a.q }) } } } } };
-      const api = createRestApi(config, { surfaces: [chatSurface()], protectionsBanner: false } as any);
+      const api = createRestApi(config, { allowOpenAccess: true, surfaces: [chatSurface()], protectionsBanner: false } as any);
       for (const turn of ['t1', 't2']) {
         const res = await api(new Request('http://x/agents/a/chat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: 'conv-1', resourceId: 'u1', messages: [{ id: `m-${turn}`, role: 'user', parts: [{ type: 'text', text: turn }] }] }) }));
         expect(res.status).toBe(200); await res.text();

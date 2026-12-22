@@ -37,7 +37,7 @@ function api(err: unknown) {
   return createRestApi({
     journal: new InMemoryJournal(),
     agents: { a: { model: throwingModel(err) as never, maxSteps: 1 } },
-  });
+  }, { allowOpenAccess: true });
 }
 
 const run = (h: ReturnType<typeof createRestApi>, runId: string) =>
@@ -113,7 +113,7 @@ describe('an empty answer says so', () => {
     const h = createRestApi({
       journal: new InMemoryJournal(),
       agents: { a: { model: emptyModel() as never, maxSteps: 1 } },
-    });
+    }, { allowOpenAccess: true });
     const res = await run(h, 'empty-1');
     expect(res.status).toBe(200);
     const body = await res.json() as { text?: string; finishReason?: string };

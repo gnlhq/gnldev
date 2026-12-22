@@ -15,13 +15,18 @@
 // Postgres runs when GNL_PG_URL is set.
 import { describe, it, expect, vi, beforeAll, beforeEach, afterAll } from 'vitest';
 import { durableTool } from '../src/durable-tool.js';
-import { InMemoryStorage, type Storage, purgeResource, withOrg, xidKey } from '../src/index.js';
+import { InMemoryStorage, type Storage, purgeResource, withOrg } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { createGnl } from '../src/registry.js';
-import { inMemoryLiveness } from '../src/process-liveness.js';
+import { inMemoryLiveness, beginDrain, endDrain, RunDrainedError } from '../src/process-liveness.js';
 import type { DurableCtx, Journal } from '../src/journal.js';
+import { anotherProcess, aroundEach } from './own-journal.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
+import { xidOnStore, ageCallRows, ageSideRows } from './store-side-rows.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { hookCalls, type HookedCall } from './fixtures/hook-writes.js';
+import { scopeOf } from '../src/store-scope.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 const ends: Array<() => Promise<unknown>> = [];
@@ -44,53 +49,49 @@ const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).sli
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const settled = <T>(p: Promise<T>) => p.then((v) => v, (e) => e);
 
-/** The journal of a process that dies at its first write `dies` picks: that write never lands or returns. */
-function diesAt(journal: Journal, dies: (key: string, value: unknown) => boolean, onDeath: () => void = () => {}): Journal {
-  let dead = false;
-  return new Proxy(journal as any, {
-    get(t, p) {
-      // Another process, with no liveness on the store (as one cut off from it is judged, its session gone):
-      // its claims are judged by their age (process-liveness.ts bindOwnLiveness, liveness.ts stampIsLive).
-      if (p === 'processLiveness') return undefined;
-      const v = t[p];
-      if (typeof v !== 'function') return v;
-      return async (...args: unknown[]) => {
-        if (dead) return new Promise(() => {});
-        if ((p === 'put' || p === 'putIfAbsent' || p === 'putIfMatch') && dies(args[0] as string, args[p === 'putIfMatch' ? 2 : 1])) {
-          dead = true;
-          onDeath();
-          return new Promise(() => {});
-        }
-        return v.apply(t, args);
-      };
-    },
-  }) as Journal;
+/**
+ * The journal of a process that dies at its first write `dies` picks: that write never lands or returns, and nothing
+ * of that process's reaches the store afterwards. The process is the async context its calls run in (`dyingHere`): the
+ * hooks sit on the store in place, since a call-mode call's writes are the store's operations, not journal members.
+ */
+const dyingHere = new AsyncLocalStorage<{ dead: boolean }>();
+async function diesAt(storage: Storage, dies: (call: HookedCall) => boolean, onDeath: () => void = () => {}): Promise<Journal> {
+  const around = (call: HookedCall, next: () => unknown): unknown => {
+    const me = dyingHere.getStore();
+    if (!me) return next();
+    if (me.dead) return new Promise(() => {});
+    if (call.write && dies(call)) { me.dead = true; onDeath(); return new Promise(() => {}); }
+    return next();
+  };
+  // A store-made journal of its own over the same store (a hand-made Proxy has no port, PL75d); another process, with no
+  // liveness on the store (as one cut off from it is judged, its session gone): its claims are judged by their age.
+  const journal = anotherProcess(storage.runs) as unknown as Journal;
+  await hookCalls(storage.runs, around, { scopeOf });
+  await hookCalls(journal, around);
+  return journal;
+}
+/** Runs `f` as the dying process. */
+const asDying = <T>(f: () => T): T => dyingHere.run({ dead: false }, f);
+
+/**
+ * The same store, read by a process whose shared clock is `ms` later: the store's clock is the only clock (a view's own
+ * `now` is not read), so the passage of time is the stamps of the store's rows moving `ms` into the past.
+ */
+async function later(storage: Storage, ms: number): Promise<Journal> {
+  if (ms > 0) { await ageCallRows(storage.runs, ms); await ageSideRows(storage.runs, { kinds: ['dup', 'xid', 'sem'] }, ms); }
+  // Another process, with no liveness on the store: its claims are judged by their age.
+  return anotherProcess(storage.runs) as unknown as Journal;
 }
 
-/** The same journal, read by a process whose shared clock is `ms` later. */
-function later(journal: Journal, ms: number): Journal {
-  return new Proxy(journal as any, {
-    get(t, p) {
-      // Another process, with no liveness on the store (as one cut off from it is judged, its session gone):
-      // its claims are judged by their age (process-liveness.ts bindOwnLiveness, liveness.ts stampIsLive).
-      if (p === 'processLiveness') return undefined;
-      if (p === 'now') return async () => (t.now ? await t.now() : Date.now()) + ms;
-      const v = t[p];
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  }) as Journal;
-}
-
-/** The write that records the work as DONE under its cross-channel id (not an in-flight or released one). */
-const isCompletedXid = (key: string, value: unknown) =>
-  key.startsWith('xid:') && typeof value === 'object' && value !== null &&
-  !(value as { inFlight?: boolean }).inFlight && !(value as { released?: boolean }).released;
+/** The call's success: the store's one operation that ends the call as succeeded (it carries the call's side rows). */
+const isCallSuccess = (call: HookedCall) => call.name === 'toolCalls.endCall' && (call.input?.ending as { state?: string } | undefined)?.state === 'succeeded';
 
 type Action = 'block' | 'suspend' | 'skip' | 'reflect' | 'warn';
 // One person per test: the Postgres store is shared by every test in the file.
 let USER = '';
-let ID_KEY = '';
-beforeEach(() => { USER = `u-${unique()}`; ID_KEY = xidKey(USER, 'pay', { ref: 'f-9' }); });
+beforeEach(() => { USER = `u-${unique()}`; });
+/** The same id as the store's side row names it (a call-mode call's cross-channel id lives there). */
+const ID_PLAN = () => ({ resourceId: USER, toolName: 'pay', identity: { ref: 'f-9' } });
 
 function payTool(counter: { paid: number }, body?: () => Promise<unknown>, extra: Record<string, unknown> = {}) {
   return {
@@ -112,17 +113,32 @@ function expectNotRun(out: unknown, action: Action): void {
   else expect(o.__gnl_limit_exceeded?.kind).toBe('duplicateSideEffect');
 }
 
+/** recover() that tells the truth: the effect landed when the counter says so. `asked` counts the questions. */
+const honestRecover = (counter: { paid: number }, asked: { n: number }) => async () => {
+  asked.n++;
+  return counter.paid > 0 ? { done: true as const, output: { ok: counter.paid } } : { done: false as const };
+};
+
 describe.each(STORES)('a cross-channel id is claimed before the effect — %s', (_name, make) => {
   for (const action of ['block', 'suspend', 'skip', 'reflect'] as const) {
-    it(`'${action}': the process dies between the record and the id; the same work from another channel does not run again`, async () => {
+    // AA2 (round 7), moved with the store: a call-mode call's success is ONE store operation (`toolCalls.endCall`) that
+    // lands the side rows in its own transaction, so the id is no longer completed before the record. The death moves to
+    // the nearest real moment, right before that operation: the id still stands in flight, the record open. (An in-process death, `diesAt`; the real-process SIGKILL form of
+    // this window is an-engine-killed-after-its-side-records-before-its-success-leaves-the-call-open.test.ts.)
+    it(`'${action}': the process dies after the id and before the call's success record; the same work from another channel does not run again`, async () => {
       const storage = await make();
       const counter = { paid: 0 };
       const died = gate();
-      void pay(payTool(counter), ctxOf(diesAt(storage.runs, isCompletedXid, died.open), `ch-${unique()}`, 'chat', action), 'a1');
+      const dying = await diesAt(storage, isCallSuccess, died.open);
+      void asDying(() => pay(payTool(counter), ctxOf(dying, `ch-${unique()}`, 'chat', action), 'a1'));
       await died.p;
       expect(counter.paid).toBe(1);
+      // The id is claimed in flight before the effect; the call's success (one store operation that carries the side rows
+      // in its own transaction) is what completes it, and the process died right before that operation.
+      const id = await xidOnStore(storage.runs, ID_PLAN());
+      expect({ written: id !== undefined, inFlight: id?.inFlight, released: id?.released }, 'setup: the id stands in flight at the death').toEqual({ written: true, inFlight: true, released: undefined });
       for (const ms of [0, 120_000]) {
-        const out = await settled(pay(payTool(counter), ctxOf(later(storage.runs, ms), `bt-${unique()}`, 'batch', action), `b-${ms}`));
+        const out = await settled(pay(payTool(counter), ctxOf(await later(storage, ms), `bt-${unique()}`, 'batch', action), `b-${ms}`));
         expect(counter.paid).toBe(1);
         expectNotRun(out, action);
       }
@@ -135,26 +151,35 @@ describe.each(STORES)('a cross-channel id is claimed before the effect — %s', 
       void pay(payTool(counter, async () => { inBody.open(); return new Promise(() => {}); }), ctxOf(storage.runs, `ch-${unique()}`, 'chat', action), 'a1');
       await inBody.p;
       for (const ms of [0, 120_000]) {
-        const out = await settled(pay(payTool(counter), ctxOf(later(storage.runs, ms), `bt-${unique()}`, 'batch', action), `b-${ms}`));
+        const out = await settled(pay(payTool(counter), ctxOf(await later(storage, ms), `bt-${unique()}`, 'batch', action), `b-${ms}`));
         expect(counter.paid).toBe(1);
         expectNotRun(out, action);
       }
     });
   }
 
-  it('resuming the run that died between the record and the id completes the id', async () => {
+  it('resuming the run that died after the id and before its success record asks recover() first and does not run the body', async () => {
     const storage = await make();
     const counter = { paid: 0 };
+    const asked = { n: 0 };
+    const tool = () => payTool(counter, undefined, { recover: honestRecover(counter, asked) });
     const runId = `ch-${unique()}`;
     const died = gate();
-    void pay(payTool(counter), ctxOf(diesAt(storage.runs, isCompletedXid, died.open), runId, 'chat', 'block'), 'a1');
+    const dying = await diesAt(storage, isCallSuccess, died.open);
+    void asDying(() => pay(tool(), ctxOf(dying, runId, 'chat', 'block'), 'a1'));
     await died.p;
-    // The resume replays the call from its record — no second effect — and finishes what the death left.
-    expect(await pay(payTool(counter), ctxOf(later(storage.runs, 120_000), runId, 'chat', 'block'), 'a1')).toEqual({ ok: 1 });
-    expect(counter.paid).toBe(1);
-    const rec = await storage.runs.get<{ inFlight?: boolean; first?: { runId?: string; toolCallId?: string } }>(ID_KEY);
+    expect(counter.paid, 'setup: the body ran once before the death').toBe(1);
+    // The call's record is open (its success was not written): the resume asks the ladder — recover() first — and
+    // recover() says done, so the call is answered from it, with no second effect, and the id names the call.
+    expect(await pay(tool(), ctxOf(await later(storage, 120_000), runId, 'chat', 'block'), 'a1')).toEqual({ ok: 1 });
+    expect(asked.n, 'the resume asked recover()').toBeGreaterThan(0);
+    expect(counter.paid, 'recover() said done: the body did not run again').toBe(1);
+    const rec = await xidOnStore(storage.runs, ID_PLAN());
     expect(rec?.inFlight).toBeUndefined();
     expect(rec?.first).toMatchObject({ runId, toolCallId: 'a1' });
+    // And the other channel now meets the completed work.
+    expectNotRun(await pay(tool(), ctxOf(await later(storage, 120_000), `bt-${unique()}`, 'batch', 'block'), 'b1'), 'block');
+    expect(counter.paid).toBe(1);
   });
 
   it('a stale in-flight id is taken over by the call that left it, and that call completes it', async () => {
@@ -165,13 +190,13 @@ describe.each(STORES)('a cross-channel id is claimed before the effect — %s', 
     void pay(payTool(counter, async () => { inBody.open(); return new Promise(() => {}); }), ctxOf(storage.runs, runId, 'chat', 'block'), 'a1');
     await inBody.p;
     // Its crash ladder says the effect did not land (recover: not done) and runs it again.
-    expect(await pay(payTool(counter), ctxOf(later(storage.runs, 120_000), runId, 'chat', 'block'), 'a1')).toEqual({ ok: 2 });
+    expect(await pay(payTool(counter), ctxOf(await later(storage, 120_000), runId, 'chat', 'block'), 'a1')).toEqual({ ok: 2 });
     expect(counter.paid).toBe(2);
-    const rec = await storage.runs.get<{ inFlight?: boolean; first?: { runId?: string; toolCallId?: string } }>(ID_KEY);
+    const rec = await xidOnStore(storage.runs, ID_PLAN());
     expect(rec?.inFlight).toBeUndefined();
     expect(rec?.first).toMatchObject({ runId, toolCallId: 'a1' });
     // And the other channel now meets the completed id.
-    expectNotRun(await pay(payTool(counter), ctxOf(later(storage.runs, 120_000), `bt-${unique()}`, 'batch', 'block'), 'b1'), 'block');
+    expectNotRun(await pay(payTool(counter), ctxOf(await later(storage, 120_000), `bt-${unique()}`, 'batch', 'block'), 'b1'), 'block');
     expect(counter.paid).toBe(2);
   });
 
@@ -179,16 +204,14 @@ describe.each(STORES)('a cross-channel id is claimed before the effect — %s', 
     const storage = await make();
     const counter = { paid: 0 };
     const runId = `ch-${unique()}`;
-    // An approved call whose approval cannot be spent: it fails after its claims and before its body.
-    const failing = new Proxy(storage.runs as any, {
-      get(t, p) {
-        const v = t[p];
-        if (p === 'put') return async (k: string, val: unknown) => { if (k.includes(':approval:')) throw new Error('storage down'); return v.call(t, k, val); };
-        return typeof v === 'function' ? v.bind(t) : v;
-      },
-    }) as Journal;
-    const ctx = ctxOf(failing, runId, 'chat', 'block', { approvals: { a1: true }, limits: { sideEffectDuplicates: 'block', approvalScope: 'attempt' } });
-    await expect(pay(payTool(counter), ctx, 'a1')).rejects.toThrow('storage down');
+    // A call that stops after its claims and before its body: the process begins draining in between
+    // (its lookup() is the last thing before the body). This used to be an approval that could not be
+    // spent (`approvalScope: 'attempt'`, removed); a drain is the same moment without it.
+    const ctx = ctxOf(storage.runs, runId, 'chat', 'block', { limits: { sideEffectDuplicates: 'block' } });
+    const drains = payTool(counter, undefined, { lookup: async () => { beginDrain(); return { exists: false as const }; } });
+    try {
+      await expect(pay(drains, ctx, 'a1')).rejects.toThrow(RunDrainedError);
+    } finally { endDrain(); }
     expect(counter.paid).toBe(0);
     expect(await pay(payTool(counter), ctxOf(storage.runs, `bt-${unique()}`, 'batch', 'block'), 'b1')).toEqual({ ok: 1 });
     expect(counter.paid).toBe(1);
@@ -227,10 +250,11 @@ describe.each(STORES)('a cross-channel id is claimed before the effect — %s', 
     const finish = gate();
     const a = settled(pay(payTool(counter, async () => { inBody.open(); await finish.p; return { ok: 1 }; }), ctxOf(storage.runs, `ch-${unique()}`, 'chat', 'warn'), 'a1'));
     await inBody.p;
-    expect(await storage.runs.get(ID_KEY)).toBeUndefined();
+    // A call-mode call's id is the store's side row (B4 S2.2 (c)); the journal key holds none either way.
+    expect(await xidOnStore(storage.runs, ID_PLAN())).toBeUndefined();
     finish.open();
     await a;
-    expect(await storage.runs.get(ID_KEY)).toMatchObject({ first: { toolCallId: 'a1' } });
+    expect(await xidOnStore(storage.runs, ID_PLAN())).toMatchObject({ first: { toolCallId: 'a1' } });
   });
 
   it('an in-flight id is erased with the person, and the attempt finishing afterwards does not write it back', async () => {
@@ -240,12 +264,12 @@ describe.each(STORES)('a cross-channel id is claimed before the effect — %s', 
     const finish = gate();
     const a = settled(pay(payTool(counter, async () => { inBody.open(); await finish.p; return { ok: 1 }; }), ctxOf(storage.runs, `ch-${unique()}`, 'chat', 'block'), 'a1'));
     await inBody.p;
-    expect(await storage.runs.get(ID_KEY)).toMatchObject({ inFlight: true });
+    expect(await xidOnStore(storage.runs, ID_PLAN())).toMatchObject({ inFlight: true });
     await purgeResource(storage.runs, USER);
-    expect(await storage.runs.get(ID_KEY)).toBeUndefined();
+    expect(await xidOnStore(storage.runs, ID_PLAN())).toBeUndefined();
     finish.open();
     await a;
-    expect(await storage.runs.get(ID_KEY)).toBeUndefined();
+    expect(await xidOnStore(storage.runs, ID_PLAN())).toBeUndefined();
   });
 
   it("one organization's in-flight id does not reach another organization's same person", async () => {
@@ -268,11 +292,11 @@ describe.each(STORES)('a cross-channel id is claimed before the effect — %s', 
       countToolResults(prompt) === 0 ? toolCallResult('pay', id, { ref: 'F-9', amount: 50 }) : finalTextResult('ok'));
     const ch1 = `ch1-${unique()}`;
     const died = gate();
-    const dying = diesAt(storage.runs, isCompletedXid, died.open);
+    const dying = await diesAt(storage, isCallSuccess, died.open);
     // A death simulated INSIDE this process: a store's process liveness would (rightly) call it alive, so
     // both registries run with this process's own in-memory identity, as a single process does.
-    void createGnl({ journal: dying as any, liveness: inMemoryLiveness(), preset: 'headless', agents: { p: { model: model('a1'), tools: { pay: tool } } } })
-      .run('p', { runId: ch1, prompt: 'pay', threadId: `thread-A-${ch1}`, resourceId: USER, channel: 'chat' });
+    void asDying(() => createGnl({ journal: dying as any, liveness: inMemoryLiveness(), preset: 'headless', agents: { p: { model: model('a1'), tools: { pay: tool } } } })
+      .run('p', { runId: ch1, prompt: 'pay', threadId: `thread-A-${ch1}`, resourceId: USER, channel: 'chat' }));
     await died.p;
     expect(paid).toBe(1);
     const second = await createGnl({ journal: storage.runs as any, liveness: inMemoryLiveness(), preset: 'headless', agents: { p: { model: model('b1'), tools: { pay: tool } } } })

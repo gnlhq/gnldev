@@ -1,20 +1,9 @@
 // #5A — .map (pure transform, journaled) + asStep nested workflow (namespaced, collision-free) + nested suspend/resume.
 import { describe, it, expect } from 'vitest';
 import { workflow, step, asStep, waitFor } from '../src/index.js';
+import { storeJournal, stepsOf } from './fixtures/store-journal.js';
 
-// A tiny JournalLike that lets us observe journal keys via keys().
-function memJournal() {
-  const m = new Map<string, unknown>();
-  return {
-    async get<T>(k: string): Promise<T | undefined> {
-      return m.has(k) ? (structuredClone(m.get(k)) as T) : undefined;
-    },
-    async put(k: string, v: unknown): Promise<void> {
-      m.set(k, structuredClone(v));
-    },
-    keys: () => [...m.keys()],
-  };
-}
+const memJournal = storeJournal;
 
 describe('@gnldev/workflow — .map', () => {
   it('transforms the previous output and is journaled (does not run again on replay)', async () => {
@@ -30,7 +19,7 @@ describe('@gnldev/workflow — .map', () => {
     const out1 = await wf.run({ n: 3 }, { runId: 'r1', journal });
     expect(out1).toEqual({ label: 'n=6' });
     expect(calls).toBe(1);
-    expect(journal.keys()).toContain('r1:wf:map#1'); // default id, then(0)+map(1)
+    expect([...(await stepsOf(journal, 'r1')).keys()]).toContain('map#1'); // default id, then(0)+map(1)
 
     // same runId again = replay → the map function does NOT run again
     const out2 = await wf.run({ n: 3 }, { runId: 'r1', journal });
@@ -55,11 +44,11 @@ describe('@gnldev/workflow — asStep (nested)', () => {
     // outer process: 1+100=101 → inner.process: 101+1=102 → inner.finalize: 102*10=1020
     expect(out).toEqual({ v: 1020 });
 
-    const keys = journal.keys();
-    expect(keys).toContain('r2:wf:process'); // outer
-    expect(keys).toContain('r2:wf:inner'); // wrapper output
-    expect(keys).toContain('r2:wf:inner:process'); // inner (namespaced, no collision)
-    expect(keys).toContain('r2:wf:inner:finalize');
+    const keys = [...(await stepsOf(journal, 'r2')).keys()];
+    expect(keys).toContain('process'); // outer
+    expect(keys).toContain('inner'); // wrapper output
+    expect(keys).toContain('inner:process'); // inner (namespaced, no collision)
+    expect(keys).toContain('inner:finalize');
   });
 
   it('nested waitFor suspend → outer runResumable suspend → resume completed', async () => {
@@ -77,7 +66,7 @@ describe('@gnldev/workflow — asStep (nested)', () => {
     if (r1.status === 'suspended') expect(r1.stepId).toBe('job'); // outer wrapper id
 
     // the inner prep step is journaled under its namespaced key (for replay)
-    expect(journal.keys()).toContain('r3:wf:job:prep');
+    expect([...(await stepsOf(journal, 'r3')).keys()]).toContain('job:prep');
 
     // event arrives → resume
     event = { ok: true };

@@ -5,12 +5,14 @@
 // on success `true`) — a stale pending is taken over on the NEXT retry (self-heal), and append is retried.
 //
 // WRITE-AHEAD note: since writeAheadIncoming (run.ts) the FIRST memory.append of a run happens
-// PRE-MODEL (the incoming user message, under runKeys.memUserAppended) and the completion append
-// persists only the PRODUCED messages (under runKeys.memAppended). The flaky memory below throws on
+// PRE-MODEL (the incoming user message, under the run row's user append mark) and the completion append
+// persists only the PRODUCED messages (under its produced mark). B5-S3: the marks are the run's row
+// (`runs.user_append_state` / `produced_append_state`), read here through the store, not journal keys. The flaky memory below throws on
 // its first call — which is now the write-ahead — so these tests exercise the SAME two-phase
 // self-heal contract on the new marker, plus the completion half after the heal.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
+import { ageMark, markOf } from './append-marks.js';
 import { runDurable, streamDurable } from '../src/run.js';
 import type { Memory } from '../src/memory.js';
 import { createMockModel, createMockStreamModel } from './mock.js';
@@ -26,18 +28,19 @@ function echoModel() {
   }));
 }
 
-/** A fake memory that throws on the first call, then works normally afterward. */
-function makeFlakyMemory(journal: InMemoryJournal): { memory: Memory; calls: () => number } {
+/** A fake memory (kept in its own map, not in the run's store) that throws on the first call, then works normally afterward. */
+function makeFlakyMemory(_journal: InMemoryJournal): { memory: Memory; calls: () => number } {
   let calls = 0;
+  const threads = new Map<string, any[]>();
   const memory: Memory = {
     async getMessages(threadId: string) {
-      return (await journal.get<any[]>(`mem:${threadId}:messages`)) ?? [];
+      return threads.get(threadId) ?? [];
     },
     async append(threadId: string, messages: any[]) {
       calls++;
       if (calls === 1) throw new Error('transient error (e.g. DB connection dropped)');
-      const current = (await journal.get<any[]>(`mem:${threadId}:messages`)) ?? [];
-      await journal.put(`mem:${threadId}:messages`, [...current, ...messages]);
+      const current = threads.get(threadId) ?? [];
+      threads.set(threadId, [...current, ...messages]);
     },
   };
   return { memory, calls: () => calls };
@@ -54,12 +57,11 @@ describe('memory-append self-heal (review finding A)', () => {
     expect(calls()).toBe(1);
 
     // The first append is now the PRE-MODEL write-ahead → its own marker holds the pending claim.
-    const rec = await journal.get<any>(runKeys.memUserAppended('heal1'));
-    // Under the old boolean-claim, this would be `true` (permanently "claimed") here → a retry would
+    // Under the old boolean-claim, this would be `done` (permanently "claimed") here → a retry would
     // NEVER append. New behavior: 'pending' — not DONE yet, just claimed.
-    expect(rec).toEqual({ status: 'pending', startedAt: expect.any(Number) });
+    expect(await markOf(journal, 'heal1', 'user')).toBe('pending');
     // The run died before the model → the completion marker was never even claimed.
-    expect(await journal.get(runKeys.memAppended('heal1'))).toBeUndefined();
+    expect(await markOf(journal, 'heal1', 'produced')).toBe('none');
   });
 
   it('runDurable: after the pending goes STALE, a retry with the SAME runId → history is written EXACTLY ONCE', async () => {
@@ -72,10 +74,8 @@ describe('memory-append self-heal (review finding A)', () => {
     expect(calls()).toBe(1);
 
     // Instead of waiting for the real TTL, make the pending stale directly (deterministic + fast in
-    // tests) — only public journal.get/put + runKeys are used, the internal function is untouched.
-    const marker = runKeys.memUserAppended('heal2'); // the write-ahead's marker (the append that threw)
-    const pending = await journal.get<any>(marker);
-    await journal.put(marker, { ...pending, startedAt: Date.now() - 61_000 }); // stale beyond the 60s TTL
+    // tests): the write-ahead's mark (the append that threw) is aged on the run's row, beyond the 60s TTL.
+    await ageMark(journal, 'heal2', 'user', 61_000);
 
     const r2 = await runDurable({ runId: 'heal2', journal, memory, threadId: 'th2', model: echoModel(), prompt: 'hello' });
     expect(r2.text).toBe('reply');
@@ -85,8 +85,8 @@ describe('memory-append self-heal (review finding A)', () => {
 
     const saved = await memory.getMessages('th2');
     expect(saved.length).toBe(2); // user + assistant — written EXACTLY ONCE (not doubled, not missing)
-    expect(await journal.get(marker)).toBe(true); // the write-ahead marker is now 'done'
-    expect(await journal.get(runKeys.memAppended('heal2'))).toBe(true); // and so is the completion marker
+    expect(await markOf(journal, 'heal2', 'user')).toBe('done'); // the write-ahead marker is now 'done'
+    expect(await markOf(journal, 'heal2', 'produced')).toBe('done'); // and so is the completion marker
   });
 
   it('runDurable: retry while pending is FRESH (self-heal NOT TRIGGERED) → append is still skipped (in-flight assumption)', async () => {
@@ -113,21 +113,20 @@ describe('memory-append self-heal (review finding A)', () => {
 
   it('runDurable: two concurrent finishes → only the winner appends (marker atomicity is preserved)', async () => {
     const journal = new InMemoryJournal();
+    const threads = new Map<string, any[]>();
     const memory: Memory = {
       async getMessages(threadId: string) {
-        return (await journal.get<any[]>(`mem:${threadId}:messages`)) ?? [];
+        return threads.get(threadId) ?? [];
       },
       async append(threadId: string, messages: any[]) {
-        const current = (await journal.get<any[]>(`mem:${threadId}:messages`)) ?? [];
-        await journal.put(`mem:${threadId}:messages`, [...current, ...messages]);
+        const current = threads.get(threadId) ?? [];
+        threads.set(threadId, [...current, ...messages]);
       },
     };
 
-    // Journal the model step AHEAD of time (a pre-run without memory) → racers read the model step
-    // FROM REPLAY (the model-claim race never kicks in); the test measures ONLY the memory-append
-    // marker's atomicity (an isolated slice of the real concurrent-worker scenario).
-    await runDurable({ runId: 'race1', journal, model: echoModel(), prompt: 'x' });
-
+    // Two workers on the same run id at once. (B5-S3: a pre-run without memory is no longer a way to take the
+    // model step out of the race: that run ENDS, and an ended run's attempt appends nothing — the fence. So the
+    // race is the real one, and what is measured is still the thread: written once, by one winner.)
     const [r1, r2] = await Promise.all([
       runDurable({ runId: 'race1', journal, memory, threadId: 'thr', model: echoModel(), prompt: 'x' }),
       runDurable({ runId: 'race1', journal, memory, threadId: 'thr', model: echoModel(), prompt: 'x' }),
@@ -137,7 +136,8 @@ describe('memory-append self-heal (review finding A)', () => {
 
     const saved = await memory.getMessages('thr');
     expect(saved.length).toBe(2); // only the WINNING worker appended — user + assistant (NOT doubled)
-    expect(await journal.get(runKeys.memAppended('race1'))).toBe(true);
+    expect(await markOf(journal, 'race1', 'produced')).toBe('done');
+    expect(await markOf(journal, 'race1', 'user')).toBe('done');
   });
 
   it('streamDurable: the same self-heal pattern also holds in onFinish (parity)', async () => {
@@ -159,12 +159,10 @@ describe('memory-append self-heal (review finding A)', () => {
       }),
     ).rejects.toThrow('transient error');
     expect(calls()).toBe(1);
-    const marker = runKeys.memUserAppended('sheal1');
-    const rec = await journal.get<any>(marker);
-    expect(rec).toEqual({ status: 'pending', startedAt: expect.any(Number) });
+    expect(await markOf(journal, 'sheal1', 'user')).toBe('pending');
 
     // Make it stale + retry (simulating a new process) → self-heal takes over, append succeeds.
-    await journal.put(marker, { ...rec, startedAt: Date.now() - 61_000 });
+    await ageMark(journal, 'sheal1', 'user', 61_000);
     const r2 = await streamDurable({
       runId: 'sheal1', journal, memory, threadId: 'sh1', model: createMockStreamModel(parts), prompt: 'hello',
     });
@@ -177,7 +175,7 @@ describe('memory-append self-heal (review finding A)', () => {
     expect(calls()).toBe(3);
     const saved = await memory.getMessages('sh1');
     expect(saved.length).toBe(2);
-    expect(await journal.get(marker)).toBe(true);
-    expect(await journal.get(runKeys.memAppended('sheal1'))).toBe(true);
+    expect(await markOf(journal, 'sheal1', 'user')).toBe('done');
+    expect(await markOf(journal, 'sheal1', 'produced')).toBe('done');
   });
 });

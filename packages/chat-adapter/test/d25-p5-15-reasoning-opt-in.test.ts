@@ -7,7 +7,7 @@ const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const model = (): any => ({ specificationVersion: 'v2', provider: 'mock', modelId: 'm', supportedUrls: {}, doGenerate: async () => { throw new Error('x'); },
   doStream: async () => ({ stream: new ReadableStream({ start(c) { for (const p of [{ type: 'stream-start', warnings: [] }, { type: 'reasoning-start', id: 'r' }, { type: 'reasoning-delta', id: 'r', delta: 'secret thought' }, { type: 'reasoning-end', id: 'r' }, { type: 'text-start', id: '1' }, { type: 'text-delta', id: '1', delta: 'ok-answer' }, { type: 'text-end', id: '1' }, { type: 'finish', finishReason: 'stop', usage }]) c.enqueue(p); c.close(); } }) }) });
 async function turn(extra: Record<string, unknown>, id: string) {
-  const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: model() } }, ...extra } as any, { identify: () => ({ userId: 'u1' }) as any, allowedHosts: ['localhost'] } as any);
+  const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: model() } }, ...extra } as any, { allowOpenAccess: true, identify: () => ({ userId: 'u1' }) as any, allowedHosts: ['localhost'] } as any);
   return (await app.request('http://localhost/agents/chat/chat', { method: 'POST', headers: { 'content-type': 'application/json', host: 'localhost' }, body: JSON.stringify({ id, messages: [{ id: 'm1', role: 'user', parts: [{ type: 'text', text: 'hi' }] }] }) })).text();
 }
 beforeEach(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });

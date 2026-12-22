@@ -5,7 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import { tool } from 'ai';
 import { z } from 'zod';
-import { InMemoryJournal, runDurable, gnlTool, withOrg } from '@gnldev/durable';
+import { InMemoryJournal, runDurable, gnlTool, withOrg, recordsOf } from '@gnldev/durable';
 import { createMockModel } from '../../durable/test/mock.js';
 import { createStudioApi } from '../src/server.js';
 import { studioLab } from '../../lab/src/index.js';
@@ -33,9 +33,18 @@ const model = () => { const m = createMockModel(async (o: any) => {
 }); (m as any).modelId = 'cheap'; return m; };
 const lookup = () => gnlTool(tool({ description: 'Look an order up', inputSchema: z.object({ orderId: z.string() }), execute: async () => ({ item: 'AYSE-PRIVATE-ITEM' }) }), { sideEffect: false });
 
+/**
+ * What the organization's lab keeps (its `lab:exp` records), by key. A sentinel record is put first, so an empty list can
+ * not mean "the listing sees nothing": what a route keeps would show beside it.
+ */
+const SENTINEL = 'sentinel';
+const keptBy = async (j: InMemoryJournal) => (await recordsOf(withOrg(j, 'acme') as never, 'lab test').listRecords('lab:exp', '')).map((r) => r.key);
+
 async function setup() {
   const j = new InMemoryJournal();
   await runDurable({ runId: 'r1', journal: withOrg(j, 'acme'), agentName: 'shop', resourceId: 'ayse', prompt: 'Where is AYSE-ORDER-7?', system, model: model(), tools: { lookup: lookup() } } as any);
+  await recordsOf(withOrg(j, 'acme') as never, 'lab test').putRecord('lab:exp', SENTINEL, { v: 0 });
+  expect(await keptBy(j), 'the listing sees a kept record').toEqual([SENTINEL]);
   const trap = { lookup: { ...lookup(), execute: async () => { throw new Error('the lab ran lookup'); } } };
   const lab = studioLab({ config: { agents: { shop: { tools: trap, system } } }, models: { cheap: model() } });
   return { j, app: createStudioApi({ reader: j, auth: authProvider as any, lab }) };
@@ -52,7 +61,7 @@ describe('the prune and words routes', () => {
     const r = await post(app, '/lab/prune', { runId: 'r1', model: 'cheap', remove: 'system 3', control: 'system 2', prompts: ['MY-OWN-WORDS where is 7?'], otherwise: { lookup: { item: 'lamp' } }, trials: 2 }, AS.acme);
     expect(r.status).toBe(200);
     expect(await r.json()).toMatchObject({ harmless: true, controlSeparates: true, unanswered: [] });
-    expect(await j.listKeys('org:acme:__lab__:exp:')).toEqual([]);
+    expect(await keptBy(j), 'nothing was kept beside the sentinel').toEqual([SENTINEL]);
     const audit = JSON.stringify(await (await call(app, '/audit?action=lab.prune', { headers: AS.acme })).json());
     expect(audit).toContain('"prompts":1');
     expect(audit).not.toContain('MY-OWN-WORDS');
@@ -85,7 +94,7 @@ describe('the prune and words routes', () => {
     const w = await r.json();
     expect(w).toMatchObject({ method: 'sampled', full: 1, none: 1 });
     expect(w.shares.every((s: any) => s.share === 0 && s.sd > 0)).toBe(true);
-    expect(await j.listKeys('org:acme:__lab__:exp:')).toEqual([]);
+    expect(await keptBy(j), 'nothing was kept beside the sentinel').toEqual([SENTINEL]);
     const audit = JSON.stringify(await (await call(app, '/audit?action=lab.words', { headers: AS.acme })).json());
     expect(audit).toContain('"words":2');
     expect(audit).not.toContain('AYSE-ORDER-7');

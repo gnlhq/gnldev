@@ -9,8 +9,12 @@ import { describe, it, expect, afterAll, vi } from 'vitest';
 import http from 'node:http';
 import { serve } from '@hono/node-server';
 import { InMemoryJournal } from '@gnldev/durable';
+import { seedModelStep, seedRun, readModelStep } from '../../durable/test/store-seed.js';
 import { roleAuth } from '@gnldev/auth';
 import { createStudioApp } from '../src/server.js';
+
+// ONE copy of durable: the journal, the seed helper and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 vi.spyOn(console, 'warn').mockImplementation(() => {});
 const servers: { close(): void }[] = [];
@@ -42,9 +46,8 @@ const SWEEP = JSON.stringify({ olderThanMs: 0, keepSuspended: false });
 
 async function seededStudio(extra: Record<string, unknown> = {}) {
   const journal = new InMemoryJournal();
-  await journal.put('r-1:input', { _v: 2, prompt: 'a secret prompt' });
-  await journal.put('r-1:model:0', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
-  const port = await listen(createStudioApp({ reader: journal as never, ...extra } as never).fetch);
+  await seedModelStep(journal, 'r-1', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
+  const port = await listen(createStudioApp({ allowOpenAccess: true, reader: journal as never, ...extra } as never).fetch);
   return { journal, port };
 }
 
@@ -54,7 +57,7 @@ describe('providerless Studio refuses a rebound page', () => {
     const r = await send(port, 'POST', '/api/retention/sweep', rebound(port), SWEEP);
     expect(r.status).toBe(403);
     expect(JSON.parse(r.body)).toMatchObject({ code: 'host_not_allowed', host: 'evil.example' });
-    expect(await journal.get('r-1:model:0')).toBeTruthy();
+    expect(await readModelStep(journal, 'r-1', 0)).toBeTruthy();
   });
 
   it('the run list cannot be read', async () => {
@@ -99,7 +102,7 @@ describe('providerless Studio refuses a rebound page', () => {
     const bare = await send(port, 'POST', '/api/retention/sweep', rebound(port), SWEEP);
     expect([401, 403]).toContain(bare.status);
     expect(JSON.parse(bare.body).code).not.toBe('host_not_allowed');
-    expect(await journal.get('r-1:model:0')).toBeTruthy();
+    expect(await readModelStep(journal, 'r-1', 0)).toBeTruthy();
     // A real deployment name with the token keeps working.
     const tok = await send(port, 'GET', '/api/runs', { host: `studio.example.com:${port}`, authorization: 'Bearer a-long-admin-token-xxxxxxxxxxxx' });
     expect(tok.status).toBe(200);
@@ -119,8 +122,8 @@ describe('every Studio route, asked by a rebound page', () => {
   ]);
   it('no route that the gate does not guard serves data to a rebound name', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('r-1:input', { _v: 2, prompt: 'a secret prompt' });
-    const app = createStudioApp({ reader: journal as never } as never) as unknown as { routeTable: { method: string; path: string }[]; fetch: (r: Request) => Promise<Response> };
+    await seedRun(journal, 'r-1');
+    const app = createStudioApp({ allowOpenAccess: true, reader: journal as never } as never) as unknown as { routeTable: { method: string; path: string }[]; fetch: (r: Request) => Promise<Response> };
     const answered: string[] = [];
     for (const r of app.routeTable.filter((x) => x.method !== 'ALL')) {
       const url = r.path.replace(/:([A-Za-z_]\w*)/g, 'X').replace(/\*/g, 'probe');

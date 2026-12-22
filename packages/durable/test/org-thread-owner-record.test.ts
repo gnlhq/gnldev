@@ -1,6 +1,6 @@
-// An organization's thread carries the organization's owner record from the moment it exists, WHOEVER
-// wrote it. The record is what tells it apart from a thread 0.9 let the root create under the same
-// physical id (`findReservedRootThreads`, the root's `eraseSubject`).
+// An organization's thread carries the organization's owner from the moment it exists, WHOEVER wrote it.
+// (0.9 told it apart from a root thread under the same physical id by an owner record; the store now keeps the two
+// apart by `org_id`, and `findReservedRootThreads` is removed.)
 //
 // It used to be written by `AgentMemory` alone. A thread created through the organization's memory
 // port by anything else — a host writing the store directly, an import, a migration — had no record:
@@ -8,10 +8,13 @@
 // (measured on in-memory, SQLite and Postgres). The record is now written where every writer passes:
 // `withOrgStorage(...).memory.upsertThread`.
 import { describe, it, expect, afterAll } from 'vitest';
-import { InMemoryStorage, withOrgStorage, findReservedRootThreads, eraseSubject, threadOwnerKey, toJournal, type Storage } from '../src/index.js';
-import { SqliteStorage } from '../src/sqlite-storage.js';
-import { PostgresStorage } from '../src/postgres-storage.js';
-import { mysqlStores, mongoStores } from './real-backends.js';
+// The durable package comes from its built entry (`@gnldev/durable`), the one `@gnldev/memory` itself loads: a store made by
+// this test's own copy of the source would be "an object the store did not make" to the memory's copy.
+import { InMemoryStorage, withOrgStorage, withOrg, eraseSubject, threadOwnerOf, toJournal, type Storage } from '@gnldev/durable';
+import { SqliteStorage } from '@gnldev/durable/sqlite';
+import { PostgresStorage } from '@gnldev/durable/postgres';
+import { threadOnStore } from '../../memory/test/store-rows.js';
+import { mysqlStores, mongoStores } from './real-backends-dist.js';
 import { AgentMemory } from '../../memory/src/index.js';
 
 const ends: Array<() => Promise<unknown>> = [];
@@ -38,6 +41,10 @@ if (PG_URL) {
 for (const [name, make] of [...mysqlStores(' (real)'), ...mongoStores(' (real)')]) STORES.push([name.toLowerCase(), async () => { const s = await make(); await s.init(); ends.push(() => s.close()); return s; }]);
 const E = [1, 0, 0];
 const embed = async () => E;
+// PL135: the organization's owner record is the organization's `threads` row, read through `threadOwnerOf` on the
+// organization's journal (the old `org:<o>:thread:<id>:owner` key is no longer written). `created: true` of that key's
+// record was the writer's own mark; the row's owner is the same fact the engine's gate and erasure read.
+const orgOwnership = (s: Storage, org: string, id: string) => threadOwnerOf(withOrg(toJournal(s.runs), org), undefined, id);
 
 async function writeThroughPort(s: Storage, org: string, id: string, resourceId: string, text: string): Promise<void> {
   const mem = withOrgStorage(s, org).memory!;
@@ -49,8 +56,8 @@ describe.each(STORES)("an organization's thread and its owner record — %s", (_
   it('a thread written through the organization\'s memory port is the organization\'s: not undecided, not the root person\'s on erasure', async () => {
     const s = await make();
     await writeThroughPort(s, 'acme', 'via-port', 'u1', 'ACME-PORT');
-    expect(await toJournal(s.runs).get(`org:acme:${threadOwnerKey('via-port')}`)).toMatchObject({ resourceId: 'u1', created: true });
-    expect(await findReservedRootThreads(s)).toEqual([]);
+    expect(await threadOnStore(withOrgStorage(s, 'acme'), 'via-port')).toMatchObject({ resourceId: 'u1' });
+    expect(await orgOwnership(s, 'acme', 'via-port')).toEqual({ exists: true, owner: 'u1' });
     const report = await eraseSubject(s, 'u1');
     expect((report as { unreachedThreads?: string[] }).unreachedThreads ?? []).not.toContain('org:acme:via-port');
     // The organization's thread is untouched by the ROOT's erasure.
@@ -63,22 +70,30 @@ describe.each(STORES)("an organization's thread and its owner record — %s", (_
     await m.createThread({ id: 'fresh', resourceId: 'u1' });
     await m.append('fresh', [{ role: 'user', content: 'ACME' }]);
     await m.cloneThread('fresh', { newThreadId: 'copy' });
-    const j = toJournal(s.runs);
-    expect(await j.get(`org:acme:${threadOwnerKey('fresh')}`)).toMatchObject({ resourceId: 'u1', created: true });
-    expect(await j.get(`org:acme:${threadOwnerKey('copy')}`)).toMatchObject({ resourceId: 'u1', created: true });
-    expect(await findReservedRootThreads(s)).toEqual([]);
+    const acme = withOrgStorage(s, 'acme');
+    expect(await threadOnStore(acme, 'fresh')).toMatchObject({ resourceId: 'u1' });
+    expect(await threadOnStore(acme, 'copy')).toMatchObject({ resourceId: 'u1' });
+    expect(await orgOwnership(s, 'acme', 'fresh')).toEqual({ exists: true, owner: 'u1' });
+    expect(await orgOwnership(s, 'acme', 'copy')).toEqual({ exists: true, owner: 'u1' });
   });
 
   it('SIBLING — the record is first-write-wins: a later upsert naming another user does not move the thread', async () => {
     const s = await make();
     await writeThroughPort(s, 'acme', 't', 'u1', 'FIRST');
-    await withOrgStorage(s, 'acme').memory!.upsertThread({ id: 't', resourceId: 'u2', createdAt: 1, updatedAt: 2 });
-    expect(await toJournal(s.runs).get(`org:acme:${threadOwnerKey('t')}`)).toMatchObject({ resourceId: 'u1' });
+    // Design MB16 (veritabani-tasarimi.md §3b.1, `createThread`): the store REFUSES an upsert naming another person for a
+    // thread that names one (0.18 ignored it silently); the thread does not move.
+    await expect(withOrgStorage(s, 'acme').memory!.upsertThread({ id: 't', resourceId: 'u2', createdAt: 1, updatedAt: 2 }))
+      .rejects.toMatchObject({ name: 'ThreadOwnerMismatchError', message: expect.stringMatching(/different resourceId/) });
+    expect(await threadOnStore(withOrgStorage(s, 'acme'), 't')).toMatchObject({ resourceId: 'u1' });
+    expect(await orgOwnership(s, 'acme', 't')).toEqual({ exists: true, owner: 'u1' });
   });
 
-  it('SIBLING — the ROOT memory port writes no record (unchanged: the root decides at its first run)', async () => {
+  // CHANGELOG: "the root's `upsertThread` with a `resourceId` makes that person the thread's owner" (the root used to leave the
+  // owner to its first run). The organization's own record does not see the root's thread: the store keeps the two apart.
+  it('SIBLING — the ROOT memory port names the owner in the root\'s thread row, and the organization has no such thread', async () => {
     const s = await make();
     await s.memory!.upsertThread({ id: 'root-t', resourceId: 'u1', createdAt: 1, updatedAt: 1 });
-    expect(await toJournal(s.runs).get(threadOwnerKey('root-t'))).toBeUndefined();
+    expect((await threadOwnerOf(toJournal(s.runs), undefined, 'root-t')).owner).toBe('u1');
+    expect(await orgOwnership(s, 'acme', 'root-t')).toEqual({ exists: false });
   });
 });

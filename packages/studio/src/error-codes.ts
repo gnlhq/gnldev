@@ -43,6 +43,13 @@ export const STUDIO_ERROR_CODES = {
    * nothing was deleted. Cancel the runs named in `runs`, then delete again.
    */
   threadRunsInFlight: 'thread_runs_in_flight',
+  /**
+   * 500 — the reader the host gave Studio has no store behind it (a wrapper, a copy, a hand-made journal), so a read
+   * that only the store answers (metrics, a run's live events) is refused by name (`StorePortMissingError`).
+   */
+  storePortMissing: 'store_port_missing',
+  /** 404 — `DELETE /organizations/:id` named an organization the store holds no record of; nothing was deleted. */
+  organizationNotFound: 'organization_not_found',
 } as const;
 
 export type StudioErrorCode = (typeof STUDIO_ERROR_CODES)[keyof typeof STUDIO_ERROR_CODES];
@@ -61,4 +68,6 @@ export const STUDIO_ERROR_STATUS: Record<string, number> = {
   run_not_a_run: 409,
   user_runs_in_flight: 409,
   thread_runs_in_flight: 409,
+  store_port_missing: 500,
+  organization_not_found: 404,
 };

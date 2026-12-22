@@ -11,7 +11,7 @@ import { jsonSchema } from 'ai';
 import { telegramChannel } from '../src/index.js';
 
 // Call ids are GNL ids (`c1.gnl-<run>-<step>-<n>`, the provider's id is the prefix): an approval row is found by the provider's id.
-const isApprovalOf = (key: string, providerId: string): boolean => key.includes(':approval:') && providerIdOf(key.slice(key.lastIndexOf(':approval:') + ':approval:'.length)) === providerId;
+import { answersForCall } from './answers-of.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 
@@ -54,8 +54,7 @@ async function flow(rule: 'approve' | 'confirm', press: 'a' | 'd') {
   await s.ch.worker().drain();
   await s.ch.handle(post({ update_id: 2, callback_query: { id: 'q1', from: { id: 5 }, data: `${press}:${buttonId(s.sent)}`, message: { message_id: 1001, chat: { id: 77, type: 'group' }, reply_to_message: { message_id: 10, from: { id: 5 }, text: 'refund 42' } } } }));
   await s.ch.worker().drain();
-  const keys = (await s.storage.runs.listKeys('')).filter((k) => isApprovalOf(k, CALL));
-  const rows = await Promise.all(keys.map((k) => s.storage.runs.get<any>(k)));
+  const rows = await answersForCall(s.storage.runs as never, CALL, providerIdOf);
   return { executed: s.state.executed, decisions: rows.map((r) => r?.decision) };
 }
 

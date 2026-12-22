@@ -8,10 +8,29 @@
 //
 // The other half of the lens is asserted alongside it, because a wrapper that isolates perfectly and
 // hides the owner's own data passes every leak test ever written.
-import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, orgStorageScopeOf } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryStorage, orgStorageScopeOf, listAgentRegistry, withOrg } from '@gnldev/durable';
+import { scopeOf } from '../../durable/src/store-scope.js';
+import { engineOf } from '../../durable/src/store/port.js';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the storage this file makes, the store reads it asks and the code under test that writes it must
+// share one store link (a second copy refuses the first copy's journal by design), so `@gnldev/durable` is the source
+// copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
+/**
+ * Every run row the store holds, as `<org>/<runId>` (the root scope is the empty organization): where a run LANDED.
+ * The probe is the store's own table, below any wrapper: a call site that bypassed the scoped port writes under the
+ * wrong organization (or the root) here, whatever the response said.
+ */
+async function runRows(storage: InMemoryStorage): Promise<string[]> {
+  const s = await scopeOf(storage.runs, 'org-wiring-test');
+  const e: any = engineOf(s.store);
+  const rows: Array<{ org_id: string; run_id: string }> = (await e.query(`SELECT org_id, run_id FROM ${e.dialect.table('runs')}`, [])).rows;
+  return rows.map((r) => `${r.org_id}/${r.run_id}`).sort();
+}
 
 const usage = { inputTokens: { total: 1, text: 1 }, outputTokens: { total: 1, text: 1, reasoning: undefined }, totalTokens: 2 };
 const model: any = {
@@ -24,6 +43,8 @@ const authProvider = {
     const t = req.headers.get('authorization')?.replace('Bearer ', '');
     if (t === 'acme') return { kind: 'operator', roles: ['admin'], id: 'u-acme', orgId: 'acme' };
     if (t === 'globex') return { kind: 'operator', roles: ['admin'], id: 'u-globex', orgId: 'globex' };
+    // the platform operator: unbound, with the explicit platform-admin grant
+    if (t === 'root') return { kind: 'operator', roles: ['admin', 'platform-admin'], id: 'u-root' };
     return null;
   },
   authorize: () => ({ allow: true }),
@@ -48,6 +69,8 @@ const runAs = (api: any, who: Record<string, string>, runId: string, prompt = 'h
   });
 
 /**
+ * (The journal key prefixes below are 0.18's layout, kept as the record of what is root by design: a run's rows are the
+ * store's now, and the isolation is asserted on the store's rows, `runRows`.)
  * Keys the deployment writes at the ROOT on purpose, confirmed against the source rather than assumed:
  *   `__audit__`   — the audit contract is explicitly root-only ("ALWAYS the ROOT journal, NEVER an
  *                   org-scoped view"), so one tamper-evident log covers every organization;
@@ -57,7 +80,6 @@ const runAs = (api: any, who: Record<string, string>, runId: string, prompt = 'h
  *   `__gnl_`      — the readiness probe and other framework-internal markers.
  * Anything else appearing unprefixed after org-scoped traffic is a call site that reached the root.
  */
-const ROOT_BY_DESIGN = /^(__audit__|__agent_registry__|__org__|__gnl_|__pricing__|__budget__|__metrics__)/;
 
 describe('a storage-backed server scopes every port per organization', () => {
   it('writes nothing unprefixed while serving organization-scoped requests', async () => {
@@ -68,12 +90,13 @@ describe('a storage-backed server scopes every port per organization', () => {
     expect(acme.status, await acme.text()).toBe(200);
     expect(globex.status).toBe(200);
 
-    const keys = await storage.runs.listKeys!('');
-    const unprefixed = keys.filter((k) => !k.startsWith('org:') && !ROOT_BY_DESIGN.test(k));
+    // Where every run landed, read from the store's rows: each is under an organization, none at the root.
+    const rows = await runRows(storage);
+    const unscoped = rows.filter((r) => r.startsWith('/'));
 
-    expect(keys.length, 'nothing was written at all — the probe proves nothing').toBeGreaterThan(0);
-    expect(unprefixed,
-      'an organization-scoped request wrote an unprefixed key: some call site reached the root storage '
+    expect(rows.length, 'nothing was written at all — the probe proves nothing').toBeGreaterThan(0);
+    expect(unscoped,
+      'an organization-scoped request wrote a root row: some call site reached the root storage '
       + 'instead of the scoped one. That is the wiring failure — a wrapper built and then bypassed.')
       .toEqual([]);
   });
@@ -83,11 +106,15 @@ describe('a storage-backed server scopes every port per organization', () => {
     await runAs(api, AS.acme, 'r-acme');
     await runAs(api, AS.globex, 'r-globex');
 
-    const keys = await storage.runs.listKeys!('');
-    expect(keys.some((k) => k.startsWith('org:acme:r-acme:')), 'acme\'s run did not land under acme').toBe(true);
-    expect(keys.some((k) => k.startsWith('org:globex:r-globex:')), 'globex\'s run did not land under globex').toBe(true);
-    expect(keys.filter((k) => k.startsWith('org:acme:r-globex') || k.startsWith('org:globex:r-acme')),
-      'a run landed in the wrong organization').toEqual([]);
+    const rows = await runRows(storage);
+    expect(rows.includes('acme/r-acme'), 'acme\'s run did not land under acme').toBe(true);
+    expect(rows.includes('globex/r-globex'), 'globex\'s run did not land under globex').toBe(true);
+    expect(rows.filter((r) => r === 'acme/r-globex' || r === 'globex/r-acme'), 'a run landed in the wrong organization').toEqual([]);
+    // And through the organization's own scoped reader: it sees its run, not the other's.
+    const acmeSees = (await withOrg(storage.runs as never, 'acme').listRuns!()) as { items: Array<{ runId: string }> } | Array<{ runId: string }>;
+    const acmeIds = (Array.isArray(acmeSees) ? acmeSees : acmeSees.items).map((r) => r.runId);
+    expect(acmeIds).toContain('r-acme');
+    expect(acmeIds).not.toContain('r-globex');
   });
 });
 
@@ -100,34 +127,45 @@ describe('the keys that are deliberately at the root', () => {
    * carry the agent's name rather than any organization's.
    */
   it('the agent registry is keyed by agent, and does not grow with organizations', async () => {
+    // B2: the registry is a store family (`registry:agent`), read at the root scope through the public reader.
+    // The platform operator's GET /agents/registry waits for the boot recording, so the read below is not a race.
+    const rootRegistry = async (api: any, s: InMemoryStorage) => {
+      expect((await call(api, '/agents/registry', { headers: { authorization: 'Bearer root' } })).status).toBe(200);
+      return (await listAgentRegistry(s.runs as never)).map((r) => r.name).sort();
+    };
+
     const oneOrg = mkApi();
     await runAs(oneOrg.api, AS.acme, 'r-1');
-    const afterOne = (await oneOrg.storage.runs.listKeys!('')).filter((k) => !k.startsWith('org:'));
+    const afterOne = await rootRegistry(oneOrg.api, oneOrg.storage);
 
     const twoOrgs = mkApi();
     await runAs(twoOrgs.api, AS.acme, 'r-1');
     await runAs(twoOrgs.api, AS.globex, 'r-2');
-    const afterTwo = (await twoOrgs.storage.runs.listKeys!('')).filter((k) => !k.startsWith('org:'));
+    const afterTwo = await rootRegistry(twoOrgs.api, twoOrgs.storage);
 
-    expect(afterOne, 'the registry key is not what lands at the root — this confirmation is about something else')
-      .toEqual(['__agent_registry__:a']);
+    expect(afterOne, 'the registry record is not what lands at the root — this confirmation is about something else')
+      .toEqual(['a']);
     expect(afterTwo,
-      'the root key set grew when a second organization was served — the registry is per-organization '
+      'the root registry grew when a second organization was served — the registry is per-organization '
       + 'after all, or something else reached past the wrapper')
       .toEqual(afterOne);
+    // and no organization holds a record of its own
+    expect(await listAgentRegistry(withOrg(twoOrgs.storage.runs as never, 'acme') as never), 'an organization holds a registry record').toEqual([]);
+    expect(await listAgentRegistry(withOrg(twoOrgs.storage.runs as never, 'globex') as never), 'an organization holds a registry record').toEqual([]);
   });
 
   it('and a second organization adds only its own prefixed keys', async () => {
     const { api, storage } = mkApi();
     await runAs(api, AS.acme, 'r-acme');
-    const beforeRoot = (await storage.runs.listKeys!('')).filter((k) => !k.startsWith('org:'));
+    const beforeRoot = (await runRows(storage)).filter((r) => r.startsWith('/'));
 
     await runAs(api, AS.globex, 'r-globex');
-    const afterRoot = (await storage.runs.listKeys!('')).filter((k) => !k.startsWith('org:'));
+    const after = await runRows(storage);
+    const afterRoot = after.filter((r) => r.startsWith('/'));
 
-    expect(afterRoot, 'serving a second organization grew the root key set').toEqual(beforeRoot);
-    expect((await storage.runs.listKeys!('')).some((k) => k.startsWith('org:globex:')),
-      'the second organization wrote nothing under its own prefix').toBe(true);
+    expect(afterRoot, 'serving a second organization grew the root row set').toEqual(beforeRoot);
+    expect(after.some((r) => r.startsWith('globex/')),
+      'the second organization wrote nothing under its own scope').toBe(true);
   });
 });
 

@@ -75,7 +75,9 @@ describe.skipIf(!PG_URL)('K2 NQ1-obey (handler checks ctx.signal before its effe
     await enqueue(s.work!, 't', {});
     await s.close?.();
     const a = start(px.url(st.db), st.effects, st.go, 'A', st.dir);
-    expect(await until(() => lines(st.effects).some((l) => l.startsWith('enter A')), 20_000), 'A took the job').toBe(true);
+    const aTookIt = await until(() => lines(st.effects).some((l) => l.startsWith('enter A')), 20_000);
+    const aStderr = existsSync(join(st.dir, 'stderr-A.txt')) ? readFileSync(join(st.dir, 'stderr-A.txt'), 'utf8').slice(0, 2_000) : '(no stderr file)';
+    expect(aTookIt, `A took the job (its stderr: ${aStderr})`).toBe(true);
     const tCut = Date.now();
     px.partition();
     const b = start(st.db, st.effects, st.go, 'B', st.dir);
@@ -89,12 +91,13 @@ describe.skipIf(!PG_URL)('K2 NQ1-obey (handler checks ctx.signal before its effe
     px.server.close();
     const s2 = await open(st.db);
     const status = (await listJobs(s2.work!)).items.map((j) => j.status);
-    const lateA = await s2.work!.get(`qlate:${(await listJobs(s2.work!)).items[0]!.id}`);
     await s2.close?.();
     const all = lines(st.effects);
     const errA = existsSync(join(st.dir, 'stderr-A.txt')) ? readFileSync(join(st.dir, 'stderr-A.txt'), 'utf8') : '';
+    // B's stderr tells a refused claim (A's liveness still held through the proxy) from a claim never made.
+    const errB = existsSync(join(st.dir, 'stderr-B.txt')) ? readFileSync(join(st.dir, 'stderr-B.txt'), 'utf8').slice(0, 3_000) : '(no stderr file)';
     const report = {
-      takeoverMs, tookOver, lines: all, status, qlateWrittenByA: lateA !== undefined,
+      takeoverMs, tookOver, lines: all, status, stderrB: errB,
       aWarnedLockLost: /assuming lockLost=true/.test(errA),
       aRenewTransientWarnings: (errA.match(/renew transient error/g) ?? []).length,
     };

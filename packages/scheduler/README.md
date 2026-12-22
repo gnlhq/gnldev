@@ -196,22 +196,24 @@ createWorkflowWaker({
 }).start();
 ```
 
-### Upgrading a trigger that already exists
+### Giving a trigger that already exists an owner
 
 A trigger scheduled before it had an owner keeps its old id. Adding `orgId` (or a user) to the spec
-would schedule a second trigger on the next boot, and both would fire. Move it once, before that boot:
+would schedule a second trigger on the next boot, and both would fire. Remove the old one once, before
+that boot, then schedule it with its owner:
 
 ```ts
-import { moveTrigger, scheduleWorkflow } from '@gnldev/scheduler';
-import { InMemoryJournal } from '@gnldev/durable';
-const journal = new InMemoryJournal();
+import { scheduleWorkflow, unscheduleWorkflow } from '@gnldev/scheduler';
+import { InMemoryStorage, toJournal } from '@gnldev/durable';
+const journal = toJournal(new InMemoryStorage());
 
-await moveTrigger(journal, 'nightly', { orgId: 'acme' });          // once, during the upgrade
-await scheduleWorkflow(journal, { name: 'nightly', every: 86_400_000, orgId: 'acme' }); // every boot: a no-op now
+await unscheduleWorkflow(journal, { id: 'nightly' });                                  // once, during the upgrade
+await scheduleWorkflow(journal, { name: 'nightly', every: 86_400_000, orgId: 'acme' }); // every boot
 ```
 
-The owned trigger keeps the old one's next time, attempts and fire count. The old one is retired
-(`status: 'done'`, `movedTo` in `listTriggers`).
+The owned trigger is a new trigger: its first fire is computed from its spec, and its attempts and
+fire count start from zero. The old one is removed (`listTriggers` no longer lists it); a fire of it
+in flight cannot write back.
 
 ### Erasing a person
 
