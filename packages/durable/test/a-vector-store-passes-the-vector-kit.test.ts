@@ -1,5 +1,5 @@
 // Every vector store in the repository through the vector kit (vector-conformance.ts): durable's three
-// (InMemory, SQLite, Postgres on pg-mem and, with GNL_PG_URL, on a real server; MySQL / MariaDB with
+// (InMemory, SQLite and, with GNL_PG_URL, Postgres on a real server; MySQL / MariaDB with
 // GNL_MYSQL_URL / GNL_MARIADB_URL; MongoDB with GNL_MONGO_URL) and @gnldev/rag's three
 // (InMemoryVectorStore, GraphRag and, with GNL_PGVECTOR_URL, the pgvector store; with GNL_QDRANT_URL, the
 // Qdrant store; with GNL_CHROMA_URL, the Chroma store; with GNL_WEAVIATE_URL, the Weaviate store; with GNL_ELASTICSEARCH_URL /
@@ -7,7 +7,6 @@
 // the same answer — the rules live in storage.ts (`vectorQueryScope`, `vectorDeletePlan`,
 // `vectorWriteBatch`, `rankVectorMatches`), and this is what keeps a store from drifting off them.
 import { describe, it, afterAll } from 'vitest';
-import { newDb } from 'pg-mem';
 import pg from 'pg';
 import { InMemoryStorage, type VectorStore } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
@@ -43,7 +42,6 @@ async function schemaPool(url: string, vector: boolean): Promise<{ pool: pg.Pool
 const STORES: Array<[string, () => Promise<VectorStoreUnderTest>]> = [
   ['durable InMemory', async () => new InMemoryStorage().vectors!],
   ['durable SQLite', async () => { const s = new SqliteStorage(':memory:'); return { vectors: s.vectors!, close: () => s.close?.() }; }],
-  ['durable Postgres (pg-mem)', async () => new PostgresStorage({ pool: new (newDb().adapters.createPg().Pool)() }).vectors!],
   ['rag InMemoryVectorStore', async () => new InMemoryVectorStore() as VectorStore],
   ['rag GraphRag', async () => new GraphRag({ threshold: 0.6 }) as VectorStore],
 ];
@@ -93,6 +91,5 @@ for (const [label, url, make] of [
   }]);
 }
 
-// pg-mem cannot isolate two concurrent writers (the same reason journalConformance runs it with
-// `exactClaim: false`); the race is held on every real store, the real Postgres one included.
-for (const [name, make] of STORES) vectorStoreConformance(name, make, { describe, it, timeout: 30_000, exactClaim: !name.includes('pg-mem') });
+// The race is held on every store, the real Postgres one included.
+for (const [name, make] of STORES) vectorStoreConformance(name, make, { describe, it, timeout: 30_000, exactClaim: true });

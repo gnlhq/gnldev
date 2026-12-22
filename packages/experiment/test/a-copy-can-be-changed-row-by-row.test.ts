@@ -4,7 +4,7 @@
 import { describe, it, expect } from 'vitest';
 import { generateText, stepCountIs, tool, type ModelMessage } from 'ai';
 import { z } from 'zod';
-import { InMemoryJournal, runKeys } from '@gnldev/durable';
+import { InMemoryJournal, runDurable } from '@gnldev/durable';
 import { createMockModel } from '../../durable/test/mock.js';
 import { maskConversation, replayCounterfactual, checkExpectation, checkScenario, DEFAULT_SUITE } from '../src/index.js';
 
@@ -51,7 +51,13 @@ describe('a copy changed row by row', () => {
 describe('a memory run with observations in its messages is replayed', () => {
   it('an input holding a system message plays again (the run itself allowed it)', async () => {
     const journal = new InMemoryJournal();
-    await journal.put(runKeys.input('om-run'), { messages: [{ role: 'system', content: '# Observations\nprefers email' }, { role: 'user', content: 'hi' }] });
+    // A real run with memory: the memory puts the observations in as a system message, and the engine freezes the
+    // processed input (with that system message) on the store — the copy this replay plays again.
+    const memory: any = {
+      async getMessages() { return []; }, async append() {},
+      async loadContext() { return { messages: [{ role: 'system', content: '# Observations\nprefers email' }], provenance: { recalled: [], recentCount: 0 } }; },
+    };
+    await runDurable({ runId: 'om-run', journal, memory, threadId: 't', prompt: 'hi', model: createMockModel(async () => ({ content: [{ type: 'text', text: 'first' }], finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1 } })) } as any);
     let seen: any;
     const model = createMockModel(async (o: any) => { seen = o.prompt; return { content: [{ type: 'text', text: 'hello' }], finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1 } }; });
     const r = await replayCounterfactual({ journal, runId: 'om-run', model });

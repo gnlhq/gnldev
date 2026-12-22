@@ -60,19 +60,30 @@ describe.skipIf(!PG_URL)('a body whose process cannot get its session back', () 
     const u = new URL(PG_URL!); u.pathname = `/${db}`; url = u.toString();
   });
 
-  /** A process held off its database: every session that takes its lock is terminated, until `stop()`. */
-  const holdOff = (id: string) => {
+  /**
+   * A process held off its database until `stop()`: its session is terminated and its lock taken by another
+   * session, so it cannot take it back. Terminating alone is not enough: a reconnect that lands between two
+   * terminations holds the lock again, which IS a proof (the session signal rearms), and a loaded host's
+   * slow termination loop let one in — the body was told 3.7 s late, after its process had really proven.
+   * An advisory lock is per database, so the blocker connects to the test database, not the admin one.
+   */
+  const holdOff = async (id: string) => {
+    const blocker = new pg.Client({ connectionString: url });
+    await blocker.connect();
+    const key = procLockKey(id);
     let on = true;
     const done = (async () => {
       while (on) {
+        const took = await blocker.query('SELECT pg_try_advisory_lock($1::bigint) AS ok', [key]);
+        if (took.rows[0]?.ok === true) return;
         await admin.query(
-          `SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND ((classid::bigint << 32) | objid::bigint) = $1::bigint AND granted`,
-          [procLockKey(id)],
+          `SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND ((classid::bigint << 32) | objid::bigint) = $1::bigint AND granted AND pid <> $2`,
+          [key, (blocker as any).processID],
         ).catch(() => undefined);
         await sleep(10);
       }
     })();
-    return async () => { on = false; await done; };
+    return async () => { on = false; await done; await blocker.end(); };
   };
 
   const scenario = async (honours: boolean) => {
@@ -104,7 +115,7 @@ describe.skipIf(!PG_URL)('a body whose process cannot get its session back', () 
     const ctx = { journal: storage.runs as Journal, runId: `r-sig-${Date.now().toString(36)}` } as unknown as DurableCtx;
     const call = settled(durableTool(tool as any, ctx, 'charge').execute!({}, { toolCallId: 'c1' } as any));
     await inBody;
-    const stop = holdOff(liv.id);
+    const stop = await holdOff(liv.id);
     const t0 = performance.now();
     const out = await call;
     const took = (toldAt ?? performance.now()) - t0;

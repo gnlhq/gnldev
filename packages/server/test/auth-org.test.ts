@@ -1,11 +1,15 @@
 // Auth ↔ org consistency: the organization is derived from IDENTITY, not from a spoofable header.
 // A cred bound to identity (Cred.orgId) → scoped to its own organization even without a header; a
 // request for a different organization → 403; an unbound (global) admin can work in whatever organization it wants via the header.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, withOrg } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
 import { roleAuth } from '@gnldev/auth';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the journal seeded here (and the helper that seeds it) and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 function mkModel(text: string): any {
   return {
@@ -40,8 +44,8 @@ function mkApi(journal: InMemoryJournal) {
 describe('@gnldev/server auth↔org', () => {
   it('a viewer bound to identity is scoped to ITS OWN organization even without a header', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('org:acme:r-acme:model:0', { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
-    await journal.put('org:globex:r-globex:model:0', { content: [{ type: 'text', text: 'y' }], finishReason: 'stop' });
+    await seedModelStep(withOrg(journal, 'acme'), 'r-acme', { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
+    await seedModelStep(withOrg(journal, 'globex'), 'r-globex', { content: [{ type: 'text', text: 'y' }], finishReason: 'stop' });
     const api = mkApi(journal);
 
     const runs = await (await call(api, '/runs', { headers: { authorization: 'Bearer viw' } })).json();
@@ -94,8 +98,8 @@ describe('@gnldev/server auth↔org', () => {
 
   it('F2: even without the org OPTION, Cred.orgId isolation is still enforced (via identity)', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('org:acme:r-acme:model:0', { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
-    await journal.put('org:globex:r-globex:model:0', { content: [{ type: 'text', text: 'y' }], finishReason: 'stop' });
+    await seedModelStep(withOrg(journal, 'acme'), 'r-acme', { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
+    await seedModelStep(withOrg(journal, 'globex'), 'r-globex', { content: [{ type: 'text', text: 'y' }], finishReason: 'stop' });
     // NOTE: there is NO org option.
     const api = createRestApi(
       { journal, agents: { a: { model: mkModel('ok') } } },

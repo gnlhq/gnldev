@@ -30,7 +30,7 @@ const model: any = {
     stream: stream([{ type: 'stream-start', warnings: [] }, { type: 'text-start', id: '1' }, { type: 'text-delta', id: '1', delta: 'hello' }, { type: 'text-end', id: '1' }, { type: 'finish', finishReason: 'stop', usage }]),
   }),
 };
-const api = () => toNodeHandler(createRestApi({ journal: new InMemoryJournal(), agents: { a: { model, system: 's', maxSteps: 2 } } } as any, { protectionsBanner: false } as any));
+const api = () => toNodeHandler(createRestApi({ journal: new InMemoryJournal(), agents: { a: { model, system: 's', maxSteps: 2 } } } as any, { allowOpenAccess: true, protectionsBanner: false } as any));
 
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of closers.splice(0)) await close(); });

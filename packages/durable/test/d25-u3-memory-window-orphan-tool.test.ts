@@ -3,9 +3,9 @@
 // Red = claim holds (the model is called with an orphan tool message at the head).
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
-import { InMemoryStorage } from '../src/index.js';
-import { runDurable } from '../src/run.js';
-import { toJournal } from '../src/storage.js';
+import { InMemoryStorage } from '@gnldev/durable';
+import { runDurable } from '@gnldev/durable';
+import { toJournal } from '@gnldev/durable';
 import { AgentMemory } from '../../memory/src/index.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
@@ -32,7 +32,7 @@ for (const recentN of [2, 3]) {
       const seen: any[][] = [];
       const j = toJournal(storage.runs);
       await runDurable({ runId: `u3-a-${recentN}`, journal: j, memory: memory as any, threadId: 'T', resourceId: 'u', model: strictProvider(seen), tools, prompt: 'first' } as any);
-      const stored = (await (memory as any).store.getMessages('T', { limit: 50 })).items.map((m: any) => m.role);
+      const stored = (await new AgentMemory({ storage, recentN: 1000 }).getMessages('T')).map((m: any) => m.role);
       console.log('stored roles =', JSON.stringify(stored));
       seen.length = 0;
       let err: any;

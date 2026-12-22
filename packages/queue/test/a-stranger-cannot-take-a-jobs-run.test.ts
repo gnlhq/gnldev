@@ -3,7 +3,7 @@
 // from any door) took it: alice's job failed every attempt ("belongs to a different subject") and
 // never ran, and her erasure — which finds the run by her name — deleted the stranger's run.
 import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, createGnl, eraseSubject, user, runOwnerOf, type Storage } from '@gnldev/durable';
+import { InMemoryStorage, createGnl, eraseSubject, user, runOwnerOf, listRunsArray, type Storage } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { enqueue, createWorker, jobEraser } from '../src/index.js';
 import { listAllJobs as listJobs } from './fixtures/k5-list-all.js';
@@ -24,7 +24,7 @@ describe.each([
     const jobId = await enqueue(s.work!, 't', {}, { id: 'nightly-export', caller: user('alice') });
     const runId = `job:${jobId}`;
     await expect(gnl.run('w', { runId, prompt: 'x', caller: user('mallory') })).rejects.toThrow(/composed by/);
-    expect(await s.runs.listKeys(`${runId}:`)).toEqual([]);
+    expect((await listRunsArray(s.runs)).map((r: any) => r.runId), 'the stranger\'s refused begin wrote no run').toEqual([]);
 
     let ran = 0;
     const worker = createWorker(s, { t: async () => { ran++; } }, { maxAttempts: 2, retryDelayMs: 0 } as never);
@@ -32,8 +32,9 @@ describe.each([
     expect(ran).toBe(1);
     expect((await listJobs(s.work!)).find((j: any) => j.id === jobId)?.status).toBe('done');
     expect(await ownerLabel(s.runs, runId)).toBe('user:alice');
+    expect((await listRunsArray(s.runs)).map((r: any) => r.runId), 'the run exists before her erasure').toContain(runId);
 
     await eraseSubject(s, 'alice', { erasers: [jobEraser(s)] } as never);
-    expect(await s.runs.listKeys(`${runId}:input`)).toEqual([]);
+    expect((await listRunsArray(s.runs)).map((r: any) => r.runId), 'her erasure took the job\'s run').toEqual([]);
   });
 });

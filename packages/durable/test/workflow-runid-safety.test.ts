@@ -21,9 +21,18 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { createGnl, sealRequestContext } from '../src/registry.js';
+import { runOwnerOf } from '../src/run-identity.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
 const wf = { build: () => [{ id: 's1' }], run: async () => ({ ok: true }) };
+
+/** The run's owner record as the store reads it (PL135: it was `<runId>:input`; now the `runs` row, rebuilt field by field). */
+const recordOf = async <T extends object>(journal: InMemoryJournal, runId: string): Promise<T | undefined> => {
+  const o = await runOwnerOf(journal, runId);
+  return o.state === 'owned' ? (o.record as T | undefined) : undefined;
+};
+/** Whether the run has a `runs` row: "nothing was written" under the run's id (it was "`<runId>:input` is absent"). */
+const bornRun = async (journal: InMemoryJournal, runId: string) => (await runOwnerOf(journal, runId)).state !== 'missing';
 
 /** Sahibi bilinen tek bir thread — ajan yolundaki kapının okuduğu YETENEĞİN aynısı. */
 const memoryOwning = (owners: Record<string, string>) =>
@@ -40,7 +49,7 @@ describe('iş akışı runId güvenlik süzgeci (K1)', () => {
     await expect(
       gnl.runWorkflow!('w', {}, { runId: 'mem', resourceId: 'mallory' } as never),
     ).rejects.toThrow(/reserved key family/);
-    expect(await journal.get('mem:input')).toBeUndefined();
+    expect(await bornRun(journal, 'mem')).toBe(false);
   });
 
   it("runId:'thread' de reddedilir — aile listesi tek bir ada özel değil", async () => {
@@ -49,7 +58,7 @@ describe('iş akışı runId güvenlik süzgeci (K1)', () => {
     await expect(
       gnl.runWorkflow!('w', {}, { runId: 'thread', resourceId: 'mallory' } as never),
     ).rejects.toThrow(/reserved key family/);
-    expect(await journal.get('thread:input')).toBeUndefined();
+    expect(await bornRun(journal, 'thread')).toBe(false);
   });
 
   it('sıradan bir runId eskisi gibi çalışır — süzgeç bir charset beyaz listesi değil', async () => {
@@ -57,7 +66,7 @@ describe('iş akışı runId güvenlik süzgeci (K1)', () => {
     const gnl = createGnl({ journal, workflows: { w: wf } } as never);
     const r = await gnl.runWorkflow!('w', {}, { runId: 'wf-ok-1', resourceId: 'u-ayse' } as never);
     expect(r.output).toEqual({ ok: true });
-    expect((await journal.get<{ resourceId?: string }>('wf-ok-1:input'))?.resourceId).toBe('u-ayse');
+    expect((await recordOf<{ resourceId?: string }>(journal, 'wf-ok-1'))?.resourceId).toBe('u-ayse');
   });
 
   it('runId verilmeyince ÜRETİLEN anonim id süzgeçten doğal geçer', async () => {
@@ -76,7 +85,7 @@ describe('iş akışı runId güvenlik süzgeci (K1)', () => {
       networks: { n: { router: createMockModel(async () => finalTextResult('{}')), agents: ['a'] } },
     } as never);
     await expect(gnl.runNetwork!('n', { runId: 'om', task: 'iş' } as never)).rejects.toThrow(/reserved key family/);
-    expect(await journal.get('om:input')).toBeUndefined();
+    expect(await bornRun(journal, 'om')).toBe(false);
   });
 });
 
@@ -91,7 +100,7 @@ describe('iş akışı thread sahipliği (K2)', () => {
     await expect(
       gnl.runWorkflow!('w', {}, { runId: 'hijack-1', resourceId: 'mallory', threadId: 't-ayse' } as never),
     ).rejects.toThrow(/belongs to a different resourceId/);
-    expect(await journal.get('hijack-1:input')).toBeUndefined();
+    expect(await bornRun(journal, 'hijack-1')).toBe(false);
   });
 
   it('kapı, MÜHÜRLENMİŞ (etkili) kimlik çifti üstünde çalışır — beyan değil', async () => {
@@ -111,7 +120,7 @@ describe('iş akışı thread sahipliği (K2)', () => {
         context: sealRequestContext({}, { resourceId: 'mallory' }),
       } as never),
     ).rejects.toThrow(/belongs to a different resourceId/);
-    expect(await journal.get('hijack-2:input')).toBeUndefined();
+    expect(await bornRun(journal, 'hijack-2')).toBe(false);
   });
 
   it("kendi thread'i geçer", async () => {
@@ -123,14 +132,14 @@ describe('iş akışı thread sahipliği (K2)', () => {
     } as never);
     const r = await gnl.runWorkflow!('w', {}, { runId: 'own-1', resourceId: 'u-ayse', threadId: 't-ayse' } as never);
     expect(r.output).toEqual({ ok: true });
-    expect((await journal.get<{ threadId?: string }>('own-1:input'))?.threadId).toBe('t-ayse');
+    expect((await recordOf<{ threadId?: string }>(journal, 'own-1'))?.threadId).toBe('t-ayse');
   });
 
   it('sahibi HENÜZ olmayan thread geçer — ilk tur bir thread yaratır', async () => {
     const journal = new InMemoryJournal();
     const gnl = createGnl({ journal, memory: memoryOwning({}), workflows: { w: wf } } as never);
     await gnl.runWorkflow!('w', {}, { runId: 'new-1', resourceId: 'u-ayse', threadId: 't-yeni' } as never);
-    expect((await journal.get<{ threadId?: string }>('new-1:input'))?.threadId).toBe('t-yeni');
+    expect((await recordOf<{ threadId?: string }>(journal, 'new-1'))?.threadId).toBe('t-yeni');
   });
 
   it("memory'siz gnl'de threadId beyanı eskisi gibi geçer — ajan yollarıyla parite sınırı", async () => {
@@ -140,6 +149,6 @@ describe('iş akışı thread sahipliği (K2)', () => {
     const journal = new InMemoryJournal();
     const gnl = createGnl({ journal, memory: false, workflows: { w: wf } } as never);
     await gnl.runWorkflow!('w', {}, { runId: 'nomem-1', resourceId: 'mallory', threadId: 't-ayse' } as never);
-    expect((await journal.get<{ threadId?: string }>('nomem-1:input'))?.threadId).toBe('t-ayse');
+    expect((await recordOf<{ threadId?: string }>(journal, 'nomem-1'))?.threadId).toBe('t-ayse');
   });
 });

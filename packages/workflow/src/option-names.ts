@@ -10,3 +10,5 @@ export const LIST_WORKFLOW_RUNS_OPTS_NAMES = optionNames<NonNullable<Parameters<
 type W = import('./workflow.js').Workflow<any, any>;
 export const LOOP_NAMES = optionNames<NonNullable<Parameters<W['loop']>[2]>>()(['id', 'maxIters']);
 export const RUN_RESUMABLE_NAMES = optionNames<NonNullable<Parameters<W['runResumable']>[2]>>()(['maxSteps', 'resume', 'signal', 'workflowName']);
+// resolveWorkflowStep takes the error's own `detail` back (StepRetryBlockedError), so its names are the detail's.
+export const RESOLVE_STEP_DETAIL_NAMES = optionNames<import('./workflow.js').StepRetryBlockedError['detail']>()(['key', 'runId', 'stepId', 'stepKey', 'state', 'ageMs', 'claimTtlMs']);

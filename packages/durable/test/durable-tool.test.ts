@@ -1,7 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { durableTool } from '../src/durable-tool.js';
-import { RetryLimitExceededError, SideEffectRetryBlockedError } from '../src/errors.js';
+import { RetryLimitExceededError, OutcomeUnknownError } from '../src/errors.js';
+import { declareInDoubtNotDone } from '../src/index.js';
+import { readToolEntry } from './store-seed.js';
 import type { Processor } from '../src/processor.js';
 
 describe('durableTool — exactly-once', () => {
@@ -52,10 +54,13 @@ describe('durableTool — exactly-once', () => {
       { journal, runId: 'r1' },
     );
 
-    await expect(dt.execute!({}, { toolCallId: 'x' })).rejects.toThrow('boom');
+    // Q6.1: the failed attempt is re-executed by the engine inside the SAME call; the caller sees the success.
     const out = await dt.execute!({}, { toolCallId: 'x' });
 
     expect(out).toBe('ok');
+    expect(calls).toBe(2);
+    // Only the success is memoized: a further call replays it, the body does not run again.
+    expect(await dt.execute!({}, { toolCallId: 'x' })).toBe('ok');
     expect(calls).toBe(2);
   });
 });
@@ -75,12 +80,11 @@ describe('durableTool — Bounded retry + side-effect distinction', () => {
       { journal, runId: 'r1' },
     );
 
-    await expect(dt.execute!({}, { toolCallId: 'x' })).rejects.toThrow('always blows up'); // attempt 1
-    await expect(dt.execute!({}, { toolCallId: 'x' })).rejects.toThrow('always blows up'); // attempt 2
-    await expect(dt.execute!({}, { toolCallId: 'x' })).rejects.toThrow('always blows up'); // attempt 3
+    // Q6.1 / W3: ONE call makes up to maxRetries (3) attempts inside itself, then rejects with the last error.
+    await expect(dt.execute!({}, { toolCallId: 'x' })).rejects.toThrow('always blows up'); // attempts 1-3
     expect(calls).toBe(3);
 
-    // 4th call: the limit was reached → the underlying execute does NOT run again, permanently failed.
+    // A further call: the limit was reached → the underlying execute does NOT run again, permanently failed.
     await expect(dt.execute!({}, { toolCallId: 'x' })).rejects.toThrow(RetryLimitExceededError);
     expect(calls).toBe(3);
   });
@@ -105,7 +109,7 @@ describe('durableTool — Bounded retry + side-effect distinction', () => {
     expect(calls).toBe(1);
   });
 
-  it('sideEffect:true tool → NO automatic retry without approval after a failure', async () => {
+  it('sideEffect:true tool that threw → NO automatic re-run: the outcome question; only "it did not happen" re-runs it', async () => {
     const journal = new InMemoryJournal();
     let calls = 0;
     const ctx: any = { journal, runId: 'r1' };
@@ -121,15 +125,21 @@ describe('durableTool — Bounded retry + side-effect distinction', () => {
       ctx,
     );
 
-    await expect(dt.execute!({}, { toolCallId: 'pay-1' })).rejects.toThrow('charge failed');
+    // R12: a side-effecting body that throws is an unknown outcome.
+    await expect(dt.execute!({}, { toolCallId: 'pay-1' })).rejects.toThrow(OutcomeUnknownError);
     expect(calls).toBe(1);
 
-    // No approval → retry is BLOCKED — the underlying execute is not called.
-    await expect(dt.execute!({}, { toolCallId: 'pay-1' })).rejects.toThrow(SideEffectRetryBlockedError);
-    expect(calls).toBe(1);
-
-    // If the user explicitly grants approval → retry is unblocked.
+    // The call is not re-run; an approval is no answer to the question either.
+    await expect(dt.execute!({}, { toolCallId: 'pay-1' })).rejects.toThrow(OutcomeUnknownError);
     ctx.approvals = { 'pay-1': true };
+    await expect(dt.execute!({}, { toolCallId: 'pay-1' })).rejects.toThrow(OutcomeUnknownError);
+    expect(calls).toBe(1);
+
+    // The answer "it did not happen" lets the call run again.
+    const key = 'r1:tool:pay-1';
+    const record = await readToolEntry(journal, 'r1', key);
+    expect(record.status, 'the unknown outcome is on the call\'s record').toBe('failed');
+    expect(await declareInDoubtNotDone(journal, { runId: 'r1', key, status: 'failed', attempts: 1, record }, { by: 'operator' })).toBe(true);
     const out = await dt.execute!({}, { toolCallId: 'pay-1' });
     expect(out).toEqual({ charged: true });
     expect(calls).toBe(2);
@@ -149,12 +159,12 @@ describe('durableTool — Bounded retry + side-effect distinction', () => {
       { journal, runId: 'r1' },
     );
 
-    await expect(dt.execute!({}, { toolCallId: 'x' })).rejects.toThrow('boom');
-    await expect(dt.execute!({}, { toolCallId: 'x' })).rejects.toThrow(SideEffectRetryBlockedError);
+    await expect(dt.execute!({}, { toolCallId: 'x' })).rejects.toThrow(OutcomeUnknownError);
+    await expect(dt.execute!({}, { toolCallId: 'x' })).rejects.toThrow(OutcomeUnknownError);
     expect(calls).toBe(1);
   });
 
-  it('H7 SAFE DEFAULT: an unmarked tool gets no automatic retry after a failure (blocked)', async () => {
+  it('SAFE DEFAULT: an unmarked tool that threw is an unknown outcome — not re-run; the answer "it did not" re-runs it', async () => {
     const journal = new InMemoryJournal();
     let calls = 0;
     const dt = durableTool(
@@ -168,17 +178,25 @@ describe('durableTool — Bounded retry + side-effect distinction', () => {
       { journal, runId: 'r1' },
     );
 
-    await expect(dt.execute!({}, { toolCallId: 'x' })).rejects.toThrow('transient error');
-    // H7: an unmarked tool is assumed to be side-effecting → NO automatic retry, explicit approval is required.
+    await expect(dt.execute!({}, { toolCallId: 'x' })).rejects.toThrow(OutcomeUnknownError);
+    // An unmarked tool is assumed to be side-effecting → NO automatic re-run.
     await expect(dt.execute!({}, { toolCallId: 'x' })).rejects.toThrow(/side effects/);
     expect(calls).toBe(1); // the body did NOT run a second time
 
-    // Explicit human approval = "re-run knowing the risk" → retry is unblocked.
+    // An approval is no answer: the body still does not run.
     const approvedCtx = { journal, runId: 'r1', approvals: { x: true } };
     const dtApproved = durableTool(
       { execute: async () => { calls++; return 'ok'; } },
       approvedCtx as any,
     );
+    await expect(dtApproved.execute!({}, { toolCallId: 'x' })).rejects.toThrow(OutcomeUnknownError);
+    expect(calls).toBe(1);
+
+    // The explicit answer "it did not happen" = re-run knowing the risk.
+    const key = 'r1:tool:x';
+    const record = await readToolEntry(journal, 'r1', key);
+    expect(record.status, 'the unknown outcome is on the call\'s record').toBe('failed');
+    expect(await declareInDoubtNotDone(journal, { runId: 'r1', key, status: 'failed', attempts: 1, record }, { by: 'operator' })).toBe(true);
     expect(await dtApproved.execute!({}, { toolCallId: 'x' })).toBe('ok');
     expect(calls).toBe(2);
   });
@@ -202,7 +220,7 @@ describe('durableTool — processToolResult (audit: tool-output prompt-injection
     expect(o1).toBe('[marked] raw');
     expect(calls).toBe(1);
 
-    const rec: any = await journal.get('r1:tool:call-1');
+    const rec: any = await readToolEntry(journal, 'r1', 'r1:tool:call-1');
     expect(rec.status).toBe('succeeded');
     expect(rec.output).toBe('[marked] raw'); // the TRANSFORMED form was written to the journal (not the raw 'raw')
 

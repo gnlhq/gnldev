@@ -20,6 +20,8 @@ import { runDurable, resumeRun } from '../src/run.js';
 import { forkRun } from '../src/time-travel.js';
 import { compensateRun, CompensatedRunError } from '../src/compensation.js';
 import { mintCallId } from '../src/call-identity.js';
+import { stampFormat } from '../src/format.js';
+import { upgraded018, readToolEntry } from './store-seed.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -53,7 +55,10 @@ describe('saga × live worker / fork / dryRun (the three hardenings)', () => {
       runDurable({ runId: 'mid-1', journal, model, tools: { step1, step2 }, prompt: 'x', stopWhen: stepCountIs(10) }),
     ).rejects.toBeInstanceOf(CompensatedRunError);
     expect(sends).toBe(0); // the condemned run produced no further effects
-    expect(await journal.get(`mid-1:tool:${mintCallId('call-2', 'mid-1', 1, 0)}`)).toBeUndefined(); // refusal writes nothing (sentinel path)
+    // The run's call that DID run is on the store (so the absence below is a refusal, not an empty read)…
+    expect((await readToolEntry(journal, 'mid-1', `mid-1:tool:${mintCallId('call-1', 'mid-1', 0, 0)}`))?.status).toBe('succeeded');
+    // …and the refused call wrote nothing (sentinel path).
+    expect(await readToolEntry(journal, 'mid-1', `mid-1:tool:${mintCallId('call-2', 'mid-1', 1, 0)}`)).toBeUndefined();
   });
 
   it('FORK refusal: a condemned run cannot be forked (the copy would drop the tombstone and replay reverted effects)', async () => {
@@ -143,10 +148,13 @@ describe('saga × idempotency modes (scope bounds as tests)', () => {
   });
 
   it("uncertain args-mode record: recover is probed with the CORRECTLY reconstructed downstream key (tool name with dashes)", async () => {
-    const journal = new InMemoryJournal();
-    // Hand-craft an args-mode crash shape: key = args-<tool>-<hash>, no toolName/input on the record.
+    // An args-mode crash shape as 0.18 wrote it: key = args-<tool>-<hash>, no toolName/input on the record. The upgrade
+    // moves it onto the store; the engine reads only the store.
     const hash = 'abcdef0123456789';
-    await journal.put(`ua-1:tool:args-my-charge-tool-${hash}`, { status: 'failed', error: 'timeout', attempts: 1 });
+    const { journal } = await upgraded018(async (j) => {
+      await j.put('ua-1:input', stampFormat({ prompt: 'x' }));
+      await j.put(`ua-1:tool:args-my-charge-tool-${hash}`, { status: 'failed', error: 'timeout', attempts: 1 });
+    });
     const seenKeys: string[] = [];
     const t = tool({ description: 'c', inputSchema: z.object({}), execute: async () => ({}) });
     (t as any).recover = async (_args: unknown, opts: { idempotencyKey: string }) => {
@@ -205,16 +213,18 @@ describe('saga × approvals flow', () => {
 
 describe('saga × streaming journal shape', () => {
   it("args recovery reads the STREAM `parts` shape too (a streamed run's legacy record without stored input)", async () => {
-    const journal = new InMemoryJournal();
-    // Streaming model steps journal as { parts: [...] } (see stream-fidelity) — craft that shape.
-    await journal.put('sp-1:model:0', {
-      parts: [
-        { type: 'stream-start', warnings: [] },
-        { type: 'tool-call', toolCallId: 'call-1', toolName: 'charge', input: JSON.stringify({ id: 'STREAMED' }) },
-        { type: 'finish', finishReason: 'tool-calls' },
-      ],
+    // Streaming model steps journal as { parts: [...] } (see stream-fidelity) — a 0.18 store holding that shape, upgraded.
+    const { journal } = await upgraded018(async (j) => {
+      await j.put('sp-1:input', stampFormat({ prompt: 'x' }));
+      await j.put('sp-1:model:0', {
+        parts: [
+          { type: 'stream-start', warnings: [] },
+          { type: 'tool-call', toolCallId: 'call-1', toolName: 'charge', input: JSON.stringify({ id: 'STREAMED' }) },
+          { type: 'finish', finishReason: 'tool-calls' },
+        ],
+      });
+      await j.put('sp-1:tool:call-1', { status: 'succeeded', output: { chargeId: 'c1' }, toolName: 'charge', resolvedToolCallIds: ['call-1'] });
     });
-    await journal.put('sp-1:tool:call-1', { status: 'succeeded', output: { chargeId: 'c1' }, toolName: 'charge', resolvedToolCallIds: ['call-1'] });
     const compCalls: CompCall[] = [];
     const charge = tool({ description: 'c', inputSchema: z.object({ id: z.string() }), execute: async () => ({}) });
     (charge as any).compensate = async (args: unknown, output: unknown, ctx: { idempotencyKey: string }) =>

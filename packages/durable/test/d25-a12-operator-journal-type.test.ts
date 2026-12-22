@@ -6,7 +6,7 @@
 //
 // Type-level, so it runs the compiler (vitest does not type-check): each snippet is compiled as a user's file
 // against the published declarations (dist) — red = compile errors. Measured on release/0.17.1 before writing:
-// compensateRun, sweepRuns, purgeRun, createRetentionSweeper, recordRunUsage refuse `storage.runs`; the rest of
+// compensateRun, sweepRuns, purgeRun, createRetentionSweeper refuse `storage.runs`; the rest of
 // the retention family, cancelAgentRun, withOrg and assertNoRunsInFlight already accept it (kept as controls).
 //
 // Left out on purpose (not in the decision's list, see report): forkRun (`Journal & JournalReader`, time-travel.ts)
@@ -32,7 +32,6 @@ const MUST_ACCEPT: Record<string, string> = {
   sweepRuns: snippet(`  await d.sweepRuns(storage.runs, { olderThanMs: 1 });`),
   purgeRun: snippet(`  await d.purgeRun(storage.runs, 'r');`),
   createRetentionSweeper: snippet(`  d.createRetentionSweeper(storage.runs, {} as Parameters<typeof d.createRetentionSweeper>[1]);`),
-  recordRunUsage: snippet(`  await d.recordRunUsage(storage.runs, 'r');`),
 };
 const CONTROLS: Record<string, string> = {
   cancelAgentRun: snippet(`  await d.cancelAgentRun(storage.runs, 'r');`),

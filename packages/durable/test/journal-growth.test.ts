@@ -14,22 +14,35 @@ import { stepCountIs } from 'ai';
 import { InMemoryJournal } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
-import { forwardGuarantees } from './store-guarantees.js';
+import { birthOnWriteView } from '../src/store/views.js';
+import { countStoreStatements, type StoreStatements } from './store-statements.js';
 
-/** Wraps the journal with a counter: counts point get / bulk readRun / put calls (behavior is delegated as-is). */
-function countingJournal(inner: InMemoryJournal) {
-  const stats = { get: 0, readRun: 0, put: 0 };
-  const j = {
-    ...forwardGuarantees(inner),
-    get: (k: string) => (stats.get++, inner.get(k)),
-    put: (k: string, v: unknown) => (stats.put++, inner.put(k, v)),
-    putIfAbsent: (k: string, v: unknown) => inner.putIfAbsent(k, v),
-    listKeys: (p: string) => inner.listKeys(p),
-    deletePrefix: (p: string) => inner.deletePrefix(p),
-    readRun: (r: string) => (stats.readRun++, inner.readRun(r)),
-    listRuns: () => inner.listRuns(),
+/**
+ * Wraps the journal with a counter: counts point get / bulk readRun / put calls (behavior is delegated as-is), and the
+ * store's statements in the same window (PL135, review finding 5): the fixed point reads a resume makes (the run's
+ * input, lock, limits, …) moved from Journal keys onto the store, so a point read is a `get` OR a store read statement
+ * (test/store-statements.ts). `point` = get + store reads. A view the store makes (its port is the journal's), so the
+ * run's store operations reach the same store.
+ */
+async function countingJournal(inner: InMemoryJournal) {
+  let store: StoreStatements | undefined;
+  const stats = {
+    get: 0, put: 0,
+    get storeReads() { return store!.reads; },
+    get storeWrites() { return store!.writes + store!.tx; },
+    /** The bulk read of a run's entries, as the store sends it (the journal's `readRun` is not what the engine calls any more): one statement over the steps table. */
+    get bulkReads() {
+      return Object.entries(store!.bySql).filter(([q]) => /^SELECT step_key, "?payload"?.* FROM "?gnl_steps"? WHERE/.test(q)).reduce((n, [, c]) => n + c, 0);
+    },
+    get point() { return this.get + this.storeReads; },
   };
-  return { j, stats, reset: () => { stats.get = 0; stats.readRun = 0; stats.put = 0; } };
+  const j = birthOnWriteView(inner, (p) => {
+    if (p === 'get') return { value: (k: string) => (stats.get++, inner.get(k)) };
+    if (p === 'put') return { value: (k: string, v: unknown) => (stats.put++, inner.put(k, v)) };
+    return undefined;
+  });
+  store = await countStoreStatements(j);
+  return { j, stats, reset: () => { stats.get = 0; stats.put = 0; store!.reset(); } };
 }
 
 /** Builds an agent run with K tool calls: the model calls the tool K times, then produces final text. */
@@ -77,7 +90,7 @@ describe('§3.2 journal growth + replay cost (characterization)', () => {
     const getCounts: number[] = [];
     for (const k of [3, 15]) {
       const inner = new InMemoryJournal();
-      const { j, stats, reset } = countingJournal(inner);
+      const { j, stats, reset } = await countingJournal(inner);
       const c = { model: 0, tool: 0 };
       await runOnce(j, 'r', k, c); // first run: fills the journal
       expect(c.model).toBe(k + 1);
@@ -89,22 +102,23 @@ describe('§3.2 journal growth + replay cost (characterization)', () => {
       expect((res as any).text).toBe('done');
       expect(c.model).toBe(0); // the LLM was NEVER called → replay is free (no token cost)
       expect(c.tool).toBe(0); // the tool side effect did NOT run again (exactly-once)
-      expect(stats.readRun).toBe(1); // C2: a single bulk snapshot read
-      getCounts.push(stats.get);
+      expect(stats.bulkReads).toBe(1); // C2: a single bulk snapshot read (one statement over the run's steps, whatever K is)
+      getCounts.push(stats.point);
+      console.log(`[journal-growth] K=${k} resume: bulk reads ${stats.bulkReads}, point reads ${stats.point} (get ${stats.get} + store reads ${stats.storeReads}), put ${stats.put}, store writes ${stats.storeWrites}`);
     }
-    // Point gets (fixed keys like input/lock/cfg) should not scale with step count:
-    // the get count at K=15 should be the SAME as at K=3 (O(1)); if it were per-entry it would be ~5x.
+    // Point gets (fixed keys like input/lock/cfg — now partly the store's reads) should not scale with step count:
+    // the point-read count at K=15 should be the SAME as at K=3 (O(1)); if it were per-entry it would be ~5x.
     expect(getCounts[1]).toBe(getCounts[0]);
   });
 
   it('replay is read FROM SCRATCH on every resume: total readRun cost is multiplied by resume count', async () => {
     // Proof that snapshot/checkpoint does NOT EXIST: M resumes → M full readRuns (each O(N) rows).
     const inner = new InMemoryJournal();
-    const { j, stats } = countingJournal(inner);
+    const { j, stats } = await countingJournal(inner);
     const c = { model: 0, tool: 0 };
     await runOnce(j, 'r', 5, c);
-    const before = stats.readRun;
+    const before = stats.bulkReads;
     for (let m = 0; m < 3; m++) await runOnce(j, 'r', 5, c);
-    expect(stats.readRun - before).toBe(3); // each resume is 1 full read → O(N·M) total row reads
+    expect(stats.bulkReads - before).toBe(3); // each resume is 1 full read → O(N·M) total row reads
   });
 });

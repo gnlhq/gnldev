@@ -41,6 +41,7 @@ function world() {
   };
   const config = { journal, memoryFactory: (j: never) => new BasicMemory(j), agents: { a: { model } } } as never;
   const handler = createAguiRoute(config, {
+    allowOpenAccess: true,
     identify: (req) => {
       const who = req.headers.get('x-test-principal');
       return who ? (JSON.parse(who) as Principal) : undefined;

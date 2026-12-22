@@ -7,21 +7,20 @@
 //     winner's run; and a stranger naming an existing run read its steps' outputs;
 //   · whether the run still exists: a run deleted while a step was in flight was written back by that
 //     step — its output, and a `wfrun:` record saying `completed`; a deleted id could be begun again.
-// The in-memory journal held in audit-verify-r3.test.ts; these hold the same on Sqlite and Postgres.
+// The in-memory journal held in audit-verify-r3.test.ts; these hold the same on Sqlite and real Postgres.
 import { describe, it, expect, afterAll } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { newDb } from 'pg-mem';
 import pg from 'pg';
 import { workflow, step } from '@gnldev/workflow';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { toJournal } from '../src/storage.js';
 import { purgeRun } from '../src/retention.js';
-import { runFenceKey } from '../src/erasure-fence.js';
+import { storeRunErased } from '../src/store-run-view.js';
+import { scopeOf } from '../src/store-scope.js';
 import { runOwnerOf } from '../src/run-identity.js';
-import { inMemoryLiveness } from '../src/process-liveness.js';
 
 const PG_URL = process.env.GNL_PG_URL;
 const ends: Array<() => unknown> = [];
@@ -35,10 +34,6 @@ const BACKENDS: Array<[string, () => Promise<Store>]> = [
     const storage = new SqliteStorage(join(dir, 'runs.db'));
     ends.push(() => { storage.close?.(); rmSync(dir, { recursive: true, force: true }); });
     return { storage };
-  }],
-  ['Postgres (pg-mem)', async () => {
-    const { Pool } = newDb().adapters.createPg();
-    return { storage: Object.assign(new PostgresStorage({ pool: new Pool() }), { processLiveness: async () => inMemoryLiveness() }) };
   }],
 ];
 if (PG_URL) BACKENDS.push(['Postgres (real)', async () => {
@@ -60,7 +55,12 @@ const ownerOf = async (j: any, id: string) => {
   const o = await runOwnerOf(j, id);
   return o.state === 'owned' ? (o.owner.kind === 'user' ? `user:${o.owner.id}` : o.owner.kind) : o.state;
 };
-const footprint = async (j: any, id: string) => [...(await j.listKeys(`${id}:`)), ...(await j.listKeys(`wfrun:${id}`))];
+// What the store holds of the run, as its reads give it: the run's entries and its workflow step rows (stored key + state).
+const footprint = async (j: any, id: string) => {
+  const s = await scopeOf(j, 'footprint');
+  const steps = await s.store.workflow.readRunSteps({ ...s.at, runId: id } as never);
+  return [...(await j.readRun(id)).map((e: { key: string }) => e.key), ...steps.map((r) => `${r.stepKey}:${r.state}`)];
+};
 
 describe.each(BACKENDS)('a workflow run meets the agent rules — %s', (_label, make) => {
   it('two identities racing to begin one new id: one runs, it is the recorded owner, the other is refused', async () => {
@@ -84,6 +84,7 @@ describe.each(BACKENDS)('a workflow run meets the agent rules — %s', (_label, 
     const wf = workflow<any>().then(step('s', async (_i: any, ctx: any) => `secret-of-${ctx.identity.id}`));
     await wf.run({}, { runId: 'own', journal: j, identity: ayse('own') });
     const before = await footprint(j, 'own');
+    expect(before.length, 'the run has rows to be read').toBeGreaterThan(0);
     await expect(wf.run({}, { runId: 'own', journal: j, identity: bora('own') })).rejects.toMatchObject({ name: 'RunOwnerMismatchError' });
     await expect(wf.runResumable({}, { runId: 'own', journal: j, identity: bora('own') })).rejects.toMatchObject({ name: 'RunOwnerMismatchError' });
     expect(await footprint(j, 'own')).toEqual(before);
@@ -99,9 +100,10 @@ describe.each(BACKENDS)('a workflow run meets the agent rules — %s', (_label, 
       .then(step('b', async () => { await gate; return 'ayse-iban-TR55'; }))
       .then(step('c', async () => 'never'));
     const running = wf.runResumable({}, { runId: 'live', journal: j, identity: ayse('live') }, { workflowName: 'w' }).then((r) => r.status, (e) => e?.name);
-    for (let i = 0; i < 100 && (await j.get('live:wf:a')) === undefined; i++) await sleep(5);
+    for (let i = 0; i < 100 && !(await footprint(j, 'live')).length; i++) await sleep(5);
+    expect((await footprint(j, 'live')).length, 'the run has rows before the delete').toBeGreaterThan(0);
     await purgeRun(j, 'live');
-    expect(await j.get(runFenceKey('live'))).toBeDefined();
+    expect(await storeRunErased(j, 'live')).toBe(true);
     release();
     expect(await running).toBe('RunErasedError');
     expect(await footprint(j, 'live')).toEqual([]);
@@ -112,6 +114,7 @@ describe.each(BACKENDS)('a workflow run meets the agent rules — %s', (_label, 
     const j = toJournal(storage.runs) as any;
     const wf = workflow<any>().then(step('s', async () => 1));
     await wf.run({}, { runId: 'gone', journal: j, identity: ayse('gone') });
+    expect((await footprint(j, 'gone')).length, 'the run has rows before the delete').toBeGreaterThan(0);
     await purgeRun(j, 'gone');
     await expect(wf.run({}, { runId: 'gone', journal: j, identity: bora('gone') })).rejects.toMatchObject({ name: 'RunErasedError' });
     expect(await footprint(j, 'gone')).toEqual([]);

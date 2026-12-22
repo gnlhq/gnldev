@@ -3,6 +3,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { InMemoryStorage } from '@gnldev/durable';
 import { emit, createConsumer, EventDepthExceededError } from '../src/index.js';
+import { consumerOf, countReads, deliveryOf, openedEventsOf } from './_store-view.js';
 
 describe('@gnldev/events', () => {
   it('fan-out: 2 consumers → each gets every event once; re-poll 0; new event delivered', async () => {
@@ -62,8 +63,8 @@ describe('@gnldev/events', () => {
     expect(await c.poll()).toBe(0); // re-poll → no redelivery
 
     // After the first (fully consumed) page, this consumer's cursor should have permanently advanced.
-    const cursor = await work.get('evtcursor:bulk:A');
-    expect(cursor).toBeDefined();
+    const cursor = await consumerOf(work, 'bulk', 'A');
+    expect(cursor?.cursor_seq).toBeGreaterThan(0);
   });
 
   it('fan-out with 50+ events: each consumer advances independently with its own cursor', async () => {
@@ -105,12 +106,12 @@ describe('@gnldev/events', () => {
     await expect(c.poll()).resolves.toBe(2);
     expect(attempts).toEqual({ p1: 1, p2: 1, p3: 1 });
     expect(warn).toHaveBeenCalledOnce();
-    expect(await work.get('evtack:pay:A:p2')).toBeUndefined(); // failed → marker NOT WRITTEN (no loss)
+    expect((await deliveryOf(work, 'pay', 'A', 'p2'))?.status).not.toBe('delivered'); // failed → not acknowledged (no loss)
 
     // Second poll: only p2 is redelivered (p1/p3 are skipped via marker), marker is written on success.
     expect(await c.poll()).toBe(1);
     expect(attempts).toEqual({ p1: 1, p2: 2, p3: 1 });
-    expect(await work.get('evtack:pay:A:p2')).toBeDefined();
+    expect((await deliveryOf(work, 'pay', 'A', 'p2'))?.status).toBe('delivered');
     expect(await c.poll()).toBe(0); // no more redelivery now
     warn.mockRestore();
   });
@@ -140,13 +141,18 @@ describe('@gnldev/events', () => {
     // (e50..e59) is processed too (59 delivered), but the PERSISTED cursor does not advance past
     // the page holding e10 — nothing behind a still-retryable event may be marked as passed.
     expect(await c.poll()).toBe(59);
-    expect(await work.get('evtcursor:bulk3:A')).toBeUndefined(); // cursor is locked — e10 can't be lost
+    // e10 can't be lost: its delivery row stays open (due again), and nothing behind it is held back
+    const e10 = await deliveryOf(work, 'bulk3', 'A', 'e10');
+    expect(e10?.is_open).toBe(1);
+    expect(e10?.status).not.toBe('delivered');
+    expect((await deliveryOf(work, 'bulk3', 'A', 'e11'))?.status).toBe('delivered');
 
     // Second poll: e10 is fixed → the whole log is rescanned but only e10 reaches the handler (the
     // rest are skipped via marker), and with the page clear the cursor advances for good.
     failE10 = false;
     expect(await c.poll()).toBe(1);
-    expect(await work.get('evtcursor:bulk3:A')).toBeDefined();
+    expect((await deliveryOf(work, 'bulk3', 'A', 'e10'))?.status).toBe('delivered'); // the page is clear: e10 is closed for good
+    expect((await consumerOf(work, 'bulk3', 'A'))?.cursor_seq).toBeGreaterThan(0);
 
     for (let i = 0; i < N; i++) expect(attempts[`e${i}`]).toBe(i === 10 ? 2 : 1); // no double delivery (e10: 1 failure + 1 success)
     expect(await c.poll()).toBe(0);
@@ -160,12 +166,7 @@ describe('@gnldev/events', () => {
   describe('poll backoff (poll storm prevention)', () => {
     it('successive poll intervals grow on an empty topic', async () => {
       const work = new InMemoryStorage().work;
-      const origList = work.list.bind(work);
-      const times: number[] = [];
-      vi.spyOn(work, 'list').mockImplementation((...args: any[]) => {
-        times.push(Date.now());
-        return (origList as any)(...args);
-      });
+      const { times } = await countReads(work, vi);
       const c = createConsumer(work, 'empty-topic', () => {}, { name: 'A', pollMs: 15, maxPollMs: 120 });
       // Virtual time: the assertion is about tick count and gap ratios, unmeasurable on a loaded machine.
       vi.useFakeTimers();
@@ -222,12 +223,7 @@ describe('@gnldev/events', () => {
 
     it('backoff:false → fixed poll interval (old behavior)', async () => {
       const work = new InMemoryStorage().work;
-      const origList = work.list.bind(work);
-      let calls = 0;
-      vi.spyOn(work, 'list').mockImplementation((...args: any[]) => {
-        calls++;
-        return (origList as any)(...args);
-      });
+      const reads = await countReads(work, vi);
       const c = createConsumer(work, 'const-topic', () => {}, { name: 'A', pollMs: 10, backoff: false });
       // Virtual time: the assertion is a call count in a fixed window, unmeasurable on a loaded machine.
       vi.useFakeTimers();
@@ -238,18 +234,19 @@ describe('@gnldev/events', () => {
       } finally {
         vi.useRealTimers();
       }
-      expect(calls).toBeGreaterThanOrEqual(15);
+      expect(reads.times.length).toBeGreaterThanOrEqual(15);
     });
 
     it('no overlap: a new tick doesn\'t start while a slow poll is in progress', async () => {
       const work = new InMemoryStorage().work;
-      const origList = work.list.bind(work);
       let active = 0;
       let maxActive = 0;
-      vi.spyOn(work, 'list').mockImplementation(async (...args: any[]) => {
+      const ops = (await openedEventsOf(work)) as any;
+      const origRead = ops.readPage.bind(ops);
+      vi.spyOn(ops, 'readPage').mockImplementation(async (...args: any[]) => {
         active++;
         maxActive = Math.max(maxActive, active);
-        const res = await (origList as any)(...args);
+        const res = await origRead(...args);
         await new Promise((r) => setTimeout(r, 60));
         active--;
         return res;

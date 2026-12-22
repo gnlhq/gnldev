@@ -13,12 +13,13 @@
 //
 // runIdOfKey answers the ownership question separately from the entry question, so the run appears in
 // the index with genuinely zero entries — readRun and time-travel are untouched.
+import { readRunInput } from '../src/store-run-view.js';
 import { describe, it, expect } from 'vitest';
-import { newDb } from 'pg-mem';
 import { runDurable, sweepRuns, InMemoryStorage, InMemoryJournal, runIdOfKey, listRunsArray } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { streamFromGenerate } from './mock.js';
+import { freshPostgresDatabase } from './real-backends.js';
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const base = { specificationVersion: 'v2', provider: 'scripted', modelId: 'm', supportedUrls: {} };
@@ -73,22 +74,19 @@ describe('runIdOfKey', () => {
   });
 });
 
-// Every adapter, on its REAL engine (pg-mem executes actual SQL) — the defect lived in each one's own
-// write path, so a single-backend test would have proved almost nothing.
-function pgStorage() {
-  const { Pool } = newDb().adapters.createPg();
-  return new PostgresStorage({ pool: new Pool() }).runs;
-}
+// Every adapter, on its REAL engine — the defect lived in each one's own write path, so a single-backend test would
+// have proved almost nothing. Postgres is a real database (GNL_PG_URL): the store cannot live in an emulator.
+const PG_URL = process.env.GNL_PG_URL;
 
 for (const [name, make] of [
-  ['InMemoryStorage.runs', () => new InMemoryStorage().runs],
-  ['InMemoryJournal', () => new InMemoryJournal()],
-  ['SqliteStorage.runs', () => new SqliteStorage().runs],
-  ['PostgresStorage.runs (pg-mem)', () => pgStorage()],
-] as [string, () => any][]) {
+  ['InMemoryStorage.runs', async () => new InMemoryStorage().runs],
+  ['InMemoryJournal', async () => new InMemoryJournal()],
+  ['SqliteStorage.runs', async () => new SqliteStorage().runs],
+  ...(PG_URL ? [['PostgresStorage.runs (real)', async () => new PostgresStorage({ connectionString: await freshPostgresDatabase(PG_URL) }).runs] as [string, () => Promise<any>]] : []),
+] as [string, () => Promise<any>][]) {
   describe(`a run that died before its first step (${name})`, () => {
     it('is visible to listRuns', async () => {
-      const journal = make();
+      const journal = await make();
       await seed(journal);
       const runs = await listRunsArray(journal);
       expect(runs.map((r) => r.runId).sort()).toEqual(['died-at-step-0', 'lived']);
@@ -98,20 +96,20 @@ for (const [name, make] of [
     });
 
     it('does NOT become a replayable journal entry', async () => {
-      const journal = make();
+      const journal = await make();
       await seed(journal);
       // The whole point of the `:input`/`:proc:` families is that replay never sees them.
       expect(await journal.readRun('died-at-step-0')).toEqual([]);
     });
 
     it('is reached by the retention sweep, so its prompt does not outlive the window', async () => {
-      const journal = make();
+      const journal = await make();
       await seed(journal);
-      expect(await journal.listKeys('died-at-step-0'), 'it really did persist the prompt').not.toEqual([]);
+      expect(await readRunInput(journal, 'died-at-step-0'), 'it really did persist the prompt').toMatchObject({ prompt: expect.anything() });
 
       const res = await sweepRuns(journal, { olderThanMs: 0, now: Date.now() + 60_000 });
       expect(res.purged.sort()).toEqual(['died-at-step-0', 'lived']);
-      expect(await journal.listKeys('died-at-step-0'), 'nothing left behind').toEqual([]);
+      expect(await readRunInput(journal, 'died-at-step-0'), 'nothing left behind').toBeUndefined();
     });
   });
 }

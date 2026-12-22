@@ -1,14 +1,16 @@
 // THE RUN'S EVENT LOG — every step of a run, as the caller sees it, in the run's own journal.
 //
 // A run that executes detached from its caller is followed through this log: the process executing it
-// appends, any process serves a reader from a cursor (`seq`). The log lives under the run's prefix
-// (`<runId>:ev:<seq>`), so it is scoped and erased exactly like the run: an organization's view writes
-// it under the organization's prefix, and deleting the run (`deletePrefix('<runId>:')`) deletes it.
+// appends, any process serves a reader from a cursor (`seq`). The log is the store's `run_events` rows of
+// the run (scoped and erased with the run); a 0.18 store's `<runId>:ev:<seq>` keys are moved there by
+// `gnl upgrade`, and nothing here reads them.
 //
 // An append is a first-writer-wins claim of its sequence number: two executors of one run (which the
 // execution record exists to prevent) cannot both write event N — the second learns it lost the run.
 import { runRecordPrefix } from './run-id-grammar.js';
 import type { Journal } from './journal.js';
+import { scopeOf } from './store-scope.js';
+import type { RunEventRead } from './store/reads/types.js';
 
 /** One event of a run. `kind` is the agent stream's event name, or `status` (the short state). */
 export interface RunEvent {
@@ -83,33 +85,45 @@ export function readCursor(raw: unknown): RunCursor {
 export type RunState = 'running' | 'tool' | 'waiting-approval' | 'waiting-outcome' | 'completed' | 'failed' | 'canceled' | 'released';
 
 const SEQ_WIDTH = 10;
+/** A 0.18 store's journal key of event `seq` (`<runId>:ev:<seq>`): read only by `gnl upgrade`, which moves it onto `run_events`. */
 export const runEventPrefix = (runId: string): string => runRecordPrefix(runId, 'ev');
 export const runEventKey = (runId: string, seq: number): string => `${runEventPrefix(runId)}${String(seq).padStart(SEQ_WIDTH, '0')}`;
 
-/** Appends event `seq` — false when it is already there (another executor wrote it: this one lost the run). */
+const asEvent = (e: RunEventRead): RunEvent => ({ v: e.v, seq: e.seq, kind: e.kind, data: e.data, step: e.step ?? -1, at: e.at });
+
+/**
+ * Appends event `seq` on the store ("append a run event", `run_events`, first wins on `(org_id, run_id, seq)`) — false
+ * when it is already there (another executor wrote it: this one lost the run). The event's `at` is the store's clock at
+ * the write. A journal with no store port is refused (StorePortMissingError).
+ */
 export async function appendRunEvent(journal: Journal, runId: string, ev: RunEvent): Promise<boolean> {
-  const key = runEventKey(runId, ev.seq);
-  return journal.putIfAbsent(key, ev);
+  const s = await scopeOf(journal, 'appendRunEvent');
+  const event = { kind: ev.kind, ...(ev.data !== undefined ? { data: ev.data } : {}), step: ev.step };
+  return (await s.store.toolCalls.appendRunEvent({ ...s.at, runId, seq: ev.seq, event })) === 'appended';
 }
 
-/** The events after `after`, in order (two statements: the key range, then the values). */
+/** The events after `after`, in order (one store read). */
 export async function readRunEvents(journal: Journal, runId: string, after = 0, limit = 1_000): Promise<RunEvent[]> {
-  const from = runEventKey(runId, after);
-  // One index range from the cursor (Journal.readRange): measured, a follower of a 30 s answer listed
-  // 54 243 keys per run through the whole-prefix listing below, and 0 this way.
-  if (journal.readRange) return (await journal.readRange<RunEvent>(runEventPrefix(runId), { after: from, limit })).map(([, v]) => v);
-  const keys = (await journal.listKeys(runEventPrefix(runId))).filter((k) => k > from).slice(0, limit);
-  if (keys.length === 0) return [];
-  const values = journal.getMany ? await journal.getMany<RunEvent>(keys) : await Promise.all(keys.map((k) => journal.get<RunEvent>(k)));
-  return values.filter((v): v is RunEvent => v !== undefined);
+  const s = await scopeOf(journal, 'readRunEvents');
+  return (await s.store.reads.readRunEvents({ ...s.at, runId, after, limit })).map(asEvent);
+}
+
+/** The events before `before` (all, when absent), newest first: a reader walking the log backwards, a page at a time. */
+export async function readRunEventsBack(journal: Journal, runId: string, before: number | undefined, limit = 64): Promise<RunEvent[]> {
+  const s = await scopeOf(journal, 'readRunEvents');
+  if (before === undefined) {
+    const last = await s.store.reads.lastRunEvent({ ...s.at, runId });
+    if (!last) return [];
+    before = last.seq + 1;
+  }
+  return before <= 1 ? [] : (await s.store.reads.readRunEvents({ ...s.at, runId, before, limit })).map(asEvent);
 }
 
 /** The last event written (undefined for a run with none). */
 export async function lastRunEvent(journal: Journal, runId: string): Promise<RunEvent | undefined> {
-  if (journal.readRange) return (await journal.readRange<RunEvent>(runEventPrefix(runId), { limit: 1, desc: true }))[0]?.[1];
-  const keys = await journal.listKeys(runEventPrefix(runId));
-  const last = keys[keys.length - 1];
-  return last === undefined ? undefined : journal.get<RunEvent>(last);
+  const s = await scopeOf(journal, 'lastRunEvent');
+  const last = await s.store.reads.lastRunEvent({ ...s.at, runId });
+  return last ? asEvent(last) : undefined;
 }
 
 /** A status event that ends a reader's follow: the run is over (or, with `untilPause`, waits on a human). */

@@ -8,10 +8,12 @@
 // more tools; the preset's run lock was missing; and a sub-agent that read a web page let its parent pay
 // afterwards. A sub-agent is now born through the engine's own agent run (registry.ts `runAgent`), one
 // frame below the run that delegated (CHILD_RUN_POLICY, agent-tool.ts ChildFrame).
+import { scopeOf } from '../src/store-scope.js';
 import { describe, it, expect } from 'vitest';
 import { z } from 'zod';
 import { InMemoryStorage, createGnl, gnlTool, STAFF, readRunTaint } from '../src/index.js';
 import { createMockModel, toolCallResult, finalTextResult, countToolResults } from './mock.js';
+import { runLockRow } from './fixtures/run-lock-row.js';
 
 type Counts = Record<string, number>;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -67,8 +69,10 @@ async function runAs(mode: Mode, s: Scenario) {
     if (mode === 'tool') await gnl.run('parent', { runId: 'p', prompt: 'go', ...opts } as any);
     if (mode === 'network') await gnl.runNetwork('n', { runId: 'n', task: 'do it', ...opts } as any);
   } catch (e: any) { error = String(e?.message ?? e); }
-  const keys = await storage.runs.listKeys('');
-  const subRunId = mode === 'direct' ? 'd' : keys.find((k) => /^agent:.*:input$/.test(k))?.slice(0, -':input'.length);
+  // The runs the store holds (its `runs` rows): a delegated sub-agent's run id is the one born under `agent:`.
+  const sc = await scopeOf(storage.runs, 'sub-agent runs');
+  const keys = (await sc.store.admission.listRuns({ ...sc.at })).items.map((r: { runId: string }) => r.runId);
+  const subRunId = mode === 'direct' ? 'd' : keys.find((k) => k.startsWith('agent:'));
   return { c, ms: Date.now() - t0, error, storage, keys, subRunId };
 }
 
@@ -133,10 +137,14 @@ describe('a sub-agent guarantees what the same agent guarantees directly', () =>
   it('neither path takes the old run lock any more — one execution per run is the executor\'s record (D2)', async () => {
     // The critical preset used to stamp `<runId>:lock` on every run, the direct one and a sub-agent's alike.
     // A registry run now executes once by its execution record (detached.ts), and a sub-agent runs inside
-    // its parent's single execution: the same answer on both paths is "no lock record".
+    // its parent's single execution: the same answer on both paths is "no lock". The lock is the store's `run_holds` row
+    // (kind `lock`) now, deleted at its release, so it is looked for WHILE the sub-agent runs (its own processor).
     for (const mode of ['direct', 'tool'] as const) {
-      const r = await runAs(mode, { subCalls: [], cfg: () => ({ preset: 'critical' }) });
-      expect([mode, r.keys.includes(`${r.subRunId}:lock`)]).toEqual([mode, false]);
+      const r = await runAs(mode, {
+        subCalls: [], cfg: () => ({ preset: 'critical' }),
+        sub: (c) => ({ processors: [{ name: 'lock-probe', processInput: async (i: any, ctx: any) => { if (!ctx.resume) c.locked = (await runLockRow(ctx.journal, ctx.runId)) ? 1 : 0; return i; } }] }),
+      });
+      expect([mode, r.c.locked]).toEqual([mode, 0]);
     }
   });
 
@@ -182,9 +190,17 @@ describe('suggestions (Hermes): a sub-agent applies the person\'s lessons but do
     const gnl = createGnl({ storage, suggestions: { generate: true, apply: true, model: learner },
       agents: { sub: { model: createMockModel(async () => finalTextResult('sub done')) }, parent: { model: scripted([{ name: 'agent_sub', input: { task: 'x' } }], {}, 'parent'), agents: ['sub'] } } } as any);
     await gnl.run('parent', { runId: 'p1', prompt: 'go', resourceId: 'ayse' } as any);
-    const keys = await storage.runs.listKeys('');
+    // The freeze is the run's `run_details.lessons`, the learning memo its run row's `sugg_state` (the store's rows).
+    const sc = await scopeOf(storage.runs, 'sub-agent suggestions');
+    const runIds = (await sc.store.admission.listRuns({ ...sc.at })).items.map((r: { runId: string }) => r.runId);
+    const frozen: string[] = [];
+    const memos: string[] = [];
+    for (const runId of runIds) {
+      if (await sc.store.system.readFrozenLessons({ ...sc.at, runId })) frozen.push(runId);
+      if (await sc.store.system.readMemo({ ...sc.at, runId })) memos.push(runId);
+    }
     expect(passes).toBe(1);
-    expect(keys.filter((k) => k.endsWith(':cfg:lessons'))).toHaveLength(2);
-    expect(keys.filter((k) => k.endsWith(':sugg:gen'))).toEqual(['p1:sugg:gen']);
+    expect(frozen).toHaveLength(2);
+    expect(memos).toEqual(['p1']);
   });
 });

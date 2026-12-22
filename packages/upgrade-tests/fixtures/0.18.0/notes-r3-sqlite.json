@@ -1,0 +1,587 @@
+{
+ "writtenBy": "packages/upgrade-tests/generate/0.18.0-r3.mjs",
+ "version": "0.18.0",
+ "clockStart": "2026-11-09T12:00:00.000Z",
+ "notes": {
+  "world": {
+   "notBorn": [],
+   "keys": 146,
+   "sweptKeys": [
+    "F:swept",
+    "L:swept",
+    "S:swept",
+    "a1:m1:swept",
+    "a1:swept",
+    "a:b:c:swept",
+    "a:b:swept",
+    "a:bb:swept",
+    "a:swept",
+    "d1:m1:s1:swept",
+    "d1:m1:swept",
+    "d1:swept",
+    "e:swept",
+    "ev:1:swept",
+    "invoice:outcome:swept",
+    "n:comp:2:swept",
+    "net:p1:s1:swept",
+    "org:acme:a:b:swept",
+    "org:acme:a:swept",
+    "org:acme:x:cfg:1:swept",
+    "org:acme:x:swept",
+    "org:cfg:k:swept",
+    "org:comp:k:swept",
+    "org:lease:k:swept",
+    "org:net:k:swept",
+    "p:output:7:swept",
+    "q:swept",
+    "q:swept:swept",
+    "r:input:swept",
+    "s:lock:swept",
+    "tool:abc:swept",
+    "u:swept",
+    "u:task-spec:1:swept",
+    "v:sugg:1:swept",
+    "v:swept",
+    "w:comp:2:swept",
+    "w:swept",
+    "wf:p1:c1:swept",
+    "x:cfg:1:swept",
+    "x:swept",
+    "y:fire:1:swept",
+    "y:swept",
+    "z:lease:9:swept",
+    "z:swept"
+   ],
+   "answers": {
+    "/a": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/a:b": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/a:b:c": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/a:bb": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/x": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/x:cfg:1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/y": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/y:fire:1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/z": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/z:lease:9": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/w": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/w:comp:2": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/v": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/v:sugg:1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/u": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/u:task-spec:1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/p:output:7": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/q": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/q:swept": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/r:input": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/s:lock": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/ev:1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/tool:abc": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/invoice:outcome": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/L": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/F": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/S": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/e": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "acme/a": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "acme/a:b": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "acme/x": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "acme/x:cfg:1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "comp/k": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "net/k": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/wf:p1:c1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/net:p1:s1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/a1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/a1:m1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/d1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/d1:m1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/d1:m1:s1": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/n:comp:2": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "cfg/k": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "lease/k": {
+     "outcome": "RunSweptError",
+     "effects": 0,
+     "exactKey": true
+    },
+    "/L:m1": {
+     "outcome": "asked",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/F:m1": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/S:cfg:m": {
+     "outcome": "asked",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/live1": {
+     "outcome": "asked",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/live1:m1": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "acme/L": {
+     "outcome": "asked",
+     "effects": 0,
+     "exactKey": false
+    },
+    "acme/L:m1": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/q:swept2": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/q:sweptlog": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/a1:m2": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/n": {
+     "outcome": "RunOwnerMismatchError",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/fresh1": {
+     "outcome": "ran",
+     "effects": 1,
+     "exactKey": false
+    },
+    "/x:cfg": {
+     "outcome": "RunOwnerMismatchError",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/a:b:c:d": {
+     "outcome": "ran",
+     "effects": 1,
+     "exactKey": false
+    },
+    "/q:swept:x": {
+     "outcome": "ran",
+     "effects": 1,
+     "exactKey": false
+    },
+    "/k": {
+     "outcome": "ran",
+     "effects": 1,
+     "exactKey": false
+    },
+    "/wf:p1:c2": {
+     "outcome": "ran",
+     "effects": 1,
+     "exactKey": false
+    },
+    "acme/fresh2": {
+     "outcome": "ran",
+     "effects": 1,
+     "exactKey": false
+    }
+   }
+  },
+  "half": {
+   "crashAt": "24:after",
+   "killed": true,
+   "writes": 224,
+   "halfIds": [
+    "d1"
+   ],
+   "keys": [
+    "a1:input",
+    "a1:m1:input",
+    "a1:m1:model:0",
+    "a1:m1:model:1",
+    "a1:m1:outcome",
+    "a1:m1:proc:__gnl_model_claim:0",
+    "a1:m1:proc:__gnl_model_claim:1",
+    "a1:m1:proc:dup-charge-44136fa355b3678a",
+    "a1:m1:tool:c-0.gnl-474bxcfs-0-0",
+    "a1:m1:usage-counted",
+    "a1:model:0",
+    "a1:model:1",
+    "a1:outcome",
+    "a1:proc:__gnl_model_claim:0",
+    "a1:proc:__gnl_model_claim:1",
+    "a1:proc:dup-charge-44136fa355b3678a",
+    "a1:tool:c-0.gnl-645y6psi-0-0",
+    "a1:usage-counted",
+    "d1:m1:input",
+    "d1:m1:model:0",
+    "d1:m1:model:1",
+    "d1:m1:outcome",
+    "d1:m1:proc:__gnl_model_claim:0",
+    "d1:m1:proc:__gnl_model_claim:1",
+    "d1:m1:proc:dup-charge-44136fa355b3678a",
+    "d1:m1:s1:input",
+    "d1:m1:s1:model:0",
+    "d1:m1:s1:model:1",
+    "d1:m1:s1:outcome",
+    "d1:m1:s1:proc:__gnl_model_claim:0",
+    "d1:m1:s1:proc:__gnl_model_claim:1",
+    "d1:m1:s1:proc:dup-charge-44136fa355b3678a",
+    "d1:m1:s1:tool:c-0.gnl-2jz988aj-0-0",
+    "d1:m1:s1:usage-counted",
+    "d1:m1:tool:c-0.gnl-mq38kdt4-0-0",
+    "d1:m1:usage-counted",
+    "d1:model:0",
+    "d1:model:1",
+    "d1:outcome",
+    "d1:proc:__gnl_model_claim:0",
+    "d1:proc:__gnl_model_claim:1",
+    "d1:proc:dup-charge-44136fa355b3678a",
+    "d1:tool:c-0.gnl-3h0f097r-0-0",
+    "d1:usage-counted",
+    "e1:input",
+    "e1:model:0",
+    "e1:model:1",
+    "e1:outcome",
+    "e1:proc:__gnl_model_claim:0",
+    "e1:proc:__gnl_model_claim:1",
+    "e1:proc:dup-charge-44136fa355b3678a",
+    "e1:tool:c-0.gnl-3h1lm3z1-0-0",
+    "e1:usage-counted"
+   ],
+   "scanned": [
+    "1:before=-",
+    "1:after=-",
+    "2:before=-",
+    "2:after=-",
+    "3:before=-",
+    "3:after=-",
+    "4:before=-",
+    "4:after=-",
+    "5:before=-",
+    "5:after=-",
+    "6:before=-",
+    "6:after=-",
+    "7:before=-",
+    "7:after=-",
+    "8:before=-",
+    "8:after=-",
+    "9:before=-",
+    "9:after=-",
+    "10:before=-",
+    "10:after=-",
+    "11:before=-",
+    "11:after=-",
+    "12:before=-",
+    "12:after=-",
+    "13:before=-",
+    "13:after=-",
+    "14:before=-",
+    "14:after=-",
+    "15:before=-",
+    "15:after=-",
+    "16:before=-",
+    "16:after=-",
+    "17:before=-",
+    "17:after=-",
+    "18:before=-",
+    "18:after=-",
+    "19:before=-",
+    "19:after=-",
+    "20:before=-",
+    "20:after=-",
+    "21:before=-",
+    "21:after=-",
+    "22:before=-",
+    "22:after=-",
+    "23:before=-",
+    "23:after=-",
+    "24:before=-",
+    "24:after=d1"
+   ],
+   "answers": {
+    "/d1": {
+     "outcome": "RunOwnerMismatchError",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/d1:m1": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/d1:m1:s1": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/a1": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/a1:m1": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/e1": {
+     "outcome": "ran",
+     "effects": 0,
+     "exactKey": false
+    },
+    "/h-fresh": {
+     "outcome": "ran",
+     "effects": 1,
+     "exactKey": false
+    }
+   }
+  },
+  "sched": {
+   "build": [
+    "sched:~o~acme::tick:0",
+    "sched:~o~acme::tick:1",
+    "sched:~o~acme::tick:2",
+    "sched:~o~acme::tick:3",
+    "sched:~o~acme::tick:4",
+    "sched:~o~acme::tick:5",
+    "sched:~o~acme::tick:6:cfg:0",
+    "sched:~o~acme::tick:8:fire:0",
+    "sched:~o~acme::tick:7:0"
+   ],
+   "sweptKeys": [
+    "org:acme:sched:~o~acme::tick:0:swept",
+    "org:acme:sched:~o~acme::tick:1:swept",
+    "org:acme:sched:~o~acme::tick:2:swept",
+    "org:acme:sched:~o~acme::tick:3:swept",
+    "org:acme:sched:~o~acme::tick:4:swept",
+    "org:acme:sched:~o~acme::tick:5:swept",
+    "org:acme:sched:~o~acme::tick:6:cfg:0:swept",
+    "org:acme:sched:~o~acme::tick:8:fire:0:swept"
+   ],
+   "ran": [
+    "sched:~o~acme::tick:0",
+    "sched:~o~acme::tick:1",
+    "sched:~o~acme::tick:2",
+    "sched:~o~acme::tick:3",
+    "sched:~o~acme::tick:4",
+    "sched:~o~acme::tick:5",
+    "sched:~o~acme::tick:6",
+    "sched:~o~acme::tick:7",
+    "sched:~o~acme::tick:8",
+    "sched:~o~acme::tick:9"
+   ],
+   "statuses": [
+    "~o~acme::tick=pending",
+    "~o~acme::tick:6:cfg=done",
+    "~o~acme::tick:7=done",
+    "~o~acme::tick:8:fire=done"
+   ]
+  },
+  "schedB": {
+   "build": [
+    "sched:tick:0",
+    "sched:tick:1",
+    "sched:tick:2"
+   ],
+   "neighbours": [
+    "sched:tick:3:cfg:0=ran",
+    "sched:tick:4:0=ran"
+   ],
+   "ran": [
+    "sched:tick:3",
+    "sched:tick:4",
+    "sched:tick:5",
+    "sched:tick:6",
+    "sched:tick:7",
+    "sched:tick:8",
+    "sched:tick:9",
+    "sched:tick:10"
+   ],
+   "statuses": [
+    "tick=pending"
+   ]
+  },
+  "cost": {
+   "keys": 10
+  }
+ }
+}

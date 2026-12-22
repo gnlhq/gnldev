@@ -12,6 +12,7 @@ import { createRequire } from 'node:module';
 import { InMemoryStorage, type Storage } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
 import * as Q from '../src/index.js';
+import { laneOrderOf } from './fixtures/queue-store-view.js';
 
 const q = Q as any;
 const here = dirname(fileURLToPath(import.meta.url));
@@ -80,19 +81,42 @@ async function startOrder(storage: Storage): Promise<Array<[string | undefined, 
   try { while (await w.runOnce()) { /* next */ } } finally { await w.close(); }
   return order;
 }
+/**
+ * THE LANES' TURN (CHANGELOG "The queue takes the next fair job in one store call"): the lanes are served in turn by their due
+ * time (then organization id), starting from a lane picked at random, so the first lane is not fixed. The order a run must show,
+ * from the lane it began on: one job of each lane per round, the lanes in `cycle` order from that start, a lane with nothing left
+ * skipped, each lane's own jobs in the order they were enqueued.
+ */
+function turnsFrom<T>(cycle: T[], start: T, counts: Map<T, number>): Array<[T, number]> {
+  const left = new Map(counts);
+  const out: Array<[T, number]> = [];
+  for (let i = cycle.indexOf(start); [...left.values()].some((n) => n > 0); i = (i + 1) % cycle.length) {
+    const lane = cycle[i]!;
+    const done = (counts.get(lane) ?? 0) - (left.get(lane) ?? 0);
+    if ((left.get(lane) ?? 0) > 0) { out.push([lane, done]); left.set(lane, left.get(lane)! - 1); }
+  }
+  return out;
+}
 const jobs = (orgId: string | undefined, n: number, from = 0) =>
   Array.from({ length: n }, (_, i) => ({ type: 't', payload: { n: from + i }, ...(orgId !== undefined ? { options: { orgId } } : {}) }));
 
 for (const [name, mk] of BACKENDS) {
   describe(`k5 — enqueueMany (${name})`, () => {
-    it('returns the ids in call order; each organization\'s jobs are listed and run in that order, organizations served once per round', async () => {
+    it('returns the ids in call order; each organization\'s jobs are listed and run in that order, organizations served in turn from any first lane', async () => {
       const s = await mk();
       const ids: string[] = await q.enqueueMany(s.work, [...jobs('orga', 3), ...jobs('orgb', 2), ...jobs(undefined, 1)]);
       expect(ids.length).toBe(6);
       expect(new Set(ids).size).toBe(6);
       expect((await q.listJobs(s.work, { orgId: 'orga' })).items.map((j: any) => j.id)).toEqual(ids.slice(0, 3));
       expect((await q.getJob(s.work, ids[4]))?.status).toBe('pending');
-      expect(await startOrder(s)).toEqual([['orga', 0], ['orgb', 0], [undefined, 0], ['orga', 1], ['orgb', 1], ['orga', 2]]);
+      // The cycle is the store's own lane order, (next_due_at, org_id), read before the worker starts: the lanes of one call are
+      // stamped by their own statements, so their stamps may differ by a ms.
+      const cycle: Array<string | undefined> = await laneOrderOf(s.work);
+      expect(new Set(cycle), 'every lane of the call is due').toEqual(new Set([undefined, 'orga', 'orgb']));
+      const order = await startOrder(s);
+      expect(order.length).toBe(6);
+      expect(cycle, 'the first lane is any lane').toContain(order[0]![0]);
+      expect(order, 'one job of each lane per round, the lanes in turn from the lane it began on').toEqual(turnsFrom(cycle, order[0]![0], new Map<string | undefined, number>([['orga', 3], ['orgb', 2], [undefined, 1]])));
       for (const id of ids) expect((await q.getJob(s.work, id))?.status).toBe('done');
     }, 120_000);
 

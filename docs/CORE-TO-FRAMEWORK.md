@@ -77,8 +77,8 @@ More: [work identity](../packages/durable/README.md#work-identity-workkey) ·
 
 ## 3. A server — every agent over HTTP
 
-The same `config` becomes a REST API with OpenAPI and server-sent events. In production it refuses to
-start without auth.
+The same `config` becomes a REST API with OpenAPI and server-sent events. It refuses to
+start without auth in every environment (open access is one named option, `allowOpenAccess: true`).
 
 ```ts
 import { createRestApi } from '@gnldev/server';

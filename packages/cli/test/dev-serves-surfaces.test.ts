@@ -34,7 +34,7 @@ afterEach(() => { if (saved === undefined) delete process.env.APP_ORIGIN; else p
 
 describe('gnl dev', () => {
   it('serves the surfaces the config declares', async () => {
-    const app = buildDevApp({ journal: new InMemoryJournal(), agents: { a: { model } }, studio: false, surfaces: [echo] } as never, rt);
+    const app = buildDevApp({ journal: new InMemoryJournal(), agents: { a: { model } }, studio: false, surfaces: [echo] } as never, rt, undefined, { allowOpenAccess: true });
     const res = await app.request('/agents/a/echo', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: 'hi', conv: 'c1', msg: 'm1' }) });
     expect(res.status).toBe(200);
     expect(await res.text()).toContain('hello');
@@ -42,7 +42,7 @@ describe('gnl dev', () => {
 
   it('answers the app\'s origin when APP_ORIGIN is set, and no other', async () => {
     process.env.APP_ORIGIN = 'https://app.example';
-    const app = buildDevApp({ journal: new InMemoryJournal(), agents: { a: { model } }, studio: false } as never, rt);
+    const app = buildDevApp({ journal: new InMemoryJournal(), agents: { a: { model } }, studio: false } as never, rt, undefined, { allowOpenAccess: true });
     const pre = (origin: string) => app.request('/agents', { method: 'OPTIONS', headers: { origin, 'access-control-request-method': 'GET' } });
     expect((await pre('https://app.example')).headers.get('access-control-allow-origin')).toBe('https://app.example');
     expect((await pre('https://evil.example')).headers.get('access-control-allow-origin')).toBeNull();

@@ -6,27 +6,40 @@
 // Before: the door decided ownership itself — the FIRST step id the key started with — so a fork
 // keeping `a` took `a:x` (a step of its own) and replayed it, it copied retry counters and side-effect
 // claims the engine leaves behind, and a key under a '/'-carrying id belonged to no step at all.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, claimRunOwner, STAFF } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, claimRunOwner, listWorkflowStepRows, STAFF } from '@gnldev/durable';
+import { scopeOf } from '../../durable/src/store-scope.js';
 import { workflow, step, retry, asStep, forkWorkflowRun, forkedStepKeys } from '@gnldev/workflow';
 import { createStudioApi, forkedWorkflowStepKeys } from '../src/server.js';
 import { call } from './call.js';
 
+// ONE copy of durable: the journals this file makes, the store reads below and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
+// A run's steps are the store's workflow rows (CHANGELOG: no journal is read or written by key, K34): a fork's "keys" are
+// the step rows it copied (`listWorkflowStepRows`: each step's key after `wf:`, composite parts included), and a step's
+// bookkeeping (retry counter, side-effect claim, fallback marker) is the row's own columns, read with `readStep`.
+const rowOf = async (journal: object, runId: string, id: string) => {
+  const s = await scopeOf(journal, 'workflow-fork-parity test');
+  return await s.store.workflow.readStep({ ...s.at, runId, stepKey: `wf:${id}` } as never) as { state: string; attempts: number; fallbackStepKey?: string; output?: { value: unknown } } | undefined;
+};
+
 type Wf = { build(): { id: string }[]; run(input: number, opts: never): Promise<unknown> };
 
-async function forkBoth(journal: InMemoryJournal, wf: Wf, src: string, upto: number) {
+async function forkBoth(journal: InMemoryJournal, wf: Wf, src: string, upto: number, tag = '') {
   const ids = wf.build().map((s) => s.id);
   const app = createStudioApi({
+    allowOpenAccess: true,
     reader: journal,
     gnl: { listAgents: () => [], run: async () => ({}), listWorkflows: () => [{ name: 'w', steps: ids.map((id) => ({ id })) }] },
   } as never);
   const res = await call(app, `/workflows/w/runs/${src}/fork`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ upto, newRunId: `${src}-studio` }),
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ upto, newRunId: `${src}-studio${tag}` }),
   });
   expect(res.status).toBe(200);
-  await forkWorkflowRun(journal, wf, src, ids[upto]!, `${src}-engine`);
-  const tails = async (p: string) => (await journal.listKeys(`${p}:wf:`)).map((k) => k.slice(`${p}:wf:`.length)).sort();
-  return { studio: await tails(`${src}-studio`), engine: await tails(`${src}-engine`) };
+  await forkWorkflowRun(journal, wf, src, ids[upto]!, `${src}-engine${tag}`);
+  const tails = async (p: string) => (await listWorkflowStepRows(journal, p)).map((r) => r.stepId).sort();
+  return { studio: await tails(`${src}-studio${tag}`), engine: await tails(`${src}-engine${tag}`) };
 }
 
 describe('the pinned copy answers what @gnldev/workflow answers', () => {
@@ -78,6 +91,13 @@ describe('Studio fork door = forkWorkflowRun on real workflows', () => {
     const { studio, engine } = await forkBoth(journal, wf, 'src2', 2);
     expect(studio).toEqual(['charge', 'pay']);
     expect(studio).toEqual(engine);
+    // Fresh budget, fresh claim, in the store's units: the source's retry counter is spent (it took a failed try), and
+    // each door's fork starts the kept step with none; the kept side-effect step is an answered row, not a held claim.
+    expect(await rowOf(journal, 'src2', 'pay'), 'the source spent a retry').toMatchObject({ attempts: 1 });
+    for (const dst of ['src2-studio', 'src2-engine']) {
+      expect(await rowOf(journal, dst, 'pay'), `${dst}: fresh budget`).toMatchObject({ state: 'succeeded', attempts: 0, output: { value: 1 } });
+      expect(await rowOf(journal, dst, 'charge'), `${dst}: no claim held`).toMatchObject({ state: 'succeeded', attempts: 0, output: { value: 1 } });
+    }
   });
 
   // Sibling: composite keys of a kept step that never finished in the source — loop rounds and
@@ -115,18 +135,18 @@ describe('Studio fork door = forkWorkflowRun on real workflows', () => {
       .then(step('tail', async (n: number) => n));
     await claimRunOwner(journal, 'src4', STAFF, { workflow: 'w' });
     await wf.run(1, { journal, runId: 'src4', identity: { kind: 'staff', runId: 'src4' } } as never);
-    const all = (await journal.listKeys('src4:wf:')).map((k) => k.slice('src4:wf:'.length));
-    expect(all).toContain('pay:c:_fallback');
-    expect(all).toContain('pay:v:_claim');
+    // The inner retry's fallback marker is a column of the inner step's row; the nested side-effect claim is a column of its own row.
+    expect(await rowOf(journal, 'src4', 'pay:c'), 'the source has the fallback marker').toMatchObject({ fallbackStepKey: 'wf:pay:fb' });
+    expect(await rowOf(journal, 'src4', 'pay:v'), 'the source has the nested side-effect claim').toMatchObject({ state: 'succeeded' });
     const two = await forkBoth(journal, wf as never, 'src4', 2);
     expect(two.studio).toEqual(two.engine);
-    expect(two.studio).toContain('pay:c:_fallback');
-    expect(two.studio).not.toContain('pay:v:_claim');
+    expect(two.studio).toContain('pay:c');
+    for (const dst of ['src4-studio', 'src4-engine']) {
+      expect(await rowOf(journal, dst, 'pay:c'), `${dst}: the marker travels with the output it describes`).toMatchObject({ fallbackStepKey: 'wf:pay:fb', output: { value: 7 } });
+      expect(await rowOf(journal, dst, 'pay:v'), `${dst}: the nested claim is not carried (an answered row, nothing held)`).toMatchObject({ state: 'succeeded', attempts: 0 });
+    }
     expect(two.studio).not.toContain('n/b');
-    const journal2 = new InMemoryJournal();
-    for (const k of await journal.listKeys('src4:wf:')) await journal2.put(k, await journal.get(k));
-    await claimRunOwner(journal2, 'src4', STAFF, { workflow: 'w' });
-    const three = await forkBoth(journal2, wf as never, 'src4', 3);
+    const three = await forkBoth(journal, wf as never, 'src4', 3, '-3');
     expect(three.studio).toEqual(three.engine);
     expect(three.studio).toContain('n/b');
   });
@@ -139,11 +159,19 @@ describe('Studio fork door = forkWorkflowRun on real workflows', () => {
       .then(retry(step('charge', async () => { throw new Error('down'); }), { attempts: 2, fallback: step('viaB', async () => 2) }))
       .then(step('ship', async (n: number) => n));
     await claimRunOwner(journal, 'src5', STAFF, { workflow: 'w' });
-    await wf.run(1, { journal, runId: 'src5', identity: { kind: 'staff', runId: 'src5' } } as never);
-    await journal.put('src5:wf:charge', undefined as never);
-    expect(await journal.get('src5:wf:charge:_fallback')).toBeTruthy();
+    // The state a crash leaves between writing a fallback marker and the output it describes: the step's row is
+    // claimed and carries the marker, and holds no output (written through the store's own doors).
+    const sc = await scopeOf(journal, 'workflow-fork-parity test');
+    const ref = { ...sc.at, runId: 'src5', stepKey: 'wf:charge' };
+    expect(await sc.store.workflow.claimStep({ ...ref, claimTtlMs: 60_000 } as never)).toEqual({ outcome: 'claimed' });
+    expect(await sc.store.workflow.markFallback({ ...ref, fallbackStepKey: 'wf:viaB' } as never)).toBe(true);
+    expect(await rowOf(journal, 'src5', 'charge'), 'the source holds the marker and no output').toMatchObject({ fallbackStepKey: 'wf:viaB' });
+    expect((await rowOf(journal, 'src5', 'charge'))?.output).toBeUndefined();
     const { studio, engine } = await forkBoth(journal, wf as never, 'src5', 1);
     expect(studio).toEqual(engine);
-    expect(studio).not.toContain('charge:_fallback');
+    expect(studio, 'no step row of the half-written step was copied').not.toContain('charge');
+    for (const dst of ['src5-studio', 'src5-engine']) {
+      expect((await rowOf(journal, dst, 'charge'))?.fallbackStepKey, `${dst}: the marker stays behind`).toBeUndefined();
+    }
   });
 });

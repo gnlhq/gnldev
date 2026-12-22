@@ -11,10 +11,11 @@
 // is known to be alive then. Postgres runs when GNL_PG_URL is set.
 import { describe, it, expect, vi, beforeAll, afterAll } from 'vitest';
 import { durableTool } from '../src/durable-tool.js';
-import { InMemoryStorage, RunBusyError, StepTimeoutError, type Storage } from '../src/index.js';
+import { InMemoryStorage, RunBusyError, OutcomeUnknownError, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import type { DurableCtx } from '../src/journal.js';
+import { scopeOf } from '../src/store-scope.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 const ends: Array<() => Promise<unknown>> = [];
@@ -57,14 +58,15 @@ describe.each(STORES)('a timed-out side effect and its claim — %s', (_name, ma
     const call = () => durableTool(tool as any, { journal: storage.runs, runId } as unknown as DurableCtx, 'charge').execute!({ amount: 1 }, { toolCallId: 'c1' } as any);
 
     // The timeout fires; the attempt is still in flight.
-    expect(await call().then((v) => v, (e) => e)).toBeInstanceOf(StepTimeoutError);
+    expect(await call().then((v) => v, (e) => e)).toBeInstanceOf(OutcomeUnknownError);
     await new Promise((r) => setTimeout(r, 30)); // the retry, a moment later
     const retry = await call().then((v) => v, (e) => e);
     expect(executions).toBe(1);
     expect(retry).toBeInstanceOf(RunBusyError);
     finish.open();
     // The late attempt settles its record.
-    await vi.waitFor(async () => expect(((await storage.runs.get(`${runId}:tool:c1`)) as { status?: string })?.status).toBe('succeeded'));
+    const sc = await scopeOf(storage.runs, 'test');
+    await vi.waitFor(async () => expect((await sc.store.toolCalls.listRunCalls({ ...sc.at, runId })).find((c: any) => c.toolCallId === 'c1')?.state).toBe('succeeded'));
     expect(await call()).toEqual({ chargeId: 'ch_1' });
     expect(executions).toBe(1);
   }, real ? 120_000 : 60_000);

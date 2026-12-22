@@ -19,19 +19,23 @@
 //
 // The second is the worse one: the physical `org:<id>:` key is addressable, so it reads ANY
 // organization rather than only root data.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { Hono } from 'hono';
 import { InMemoryJournal } from '@gnldev/durable';
 import { createStudioApi } from '../src/server.js';
+import { seedModelStep } from '../../durable/test/store-seed.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the seeding helper and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 /** The legacy `{read,write}` pair: a provider that binds NO identity — what the guard is for. */
 const legacyPair = { read: () => true, write: () => true };
 
 const seeded = async () => {
   const j = new InMemoryJournal();
-  await j.put('me:model:0', { content: [{ type: 'text', text: 'ROOT-ME' }] });
-  await j.put('r-globex:model:0', { content: [{ type: 'text', text: 'GLOBEX-SECRET' }] });
+  await seedModelStep(j, 'me', { content: [{ type: 'text', text: 'ROOT-ME' }] });
+  await seedModelStep(j, 'r-globex', { content: [{ type: 'text', text: 'GLOBEX-SECRET' }] });
   return j;
 };
 

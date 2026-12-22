@@ -6,7 +6,8 @@
 // is `call_0` (IDS=same). IDS=unique gives every call a fresh random id — the control.
 //
 //   ROLE=crash : sends turn t1 in thread TH; the tool body appends an effect and SIGKILLs this process.
-//   ROLE=hang  : sends turn t1; the tool body appends an effect and stays in the body for HANG_MS (alive).
+//   ROLE=hang  : sends turn t1; the tool body appends an effect and stays in the body (alive) until the file RELEASE exists
+//                (the test creates it once it has seen what it needs), HANG_MS being only the upper bound.
 //   ROLE=serve : a (re)started process on the same store.
 //                ORDER=msg-first      → sends the NEW message (t2, same thread) at once;
 //                ORDER=takeover-first → first waits until the dead run is no longer 'running' in GET /runs
@@ -72,6 +73,8 @@ const toolProt: Record<string, unknown> =
   : {};
 
 const storage = await openStorage();
+// A fixture is a store an earlier release wrote: its upgrade is due, as for any such store (a fresh store has nothing to upgrade and this is a no-op).
+await (storage as any).upgrade?.();
 const config: any = {
   storage, preset: 'assistant',
   memoryFactory: (st: any) => new AgentMemory({ storage: st }),
@@ -82,12 +85,13 @@ const config: any = {
     execute: async (a: any) => {
       appendFileSync(EFFECTS, `${role} ${process.pid} ${turn} amount=${a.amount}\n`);
       if (role === 'crash') process.kill(process.pid, 'SIGKILL');
-      if (role === 'hang') { out('BODY_START', { t: Date.now() }); await new Promise((r) => setTimeout(r, Number(env.HANG_MS ?? 8000))); out('BODY_END', { t: Date.now() }); }
+      if (role === 'hang') { out('BODY_START', { t: Date.now() }); const until = Date.now() + Number(env.HANG_MS ?? 8000); while (Date.now() < until && !(env.RELEASE && existsSync(env.RELEASE))) await new Promise((r) => setTimeout(r, 50)); out('BODY_END', { t: Date.now() }); }
       return { ok: true, amount: a.amount };
     },
   } } } },
 };
 const api = createRestApi(config, {
+  allowOpenAccess: true,
   surfaces: [chatSurface()], protectionsBanner: false,
   ...(prot === 'dup' ? { limits: { sideEffectDuplicates: { action: 'suspend', scope: 'thread' } } } : {}),
 } as any);

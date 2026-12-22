@@ -85,7 +85,7 @@ export interface LabDiagnosisPlan {
 /** One turn of a thread plan (@gnldev/lab ThreadTurn, the fields the view reads). */
 export interface LabThreadTurn {
   turn: number; runId: string; agent?: string; status: string;
-  class: 'infrastructure' | 'failed' | 'suspended' | 'completed' | 'running' | 'canceled';
+  class: 'infrastructure' | 'failed' | 'suspended' | 'completed' | 'running' | 'canceled' | 'pending';
   classReason?: string; error?: { name?: string; code?: string; status?: number; message?: string };
   modelSteps: number; firstStepInputTokens?: number; layout: LabLayout; composition?: LabTurnComposition;
   expected?: { pass: boolean; failures: string[] };
@@ -543,7 +543,7 @@ export interface EvalDatasetResult { datasetId: string; cases: { caseId: string;
 // journal's own listRuns (RunSummary.workKey — package #2). Optional the same way `agent` is: absent
 // on every run started before the field existed and on every caller that never declared one. A
 // LABEL, never an address — every api.* call below still addresses a run by `runId`.
-export interface RunSummary { runId: string; status: 'completed' | 'suspended' | 'failed' | 'running' | 'canceled'; modelSteps: number; toolCalls: number; threadId?: string; agent?: string; workKey?: string; }
+export interface RunSummary { runId: string; status: 'completed' | 'suspended' | 'failed' | 'running' | 'canceled' | 'pending'; modelSteps: number; toolCalls: number; threadId?: string; agent?: string; workKey?: string; }
 /**
  * S4 pagination envelope: GET /runs?limit=&cursor= (newest first).
  *
@@ -744,6 +744,9 @@ export interface ApprovalItem {
    *  entry as `owner`. Absent when none was declared, and on an older server. Beside the owner
    *  rather than instead of it: one says whose work this is, the other says which work. */
   workKey?: string;
+  /** Set by the server (from @gnldev/durable `isOutcomeQuestion`) when the row is an OUTCOME question ("did this call's
+   *  effect happen?"), not an approval: no Approve/Deny answers it, a person does in `gnl pending`. */
+  outcome?: { key: string };
 }
 export interface SemanticGuardSummary {
   totals: { suspend: number; warn: number };
@@ -1105,7 +1108,7 @@ export const api = {
     return get<{ items: AuditItem[] }>(`/audit${s ? `?${s}` : ''}`);
   },
   organizations: () => get<{ organizations?: OrganizationRow[]; defaultBudget?: BudgetLimit | null }>('/organizations'),
-  // Budget management: the __budget__ document in the journal (id 'default' = fallback for all organizations).
+  // Budget management: the budget settings in the store (id 'default' = fallback for all organizations).
   setOrgBudget: (id: string, budget: { usdLimit?: number | null; tokenLimit?: number | null }) =>
     http<{ ok: boolean; id: string; budget: BudgetLimit | null }>(`/organizations/${encodeURIComponent(id)}/budget`, { method: 'PUT', body: JSON.stringify(budget) }),
   // Create/delete an organization (operator identity only, no org context).

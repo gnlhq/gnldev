@@ -4,29 +4,31 @@
 // argv: <pgUrl> <runId> <toolCallId>
 import { newStorage } from './backends.mjs';
 import { durableTool } from '../../dist/durable-tool.js';
+import { scopeOf } from '../../dist/store-scope.js';
 
 const [pgUrl, runId, toolCallId] = process.argv.slice(2);
 const storage = await newStorage(pgUrl);
-await storage.runs.get('warm');
-const toolKey = `${runId}:tool:${toolCallId}`;
+
 let claimed = false;
 let dupFailed = false;
 let backFailed = false;
-const journal = new Proxy(storage.runs, {
-  get(target, prop) {
-    const v = target[prop];
-    if (typeof v !== 'function') return v;
-    if (!['get', 'putIfAbsent', 'putIfMatch'].includes(prop)) return v.bind(target);
-    return async (key, ...rest) => {
-      const value = prop === 'putIfMatch' ? rest[1] : rest[0];
-      if (claimed && !dupFailed && prop === 'get' && key.includes('dup-')) { dupFailed = true; throw new Error('injected: dup read fails'); }
-      if (dupFailed && !backFailed && prop === 'putIfMatch' && key === toolKey && value?.status !== 'running') { backFailed = true; throw new Error('injected: the store refuses the give-back'); }
-      const r = await v.call(target, key, ...rest);
-      if ((prop === 'putIfAbsent' || prop === 'putIfMatch') && r === true && key === toolKey && value?.status === 'running') claimed = true;
-      return r;
-    };
-  },
-});
+// The faults sit on the store the run is written through: once the claim is taken, the duplicate marker's
+// read fails, and then the write that gives the claim back fails once.
+const { store } = await scopeOf(storage.runs, 'child');
+const tc = store.toolCalls;
+const takeClaim = tc.takeClaim.bind(tc);
+const readSide = tc.readSide.bind(tc);
+const giveBack = tc.giveBack.bind(tc);
+tc.takeClaim = async (i) => { const r = await takeClaim(i); if (r.outcome === 'taken') claimed = true; return r; };
+tc.readSide = async (i) => {
+  if (claimed && !dupFailed && i.kind === 'dup') { dupFailed = true; throw new Error('injected: dup read fails'); }
+  return readSide(i);
+};
+tc.giveBack = async (i) => {
+  if (dupFailed && !backFailed) { backFailed = true; throw new Error('injected: the store refuses the give-back'); }
+  return giveBack(i);
+};
+const journal = storage.runs;
 const tool = { sideEffect: true, execute: async () => { process.stdout.write('CHILD_RAN\n'); return { by: 'child' }; } };
 try {
   await durableTool(tool, { journal, runId }, 'charge').execute({ amount: 1 }, { toolCallId });

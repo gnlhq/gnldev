@@ -1,0 +1,104 @@
+{
+ "_comment": "Rows a 0.18 process (main @ 7cfef901, PostgresStorage) left in Postgres: pay ran with no question, landed its effect and was SIGKILLed; the run then became tainted (markRunTainted) and a 0.18 takeover wrote the taint question over the dead running attempt. Captured from that run, unedited. Restored into a store made by the current version.",
+ "runId": "late-018-taint",
+ "asked": "call-pay.gnl-4xrre19m-0-0",
+ "effects": 1,
+ "tables": {
+  "gnl_run_journal": [
+   {
+    "key": "late-018-taint:input",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"at\":1794596116572,\"prompt\":\"pay order A-1\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"0a943a55e7ae31f2\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794596116557",
+    "owner": null,
+    "ord": "2"
+   },
+   {
+    "key": "late-018-taint:model:0",
+    "run_id": "late-018-taint",
+    "kind": "model",
+    "suspended": false,
+    "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-pay.gnl-4xrre19m-0-0\",\"toolName\":\"pay\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"late-gate\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+    "created_at": "1794596116607",
+    "owner": null,
+    "ord": "6"
+   },
+   {
+    "key": "late-018-taint:proc:__gnl_model_claim:0",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794596116610,\"reqHash\":\"c65f90be1f4f1011\"}}",
+    "created_at": "1794596116605",
+    "owner": null,
+    "ord": "5"
+   },
+   {
+    "key": "late-018-taint:proc:dup-pay-2668005b4cba7183",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"firstToolCallId\":\"call-pay.gnl-4xrre19m-0-0\",\"firstRunId\":\"late-018-taint\",\"at\":1794596116625,\"inFlight\":true,\"ttlMs\":30000,\"proc\":\"0a0cf139-d54d-42a5-8948-0b007afd40df\",\"hold\":\"3c1f40af-6d8e-450f-b7fc-5dd41e866bd6.34b20e93-933c-453b-b9df-ede1e8fc5ddf\"}}",
+    "created_at": "1794596116625",
+    "owner": null,
+    "ord": "8"
+   },
+   {
+    "key": "late-018-taint:proc:__gnl_taint",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"at\":1794596117300,\"toolCallId\":\"late-fetch\",\"toolName\":\"fetchPage\",\"source\":\"tool\"}}",
+    "created_at": "1794596117301",
+    "owner": null,
+    "ord": "9"
+   },
+   {
+    "key": "late-018-taint:outcome",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"status\":\"running\",\"at\":1794596122376,\"attempt\":1794596122373}}",
+    "created_at": "1794596116567",
+    "owner": null,
+    "ord": "3"
+   },
+   {
+    "key": "late-018-taint:incident:call-pay.gnl-4xrre19m-0-0:taint-guard:suspend",
+    "run_id": null,
+    "kind": null,
+    "suspended": false,
+    "value": "{\"json\":{\"v\":{\"at\":1794596122440,\"source\":\"taint-guard\",\"action\":\"suspend\",\"toolName\":\"pay\",\"toolCallId\":\"call-pay.gnl-4xrre19m-0-0\",\"message\":\"Tainted context: untrusted external content from 'fetchPage' (late-fetch) entered this run before this 'pay' call. A human must verify the action serves the user's request (not the fetched content) and approve it.\",\"detail\":{\"toolName\":\"pay\",\"toolCallId\":\"call-pay.gnl-4xrre19m-0-0\",\"taintSource\":{\"toolCallId\":\"late-fetch\",\"toolName\":\"fetchPage\"}}}}}",
+    "created_at": "1794596122441",
+    "owner": null,
+    "ord": "11"
+   },
+   {
+    "key": "late-018-taint:tool:call-pay.gnl-4xrre19m-0-0",
+    "run_id": "late-018-taint",
+    "kind": "tool",
+    "suspended": true,
+    "value": "{\"json\":{\"status\":\"suspended\",\"output\":{\"__gnl_suspend\":{\"toolCallId\":\"call-pay.gnl-4xrre19m-0-0\",\"toolName\":\"pay\",\"args\":{\"order\":\"A-1\"},\"reason\":\"Tainted context: untrusted external content from 'fetchPage' (late-fetch) entered this run before this 'pay' call. A human must verify the action serves the user's request (not the fetched content) and approve it. \u26a0 An earlier attempt of this call stopped mid-execution without a result \u2014 its effect MAY already have happened.\",\"kind\":\"taint\",\"needs\":\"approve\",\"inDoubt\":{\"status\":\"running\",\"attempts\":1}}},\"attempts\":1,\"toolName\":\"pay\",\"idempotencyKey\":\"late-018-taint:call-pay.gnl-4xrre19m-0-0\",\"_v\":2}}",
+    "created_at": "1794596116622",
+    "owner": null,
+    "ord": "7"
+   }
+  ],
+  "gnl_runs": [
+   {
+    "run_id": "late-018-taint",
+    "model_steps": 1,
+    "tool_calls": 1,
+    "suspended_count": 1,
+    "outcome": "running",
+    "status": "suspended",
+    "created_at": "1794596116561",
+    "updated_at": "1794596122447",
+    "thread_id": null,
+    "resource_id": ""
+   }
+  ]
+ }
+}

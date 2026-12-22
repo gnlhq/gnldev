@@ -22,6 +22,7 @@ import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { z } from 'zod';
 import * as durable from '../src/index.js';
 import { InMemoryStorage, createGnl, runDurable, STAFF, user, InMemoryJournal, providerIdOf, mintCallId, type Storage } from '../src/index.js';
+import { scopeOf } from '../src/store-scope.js';
 import { createMockModel, toolCallResult, finalTextResult, countToolResults } from './mock.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
@@ -46,9 +47,10 @@ const refundTool = (effects: { n: number }, extra: Record<string, unknown> = {})
 const ids = (r: any): string[] => (r?.interrupts ?? []).map((i: any) => providerIdOf(i.toolCallId));
 const gid = (runId: string, callId = 'call_0', step = 0, index = 0) => mintCallId(callId, runId, step, index);
 
-async function answersFor(storage: Storage, toolCallId: string): Promise<any[]> {
-  const keys = (await storage.runs.listKeys('')).filter((k) => k.includes(':approval:') && providerIdOf(k.slice(k.lastIndexOf(':approval:') + ':approval:'.length)) === toolCallId);
-  return Promise.all(keys.map((k) => storage.runs.get(k)));
+/** The store's recorded answers of `runId` for the provider's `toolCallId` (`readAnswers`: a question's answer, a kept "no"). */
+async function answersFor(storage: Storage, runId: string, toolCallId: string): Promise<any[]> {
+  const s = await scopeOf(storage.runs, 'test');
+  return (await s.store.toolCalls.readAnswers({ ...s.at, runId })).filter((a) => providerIdOf(a.id.slice(a.id.lastIndexOf('/') + 1)) === toolCallId);
 }
 
 const settle = <T>(p: Promise<T>) => p.then((r) => ({ ok: true as const, r }), (e: any) => ({ ok: false as const, e }));
@@ -124,7 +126,7 @@ describe('APPROVE — only an authorised person says yes (engine, gnl.run)', () 
       const got = expectTypedRefusal(out, rule.name);
       expect(got, 'every approve path refuses with the same error name and code').toEqual(ref);
       expect(s.effects.n, 'the refund happened on the requester\'s own yes').toBe(0);
-      expect(await answersFor(s.storage, 'call_0'), 'a refused answer was written to the journal').toEqual([]);
+      expect(await answersFor(s.storage, 'r1', 'call_0'), 'a refused answer was recorded').toEqual([]);
       // …and the question is still open: staff can still answer it afterwards.
       const staff = await s.answer('r1', STAFF, true);
       expect(staff.ok, String(staff.e)).toBe(true);
@@ -138,7 +140,7 @@ describe('APPROVE — only an authorised person says yes (engine, gnl.run)', () 
       expect(out.ok, `the requester's no was refused: ${out.e}`).toBe(true);
       expect(s.effects.n).toBe(0);
       expect((out.r.interrupts ?? []).length, 'the run still waits after a no').toBe(0);
-      const rows = await answersFor(s.storage, 'call_0');
+      const rows = await answersFor(s.storage, 'r2', 'call_0');
       expect(rows.map((r) => r?.decision)).toEqual([false]);
     });
 
@@ -306,10 +308,19 @@ describe('backward compatible — a guard returning require-approval, answered b
   });
 });
 
-describe('a question over an attempt in doubt ("may already have happened") is an APPROVE question', () => {
-  // The SideEffectRetryBlockedError path (durable README "re-run with approvals"): a side effect whose
-  // first attempt FAILED after it may have reached the provider is not retried without a human. No rule
-  // was declared — the crash created the question — and step 2 says it is answered as approve.
+describe('an attempt in doubt ("may already have happened") is no approval question — nobody\'s yes answers it', () => {
+  // K-1/R12. A side effect whose body THREW after it may have reached the provider has an unknown outcome: the
+  // run waits (OutcomeUnknownError, outcome_unknown) and the call is listed in pendingWork().inDoubt. It is
+  // neither a confirm nor an approve question, so there is no "who may answer": the requester's yes AND staff's
+  // yes are both ignored (never re-run the call, never journaled); only declareInDoubtDone / declareInDoubtNotDone
+  // answer. After "it did not run", a plain resume runs the call once more.
+  const outcomeUnknown = (out: { ok: boolean; e?: any }, what: string) => {
+    expect(out.ok, `${what}: the run did not wait on the outcome question`).toBe(false);
+    expect(out.e, what).toBeInstanceOf(durable.OutcomeUnknownError);
+    expect(out.e?.name, what).toBe('OutcomeUnknownError');
+  };
+  const inDoubt = async (journal: durable.Journal, runId: string) => (await durable.pendingWork(journal)).inDoubt.find((c) => c.runId === runId);
+
   const setup = () => {
     let n = 0;
     const journal = new InMemoryJournal();
@@ -320,30 +331,35 @@ describe('a question over an attempt in doubt ("may already have happened") is a
     return { run, journal, effects: () => n };
   };
 
-  it('the requester\'s yes to the in-doubt retry is refused (typed, coded); nothing journaled; no retry', async () => {
+  it('neither the requester\'s yes nor staff\'s yes re-runs the in-doubt call; nothing is journaled for it', async () => {
     const { run, journal, effects } = setup();
-    await run(AYSE); // the first attempt fails
-    const refused = await run(AYSE);
-    expect(refused.ok === false && refused.e?.name, 'precondition: the in-doubt call is refused').toBe('SideEffectRetryBlockedError');
-    expectTypedRefusal(await run(AYSE, { [gid('doubt')]: true }), 'in-doubt (SideEffectRetryBlocked)');
-    expect(effects(), 'the requester released a retry that may double the refund').toBe(1);
-    expect(await journal.get(durable.runKeys.approval('doubt', gid('doubt')))).toBeUndefined();
+    outcomeUnknown(await run(AYSE), 'the first attempt throws'); // the first attempt throws → the outcome question
+    outcomeUnknown(await run(AYSE), 'a plain resume');
+    for (const [who, caller] of [['the requester', AYSE], ['staff', STAFF]] as const) {
+      outcomeUnknown(await run(caller, { [gid('doubt')]: true }), `${who}'s yes`);
+      expect(effects(), `${who}'s yes released a retry that may double the refund`).toBe(1);
+    }
+    expect(await answersFor({ runs: journal } as never, 'doubt', 'call_0'), 'an approval for a call that is not an open question was recorded').toEqual([]);
+    expect(await inDoubt(journal, 'doubt'), 'the call is listed in doubt').toBeDefined();
   });
 
-  it('staff\'s yes to the in-doubt retry runs it once (the documented remedy)', async () => {
-    const { run, effects } = setup();
-    await run(AYSE);
-    await run(AYSE);
-    const ok = await run(STAFF, { [gid('doubt')]: true });
+  it('a deliberate re-run goes through declareInDoubtNotDone: the next plain resume runs the call once', async () => {
+    const { run, journal, effects } = setup();
+    outcomeUnknown(await run(AYSE), 'the first attempt throws');
+    const call = await inDoubt(journal, 'doubt');
+    expect(call, 'the call is listed in doubt').toBeDefined();
+    expect(await durable.declareInDoubtNotDone(journal, call!, { by: 'operator' })).toBe(true);
+    const ok = await run(STAFF); // no approvals needed
     expect(ok.ok, String((ok as any).e)).toBe(true);
     expect(effects()).toBe(2);
+    const again = await run(STAFF);
+    expect(again.ok, String((again as any).e)).toBe(true);
+    expect(effects(), 'a repeat ran the refund a third time').toBe(2);
   });
 
-  it('the in-doubt question over a CONFIRM tool is still approve: the requester answered the first confirm, but not the retry', async () => {
-    // A tool the requester may confirm. Its approved first attempt fails after leaving; the model asks
-    // again with the same args (a new id, 'args' idempotency → the same record) and is refused until
-    // somebody answers. Whether the effect already
-    // happened is not a consent question — the requester cannot know, an authorised person checks.
+  it('a CONFIRM tool: the requester confirmed the first call, but neither her second yes nor staff\'s re-runs the in-doubt call', async () => {
+    // A tool the requester may confirm. Its confirmed first attempt fails after leaving. Whether the effect
+    // already happened is not a consent question — the requester cannot know, a person checks (declareInDoubt*).
     let n = 0;
     const storage = new InMemoryStorage();
     const refund = {
@@ -351,43 +367,50 @@ describe('a question over an attempt in doubt ("may already have happened") is a
       sideEffect: true, idempotency: 'args', maxRetries: 5,
       execute: async () => { n++; if (n === 1) throw new Error('provider 502 after the request left'); return { refunded: true }; },
     };
-    const gnl = createGnl({ storage, agents: { a: { model: script([{ name: 'refund', id: 'call_0', input: { amount: 12500 } }, { name: 'refund', id: 'call_1', input: { amount: 12500 } }]), tools: { refund } } } } as never);
+    const gnl = createGnl({ storage, agents: { a: { model: script([{ name: 'refund', id: 'call_0', input: { amount: 12500 } }]), tools: { refund } } } } as never);
     const go = (caller: unknown, approvals?: Record<string, boolean>) => settle(gnl.run('a', { runId: 'doubt-c', prompt: 'go', caller, ...(approvals ? { approvals } : {}) } as never));
     const first: any = await go(AYSE);
     expect(first.ok && ids(first.r), 'precondition: the confirm question').toEqual(['call_0']);
-    const second: any = await go(AYSE, { [first.r.interrupts[0].toolCallId]: true });
+    const id = first.r.interrupts[0].toolCallId;
+    outcomeUnknown(await go(AYSE, { [id]: true }), 'the confirmed first attempt throws');
     expect(n, 'precondition: the confirmed first attempt ran and failed').toBe(1);
-    // Measured on release/0.17.1: the repeat (call_1, same args) is refused as SideEffectRetryBlockedError,
-    // whose remedy names `approvals['call_1']=true` — that refusal IS the in-doubt question.
-    expect(second.ok === false && second.e?.name, 'precondition: the in-doubt refusal').toBe('SideEffectRetryBlockedError');
-    expect(String(second.e.message)).toContain(`approvals['${gid('doubt-c', 'call_1', 1)}']`);
-    expectTypedRefusal(await go(AYSE, { [gid('doubt-c', 'call_1', 1)]: true }), 'in-doubt over confirm');
-    expect(n, 'the requester released a retry that may double the refund').toBe(1);
-    const ok = await go(STAFF, { [gid('doubt-c', 'call_1', 1)]: true });
-    expect(ok.ok, String((ok as any).e)).toBe(true);
+    expect(((await go(AYSE)) as any).e?.code, 'the wire code of the outcome question').toBe('outcome_unknown');
+    for (const [who, caller] of [['the requester', AYSE], ['staff', STAFF]] as const) {
+      outcomeUnknown(await go(caller, { [id]: true }), `${who}'s yes`);
+      expect(n, `${who}'s yes released a retry that may double the refund`).toBe(1);
+    }
+    const call = await inDoubt(storage.runs, 'doubt-c');
+    expect(call, 'the call is listed in doubt').toBeDefined();
+    expect(await durable.declareInDoubtNotDone(storage.runs, call!, { by: 'operator' })).toBe(true);
+    expect((await go(AYSE)).ok).toBe(true); // her confirmation of the call stands: no new question
     expect(n).toBe(2);
   });
-  it('the in-doubt question under a guard that said CONFIRM is approve: the requester confirmed call_0, but cannot release the in-doubt call_1', async () => {
+
+  it('a guard that said CONFIRM: the requester confirmed call_0; the failed attempt is the outcome question, not a confirm/approve one', async () => {
     let n = 0;
+    const storage = new InMemoryStorage();
     const refund = {
       description: 'refund', inputSchema: z.object({ amount: z.number() }).passthrough(),
       sideEffect: true, idempotency: 'args', maxRetries: 5,
       execute: async () => { n++; if (n === 1) throw new Error('provider 502 after the request left'); return { refunded: true }; },
     };
-    const gnl = createGnl({ storage: new InMemoryStorage(), agents: { a: {
+    const gnl = createGnl({ storage, agents: { a: {
       model: script([{ name: 'refund', id: 'call_0', input: { amount: 12500 } }, { name: 'refund', id: 'call_1', input: { amount: 12500 } }]),
       tools: { refund }, guard: () => ({ action: 'confirm', reason: 'sure?' }),
     } } } as never);
     const go = (caller: unknown, approvals?: Record<string, boolean>) => settle(gnl.run('a', { runId: 'doubt-g', prompt: 'go', caller, ...(approvals ? { approvals } : {}) } as never));
     const first: any = await go(AYSE);
     expect(first.ok && ids(first.r), 'precondition: the guard\'s confirm question').toEqual(['call_0']);
-    const second: any = await go(AYSE, { [first.r.interrupts[0].toolCallId]: true });
+    const id = first.r.interrupts[0].toolCallId;
+    outcomeUnknown(await go(AYSE, { [id]: true }), 'the confirmed first attempt throws');
     expect(n, 'precondition: the confirmed first attempt ran and failed').toBe(1);
-    expect(second.ok && ids(second.r), 'precondition: the in-doubt question over call_1').toEqual(['call_1']);
-    expect(String(second.r.interrupts[0].reason)).toMatch(/MAY already have happened/);
-    expectTypedRefusal(await go(AYSE, { [second.r.interrupts[0].toolCallId]: true }), 'in-doubt under guard confirm');
-    expect(n).toBe(1);
-    expect((await go(STAFF, { [second.r.interrupts[0].toolCallId]: true })).ok).toBe(true);
+    for (const [who, caller] of [['the requester', AYSE], ['staff', STAFF]] as const) {
+      outcomeUnknown(await go(caller, { [id]: true }), `${who}'s yes`);
+      expect(n, `${who}'s yes released a retry that may double the refund`).toBe(1);
+    }
+    const call = await inDoubt(storage.runs, 'doubt-g');
+    expect(await durable.declareInDoubtNotDone(storage.runs, call!, { by: 'operator' })).toBe(true);
+    expect((await go(STAFF)).ok).toBe(true);
     expect(n).toBe(2);
   });
 });

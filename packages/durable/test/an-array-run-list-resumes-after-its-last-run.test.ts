@@ -17,6 +17,7 @@ import {
 } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
+import { seedRun } from './store-seed.js';
 
 const PG_URL = process.env.GNL_PG_URL;
 const ends: Array<() => Promise<void> | void> = [];
@@ -71,9 +72,10 @@ const LISTINGS: Array<[string, () => Promise<Listing>]> = [
 
 async function seed(l: Listing, ids: string[]): Promise<void> {
   for (const id of ids) {
-    await l.journal.put(`${id}:model:0`, { text: 'x' });
+    // A run is born through the store (the key-value `put` of a model-step key is gone).
+    await seedRun(l.journal, id);
     // A root run after each of the view's own, so an organization's view walks a mixed source.
-    await l.others?.put(`root-${id}:model:0`, { text: 'x' });
+    if (l.others) await seedRun(l.others, `root-${id}`);
   }
 }
 

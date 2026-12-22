@@ -9,7 +9,7 @@ import { jsonSchema } from 'ai';
 import { telegramChannel } from '../src/index.js';
 
 // Call ids are GNL ids (`c1.gnl-<run>-<step>-<n>`, the provider's id is the prefix): an approval row is found by the provider's id.
-const isApprovalOf = (key: string, providerId: string): boolean => key.includes(':approval:') && providerIdOf(key.slice(key.lastIndexOf(':approval:') + ':approval:'.length)) === providerId;
+import { answersForCall } from './answers-of.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 
@@ -56,8 +56,8 @@ describe('Telegram: the approval record names who pressed', () => {
     await ch.handle(post({ update_id: 2, callback_query: { id: 'q1', from: { id: 5 }, data: `a:${buttonId(sent)}`, message: { message_id: 1001, chat: { id: 77, type: 'group' }, reply_to_message: { message_id: 10, from: { id: 5 }, text: 'refund 42' } } } }));
     await ch.worker().drain();
     expect(state.executed).toBe(1);
-    const keys = (await storage.runs.listKeys('')).filter((k) => isApprovalOf(k, CALL));
-    expect(keys).toHaveLength(1);
-    expect(await storage.runs.get(keys[0]!)).toMatchObject({ decision: true, answeredBy: 'telegram:123456:5', answeredAs: 'requester' });
+    const rows = await answersForCall(storage.runs as never, CALL, providerIdOf);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ decision: true, answeredBy: 'telegram:123456:5', answeredAs: 'requester' });
   });
 });

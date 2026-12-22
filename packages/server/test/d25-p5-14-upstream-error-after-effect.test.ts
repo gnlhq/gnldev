@@ -20,7 +20,7 @@ const modelRateAfterTool = (): any => { let first = true; return { specification
 const modelRateFirst: any = { specificationVersion: 'v2', provider: 'mock', modelId: 'm', supportedUrls: {}, doGenerate: async () => { throw rate; }, doStream: async () => { throw rate; } };
 const mkApi = (model: any, ran: { n: number }) => createRestApi({ journal: new InMemoryJournal(), agents: { a: { model,
   tools: { chargeCard: tool({ description: 'c', inputSchema: z.object({ amount: z.number() }), execute: async () => { ran.n++; return { ok: true }; } }) },
-  guard: () => ({ action: 'require-approval' as const }), maxSteps: 4 } } }, { protectionsBanner: false } as any);
+  guard: () => ({ action: 'require-approval' as const }), maxSteps: 4 } } }, { allowOpenAccess: true, protectionsBanner: false } as any);
 const post = (api: any, p: string, b: any) => call(api, p, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(b) });
 beforeEach(() => { vi.spyOn(console, 'error').mockImplementation(() => {}); vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 

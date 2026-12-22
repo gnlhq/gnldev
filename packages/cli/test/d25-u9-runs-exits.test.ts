@@ -7,11 +7,14 @@ import { join } from 'node:path';
 
 const cli = join(__dirname, '..', 'dist', 'cli.js');
 const cfg = (k: string) => join(__dirname, 'd25-u9', `gnl.config.${k}.ts`);
+const hook = join(__dirname, 'd25-u9', 'handles-hook.mjs');
 const LIMIT_MS = 20_000;
+/** The hook's line (what still held the process open 2 s after it printed), or a note that it never spoke. */
+const handlesOf = (out: string) => out.split('\n').filter((l) => l.startsWith('[handles]')).join(' | ') || '[handles] none reported (the process ended within 2 s of printing, or printed nothing)';
 function runsExit(k: string, command: string[] = ['runs']): Promise<{ exited: boolean; ms: number; out: string }> {
   return new Promise((res) => {
     const t0 = Date.now(); let out = '';
-    const p = spawn('node', [cli, ...command, '--config', cfg(k)], { cwd: join(__dirname, '..') });
+    const p = spawn('node', ['--import', hook, cli, ...command, '--config', cfg(k)], { cwd: join(__dirname, '..') });
     p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (out += d));
     const timer = setTimeout(() => { p.kill('SIGKILL'); res({ exited: false, ms: Date.now() - t0, out }); }, LIMIT_MS);
     p.on('exit', () => { clearTimeout(timer); res({ exited: true, ms: Date.now() - t0, out }); });
@@ -23,8 +26,8 @@ describe('U9 gnl runs exits', () => {
     it.skipIf(NEEDS[k] !== undefined && !process.env[NEEDS[k]!])(`${k}: process ends within ${LIMIT_MS / 1000}s of printing`, async () => {
       const r = await runsExit(k);
       console.log(`${k}: exited=${r.exited} after ${r.ms} ms; output=${JSON.stringify(r.out.trim().slice(0, 60))}`);
-      expect(r.exited).toBe(true);
-      expect(r.ms).toBeLessThan(5_000);
+      expect(r.exited, handlesOf(r.out)).toBe(true);
+      expect(r.ms, `${k}: ${handlesOf(r.out)}`).toBeLessThan(5_000);
     }, 40_000);
   }
 });
@@ -36,8 +39,8 @@ describe('U9 the other one-shot commands end too', () => {
     for (const command of [['run', 'no-such-run'], ['inspect', 'no-such-run'], ['sweep'], ['pending'], ['resume', 'no-such-run'], ['fork', 'no-such-run'], ['pricing']]) {
       it.skipIf(!process.env[NEEDS[k]!])(`${k}: gnl ${command.join(' ')}`, async () => {
         const r = await runsExit(k, command);
-        expect(r.exited).toBe(true);
-        expect(r.ms).toBeLessThan(5_000);
+        expect(r.exited, handlesOf(r.out)).toBe(true);
+        expect(r.ms, `${k} ${command.join(' ')}: ${handlesOf(r.out)}`).toBeLessThan(5_000);
       }, 40_000);
     }
   }

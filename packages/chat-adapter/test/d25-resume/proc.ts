@@ -9,6 +9,7 @@
 // `KEY {json}` lines the driving test parses. Imports the BUILT packages (one module instance each).
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { z } from 'zod';
+import { scopeOf } from '../../../durable/dist/store-scope.js';
 import { createGnl, toJournal } from '@gnldev/durable';
 import { createRestApi } from '../../../server/dist/index.js';
 import { chatSurface } from '../../dist/index.js';
@@ -68,7 +69,7 @@ const config: any = {
 // AUTH=org: an end-user token bound to an organization (23-egitim's setup) — the run lives in that org's scope.
 const auth = env.AUTH === 'org' ? roleAuth({ endUsers: { secret: SECRET, orgId: 'okul' } } as any) : undefined;
 const early = env.GNL_FIRST === '1' ? createGnl(config) : undefined;
-const api = createRestApi(config, { surfaces: [chatSurface(), aguiSurface()], protectionsBanner: false, ...(auth ? { auth } : {}), ...(env.DUP === 'thread' ? { limits: { sideEffectDuplicates: { action: 'suspend', scope: 'thread' } } } : {}) } as any);
+const api = createRestApi(config, { allowOpenAccess: true, surfaces: [chatSurface(), aguiSurface()], protectionsBanner: false, ...(auth ? { auth } : {}), ...(env.DUP === 'thread' ? { limits: { sideEffectDuplicates: { action: 'suspend', scope: 'thread' } } } : {}) } as any);
 const gnl = early ?? createGnl(config); // read-side only (outcome)
 
 let turnId = env.TURN ?? 't1';
@@ -99,10 +100,8 @@ async function send(label: string) {
 }
 
 async function execRecords() {
-  const j: any = toJournal(storage.runs ?? storage);
-  const keys: string[] = await j.listKeys('__exec__');
-  const recs = await Promise.all(keys.map((k) => j.get(k)));
-  return recs.map((r: any) => ({ runId: r?.runId, status: r?.status, reason: r?.reason }));
+  const sc = await scopeOf(toJournal(storage.runs ?? storage), 'd25-resume');
+  return (await sc.store.reads.readExecutions({ via: sc.at.via })).map((r) => ({ runId: r.runId, status: r.execStatus, reason: r.parkedReason ?? undefined }));
 }
 
 if (phase === 'crash') {
