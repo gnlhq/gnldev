@@ -28,33 +28,30 @@
  *  - the thread's owner record LAST. Until it goes the thread is gated: a half-deleted thread is still
  *    its owner's, and nobody else can open it and read what is left. Deleted first, a crash left the
  *    remains of the conversation to the next caller who named the thread (dependents-model.test.ts P6);
- *  - every step is idempotent: deleting what is already gone deletes nothing, and a run's usage is
- *    subtracted after its records (the counted-marker among them) are gone, so a retry never subtracts
- *    it again.
+ *  - every step is idempotent: deleting what is already gone deletes nothing (nothing comes off a run's usage,
+ *    design B21, so a retry has nothing to subtract twice).
  */
-import { runRecordPrefix, composeRunId, ownKeysOf, leafSuffix, RUN_KEYED_FAMILIES, type RunKeyedFamily } from './run-id-grammar.js';
-import { randomUUID } from 'node:crypto';
-import { runKeys, nestedAgentRunId, runIdOfKey, executedHere, listRunsWhere, asReaderJournal, deferredTaskRunId, deferredContinuationRunId, assertJournalGuarantees } from './journal.js';
+import { composeRunId } from './run-id-grammar.js';
+import { nestedAgentRunId, listRunsWhere, asReaderJournal, deferredTaskRunId, deferredContinuationRunId } from './journal.js';
 import type { Journal, JournalReader, RunSummary } from './journal.js';
-import { MEM_LEAVES, OM_LEAVES, SEMANTIC_LOG_PREFIX, SEMANTIC_LOG_SUFFIX, OM_VECTOR_SOURCE } from './memory.js';
+import { MEM_LEAVES, OM_VECTOR_SOURCE } from './memory.js';
+import { producedHalfKey, userHalfKey } from './store/messages/types.js';
 import { threadOwnerKey, threadSeenKey } from './thread-owner.js';
 import { isOrganizationKey } from './organization.js';
 import { ThreadRunsInFlightError } from './errors.js';
 import type { CacheStore, MemoryStore, MetaStore, RunJournal, Storage, VectorStore, WorkStore } from './storage.js';
-import { VECTOR_PARTITION, toJournal } from './storage.js';
+import { toJournal } from './storage.js';
 import type { Memory } from './memory.js';
-import { orgPrefix, ORG_RECORD_PRE, orgParentOf, orgScopeOf } from './organization.js';
-import { execKey, execScopePrefix } from './exec-record.js';
-import { handRunPrefix, handScopePrefix } from './process-liveness.js';
+import { orgPrefix, parseOrganizationKey } from './organization.js';
+import { execScopePrefix } from './exec-record.js';
 import { ownedPrefix } from './owned-name.js';
-import { BUDGET_PRE } from './budget.js';
 import { getRunCost } from './cost.js';
-import { metricsRunKey, metricsDoneKey, metricsScoresDoneKey } from './metrics.js';
-import { USAGE_KEY, usageCountedKey } from './budget.js';
-import type { OrganizationUsage } from './budget.js';
-import { fenceRun, runErasedSince, orgPurgedKey, fenceThroughLineage } from './erasure-fence.js';
+import { erasureCause, writeOrgPurgeMark, fenceThroughLineage } from './erasure-fence.js';
 import type { ErasureBaseline } from './erasure-fence.js';
 import type { AdoptedKind } from './adoption.js';
+import { scopeOf, type StoreScope } from './store-scope.js';
+import { takeEndedWindows } from './window-row.js';
+import { unlessPortMissing } from './store/errors.js';
 
 // ── How a thread id is read back out of a key ────────────────────────────────────────────────────
 // Thread ids may contain ':' (memory.ts keeps it legal on purpose), so a thread's keys are recognised
@@ -71,20 +68,19 @@ const MEM_SUFFIXES = MEM_LEAVES.map((leaf) => `:${leaf}`);
 // The `xthr:<threadId>:<family>-…` families, listed so a threadId can be recovered from a key the
 // same way MEM_SUFFIXES recovers one from `mem:` — by matching a KNOWN boundary rather than
 // splitting on ':', because a threadId may contain ':' itself (memory.ts says so explicitly).
-// Ordered longest-first so ':semtomb-' is never mistaken for ':sem-' + 'tomb-'.
+// Ordered longest-first so ':semtomb-' is never mistaken for ':sem-' + 'tomb-'. `:turn` is 0.18's thread-turn
+// record (nothing writes it since B3: the turn is the store's `threads` row); kept so a key a 0.18 store still holds
+// is placed with its thread.
 export const XTHR_PREFIX = 'xthr:';
 const XTHR_FAMILIES = [':semjudge-', ':semtomb-', ':sem-', ':dup-', ':args-', ':late-', ':turn'] as const;
 
-// `om:<threadId>:<leaf>` and `om:<threadId>:proc:<step>`. The step names (`observe:0`, `vec:0:1`)
-// never contain ':proc:', so the LAST ':proc:' is the boundary, whatever the thread id holds.
+// `om:<threadId>:<leaf>` and `om:<threadId>:proc:<step>`: 0.18's observational-memory records (nothing writes them
+// since B12: the counters are the store's `threads.om_*`, the steps the thread's `steps` rows); kept so a key a 0.18
+// store still holds is placed with its thread. The step names (`observe:0`, `vec:0:1`) never contain ':proc:', so the
+// LAST ':proc:' is the boundary, whatever the thread id holds.
 export const OM_PREFIX = 'om:';
-const OM_SUFFIXES = OM_LEAVES.map((leaf) => `:${leaf}`);
+const OM_SUFFIXES = ['observedSeq', 'observeSeq', 'reflectSeq'].map((leaf) => `:${leaf}`);
 
-/** threadId out of SemanticMemory's `sem:<threadId>:log` (`semanticLogKey`). */
-export function threadIdOfSemKey(key: string): string | undefined {
-  const rest = key.slice(SEMANTIC_LOG_PREFIX.length);
-  return rest.endsWith(SEMANTIC_LOG_SUFFIX) && rest.length > SEMANTIC_LOG_SUFFIX.length ? rest.slice(0, -SEMANTIC_LOG_SUFFIX.length) : undefined;
-}
 
 export function threadIdOfOmKey(key: string): string | undefined {
   const rest = key.slice(OM_PREFIX.length);
@@ -116,231 +112,17 @@ export function threadIdOfMemKey(key: string): string | undefined {
   return undefined;
 }
 
-// ── The journal primitives the executor runs ────────────────────────────────────────────────────
-
-/** The deletion every purge runs, from a store that keeps every guarantee — refused, naming what it lacks, otherwise. */
-export function requireDelete(journal: Journal): Journal['deletePrefix'] {
-  assertJournalGuarantees(journal, 'a deletion (purge, sweep, erasure)');
-  return journal.deletePrefix.bind(journal);
-}
+// A RUN'S RECORDS ARE THE STORE'S (ruling R1, B6; B18): its deletion is the store's alone (`cancel.purgeRun`,
+// `cancel.eraseRuns`, `cancel.sweepRuns`, each run with its tombstone in its own transaction). No writer puts a run's
+// `<runId>:*` key in the journal any more (`gnl upgrade` removes 0.18's), so a run step deletes nothing there.
 
 /**
- * The workflow run-registry key, derived exactly the way @gnldev/workflow's `statusKey` WRITES it
- * (`wfrun:<runId>`). Mirrored rather than imported: this package stays structurally decoupled from
- * @gnldev/workflow (see registry.ts's WorkflowLike JSDoc), and the same mirroring already happens in
- * registry.ts's FLOW-08 comment and its tests. The record is deliberately NOT under `<runId>:` — a
- * top-level key so ONE prefix scan enumerates every workflow run — which is precisely why the
- * `${runId}:` deletes in purgeRun never reached it.
- */
-export const workflowStatusKey = (runId: string) => `wfrun:${runId}`;
-
-/**
- * Deletes ONE key on a port that only offers PREFIX deletion. `wfrun:<runId>` ends where the runId
- * ends, so `deletePrefix('wfrun:r-1')` also takes `wfrun:r-10` — a DIFFERENT run's record, and that
- * boundary is the property purge.test.ts exists to protect. Extension neighbors are therefore read
- * back and rewritten around the delete. The rewrite is sound because the value is the one just read
- * and the record is an advisory mirror (@gnldev/workflow's `putStatus` is best-effort; the
- * WorkflowResult return value is the source of truth) — a status transition landing inside the window
- * loses one advisory update, which the run's next transition overwrites.
- *
- * Without listKeys the neighbors cannot be seen at all, so the delete is attempted only when the EXACT
- * record exists: a purge can then never turn a runId that owns no record into a prefix sweep of other
- * runs' records. The remaining case (the record exists AND a longer runId extends it on a journal with
- * no listKeys) is stated, not hidden — every adapter shipped here provides listKeys.
- */
-export async function deleteExactKey(journal: Journal, key: string): Promise<number> {
-  const del = requireDelete(journal);
-  if ((await journal.get(key)) === undefined) return 0;
-  const neighbors: Array<[string, unknown]> = [];
-  for (const k of await journal.listKeys(key)) {
-    if (k === key) continue;
-    neighbors.push([k, await journal.get(k)]);
-  }
-  // CRASH WINDOW, stated: between this delete (which takes the neighbours too — delete is a prefix
-  // operation) and the re-puts below, a process death loses the neighbours' records with no trace.
-  // Accepted for now because the window is a handful of point-writes inside a rare, deliberate
-  // operation; closing it for real needs a `deleteExact` port on the adapters (backlog).
-  const deleted = await del(key);
-  for (const [k, value] of neighbors) {
-    if (value !== undefined) await journal.put(k, value);
-  }
-  return Math.max(0, deleted - neighbors.length);
-}
-
-/**
- * Deletes a run's keys in a run-keyed family outside its namespace (run-id-grammar.ts `RUN_KEYED_FAMILIES`):
- * one prefix delete when every key under the prefix is the run's, else each of its own by exact key.
- * Without listKeys nothing can tell the keys apart, and the prefix delete stands (stated, as for
- * `purgeOwnNamespace`; every adapter shipped here lists).
- */
-export async function deleteOwnKeyed(journal: Journal, family: RunKeyedFamily, runId: string): Promise<number> {
-  const del = requireDelete(journal);
-  const prefix = RUN_KEYED_FAMILIES[family].prefix(runId);
-  const { own, all } = await ownKeysOf(journal as { listKeys(p: string): Promise<string[]> }, family, runId);
-  if (own.length === 0) return 0;
-  if (own.length === all) return del(prefix);
-  let total = 0;
-  for (const k of own) total += await deleteExactKey(journal, k);
-  return total;
-}
-
-/**
- * Deletes everything under `${runId}:` WITHOUT taking a run whose id extends this one.
- *
- * `${runId}:` looks like a safe prefix because it carries the separator — and against `r-1` vs `r-10`
- * it is (purge.test.ts pins that). The case it does not cover is the one where the neighbour's id
- * IS this id plus more: run `conv` and run `conv:msg1` are two ordinary runs, and every key of the
- * second lives under the prefix of the first. MEASURED on InMemoryJournal and SqliteStorage:
- * `purgeRun('conv')` removed `conv:msg1`'s model record, its tool record, its frozen input and its
- * frozen model choice. That pair is not contrived — @gnldev/chat-adapter DERIVES its per-turn runId as
- * `${conversationId}:${messageId}`, so any host that also runs something under the bare conversation
- * id has it.
- *
- * The fix uses the journal's own answer to "whose key is this": `runIdOfKey` (journal.ts), which is
- * already `_v`-corroborated and already the function the run index trusts. A key under our prefix
- * whose owner is a LONGER runId that starts with our prefix belongs to a neighbour; everything that
- * neighbour owns is then left alone wholesale, not just the three families runIdOfKey can name.
- *
- * TWO honest bounds, both deliberate:
- *  • Without `listKeys` there is nothing to filter on, so the single prefix delete stands — today's
- *    behaviour, stated rather than silently degraded. Every adapter shipped here provides listKeys.
- *  • With listKeys and NO neighbour found — the overwhelmingly common case — this is the old single
- *    `deletePrefix` call plus one key listing and a point-read per `:input` key (the only family
- *    whose owner needs the value; `:model:`/`:tool:` decide from the key text alone). The per-key
- *    delete path only runs when a neighbour actually exists; purge is a rare, deliberate operation
- *    (GDPR erasure / retention sweep), never a request path.
- */
-export async function purgeOwnNamespace(journal: Journal & Partial<JournalReader>, runId: string): Promise<number> {
-  const del = requireDelete(journal);
-  const prefix = `${runId}:`;
-  const keys = await journal.listKeys(prefix);
-  const neighbours = new Set<string>();
-  for (const k of keys) {
-    // runIdOfKey reads the value only for `:input` keys — a point-read on every key here turned a
-    // nightly sweep over a large namespace into O(keys) round-trips for values it never looked at.
-    const owner = runIdOfKey(k, k.endsWith(leafSuffix('input')) ? await journal.get(k) : undefined);
-    if (owner && owner !== runId && owner.startsWith(prefix)) neighbours.add(owner);
-  }
-  if (neighbours.size === 0) return del(prefix);
-  let total = 0;
-  for (const k of keys) {
-    let foreign = false;
-    for (const n of neighbours) if (k === n || k.startsWith(`${n}:`)) { foreign = true; break; }
-    if (foreign) continue;
-    // deleteExactKey rather than del(k): a key is a prefix too, and one of OUR keys can be a proper
-    // prefix of a neighbour's id (`conv:ms` against `conv:msg1`). The same boundary, one level down.
-    total += await deleteExactKey(journal, k);
-  }
-  return total;
-}
-
-/**
- * Does a DERIVED child runId actually have a trace? Keys first, because listKeys sees a workflow
- * child's `<runId>:wf:<step>` records and readRun cannot (they are not `:model:`/`:tool:` entries, so
- * parseJournalKey is blind to them by design). The run-registry record is the last probe: a workflow
- * whose steps all live behind a suspend, or one built with no steps at all, has written nothing else.
+ * Does a DERIVED child runId actually have a trace? Its row on the store (a workflow child's steps, its status and its
+ * waits are the store's, B8). A journal with no store port is refused (StorePortMissingError).
  */
 export async function hasTrace(journal: Journal & Partial<JournalReader>, runId: string): Promise<boolean> {
-  if ((await journal.listKeys(`${runId}:`)).length > 0) return true;
-  return (await journal.get(workflowStatusKey(runId))) !== undefined;
-}
-
-/**
- * 1.1: a purged run's cost comes OFF the usage counter (H4: otherwise `__usage__` goes stale after
- * purge — the deleted run's cost keeps being counted as a ghost). Only when the `usage-counted` marker
- * EXISTS (i.e. it was actually added to the counter) — this avoids pushing a never-counted run (e.g.
- * still suspended) into the negative. Best-effort: skipped if the journal read surface isn't
- * supported (the purge itself still runs).
- *
- * TWO HALVES, because the order is what keeps a retry honest: what to subtract is read BEFORE the run
- * goes (`getRunCost` reads its records), and subtracted AFTER its records — the marker among them —
- * are gone. Killed in between, the retry finds no marker and subtracts nothing: the counter keeps one
- * run's usage (an over-count, the side a budget can live with). The old order — subtract, then delete
- * the run — left the marker to a retry, which subtracted the same run a second time (an under-count:
- * spend the budget never sees). Measured: dependents-model.test.ts P10. It costs no statement: the
- * marker goes with the run's namespace, in the same DELETE.
- */
-interface PendingUsage { cost: { totalTokens: number; costUsd: number }; legacy?: OrganizationUsage }
-async function usageToSubtract(journal: Journal & Partial<JournalReader>, runId: string): Promise<PendingUsage | undefined> {
-  if (typeof journal.get !== 'function' || typeof journal.put !== 'function' || typeof journal.readRun !== 'function') return undefined;
-  if ((await journal.get(usageCountedKey(runId))) === undefined) return undefined; // never counted → nothing to subtract
-  // H8a fix: usage can live in the legacy USAGE_KEY OR in atomic counters — the old guard, which
-  // only looked at legacy, silently skipped the subtraction in the counter-only case (caught by a test).
-  const legacy = await journal.get<OrganizationUsage>(USAGE_KEY);
-  const counters = await (journal as Journal).getCounters(USAGE_KEY);
-  if (!legacy && !counters) return undefined; // no counter at all → nothing to subtract
-  const cost = await getRunCost(journal as unknown as JournalReader, runId);
-  return { cost, ...(legacy ? { legacy } : {}) };
-}
-async function subtractUsage(journal: Journal, pending: PendingUsage | undefined): Promise<void> {
-  if (!pending) return;
-  const { cost, legacy } = pending;
-  // H8a: if incrBy exists, subtract ATOMICALLY with a negative delta (reads are clamped to 0 on
-  // the readUsageCounter side); otherwise legacy get→put + clamp (single-process safe).
-  void legacy; // a legacy record is read back as part of the sum (readUsageCounter); the counter takes the delta
-  await journal.incrBy(USAGE_KEY, { runs: -1, tokens: -cost.totalTokens, costUsd: -cost.costUsd });
-}
-
-/**
- * `resthr:<resourceId>:<threadId>` — who a thread belonged to, kept AFTER the run that said so.
- *
- * The resourceId part is ESCAPED (`%` and `:`), because both halves may contain ':' and the key has
- * to say where one ends. Unescaped, `resthr:bob:evil:th1` read as bob's trace of thread `evil:th1`,
- * and erasing `bob` deleted `bob:evil`'s trace. An id with neither character is written byte for byte
- * as before.
- */
-export const escOwnerPart = (v: string) => v.replace(/%/g, '%25').replace(/:/g, '%3A');
-export const ownershipTraceKey = (resourceId: string, threadId: string): string =>
-  `resthr:${escOwnerPart(resourceId)}:${threadId}`;
-
-/**
- * Everything under `<prefix><threadId>:` that belongs to THIS thread — and nothing belonging to a
- * thread whose id merely EXTENDS it.
- *
- * `mem:tenant:7:` is not a boundary. 'tenant:7' and 'tenant:7:chat' are two legitimate threads —
- * memory.ts keeps ':' legal on purpose and a test pins it — and every key of the second sits under
- * the prefix of the first. Measured before this existed: purging 'tenant:7' took all six keys, the
- * neighbour's three among them, and the report named only 'tenant:7'.
- *
- * The same shape `purgeOwnNamespace` uses for runs, with the owner rule passed in, because the
- * recovery differs per namespace: a `mem:` key ends in a known LEAF, an `xthr:` key carries a known
- * FAMILY. Both are known-boundary matches rather than a split on ':' — the rule this file's own
- * `resthr:` block already states two blocks below, and the one the raw prefix delete above it
- * skipped.
- *
- * TWO bounds, the same two purgeOwnNamespace states:
- *  • No `listKeys` → nothing to filter on, so the single prefix delete stands. Stated, not hidden.
- *  • No neighbour found (the overwhelmingly common case) → one `deletePrefix`, today's cost, plus
- *    one listing. The per-key path runs only when a descendant thread actually exists.
- */
-async function purgeThreadNamespace(
-  journal: Journal,
-  prefix: string,
-  threadId: string,
-  ownerOf: (key: string) => string | undefined,
-): Promise<number> {
-  const del = requireDelete(journal);
-  const scope = `${prefix}${threadId}:`;
-  const keys = await journal.listKeys(scope);
-  const mine: string[] = [];
-  let foreign = false;
-  for (const k of keys) {
-    const owner = ownerOf(k);
-    if (owner === threadId) { mine.push(k); continue; }
-    if (owner !== undefined) { foreign = true; continue; } // a descendant thread's key
-    // Owner unknown — a leaf or family this build cannot name. ONE remaining segment can only be
-    // our own unrecognised leaf (`mem:tenant:7:summary`); one that still contains ':' is
-    // indistinguishable from a descendant's key, and guessing there is how a live thread dies.
-    if (k.slice(scope.length).includes(':')) foreign = true; else mine.push(k);
-  }
-  if (!foreign) return del(scope);
-
-  let total = 0;
-  // deleteExactKey rather than del(k): a key is a prefix too — `mem:t:messages` is a proper prefix
-  // of `mem:t:messagesX:working`, which belongs to thread 't:messagesX'. The same boundary, one
-  // level down; purgeOwnNamespace makes the identical call for the identical reason.
-  for (const k of mine) total += await deleteExactKey(journal, k);
-  return total;
+  const s = await scopeOf(journal, 'hasTrace');
+  return (await s.store.reads.runsByIds({ ...s.at, runIds: [runId] })).length > 0;
 }
 
 // ── The model: what each entity owns ─────────────────────────────────────────────────────────────
@@ -359,7 +141,6 @@ export const THREAD_NAMESPACES: readonly ThreadNamespace[] = [
   { prefix: MEM_PREFIX, ownerOf: threadIdOfMemKey, holds: 'BasicMemory: the messages and the working memory (`mem:<t>:messages|working`)' },
   { prefix: XTHR_PREFIX, ownerOf: threadIdOfXthrKey, holds: 'the thread idempotency window, duplicate markers, semantic records, tombstones and judge verdicts, and which background continuation holds its turn' },
   { prefix: OM_PREFIX, ownerOf: threadIdOfOmKey, holds: "observational memory's counters and memoized observer output — the model's summary of the conversation" },
-  { prefix: SEMANTIC_LOG_PREFIX, ownerOf: threadIdOfSemKey, holds: "SemanticMemory's message log (@gnldev/rag)" },
 ];
 
 /**
@@ -389,41 +170,30 @@ export const THREAD_DEPENDENTS = {
 } as const;
 
 /**
- * Everything a RUN owns. A fork or a rollover is not here: it is a run of its own (its own `:input`),
- * and goes with its thread or its person, never with the run it was made from.
+ * Everything a RUN owns. Its records are the store's (its row and every row under it, deleted by the store with its
+ * tombstone, store/cancel); the journal holds nothing of it. A fork or a rollover is not here: it is a run of its own, and goes with its thread or its person,
+ * never with the run it was made from.
  */
 export const RUN_DEPENDENTS = {
-  /** Every record under its own id (`<runId>:…`), a run whose id extends it excepted (`purgeOwnNamespace`). */
+  /** 0.18's records under its own id (`<runId>:…`): no longer written; `gnl upgrade` removes them. */
   namespace: (runId: string): string => `${runId}:`,
-  /** Run-keyed families outside the namespace (run-id-grammar.ts): the request window it opened, its records and their late reports — its own keys only (`ownKeysOf`). */
-  keyed: ['request-window', 'request-window-late'] as const satisfies readonly RunKeyedFamily[],
-  /** Keys outside the namespace that END where the run id ends — deleted exactly, never as a prefix (`deleteExactKey`). */
-  exactKeys: [runKeys.memAppended, runKeys.memUserAppended, workflowStatusKey, metricsRunKey, metricsDoneKey, metricsScoresDoneKey] as const,
   /**
-   * Its child runs, read from its own tool records before it goes: a sub-agent and a workflow-as-tool,
-   * each in the parent-scoped shape and the bare legacy one, a background call's task and the
-   * continuation that answered it, and its network steps (`net:<runId>:<i>`).
+   * Its child runs as its calls name them: a sub-agent and a workflow-as-tool, each in the parent-scoped shape and the
+   * bare legacy one, a background call's task and the continuation that answered it. On a store they are its tree
+   * (`parent_run_id`) and the runs its call rows name; a journal with no store port finds them from its tool records.
    */
   children: (runId: string, toolCallId: string): string[] => [
     nestedAgentRunId(runId, toolCallId), composeRunId('agent', undefined, toolCallId), nestedAgentRunId(runId, toolCallId, 'wf'), composeRunId('wf', undefined, toolCallId),
     deferredTaskRunId(runId, toolCallId), deferredContinuationRunId(runId, toolCallId),
   ],
-  /**
-   * Its records in the platform journal, outside every scope, each closed by '#': its detached execution
-   * record (`execKey`) and the shadows of the processes holding it (`handRunPrefix`, process-liveness.ts).
-   */
-  platformKeys: (scope: string | undefined, runId: string): string[] => [execKey(scope, runId), handRunPrefix(scope, runId)],
-  /** A request-window record this run EXECUTED (`executedHere`): its output, kept under the request's family — and its late reports (`runKeys.lateOf`). */
-  mirrors: 'executedHere',
-  /** Its share of the usage counter, subtracted before it goes (`usageCountedKey` marks that it was counted). */
-  usage: usageCountedKey,
 } as const;
 
 /**
- * The record families a PERSON's id names (`<prefix><resourceId>:…`): cross-channel ids, lessons, lesson
- * counters, and records a package keeps about the person (`personRecordKey`) — every one erased with them.
+ * The journal record families a PERSON's id names (`<prefix><resourceId>:…`): cross-channel ids and records a package
+ * keeps about the person (`personRecordKey`) — every one erased with them. Their lessons and lesson counters are the
+ * store's rows (`person_records` namespace `lesson`, `counters` namespace `suggstats`), erased by the store.
  */
-export const PERSON_FAMILIES = ['xid:res:', 'lesson:res:', 'suggstats:lesson:res:', 'kept:res:'] as const;
+export const PERSON_FAMILIES = ['xid:res:', 'kept:res:'] as const;
 
 /**
  * Where a package keeps a record ABOUT a person — a copy of their conversation, say — so that erasing the
@@ -441,14 +211,6 @@ export function personRecordPrefix(resourceId: string): string {
 }
 
 /**
- * What follows `<family><resourceId>:` in the two lesson families is ONE suggestion id, which never holds
- * a ':' (a uuid). The prefix alone is not a person boundary — ids may contain ':', and `alice:evil`'s
- * lessons sit under `alice`'s prefix — so a rest with a ':' is a longer id's. Erasure and every read of
- * a person's lessons decide "is this key theirs" with this one rule.
- */
-export const isOwnLessonRest = (rest: string): boolean => !rest.includes(':');
-
-/**
  * Everything a PERSON owns: their threads (by owner record — the one owner source — and by the memory's
  * listing), each deleted as a thread is; their runs on no thread of theirs (`listRunsWhere({ resourceId })`);
  * the families their id names; their working memory; their documents (`owner`); their owned jobs and
@@ -458,7 +220,7 @@ export const PERSON_DEPENDENTS = {
   threads: 'owner records (listOwnerRecords) + MemoryStore.listThreads({ resourceId })',
   runs: 'listRunsWhere({ resourceId })',
   families: PERSON_FAMILIES,
-  suggestions: 'sugg:<id> records owned (scope personal, resourceId) + their evidence on org records (eraseSuggestionsOf)',
+  suggestions: 'the store\'s suggestions owned (scope personal) + their evidence on org suggestions + their lessons (eraseSuggestionsOf)',
   workingMemory: 'workingMemoryScope.resource + legacyWorkingMemoryScope.resource',
   vectors: 'delete({ owner })',
   work: 'deleteIdPrefix(ownedPrefix(owner))',
@@ -478,27 +240,32 @@ export const PERSON_DEPENDENTS = {
  */
 export const ORGANIZATION_DEPENDENTS = {
   /**
-   * 1. First: the purge marker (`orgPurgedKey`, outside the partition). A worker of the organization still
-   * running reads it change, stops, and deletes again what it wrote (erasure-fence.ts). It stays: it is
-   * also where the organization-scoped audit view starts — nothing of anyone, only when.
+   * 1. First: the purge mark (`writeOrgPurgeMark`: the store's `organizations.purged_at`, outside the partition).
+   * A worker of the organization still running reads it change, stops, and deletes again what it wrote
+   * (erasure-fence.ts). It stays: it is also where the organization-scoped audit view starts — nothing of
+   * anyone, only when.
    */
-  marker: orgPurgedKey,
+  marker: writeOrgPurgeMark,
   /**
    * 2. The partition, in every store, by the prefix `withOrgStorage` writes: the journal (runs, their
    * records, thread state, owner records, counters, fences — `deletePrefix`), the memory store (threads,
    * messages, observations, batch markers, every working memory — `deletePartition`, the memory rows of
    * `SCOPE_TABLES`), the documents and observation vectors (`delete` by the namespace `org:<id>`), the
-   * work store (its queue and event namespaces and keys), the cache and the meta store (`deletePrefix`).
+   * cache and the meta store (`deletePrefix`). The work store has no prefix deletion: its records, ready
+   * entries and acks are the organization's rows, deleted with its other rows by the store's
+   * `erasure.purgeOrganization`.
    */
-  /** 2b. Its platform records outside the partition: detached execution records and held-work shadows. */
-  platformPrefixes: [execScopePrefix, handScopePrefix] as const,
-  partition: { journal: 'deletePrefix', memory: 'deletePartition', vectors: 'delete({ namespace })', work: 'deletePrefix', cache: 'deletePrefix', meta: 'deletePrefix' },
+  /** 2b. Its platform records outside the partition: detached execution records (held-work shadows are the store's `host` holds, its rows). */
+  platformPrefixes: [execScopePrefix] as const,
+  partition: { journal: 'deletePrefix', memory: 'deletePartition', vectors: 'delete({ namespace })', work: 'erasure.purgeOrganization (its rows)', cache: 'deletePrefix', meta: 'deletePrefix' },
   /** 3. What it owns OUTSIDE the partition: its and its members' owned records in the root work log (`ownedPrefix({ orgId })`). */
   owned: 'work.deleteIdPrefix(ownedPrefix({ orgId }))',
-  /** 4. What each background package keeps of those owned records, in its own format: its eraser's `eraseOrganization`. */
-  erasers: 'SubjectEraser.eraseOrganization(orgId)',
-  /** 5. Last: the records that say the organization exists — its registration and its budget. Until they go, a retry finds it. */
-  records: [(orgId: string): string => `${ORG_RECORD_PRE}${orgId}`, (orgId: string): string => `${BUDGET_PRE}${orgId}`] as const,
+  /**
+   * 4. Last: the store's "purge an organization" — its rows by `org_id` (its budget settings among them), each
+   * background package's eraser (`SubjectEraser.eraseOrganization(orgId)`) inside it, its audit lines anonymised, and
+   * its registration (`registered_at` NULL) when the purge finishes. Until then, a retry finds it.
+   */
+  store: 'store.erasure.purgeOrganization',
 } as const;
 
 /**
@@ -554,64 +321,54 @@ export function adoptedColumns(): Array<readonly [table: string, column: string,
 
 /** One concrete step of a deletion. */
 export type DeleteStep =
-  /** One run's own footprint (`RUN_DEPENDENTS`), its children already planned before it. `mirrors`: request-window records it executed. */
-  | { kind: 'run'; runId: string; mirrors: string[] }
-  /** A thread's journal state and the ownership traces pointing at it. */
-  | { kind: 'thread-state'; threadId: string }
+  /** One run's journal remainder (its namespace and workflow registry record), its children already planned before it. Its rows are the store's to delete. */
+  | { kind: 'run'; runId: string }
   /** A thread's observation vectors. */
   | { kind: 'thread-vectors'; threadId: string }
-  /** A thread's memory-store half. */
-  | { kind: 'thread-store'; threadId: string }
-  /** The thread's mark and owner record — always the last step for its thread. */
-  | { kind: 'thread-records'; threadId: string }
+  /** A thread's memory-store half; `allowInFlight` is the caller's, carried to the port's `deleteThread`. */
+  | { kind: 'thread-store'; threadId: string; allowInFlight?: true }
   /** An organization's purge marker — always its first step. */
   | { kind: 'org-marker'; orgId: string }
-  /** An organization's partition, in every store the target holds. */
-  | { kind: 'org-partition'; orgId: string }
-  /** What the organization and its members own outside the partition: owned work records, and the erasers'. */
-  | { kind: 'org-owned'; orgId: string }
-  /** Its registration and budget records — always its last step. */
-  | { kind: 'org-records'; orgId: string };
+  /** What the organization and its members own outside the partition in the work handle (owned work records). */
+  | { kind: 'org-owned'; orgId: string };
 
 /**
- * A run and every run under it, children first. Reads the run's tool records (and its `net:` keys) to
- * find them, exactly as the purge always has; `seen` keeps a cycle, or a run reached twice, to one step.
+ * A run and every run under it, children first, as steps; `seen` keeps a cycle, or a run reached twice, to one step:
+ * `planStoreRun` (the store's tree of the run and the runs its calls name). A journal with no store port is refused
+ * (StorePortMissingError).
  */
 export async function planRun(journal: Journal & Partial<JournalReader>, runId: string, seen: Set<string> = new Set()): Promise<DeleteStep[]> {
+  return planStoreRun(journal, await scopeOf(journal, 'planRun'), runId, seen);
+}
+
+/**
+ * `planRun` on a store: the store's tree of the run (`cancel.runTree`, children first), and before each run of it the
+ * runs its calls name (`RUN_DEPENDENTS.children`) that the tree does not hold — a child born with no `parent_run_id`
+ * (an id derived from the call alone, as an older journal's runs were carried) — each with its own tree. `onTree`: asked
+ * with each tree before it is planned (a purge's held refusal).
+ */
+export async function planStoreRun(
+  journal: Journal & Partial<JournalReader>,
+  s: StoreScope,
+  runId: string,
+  seen: Set<string>,
+  onTree?: (runId: string, tree: { readonly runs: readonly string[]; readonly held: readonly string[] }) => Promise<void>,
+): Promise<DeleteStep[]> {
   if (seen.has(runId)) return [];
-  seen.add(runId);
+  const tree = await s.store.cancel.runTree({ ...s.at, runId });
+  await onTree?.(runId, tree);
+  const ids = tree.runs.length ? tree.runs : [runId];
   const steps: DeleteStep[] = [];
-  const mirrors: string[] = [];
-  const rr = journal.readRun;
-  if (typeof rr === 'function') {
-    for (const e of await rr.call(journal, runId)) {
-      if (e.kind !== 'tool') continue;
-      const tcid = e.key.slice(e.key.lastIndexOf(':tool:') + ':tool:'.length);
-      // A request-window record this run EXECUTED (journal.ts ranBy) holds this run's output under the
-      // request's family: erasing the run erases it (measured: purging a sub-agent left its output, a
-      // person's data, behind). A record another run executed is that run's; cross-run and thread
-      // records are shared by design and have their own erasure (deletePrefix / purgeThread).
-      const v = e.value as { mirrorOf?: string; ranBy?: { runId: string; toolCallId: string } } | undefined;
-      if (executedHere(v, runId, tcid)) mirrors.push(v!.mirrorOf!);
-      // Both KINDS of nested run (sub-agent and workflow-as-tool) in both SHAPES: the parent-scoped id
-      // they use now, and the bare legacy one still in journals written before it was scoped — a purge
-      // that misses any of them leaves orphaned PII.
-      for (const child of new Set(RUN_DEPENDENTS.children(runId, tcid))) {
-        if (await hasTrace(journal, child)) steps.push(...(await planRun(journal, child, seen)));
+  for (const id of ids) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    for (const c of await s.store.toolCalls.listRunCalls({ ...s.at, runId: id })) {
+      for (const child of new Set(RUN_DEPENDENTS.children(id, c.toolCallId))) {
+        if (!seen.has(child) && !ids.includes(child) && (await hasTrace(journal, child))) steps.push(...(await planStoreRun(journal, s, child, seen, onTree)));
       }
     }
+    steps.push({ kind: 'run', runId: id });
   }
-  // Its network steps' runs, from its OWN route records (`<runId>:net:route:<i>`, frozen before step i's
-  // run begins) — not from the prefix `net:<runId>:`, which also starts the network runs of a run whose
-  // id extends this one (`x:5` → `net:x:5:0`).
-  const kids = new Set<string>();
-  const routes = `${runRecordPrefix(runId, 'net')}route:`;
-  for (const k of await journal.listKeys(routes)) {
-    const i = k.slice(routes.length);
-    if (/^\d+$/.test(i)) kids.add(composeRunId('net', runId, Number(i)));
-  }
-  for (const kid of kids) steps.push(...(await planRun(journal, kid, seen)));
-  steps.push({ kind: 'run', runId, mirrors });
   return steps;
 }
 
@@ -625,11 +382,9 @@ export interface DeleteTarget {
   memory?: Partial<Pick<MemoryStore, 'deleteThread' | 'deletePartition'>>;
   /** A thread's step calls it with `{ filter: { source, threadId } }`, and a caller adds its scope (an organization's namespace, `outsideOrganizations`). */
   vectors?: Pick<VectorStore, 'delete'>;
-  work?: Pick<WorkStore, 'deletePrefix' | 'deleteIdPrefix'>;
+  work?: Pick<WorkStore, 'deleteIdPrefix'>;
   cache?: Pick<CacheStore, 'deletePrefix'>;
   meta?: Pick<MetaStore, 'deletePrefix'>;
-  /** The background packages' share of an organization (`jobEraser`, `triggerEraser`, `eventEraser`). */
-  erasers?: ReadonlyArray<{ name: string; eraseOrganization?(orgId: string): Promise<number> }>;
 }
 
 /**
@@ -692,46 +447,45 @@ export async function assertNoRunsInFlight(source: RunJournal | Storage, allowIn
   );
 }
 
-/** The run-scoped pointer to a tool claim held under a window (`xreq:`/`xthr:`/`xrun:`) — see `hasRunningClaim`. */
-export const windowClaimPointerKey = (runId: string, toolCallId: string): string => runKeys.proc(runId, `__gnl_window_claim:${toolCallId}`);
-
 /**
  * Is any model-step or tool claim of this run `running` at this moment?
  *
  * A tool under an idempotency window claims under the WINDOW's key (`xreq:<request>:`,
  * `xthr:<thread>:`, `xrun:`), not under the run — so a run executing one used to read as idle, and the
  * erasure order deleted the person while the call ran (measured: `subjectRuns` said `inFlight: false`
- * with the tool body executing). Such a call leaves a pointer under its run before it claims
- * (`windowClaimPointerKey`); the claim it points to is read here, so the answer is the claim's own state.
+ * with the tool body executing). Such a call's own row points at its window before it claims (`window_pointed`,
+ * B4 S4); the window row it points to is read here, so the answer is the claim's own state.
  */
 export async function hasRunningClaim(journal: Journal, runId: string): Promise<boolean> {
-  // The run's own claim families, by their exact prefixes (run-id-grammar.ts): its namespace also holds a
-  // run whose id extends this one (`x:y` under `x:`), and that run's running call is not this run's.
-  const pointers = windowClaimPointerKey(runId, '');
-  const keys = [...(await journal.listKeys(runRecordPrefix(runId, 'proc'))), ...(await journal.listKeys(runRecordPrefix(runId, 'tool')))];
-  for (const k of keys) {
-    const v = await journal.get<{ status?: unknown; claim?: unknown }>(k);
-    if (v && typeof v === 'object' && v.status === 'running') return true;
-    if (k.startsWith(pointers) && v && typeof v.claim === 'string') {
-      const claimed = await journal.get<{ status?: unknown }>(v.claim);
-      if (claimed && typeof claimed === 'object' && claimed.status === 'running') return true;
+  // A journal with no store port is refused (StorePortMissingError): its "nothing running" would be a guess.
+  const s = await scopeOf(journal, 'hasRunningClaim');
+  // THE RUN'S OWN STEPS ON THE STORE (EKSİK 6): a model step, workflow, network or processor step claimed `running`.
+  if ((await s.store.steps.readRunningSteps({ ...s.at, runId })).length > 0) return true;
+  // THE RUN'S CALLS ON THE STORE (B4 S2, S4): a call-mode call's claim is its own row (held: a hold on it); a windowed
+  // call's is the window row its own row points at (`window_pointed`, `source`), read for its own state.
+  for (const c of await s.store.toolCalls.listRunCalls({ ...s.at, runId })) {
+    if (c.source === null) {
+      if (c.state === 'running' && c.holdId !== null) return true;
+      continue;
     }
+    const w = await s.store.toolCalls.readWindow({ ...s.at, key: c.source });
+    if (w?.state === 'running' && (c.windowPointed || w.holderCallId === c.callId)) return true;
   }
   return false;
 }
 
 /**
  * The thread memory a run appends to — what its settle takes back from. `retract` is `Memory.retract`;
- * the batches are the run's own (`runKeys.memUserAppended`, `runKeys.memAppended`).
+ * the batches are the run's own (`userHalfKey`, `producedHalfKey`: `mem-user-appended:<run>`, `mem-appended:<run>`).
  */
 export interface RunAppends { memory: Pick<Memory, 'retract'>; threadId: string }
 
 /**
- * The last thing an attempt of a run does: when the run was deleted while the attempt ran (its fence,
- * or its organization's purge since `baseline`), delete again what the attempt wrote — the turn it
- * appended to its thread (`appends`), then its records, by the same plan the deletion ran — and answer
- * true. Read AFTER the attempt's last write: that order is what makes the fence close everything the
- * attempt writes (erasure-fence.ts).
+ * The last thing an attempt of a run does: when the run was deleted while the attempt ran (its `erased` tombstone,
+ * its parent's, or its organization's purge since `baseline`), delete again what the attempt wrote — a run deleted
+ * through its parent is erased on the store with its own tombstone, then the window rows its calls ended, the turn it
+ * appended to its thread (`appends`) and its journal remainder go — and answer true. Read AFTER the attempt's last
+ * write: that order is what makes the fence close everything the attempt writes (erasure-fence.ts).
  *
  * The thread's messages are not the run's to delete otherwise (a purged run's turn stays in a live
  * thread, as retention needs it to); a FENCED attempt's are, because the run they answer was deleted
@@ -745,15 +499,20 @@ export async function settleErasedRun(
   baseline: ErasureBaseline | undefined,
   appends?: RunAppends,
 ): Promise<boolean> {
-  if (!(await runErasedSince(journal, runId, baseline))) return false;
-  await fenceThroughLineage(journal, runId, baseline);
+  const store = await scopeOf(journal, 'settleErasedRun').catch(unlessPortMissing(undefined));
+  const ended = store ? takeEndedWindows(store.store, store.at.orgId ?? '', runId) : [];
+  const cause = await erasureCause(journal, runId, baseline);
+  if (cause === undefined) return false;
+  // Deleted THROUGH its parent: the store erases it now, its own `erased` tombstone with its rows in one transaction.
+  // Its own deletion already wrote its tombstone with its rows; an organization's purge its mark — a tombstone written
+  // after it would land inside the purged organization, a record the next tenant of the id inherited.
+  if (cause === 'lineage') await fenceThroughLineage(journal, runId);
+  // THE PASS'S END (T-PEND): the window rows this run's calls ended are deleted with their late reports when its
+  // lineage is fenced — the erased run's call leaves no record on a window (W35m).
+  if (store && ended.length) await store.store.toolCalls.endWindowPass({ ...store.at, ended: ended.map((key) => ({ key, runId, ...(baseline?.lineage?.length ? { lineage: baseline.lineage } : {}) })) });
   if (appends?.memory.retract) {
-    for (const batch of [runKeys.memUserAppended(runId), runKeys.memAppended(runId)]) await appends.memory.retract(appends.threadId, batch);
+    for (const batch of [userHalfKey(runId), producedHalfKey(runId)]) await appends.memory.retract(appends.threadId, batch);
   }
-  // No fence of its own: the deletion it completes has already left its mark (the run's fence, or the
-  // organization's purge marker). Written here, after an organization's purge, it landed inside the
-  // purged partition — a record the next tenant of the id inherited.
-  await executePlan({ journal }, await planRun(journal, runId), { fence: false });
   return true;
 }
 
@@ -788,171 +547,67 @@ export async function planThread(target: DeleteTarget, threadId: string, opts: {
     const seen = new Set<string>();
     for (const r of runs) steps.push(...(await planRun(target.journal, r.runId, seen)));
   }
-  steps.push({ kind: 'thread-state', threadId });
   if (target.vectors) steps.push({ kind: 'thread-vectors', threadId });
-  if (target.memory) steps.push({ kind: 'thread-store', threadId });
-  steps.push({ kind: 'thread-records', threadId });
+  if (target.memory) steps.push({ kind: 'thread-store', threadId, ...(opts.allowInFlight ? { allowInFlight: true as const } : {}) });
   return steps;
 }
 
 /**
- * An organization's deletion, as steps (`ORGANIZATION_DEPENDENTS`): the marker, the partition in every
- * store, what it owns outside it, its records last. `records: false` for a second storage that holds
- * only data of the organization's (`purgeOrganization`'s `memory`), never its registration.
+ * An organization's deletion in the storage's HANDLES, as steps (`ORGANIZATION_DEPENDENTS`): the marker, the partition
+ * in every handle, what it owns outside it in the work handle. `records: false` for a second storage that holds only
+ * data of the organization's (`purgeOrganization`'s `memory`). The organization's rows on the store, the erasers and its
+ * registration are the store's "purge an organization" (`purgeOrganization`, retention.ts), not steps here.
  * Throws for an id `orgPrefix` refuses — before any step exists.
  */
 export function planOrganization(orgId: string, opts: { records?: boolean } = {}): DeleteStep[] {
   orgPrefix(orgId);
-  const steps: DeleteStep[] = [{ kind: 'org-marker', orgId }, { kind: 'org-partition', orgId }];
-  if (opts.records !== false) steps.push({ kind: 'org-owned', orgId }, { kind: 'org-records', orgId });
+  const steps: DeleteStep[] = [{ kind: 'org-marker', orgId }];
+  if (opts.records !== false) steps.push({ kind: 'org-owned', orgId });
   return steps;
 }
 
 // ── The executor ─────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Runs a plan, in its order, and returns the rows it deleted (journal records and documents).
- * `ownershipTrace`: before the plan's FIRST run goes, record whose thread it was (`purgeRun`'s option).
- * `fence: false`: write no fence for the runs (erasure-fence.ts) — retention's own sweeps, whose runs
- * have been idle for longer than the horizon after which a fence is swept anyway.
+ * Runs a plan, in its order, and returns the rows it deleted (journal records and documents). A run step is the
+ * run's journal remainder only: its rows, and the tombstone that fences its worker (erasure-fence.ts), are the
+ * store's, deleted and written by the store's own deletion of the run in one transaction.
  */
 export async function executePlan(
   target: DeleteTarget,
   steps: DeleteStep[],
-  opts: {
-    ownershipTrace?: string;
-    fence?: boolean;
-    /** When an organization's marker says it was purged (epoch ms). */
-    now?: number;
-    /** Filled with what each eraser removed, by its name. */
-    byEraser?: Record<string, number>;
-  } = {},
 ): Promise<number> {
   const journal = target.journal;
-  const del = requireDelete(journal);
+  // A store's journal holds no key (K34): its rows are the store's, deleted by the store's operations (purge, erasure).
   let total = 0;
   for (const step of steps) {
     switch (step.kind) {
-      case 'run': {
-        // FIRST, before anything of the run goes: a worker still running it reads this and stops, and
-        // deletes again what it wrote in between (erasure-fence.ts). Written last, a write of the worker
-        // that landed after the delete and before the fence would stay.
-        if (opts.fence !== false) await fenceRun(journal, step.runId);
-        if (opts.ownershipTrace === step.runId) await writeOwnershipTrace(journal, step.runId);
-        // What its usage was, read while its records are still there; subtracted once they are gone.
-        const usage = await usageToSubtract(journal, step.runId);
-        for (const key of step.mirrors) total += (await deleteExactKey(journal, key)) + (await deleteExactKey(journal, runKeys.lateOf(key)));
-        // The request's own window (`xreq:<runId>:args-…`), when this run started one: every record its
-        // tree deduped against — by owner, not by prefix: `xreq:a:args-` also starts the window of a run
-        // named `a:args-…`.
-        for (const family of RUN_DEPENDENTS.keyed) total += await deleteOwnKeyed(journal, family, step.runId);
-        // MEASURED, on both InMemoryJournal and SqliteStorage: `del('mem-appended:r-1')` also removed
-        // `mem-appended:r-10`. These keys end where the runId ends, so a prefix delete of one is a prefix
-        // delete of a neighbour's — the wfrun: boundary deleteExactKey was written for. The per-run metrics
-        // rows are top-level too, and their keys carry the runId — which for an owned job or trigger run
-        // is its owner's name (`job:~o~acme:ayse:…`). The aggregate counters stay.
-        for (const key of RUN_DEPENDENTS.exactKeys) total += await deleteExactKey(journal, key(step.runId));
-        // Its execution record and held-work shadows, in the platform journal every process shares: they
-        // name the run, and a sweep would otherwise find the record and try to continue a deleted run.
-        {
-          const root = (orgParentOf(journal) ?? journal) as Journal;
-          for (const k of RUN_DEPENDENTS.platformKeys(orgScopeOf(journal), step.runId)) total += await root.deletePrefix(k);
-        }
-        // The run's own records LAST: they are how a second attempt finds it (its `:input` lists it on its
-        // thread and its person, its keys answer `hasTrace` from its parent). Gone first, a deletion killed
-        // just after left its metrics rows behind for good — measured, dependents-model.test.ts P6.
-        total += await purgeOwnNamespace(journal, step.runId);
-        await subtractUsage(journal, usage);
+      case 'run':
+        // Nothing in the journal: a run's rows, window rows, execution columns and tombstone are the store's, deleted by
+        // the store's own deletion of the run (store/cancel). Nothing comes off the organization's usage (design B21).
         break;
-      }
-      case 'thread-state':
-        for (const ns of THREAD_NAMESPACES) total += await purgeThreadNamespace(journal, ns.prefix, step.threadId, ns.ownerOf);
-        total += await purgeTracesTo(journal, step.threadId);
-        break;
+      // On a store a thread is the store's: `purgeThread` and `purgeThreadState` (retention.ts) run the store's thread
+      // purge (A11, T-PUR); only the ports a caller hands in (`thread-vectors`, `thread-store`) run here.
       case 'thread-vectors':
         // By thread, not by owner: one indexed while the thread was anonymous has no owner label.
         total += await target.vectors!.delete!({ filter: { source: THREAD_DEPENDENTS.vectors.source, threadId: step.threadId } });
         break;
       case 'thread-store':
-        await target.memory!.deleteThread!(step.threadId);
-        break;
-      case 'thread-records':
-        // The owner record names a person, and with the thread gone it guards nothing — so it goes, and
-        // it goes LAST: until here it is what keeps everyone but the owner out of what is left.
-        // Exactly, not as a prefix: thread ids may contain ':', so `thread:x:owner` is a prefix of thread
-        // `x:owner:y`'s record — a prefix delete of x's took y's owner, and y stood ungated.
-        for (const key of THREAD_DEPENDENTS.records) total += await deleteExactKey(journal, key(step.threadId));
+        // The caller's `allowInFlight` reaches the port: a store's own handle runs the store's purge, which refuses a run in
+        // flight unless told.
+        if (step.allowInFlight) await target.memory!.deleteThread!(step.threadId, { allowInFlight: true });
+        else await target.memory!.deleteThread!(step.threadId);
         break;
       case 'org-marker':
-        // A fresh value each purge (`n`): a worker compares it with the one it started under.
-        await journal.put(ORGANIZATION_DEPENDENTS.marker(step.orgId), { at: opts.now ?? Date.now(), n: randomUUID() });
+        // A fresh value each purge (strictly later than the last): a worker compares it with the one it started under.
+        await ORGANIZATION_DEPENDENTS.marker(journal, step.orgId);
         break;
-      case 'org-partition': {
-        // The trailing ':' is the boundary: org 'acme' never reaches 'acme2' (`org:acme2:` does not start with `org:acme:`).
-        const prefix = orgPrefix(step.orgId);
-        const ns = prefix.slice(0, -1); // `org:acme`, the vector namespace withOrgStorage writes
-        total += await del(prefix);
-        // Its detached execution records and shadows live outside the partition, under the organization's scope.
-        for (const p of ORGANIZATION_DEPENDENTS.platformPrefixes) total += await del(p(step.orgId));
-        if (target.memory) total += await target.memory.deletePartition!(prefix);
-        if (target.vectors) total += await target.vectors.delete!({ namespace: ns, [VECTOR_PARTITION]: ns });
-        if (target.work) total += await target.work.deletePrefix!(prefix);
-        if (target.cache) total += await target.cache.deletePrefix!(prefix);
-        if (target.meta) total += await target.meta.deletePrefix!(prefix);
-        break;
-      }
       case 'org-owned': {
+        // The erasers' share runs inside the store's "purge an organization" (retention.ts `purgeOrganization`).
         if (target.work) total += await target.work.deleteIdPrefix!(ownedPrefix({ orgId: step.orgId }));
-        for (const e of target.erasers ?? []) {
-          const n = await e.eraseOrganization!(step.orgId);
-          if (opts.byEraser) opts.byEraser[e.name] = (opts.byEraser[e.name] ?? 0) + n;
-          total += n;
-        }
         break;
       }
-      case 'org-records':
-        // Exactly: `__org__:acme` is a prefix of `__org__:acme2`.
-        for (const key of ORGANIZATION_DEPENDENTS.records) total += await deleteExactKey(journal, key(step.orgId));
-        break;
     }
-  }
-  return total;
-}
-
-/** `resthr:<resourceId>:<threadId>` before a run goes — see purgeRun's `ownershipTrace`. */
-async function writeOwnershipTrace(journal: Journal, runId: string): Promise<void> {
-  // BEFORE the delete: `<runId>:input` is one of the keys about to go.
-  const input = await journal.get<{ resourceId?: string; threadId?: string }>(runKeys.input(runId)).catch(() => undefined);
-  if (input?.resourceId && input.threadId) {
-    await journal.put(ownershipTraceKey(input.resourceId, input.threadId), { at: Date.now() })
-      .catch(() => {}); // best-effort: a trace that cannot be written must not block the sweep
-  }
-}
-
-/**
- * The ownership traces pointing at a thread. Once its state is gone they identify nothing — and they
- * are not inert: `resthr:<resourceId>:<threadId>` names a person, so a dead pointer is a personal-data
- * record kept for no reason, which is the shape retention exists to remove.
- *
- * Measured before this existed: after `purgeThread('th-1')` the thread held zero keys and its trace was
- * still there. `sweepThreads` deletes through `purgeThread`, so every age-swept thread left one behind.
- *
- * Parsed rather than matched by suffix: a threadId can contain ':' ('tenant:7:chat'), so
- * `endsWith(':th-1')` would also hit `resthr:p:other:th-1`, whose thread is `other:th-1`. The
- * resourceId ends at the first ':' (it is escaped, `ownershipTraceKey`) and everything after it is the
- * threadId, colons and all. No `.catch`: this runs on the erasure path, where a swallowed error is a
- * silent half-deletion.
- */
-async function purgeTracesTo(journal: Journal, threadId: string): Promise<number> {
-  let total = 0;
-  const pre = ownershipTraceKey('', '').slice(0, -1); // 'resthr:'
-  for (const key of await journal.listKeys(pre)) {
-    const rest = key.slice(pre.length);
-    const cut = rest.indexOf(':');
-    if (cut < 0 || rest.slice(cut + 1) !== threadId) continue;
-    // deleteExactKey, not del: a key is a prefix too, and `resthr:p:th-1` would take
-    // `resthr:p:th-10` with it — another person's thread, erased by a name collision.
-    total += await deleteExactKey(journal, key);
   }
   return total;
 }

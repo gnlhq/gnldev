@@ -10,7 +10,7 @@
 // The existing hooks are not replaced. They win, field by field: a deployment that already answers
 // this question must not have its answer quietly taken over by a newer convenience.
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import type { Principal } from '@gnldev/auth';
+import { OpenAccessNotChosenError, type Principal } from '@gnldev/auth';
 import { createChatRoute } from '../src/chat-route.js';
 
 const subject = (id: string, orgId?: string): Principal => ({ kind: 'subject', id, roles: [], ...(orgId ? { orgId } : {}) });
@@ -46,7 +46,7 @@ afterEach(() => vi.restoreAllMocks());
 describe('chat route: the single `identify` hook', () => {
   it('hands the engine the caller the principal maps to — and seals the same one', async () => {
     const { gnl, seen } = spyGnl();
-    const app = createChatRoute({ gnl }, { identify: () => subject('ayse') });
+    const app = createChatRoute({ gnl }, { allowOpenAccess: true, identify: () => subject('ayse') });
     await post(app, { id: 'conv', runId: 'r1', messages: MSG });
     expect(seen[0]).toMatchObject({ resourceId: 'ayse', caller: { kind: 'user', id: 'ayse' } });
   });
@@ -56,7 +56,7 @@ describe('chat route: the single `identify` hook', () => {
     // is a function of the request, and nothing promises it is a pure one.
     let calls = 0;
     const { gnl } = spyGnl();
-    const app = createChatRoute({ gnl }, { identify: () => { calls++; return subject(`u${calls}`); } });
+    const app = createChatRoute({ gnl }, { allowOpenAccess: true, identify: () => { calls++; return subject(`u${calls}`); } });
     await post(app, { id: 'conv', runId: 'r1', messages: MSG });
     expect(calls).toBe(1);
   });
@@ -64,7 +64,7 @@ describe('chat route: the single `identify` hook', () => {
   it('receives the web Request, not the Hono context — an Express bridge has one and not the other', async () => {
     const { gnl } = spyGnl();
     let seenReq: unknown;
-    const app = createChatRoute({ gnl }, { identify: (req) => { seenReq = req; return subject(req.headers.get('x-user') ?? 'nobody'); } });
+    const app = createChatRoute({ gnl }, { allowOpenAccess: true, identify: (req) => { seenReq = req; return subject(req.headers.get('x-user') ?? 'nobody'); } });
     await post(app, { id: 'conv', runId: 'r1', messages: MSG }, { 'x-user': 'from-header' });
     expect(seenReq).toBeInstanceOf(Request);
   });
@@ -74,6 +74,7 @@ describe('chat route: the single `identify` hook', () => {
     const app = createChatRoute(
       { gnl },
       {
+        allowOpenAccess: true,
         identify: () => subject('from-identify'),
         resolveThreadId: () => 'from-resolver',
       },
@@ -84,37 +85,37 @@ describe('chat route: the single `identify` hook', () => {
 
   it('the removed `resolveResourceId` is refused at construction, not silently ignored', () => {
     const { gnl } = spyGnl();
-    expect(() => createChatRoute({ gnl }, { resolveResourceId: () => 'u' } as never)).toThrow(/resolveResourceId.*removed.*identify/s);
+    expect(() => createChatRoute({ gnl }, { allowOpenAccess: true, resolveResourceId: () => 'u' } as never)).toThrow(/resolveResourceId.*removed.*identify/s);
   });
 
   it('the replaced `identity` is refused at construction — it could not say "staff"', () => {
     const { gnl } = spyGnl();
-    expect(() => createChatRoute({ gnl }, { identity: () => ({ resourceId: 'u' }) } as never)).toThrow(/`identity` was replaced by `identify`/);
+    expect(() => createChatRoute({ gnl }, { allowOpenAccess: true, identity: () => ({ resourceId: 'u' }) } as never)).toThrow(/`identity` was replaced by `identify`/);
   });
 
   it('a user naming someone in the body names nobody — the body is read for an application only', async () => {
     const { gnl, seen } = spyGnl();
-    const app = createChatRoute({ gnl }, { identify: () => subject('mallory') });
+    const app = createChatRoute({ gnl }, { allowOpenAccess: true, identify: () => subject('mallory') });
     await post(app, { id: 'conv', runId: 'r1', resourceId: 'ayse', messages: MSG });
     expect(seen[0]).toMatchObject({ resourceId: 'mallory', caller: { kind: 'user', id: 'mallory' } });
   });
 
   it('an application is the user it names; naming nobody is a 400 and nothing runs', async () => {
     const { gnl, seen } = spyGnl();
-    const app = createChatRoute({ gnl }, { identify: () => ({ kind: 'application', id: 'backend', roles: [], orgId: 'acme' }) });
+    const app = createChatRoute({ gnl }, { allowOpenAccess: true, identify: () => ({ kind: 'application', id: 'backend', roles: [], orgId: 'acme' }) });
     const refused = await post(app, { id: 'conv', runId: 'r1', messages: MSG });
     expect(refused.status).toBe(400);
     expect(await refused.json()).toMatchObject({ error: expect.stringMatching(/resourceId is required/) });
     expect(seen).toHaveLength(0);
     // A prebuilt `{ gnl }` refuses an org-bound caller, so this one is org-free.
-    const app2 = createChatRoute({ gnl }, { identify: () => ({ kind: 'application', id: 'backend', roles: [] }) });
+    const app2 = createChatRoute({ gnl }, { allowOpenAccess: true, identify: () => ({ kind: 'application', id: 'backend', roles: [] }) });
     await post(app2, { id: 'conv', runId: 'r1', resourceId: 'ayse', messages: MSG });
     expect(seen[0]).toMatchObject({ resourceId: 'ayse', caller: { kind: 'user', id: 'ayse' } });
   });
 
   it('an operator is staff: sealed as staff, named nobody', async () => {
     const { gnl, seen } = spyGnl();
-    const app = createChatRoute({ gnl }, { identify: () => ({ kind: 'operator', id: 'ops', roles: ['admin'] }) });
+    const app = createChatRoute({ gnl }, { allowOpenAccess: true, identify: () => ({ kind: 'operator', id: 'ops', roles: ['admin'] }) });
     await post(app, { id: 'conv', runId: 'r1', resourceId: 'ayse', messages: MSG });
     expect(seen[0]).toMatchObject({ caller: { kind: 'staff' } });
     expect(seen[0]!.resourceId).toBeUndefined();
@@ -122,7 +123,7 @@ describe('chat route: the single `identify` hook', () => {
 
   it('an identify that answers nothing is unknown — closed, not staff', async () => {
     const { gnl, seen } = spyGnl();
-    const app = createChatRoute({ gnl }, { identify: () => undefined });
+    const app = createChatRoute({ gnl }, { allowOpenAccess: true, identify: () => undefined });
     await post(app, { id: 'conv', runId: 'r1', messages: MSG });
     expect(seen[0]!.resourceId).toBeUndefined();
     expect(seen[0]!.caller).toEqual({ kind: 'unknown' });
@@ -142,7 +143,7 @@ describe('chat route: the regime boundary', () => {
     // auth, and a `useChat` demo names nobody. So the derived string stays what it has been since
     // FAZ-1 — a raw id — and the first five minutes keep working.
     const { gnl, seen } = spyGnl();
-    const app = createChatRoute({ gnl }, { identify: () => undefined });
+    const app = createChatRoute({ gnl }, { allowOpenAccess: true, identify: () => undefined });
     await post(app, { id: 'conv', messages: MSG });
     expect(seen[0]!.runId, 'ham rejim: turun adı id olarak geçer').toBe('conv:m1');
     expect(seen[0]!.workKey, 'terfi YOK — adres yok').toBeUndefined();
@@ -150,7 +151,7 @@ describe('chat route: the regime boundary', () => {
 
   it('a NAMED subject promotes the same turn key — the only thing that moved is the address', async () => {
     const { gnl, seen } = spyGnl();
-    const app = createChatRoute({ gnl }, { identify: () => subject('u-ayse') });
+    const app = createChatRoute({ gnl }, { allowOpenAccess: true, identify: () => subject('u-ayse') });
     await post(app, { id: 'conv', messages: MSG });
     expect(seen[0]!.workKey).toBe('conv:m1');
     expect(seen[0]!.runId, 'kapıya AD verilir, id değil — ikisi birden asla').toBeUndefined();
@@ -170,7 +171,7 @@ describe('chat route: the regime boundary', () => {
     // truthiness checks that are actually load-bearing, and those are what the next reader has to
     // trust.
     const { gnl, seen } = spyGnl();
-    const app = createChatRoute({ gnl }, { identify: () => subject('') });
+    const app = createChatRoute({ gnl }, { allowOpenAccess: true, identify: () => subject('') });
     await post(app, { id: 'conv', messages: MSG });
     expect(seen[0]!.runId).toBe('conv:m1');
     expect(seen[0]!.workKey).toBeUndefined();
@@ -179,7 +180,7 @@ describe('chat route: the regime boundary', () => {
 
 });
 
-describe('chat route: production without any way to name a caller', () => {
+describe('chat route: without any way to name a caller (every environment)', () => {
   const withEnv = (value: string | undefined, fn: () => void) => {
     const prev = process.env.NODE_ENV;
     process.env.NODE_ENV = value;
@@ -190,21 +191,25 @@ describe('chat route: production without any way to name a caller', () => {
     // It used to warn and serve: with no identity every caller ran the model and left an ownerless
     // run, which (since ownerless records are staff's) no user could even see afterwards.
     const { gnl } = spyGnl();
-    withEnv('production', () => {
-      expect(() => createChatRoute({ gnl })).toThrow(/no `identify` in production.*surfaces: \[chatSurface\(\)\]/s);
-    });
+    // K-8: in EVERY environment — the old rule fired only under the exact string `production`.
+    for (const env of ['production', 'Production', 'staging', undefined, '']) {
+      withEnv(env, () => {
+        expect(() => createChatRoute({ gnl }, {})).toThrow(OpenAccessNotChosenError);
+        expect(() => createChatRoute({ gnl }, {})).toThrow(/`identify`.*allowOpenAccess: true.*surfaces: \[chatSurface\(\)\]/s);
+      });
+    }
   });
 
   it('an explicit `identify: () => undefined` is the way to say "no per-user identity here"', () => {
     const { gnl } = spyGnl();
-    withEnv('production', () => { expect(() => createChatRoute({ gnl }, { identify: () => undefined })).not.toThrow(); });
+    withEnv('production', () => { expect(() => createChatRoute({ gnl }, { allowOpenAccess: true, identify: () => undefined })).not.toThrow(); });
   });
 
   it('stays silent when `identify` is present', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { gnl } = spyGnl();
     withEnv('production', () => {
-      createChatRoute({ gnl }, { identify: () => subject('u') });
+      createChatRoute({ gnl }, { allowOpenAccess: true, identify: () => subject('u') });
     });
     expect(warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes('ownerless'))).toEqual([]);
   });
@@ -212,7 +217,7 @@ describe('chat route: production without any way to name a caller', () => {
   it('stays silent outside production — development is where you have not wired auth yet', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const { gnl } = spyGnl();
-    withEnv('development', () => { createChatRoute({ gnl }); });
+    withEnv('development', () => { createChatRoute({ gnl }, { allowOpenAccess: true }); });
     expect(warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes('ownerless'))).toEqual([]);
   });
 });

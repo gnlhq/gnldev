@@ -11,27 +11,23 @@
 import { describe, it, expect } from 'vitest';
 import { PostgresStorage } from '../src/postgres-storage.js';
 
-/** A pool that serves startup normally and then fails one way on demand. */
+/**
+ * A pool whose probes answer (`SHOW max_connections`, the collation probe) and whose `connect` fails one way on demand:
+ * every store statement runs on a connection lent by `connect`, so the store's first transaction (its schema, at
+ * `init()`) meets the refusal. (A pool without `connect` is refused at construction.)
+ */
 function poolThatFails(failure: (() => never) | undefined, opts: { max?: number; serverMax?: string } = {}) {
   const rows = (sql: string) => {
     if (/max_connections/i.test(sql)) return [{ max_connections: opts.serverMax ?? '100' }];
     if (/byte_ordered/i.test(sql)) return [{ byte_ordered: true }];
     return [];
   };
-  let ready = false;
   return {
     options: { max: opts.max ?? 10 },
-    async query(sql: string) {
-      // Startup (DDL + probes) always succeeds; the failure is armed only afterwards, so the test
-      // exercises the query path rather than the migration. The budget probe (`SHOW max_connections`)
-      // is the LAST thing ensureReady does — arming before it ran left `connectionBudget` unset and the
-      // advice silently absent, which is exactly the failure this test exists to catch.
-      if (!ready) {
-        if (/max_connections/i.test(sql)) ready = true;
-        return { rows: rows(sql), rowCount: rows(sql).length };
-      }
+    async query(sql: string) { return { rows: rows(sql), rowCount: rows(sql).length }; },
+    async connect() {
       if (failure) failure();
-      return { rows: [], rowCount: 0 };
+      throw new Error('this pool has no connection to lend');
     },
   } as never;
 }
@@ -45,9 +41,9 @@ const tooManyClients = () => {
 describe('PostgresStorage: a connection refusal explains itself', () => {
   it('names the budget arithmetic and keeps the original error as `cause`', async () => {
     const st = new PostgresStorage({ pool: poolThatFails(tooManyClients, { max: 10, serverMax: '100' }) });
-    await expect(st.runs.get('anything')).rejects.toThrow(/too many clients/);
+    await expect(st.init()).rejects.toThrow(/too many clients/);
 
-    const err = await st.runs.get('anything').catch((e: unknown) => e as Error);
+    const err = await st.init().catch((e: unknown) => e as Error);
     // The operator needs three facts: what this process reserves, what the server allows, and the
     // product they must stay under. Without the last one the message is just a restatement.
     expect(err.message).toMatch(/reserves up to 10/);
@@ -61,7 +57,7 @@ describe('PostgresStorage: a connection refusal explains itself', () => {
 
   it('scales the advice to the pool it was actually given', async () => {
     const st = new PostgresStorage({ pool: poolThatFails(tooManyClients, { max: 4, serverMax: '500' }) });
-    const err = await st.runs.get('anything').catch((e: unknown) => e as Error);
+    const err = await st.init().catch((e: unknown) => e as Error);
     expect(err.message).toMatch(/reserves up to 4/);
     expect(err.message).toMatch(/under 480/);
     expect(err.message).toMatch(/120 process/);   // (500 - 20) / 4
@@ -70,7 +66,7 @@ describe('PostgresStorage: a connection refusal explains itself', () => {
   it('leaves every other error exactly as it was', async () => {
     const boom = () => { throw new Error('relation "gnl_run_journal" does not exist'); };
     const st = new PostgresStorage({ pool: poolThatFails(boom) });
-    const err = await st.runs.get('anything').catch((e: unknown) => e as Error);
+    const err = await st.init().catch((e: unknown) => e as Error);
     // No wrapping, no advice, no cause chain — a schema error must not be dressed up as a capacity one.
     expect(err.message).toBe('relation "gnl_run_journal" does not exist');
     expect(err.cause).toBeUndefined();

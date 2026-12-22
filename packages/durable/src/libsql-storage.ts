@@ -16,9 +16,9 @@
 //   once).
 //
 // `libsql` is an optional peer dependency: a node:sqlite user installs no native binary for it.
-import { requireOptionalPeer } from './optional-peer.js';
 import { refuseUnknownNames, optionNames } from '@gnldev/options';
 import { SqliteStorage } from './sqlite-storage.js';
+import { libsqlDriver } from './store/sql-dialect/sqlite.js';
 import type { ProcessLiveness } from './process-liveness.js';
 
 /**
@@ -43,15 +43,6 @@ const REPLICA_REFUSED =
 const REMOTE_REFUSED = (what: string) =>
   `@gnldev/durable: LibsqlStorage opens a local libSQL file, not a remote database (${what}). A remote libSQL server has no session a process holds, so another process's liveness could only be told by a lease — and a live process that stalled past it would be taken over, running a side effect twice (measured). Use a local file, or PostgresStorage for a database several hosts share.`;
 
-/** The libSQL driver, loaded when a store is made: it is an optional peer dependency. */
-function libsqlDriver(): new (path: string) => unknown {
-  try {
-    return requireOptionalPeer<new (path: string) => unknown>('libsql');
-  } catch (e) {
-    throw new Error("@gnldev/durable: LibsqlStorage needs the `libsql` package — install it beside @gnldev/durable (`npm i libsql`).", { cause: e });
-  }
-}
-
 /** The arguments refused before anything is opened, so a refused store leaves nothing on disk. */
 function refuseWhatCannotBeKept(path: string, opts: LibsqlStorageOptions): void {
   const given = opts as Record<string, unknown>;
@@ -68,11 +59,11 @@ function refuseWhatCannotBeKept(path: string, opts: LibsqlStorageOptions): void 
 export class LibsqlStorage extends SqliteStorage {
   constructor(path = ':memory:', opts: LibsqlStorageOptions = {}) {
     refuseWhatCannotBeKept(path, opts);
+    // The driver is loaded where the store is made: without the `libsql` package the constructor says so.
+    libsqlDriver();
     super(path, opts.liveness ? { liveness: opts.liveness } : {});
   }
 
-  protected override openDatabase(path: string): unknown {
-    const Database = libsqlDriver();
-    return new Database(path);
-  }
+  /** The store's tables in this file are read and written by the libSQL driver. */
+  protected override sqliteDriver(): 'libsql' { return 'libsql'; }
 }

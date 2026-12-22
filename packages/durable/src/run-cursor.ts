@@ -1,4 +1,7 @@
 import type { RunSummary, RunStatus } from './journal.js';
+import type { RunOrder } from './contract/journal.js';
+export type { RunOrder } from './contract/journal.js';
+
 
 /**
  * Where a run listing stopped: the last run a page handed out — never a row number.
@@ -29,9 +32,6 @@ export interface RunPosition {
   next?: string;
   seen: number;
 }
-
-/** Which end a listing starts from. Ascending is the order runs were created in. */
-export type RunOrder = 'asc' | 'desc';
 
 // r1:<at>:<seen>:<length of runId>:<runId><next> — run ids may hold any character, so the first is
 // measured rather than delimited.
@@ -92,6 +92,35 @@ export function matchesRunFilter(r: RunSummary, q: RunFilter | undefined): boole
     && (q?.threadId ? r.threadId === q.threadId : true)
     && (q?.runIdPrefix ? r.runId.startsWith(q.runIdPrefix) : true)
     && (q?.workKey ? r.workKey === q.workKey : true) && (q?.topLevel ? !r.parentRunId : true);
+}
+
+const ALL_STATUSES: readonly RunStatus[] = ['completed', 'suspended', 'failed', 'running', 'canceled', 'pending'];
+
+/** The statuses a filter admits (`status` and `statuses` both apply); undefined for no status filter. */
+function admitted(q: { status?: RunStatus; statuses?: readonly RunStatus[] } | undefined): RunStatus[] | undefined {
+  if (q?.status === undefined && q?.statuses === undefined) return undefined;
+  return ALL_STATUSES.filter((x) => (q.status === undefined || x === q.status) && (q.statuses === undefined || q.statuses.includes(x)));
+}
+
+/** Whether a status filter admits 'suspended': then a journal 'running' run may be one, and the store tells. */
+export function admitsSuspended(q: { status?: RunStatus; statuses?: readonly RunStatus[] } | undefined): boolean {
+  return admitted(q)?.includes('suspended') === true;
+}
+
+/** Whether the store may change which side of this status filter a journal 'running' run falls on ('running' <-> 'suspended'). */
+export function storeDecidesStatus(q: { status?: RunStatus; statuses?: readonly RunStatus[] } | undefined): boolean {
+  const a = admitted(q);
+  return a !== undefined && (a.includes('suspended') || a.includes('running'));
+}
+
+/**
+ * The status filter the journal's own status column can answer when the store may turn a 'running' run 'suspended': the
+ * filter with 'running' admitted wherever 'suspended' is. The page is then decided per run, over the joined summary.
+ */
+export function journalStatusQuery<Q extends { status?: RunStatus; statuses?: readonly RunStatus[] }>(q: Q | undefined): Q | undefined {
+  if (!q || !admitsSuspended(q)) return q;
+  const { status: _status, ...rest } = q;
+  return { ...rest, statuses: [...new Set<RunStatus>([...admitted(q)!, 'running'])] } as unknown as Q;
 }
 
 /**
@@ -210,11 +239,17 @@ export async function keysetRunPage(
    * filter like `agent`: exact, and paid for by reading the rest.
    */
   runIdRange?: (prefix: string, from: number) => { where: string; params: unknown[] },
+  /**
+   * What the store holds about the rows read (`withStoreFacts`): their summaries with the store's agent, parent and
+   * "suspended" put in, BEFORE any filter decides them — so a status filter that admits 'suspended' (read from the journal
+   * column widened to 'running', `journalStatusQuery`), `agent` and `topLevel` are decided over the joined rows.
+   */
+  join?: (rows: RunSummary[]) => Promise<RunSummary[]>,
 ): Promise<{ items: RunSummary[]; nextCursor?: string }> {
   const limit = q?.limit ?? 50;
   const desc = q?.order === 'desc';
   const pos = decodeRunCursor(q?.cursor);
-  const unindexed = !!(q?.agent || q?.resourceId || q?.threadId || q?.workKey || q?.topLevel || (q?.runIdPrefix && !runIdRange));
+  const unindexed = !!(q?.agent || q?.resourceId || q?.threadId || q?.workKey || q?.topLevel || (q?.runIdPrefix && !runIdRange) || (join && storeDecidesStatus(q)));
   // One column is read by index; with both filters given the other is decided per row, like any filter.
   const rel: RunRelationRead | undefined = !relations ? undefined
     : q?.resourceId ? { column: 'resource_id', value: q.resourceId }
@@ -263,8 +298,12 @@ export async function keysetRunPage(
       conds.push(r.where);
       params.push(...r.params);
     }
-    const rows = await read(conds.length ? ` WHERE ${conds.join(' AND ')}` : '', params, desc ? 'DESC' : 'ASC', take, skipRows, rel);
+    let rows = await read(conds.length ? ` WHERE ${conds.join(' AND ')}` : '', params, desc ? 'DESC' : 'ASC', take, skipRows, rel);
     skipRows = 0;
+    if (join) {
+      const joined = await join(rows.map((r) => r.summary));
+      rows = rows.map((r, i) => ({ ...r, summary: joined[i]! }));
+    }
     for (const row of rows) {
       after = { at: row.at, runId: row.summary.runId };
       if (unindexed && !matchesRunFilter(row.summary, q)) continue;
@@ -289,7 +328,7 @@ export async function keysetRunPage(
  * in creation order, `gnl_runs_status` by status), so finding them reads those rows and not the other
  * million.
  */
-export const OPEN_RUN_STATUSES: readonly RunStatus[] = ['canceled', 'suspended', 'failed', 'running'];
+export const OPEN_RUN_STATUSES: readonly RunStatus[] = ['canceled', 'suspended', 'failed', 'running', 'pending'];
 
 /**
  * The partial indexes' predicate, word for word. A query reaches a partial index only when the planner

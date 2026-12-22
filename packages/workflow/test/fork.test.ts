@@ -4,18 +4,11 @@
 // missing was only the copy that makes a second timeline: replay the recorded prefix under a fresh
 // runId, execute for real from the chosen step on.
 import { describe, it, expect } from 'vitest';
-import { workflow, step, forkWorkflowRun, type JournalLike } from '../src/index.js';
+import { workflow, step, forkWorkflowRun, getWorkflowRunStatus } from '../src/index.js';
+import { InMemoryJournal } from '../../durable/src/index.js';
 
-function memJournal(): JournalLike & { dump(): Map<string, unknown> } {
-  const m = new Map<string, unknown>();
-  return {
-    get: async (k) => m.get(k) as any,
-    put: async (k, v) => { m.set(k, v); },
-    putIfAbsent: async (k, v) => (m.has(k) ? false : (m.set(k, v), true)),
-    listKeys: async (p) => [...m.keys()].filter((k) => k.startsWith(p)),
-    dump: () => m,
-  };
-}
+// The store-made journal: the fork and its source are the store's rows of the runs.
+const memJournal = () => new InMemoryJournal();
 
 /** Three steps that count their own executions, so "replayed" vs "re-run" is observable. */
 function build(counts: Record<string, number>, opts: { flaky?: boolean } = {}) {
@@ -72,7 +65,8 @@ describe('forking a workflow run', () => {
     await wf.run({ orderId: '2' }, { runId: 'b', journal });
 
     await expect(forkWorkflowRun(journal, wf, 'a', 'decide', 'b'))
-      .rejects.toThrow(/already has (?:a workflow run|step records)/);
+      // CHANGELOG (Changed, BREAKING): "destination run '<id>' already holds workflow state; fork into a fresh runId."
+      .rejects.toThrow(/destination run '[^']+' already holds workflow state; fork into a fresh runId\./);
   });
 
   it('writes a registry record that says where the fork came from', async () => {
@@ -82,7 +76,7 @@ describe('forking a workflow run', () => {
     await wf.run({ orderId: '1' }, { runId: 'src', journal });
     await forkWorkflowRun(journal, wf, 'src', 'notify', 'f1');
 
-    expect(await journal.get('wfrun:f1')).toMatchObject({
+    expect(await getWorkflowRunStatus(journal, 'f1')).toMatchObject({
       status: 'forked', forkedFrom: { runId: 'src', fromStepId: 'notify' },
     });
   });

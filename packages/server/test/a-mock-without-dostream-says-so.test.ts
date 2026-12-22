@@ -16,7 +16,7 @@ const generateOnly: any = new MockLanguageModelV4({
 
 describe('a model missing the method GNL calls', () => {
   it('POST /agents/:name/run names the model, the method and the way out', async () => {
-    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: generateOnly } } }) as any;
+    const api = createRestApi({ journal: new InMemoryJournal(), agents: { a: { model: generateOnly } } }, { allowOpenAccess: true }) as any;
     const res = await call(api, '/agents/a/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId: 'r1', prompt: 'hi' }) });
     const { error } = await res.json();
     expect(error).toContain("'my-mock'");

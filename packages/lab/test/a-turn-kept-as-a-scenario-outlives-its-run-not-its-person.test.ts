@@ -4,7 +4,7 @@
 import { describe, it, expect } from 'vitest';
 import { tool } from 'ai';
 import { z } from 'zod';
-import { runDurable, gnlTool, InMemoryJournal, purgeRun, purgeResource, personRecordPrefix } from '@gnldev/durable';
+import { runDurable, gnlTool, InMemoryJournal, purgeRun, purgeResource, recordsOf } from '@gnldev/durable';
 import { createMockModel } from '../../durable/test/mock.js';
 import { scenarioOfRun, saveScenario, listScenarios, deleteScenario, updateScenario, runScenarios, scenarioKey } from '../src/index.js';
 
@@ -46,7 +46,10 @@ describe('a turn kept as a scenario outlives its run, not its person', () => {
       overrides: [{ toolName: 'lookup', args: {}, output: { address: 'Ankara' } }],
     }));
     expect(s.owner).toBe('ayse');
-    expect(scenarioKey(s).startsWith(personRecordPrefix('ayse'))).toBe(true);
+    // kept under the person (a person's record), not as an organization record
+    expect(scenarioKey(s)).toBe(`shop:${s.id}`);
+    expect((await recordsOf(journal, 'test').getPersonRecord<{ id: string }>('ayse', 'lab:scenario', scenarioKey(s)))?.id).toBe(s.id);
+    expect(await recordsOf(journal, 'test').getRecord('lab:scenario', scenarioKey(s))).toBeUndefined();
     expect(s.results).toEqual([{ toolName: 'lookup', args: {}, output: { address: 'Ankara' } }, { toolName: 'createOrder', args: { address: 'Izmir' }, output: { ok: true } }]);
     await purgeRun(journal as any, 'r1');
     expect(await listScenarios(journal, 'shop')).toHaveLength(1);
@@ -86,7 +89,10 @@ describe('a turn kept as a scenario outlives its run, not its person', () => {
     const journal = await recorded();
     const s = await saveScenario(journal, await scenarioOfRun({ journal, runId: 'r1', agent: 'shop', title: 'scheduled', by: 'x', expect: ANKARA }));
     expect(s.owner).toBeUndefined();
-    expect(scenarioKey(s).startsWith('__lab__:scenario:shop:')).toBe(true);
+    // kept under the agent (an organization record), not under a person
+    expect(scenarioKey(s)).toBe(`shop:${s.id}`);
+    expect((await recordsOf(journal, 'test').getRecord<{ id: string }>('lab:scenario', scenarioKey(s)))?.value.id).toBe(s.id);
+    expect(await recordsOf(journal, 'test').listPersonRecords('lab:scenario')).toEqual([]);
     expect(await listScenarios(journal, 'shop')).toHaveLength(1);
     expect(await listScenarios(journal, 'billing')).toHaveLength(0);
     await deleteScenario(journal, s);

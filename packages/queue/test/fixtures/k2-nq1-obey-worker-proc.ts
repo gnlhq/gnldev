@@ -21,7 +21,7 @@ const worker = createWorker(storage, {
   },
 }, { owner: name, ttlMs: Number(ttl), pollMs: 20, backoff: false });
 
-const allDone = async () => (await listJobs(storage.work!)).items.every((j) => j.status !== 'pending' && j.status !== 'in-doubt');
+const allDone = async () => (await listJobs(storage.work!)).items.every((j) => j.status === 'done' || j.status === 'failed' || j.status === 'cancelled');
 worker.start();
 const deadline = Date.now() + 90_000;
 while (Date.now() < deadline) {

@@ -13,6 +13,9 @@
 // lock and the caller's own lock are THE SAME KEY (`<runId>:lock`), so a caller holding a lock on the
 // runId it is about to run locks the run out of its own execution. The owner field is what tells the
 // two apart — a `critical-wf-*` owner means the run got in, a foreign owner means it never did.
+//
+// The lock is the store's `run_holds` row of kind `lock` now (0.18: the journal record `<runId>:lock`), and a released
+// lock's row is DELETED (0.18 kept it with `expires: 0`). So the owner is read while the lock is held.
 import { describe, it, expect } from 'vitest';
 import { newDb } from 'pg-mem';
 import { InMemoryJournal } from '../src/journal.js';
@@ -22,29 +25,28 @@ import { acquireRunLock } from '../src/run-lock.js';
 import { RunBusyError } from '../src/errors.js';
 import { claimRunOwner, UNKNOWN } from '../src/run-identity.js';
 import { composerMark } from '../src/run-id-grammar.js';
+import { runLockRow } from './fixtures/run-lock-row.js';
 
-interface LockRecord { owner: string; expires: number; token: string }
-const lockOf = (j: InMemoryJournal, runId: string) => j.get<LockRecord>(`${runId}:lock`);
+const lockOf = (j: unknown, runId: string) => runLockRow(j, runId);
 
 const wfOf = (run: (input: unknown) => Promise<unknown>) => ({ run, build: () => [] });
 
 describe('critical workflow run-lock — what the record says afterwards', () => {
   it('a step that THROWS still frees the lock, and the owner it leaves behind is the run itself', async () => {
     const journal = new InMemoryJournal();
+    const heldBy: Array<string | undefined> = [];
     const gnl = createGnl({
       journal,
       preset: 'critical',
-      workflows: { w: wfOf(async () => { throw new Error('gerçek hata'); }) as any },
+      workflows: { w: wfOf(async () => { heldBy.push((await lockOf(journal, 'thr1'))?.owner); throw new Error('gerçek hata'); }) as any },
     });
 
     await expect(gnl.runWorkflow('w', { a: 1 }, { runId: 'thr1' })).rejects.toThrow('gerçek hata');
 
-    // registry.ts's finally releases the lock even on the throw path (release = expires pushed into
-    // the past, the journal has no delete). Both halves matter to the live finding: `expires: 0` is
-    // what a released lock LOOKS like, and `critical-wf-*` is the proof that this run actually got in.
-    const rec = await lockOf(journal, 'thr1');
-    expect(rec?.expires).toBe(0);
-    expect(rec?.owner).toMatch(/^critical-wf-/);
+    // While the body ran, the lock was the run's own: `critical-wf-*` is the proof that this run actually got in.
+    expect(heldBy[0]).toMatch(/^critical-wf-/);
+    // registry.ts's finally releases the lock even on the throw path: the row is gone.
+    expect(await lockOf(journal, 'thr1')).toBeUndefined();
     // And the freed lock is genuinely reusable — a retry of the same runId is not blocked by it.
     await expect(gnl.runWorkflow('w', { a: 1 }, { runId: 'thr1' })).rejects.toThrow('gerçek hata');
   });
@@ -70,54 +72,46 @@ describe('critical workflow run-lock — what the record says afterwards', () =>
     expect((err as { atLockAcquisition?: boolean }).atLockAcquisition).toBe(true);
     expect(bodyRuns).toBe(0); // not one step ran — the live symptom, exactly
 
-    // THE FINGERPRINT. The lock the run refused on is the caller's own, and after the caller releases
-    // it the record reads `{owner: 'sched-…', expires: 0}` — released, foreign owner. That pairing is
-    // the whole diagnosis: had the workflow ever acquired, the last writer would be `critical-wf-*`.
-    await outer!.release();
+    // THE FINGERPRINT. The lock the run refused on is the caller's own: its row names the foreign owner
+    // with the caller's token. Had the workflow ever acquired, the holder would be `critical-wf-*`.
     const rec = await lockOf(journal, 'sched:saglik-5dk:0');
-    expect(rec).toEqual({ owner: 'sched-lui6tf', expires: 0, token: expect.any(String) });
+    expect(rec).toMatchObject({ owner: 'sched-lui6tf', token: outer!.token });
     expect(rec?.owner).not.toMatch(/^critical-wf-/);
+    await outer!.release();
+    expect(await lockOf(journal, 'sched:saglik-5dk:0')).toBeUndefined();
 
     // Nothing is wrong with the lock itself: once the caller is out of the way the run goes through.
     await expect(gnl.runWorkflow('w', {}, { runId: 'sched:saglik-5dk:0' })).resolves.toBeTruthy();
     expect(bodyRuns).toBe(1);
   });
 
-  it('a released (expires: 0) record is taken over — in memory AND over real SQL', async () => {
-    // The rival explanation for the live finding: the takeover CAS silently losing, so a released
-    // lock keeps refusing. `putIfMatch` on Postgres compares the SERIALISED bytes of a TEXT column
-    // (`WHERE value = $4`), which is exactly the kind of comparison that can go wrong on a get →
-    // re-serialise round trip. Measured on both adapters rather than argued.
+  it('a released lock is taken again — in memory AND over real SQL', async () => {
+    // The rival explanation for the live finding: a released lock that keeps refusing. A release deletes the lock's
+    // row (by its token), so the next acquisition is a plain insert. Measured on both stores rather than argued.
     const mem = new InMemoryJournal();
     const first = await acquireRunLock(mem, 'r1', 'a', 60_000);
     await first!.release();
-    expect((await lockOf(mem, 'r1'))?.expires).toBe(0);
+    expect(await lockOf(mem, 'r1')).toBeUndefined();
     const second = await acquireRunLock(mem, 'r1', 'b', 60_000);
     expect(second?.owner).toBe('b');
     // The superseded handle can no longer touch the new owner's lock (fencing).
     await first!.release();
     expect((await lockOf(mem, 'r1'))?.owner).toBe('b');
-    expect((await lockOf(mem, 'r1'))?.expires).toBeGreaterThan(0);
+    expect((await lockOf(mem, 'r1'))?.expiresMs).toBeGreaterThan(Date.now());
 
-    // SQLite rather than pg-mem, and the reason is worth writing down because the obvious choice is
-    // wrong: pg-mem does NOT implement `ON CONFLICT DO NOTHING` faithfully — it reports rowCount 1 and
-    // even returns a RETURNING row for a conflicting insert (measured below). `putIfAbsent` therefore
-    // always answers "I claimed it" there, so `acquireRunLock` never reaches its takeover branch at all
-    // and a takeover test on pg-mem passes without testing anything. SQLite's ON CONFLICT is faithful
-    // and its journal stores the same PLAIN serialize() TEXT as Postgres, so the byte-exact
-    // `WHERE value = ?` comparison this test is really about is the identical one.
+    // The bundled SQLite store, a separate database from the in-memory journal's (pg-mem is no substrate for this: the
+    // last test below measures its ON CONFLICT DO NOTHING claiming a row it did not write).
     const storage = new SqliteStorage(':memory:');
     try {
       const sql = storage.runs;
-      expect(typeof sql.putIfMatch).toBe('function'); // otherwise this test proves nothing
       const p1 = await acquireRunLock(sql, 'r1', 'a', 60_000);
       await p1!.release();
-      expect((await sql.get<LockRecord>('r1:lock'))?.expires).toBe(0);
+      expect(await lockOf(sql, 'r1')).toBeUndefined();
       const p2 = await acquireRunLock(sql, 'r1', 'b', 60_000);
-      expect(p2?.owner).toBe('b'); // the CAS takeover really lands over SQL
-      const after = await sql.get<LockRecord>('r1:lock');
+      expect(p2?.owner).toBe('b'); // the lock really is taken again over SQL
+      const after = await lockOf(sql, 'r1');
       expect(after?.owner).toBe('b');
-      expect(after?.expires).toBeGreaterThan(0);
+      expect(after?.expiresMs).toBeGreaterThan(Date.now());
     } finally {
       await storage.close?.();
     }

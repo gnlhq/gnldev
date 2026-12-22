@@ -15,7 +15,7 @@
 // Running a model the shipped table has never heard of means pricing it, or maxCostUsd cannot fire at
 // any threshold — so those ids exist already and stay current without a second place to edit.
 import { describe, it, expect, afterEach } from 'vitest';
-import { InMemoryJournal, registerModelProvider, PRICING_KEY } from '@gnldev/durable';
+import { InMemoryJournal, registerModelProvider, writePricing } from '@gnldev/durable';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
 
@@ -28,7 +28,7 @@ const providers = async (app: unknown) =>
 describe('GET /model-providers', () => {
   it('reports the built-in prefixes', async () => {
     const journal = new InMemoryJournal();
-    const body = await providers(createStudioApi({ reader: journal }));
+    const body = await providers(createStudioApi({ allowOpenAccess: true, reader: journal }));
     expect(body.providers).toEqual(expect.arrayContaining(['openai', 'anthropic', 'google', 'mistral']));
   });
 
@@ -36,12 +36,13 @@ describe('GET /model-providers', () => {
     // The symptom this endpoint exists for: the router learns `nvidia/`, and until now nothing in the
     // UI could say so.
     cleanup.push(registerModelProvider('nvidia', () => ({})));
-    const body = await providers(createStudioApi({ reader: new InMemoryJournal() }));
+    const body = await providers(createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() }));
     expect(body.providers, 'a registered provider was invisible to the UI').toContain('nvidia');
   });
 
   it('offers the models a host configured', async () => {
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       modelSuggestions: ['together/qwen-72b'],
     } as never);
@@ -52,22 +53,22 @@ describe('GET /model-providers', () => {
     // Adding a model to the box is then something a user does with `gnl pricing set` or the Studio
     // pricing page — surfaces that already exist and that they have to use anyway.
     const journal = new InMemoryJournal();
-    await journal.put(PRICING_KEY, { models: { 'nvidia/llama-3.3-70b': { inputPer1M: 0.2, outputPer1M: 0.6 } } });
-    const body = await providers(createStudioApi({ reader: journal }));
+    await writePricing(journal, { version: 1, models: { 'nvidia/llama-3.3-70b': { inputPer1M: 0.2, outputPer1M: 0.6 } } });
+    const body = await providers(createStudioApi({ allowOpenAccess: true, reader: journal }));
     expect(body.models, 'a priced model did not reach the suggestion list').toContain('nvidia/llama-3.3-70b');
   });
 
   it('does not repeat an id that arrives from both places', async () => {
     const journal = new InMemoryJournal();
-    await journal.put(PRICING_KEY, { models: { 'x/y': { inputPer1M: 1, outputPer1M: 1 } } });
-    const app = createStudioApi({ reader: journal, modelSuggestions: ['x/y'] } as never);
+    await writePricing(journal, { version: 1, models: { 'x/y': { inputPer1M: 1, outputPer1M: 1 } } });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal, modelSuggestions: ['x/y'] } as never);
     expect((await providers(app)).models.filter((m) => m === 'x/y')).toHaveLength(1);
   });
 
   it('answers with an empty list rather than failing when nothing is configured', async () => {
     // The Playground renders before any of this is set up, so an empty deployment must still get a
     // usable response — the UI keeps its own offline defaults for exactly that moment.
-    const body = await providers(createStudioApi({ reader: new InMemoryJournal() }));
+    const body = await providers(createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() }));
     expect(body.models).toEqual([]);
     expect(body.providers.length).toBeGreaterThan(0);
   });

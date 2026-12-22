@@ -14,6 +14,8 @@
 // fingerprint of message content kept beside the messages would only be one more copy of personal data.
 import { argsHash } from './hash.js';
 import { runKeys, type Journal } from './journal.js';
+import { scopeOf } from './store-scope.js';
+import { turnOfLayout } from './store/admission/rules.js';
 
 export type Span = [start: number, end: number];
 export type LayoutPart = 'observations' | 'recall' | 'recent' | 'incoming';
@@ -337,11 +339,14 @@ export function readMemoryLayout(rec: unknown, inputLength?: number, inputToken?
 }
 
 /** `readMemoryLayout` over a run's own records: its `:memctx`, checked against its frozen `:input`. */
-export async function readRunMemoryLayout(journal: Pick<Journal, 'get'>, runId: string): Promise<MemoryLayoutReading> {
-  const [rec, input] = await Promise.all([journal.get(runKeys.memoryContext(runId)), journal.get<{ messages?: unknown; turn?: { token?: unknown } }>(runKeys.input(runId))]);
-  const msgs = input?.messages;
-  const token = input?.turn?.token;
-  return readMemoryLayout(rec, Array.isArray(msgs) ? msgs.length : 0, typeof token === 'string' ? token : undefined);
+export async function readRunMemoryLayout(journal: object, runId: string): Promise<MemoryLayoutReading> {
+  // The store's frozen request (B3): `run_details.memory_layout` (today's `:memctx`) and `input`; the turn's token is
+  // the layout's own (§9g.1 (1): `turn` is an expression over `memory_layout`).
+  const s = await scopeOf(journal, 'readRunMemoryLayout');
+  const f = await s.store.admission.readFrozenRequest({ ...s.at, runId });
+  const msgs = f?.input?.messages;
+  const token = turnOfLayout(f?.memoryLayout)?.token;
+  return readMemoryLayout(f?.memoryLayout, Array.isArray(msgs) ? msgs.length : 0, typeof token === 'string' ? token : undefined);
 }
 
 /**

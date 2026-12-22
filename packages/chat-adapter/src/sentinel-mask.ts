@@ -4,12 +4,13 @@
 // internal fields (`detail`, raw guard reasons) that are an INTERNAL API, not a wire contract. This one
 // helper is shared by ui-stream.ts (LIVE stream masking) and messages.ts (HISTORY reconstruction) so the
 // masked shape can't drift between the two call sites.
-import { surfacedInterrupts } from '@gnldev/durable';
+import { surfacedInterrupts, isOutcomeQuestion } from '@gnldev/durable';
 import type { Interrupt } from '@gnldev/durable';
 
 export interface MaskedToolOutput {
   /** What the client should see in place of the raw tool output — either the untouched original value,
-   *  Or a masked `{ pending: 'approval', ... }` / `{ blocked: true, ... }` replacement. */
+   *  Or a masked `{ pending: 'approval' | 'outcome', ... }` / `{ blocked: true, ... }` replacement — `'outcome'` when
+   *  every question it surfaces is an outcome question (no approval answers it; a person does, in `gnl pending`). */
   display: unknown;
   /**
    * Present only when `display` masked a `__gnl_suspend` sentinel — the question(s) a human can
@@ -49,8 +50,11 @@ export function maskSentinelOutput(output: unknown, toolNameHint?: string): Mask
       // reason shown next to it are that tool's, proxy or not. Only the answerable ids are unwrapped,
       // and by the engine's own function rather than a fourth private copy of the rule.
       const interrupts = surfacedInterrupts(s);
+      // An OUTCOME question ("did this call's effect happen?") is not shown as an approval: no approval answers it,
+      // a person does in `gnl pending`. `'outcome'` when every question surfaced is one (the engine's one reading).
+      const pending = interrupts.length > 0 && interrupts.every(isOutcomeQuestion) ? 'outcome' : 'approval';
       return {
-        display: { pending: 'approval', toolName: s.toolName ?? toolNameHint, reason: s.reason },
+        display: { pending, toolName: s.toolName ?? toolNameHint, reason: s.reason },
         interrupts,
         ...(interrupts[0] ? { interrupt: interrupts[0] } : {}), // deprecated single — see MaskedToolOutput
       };

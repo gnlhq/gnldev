@@ -67,7 +67,7 @@ describe('studio playground', () => {
       },
     };
     const gnl = createGnl(config);
-    const app = createStudioApp({ reader: journal, gnl: createStudioRunner(gnl, config) });
+    const app = createStudioApp({ allowOpenAccess: true, reader: journal, gnl: createStudioRunner(gnl, config) });
 
     const caps = await (await call(app, '/api/capabilities')).json();
     expect(caps.playground).toBe(true);
@@ -106,7 +106,7 @@ describe('studio playground', () => {
         },
       },
     };
-    const app = createStudioApp({ reader: journal, gnl: createStudioRunner(createGnl(config), config) });
+    const app = createStudioApp({ allowOpenAccess: true, reader: journal, gnl: createStudioRunner(createGnl(config), config) });
 
     const res = await call(app, '/api/agents/pay/stream', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId: 's1', prompt: 'charge' }),
@@ -120,7 +120,7 @@ describe('studio playground', () => {
 
   it('playground closed when gnl is absent (501) + /agents empty', async () => {
     const journal = new InMemoryJournal();
-    const app = createStudioApp({ reader: journal });
+    const app = createStudioApp({ allowOpenAccess: true, reader: journal });
     expect((await (await call(app, '/api/agents')).json())).toEqual([]);
     const run = await call(app, '/api/agents/x/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId: 'z', prompt: 'h' }) });
     expect(run.status).toBe(501);

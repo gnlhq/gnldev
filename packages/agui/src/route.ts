@@ -248,6 +248,15 @@ export interface CreateAguiRouteOptions {
    * with no identity, and nothing else: the host rule keeps `allowedHosts`.
    */
   allowCrossSite?: boolean;
+  /**
+   * `true` is the ONE named choice to serve a request that carries no identity (an assistant embedded on a site). Without a provider —
+   * no `identify` — this door refuses to be built (`OpenAccessNotChosenError` from @gnldev/auth), in every
+   * environment; `NODE_ENV` plays no part. With `identify` and without this option, a request `identify`
+   * names nobody for is answered 401. With it the door is built, warns once through `console.warn`, and
+   * serves such a request under the host rule and the cross-site check (`allowedHosts`, `allowCrossSite`).
+   * Only the literal `true` counts.
+   */
+  allowOpenAccess?: boolean;
   /** Print this door's protections when it is built (default `true`); `false` when something else already prints them. */
   protectionsBanner?: boolean;
 }
@@ -272,13 +281,14 @@ function aguiRouteApp(config: CreateGnlConfig, opts: CreateAguiRouteOptions = {}
   };
   // Who is calling, the open-surface checks for a request with no identity, the role: @gnldev/auth's
   // `doorGate`, the one preamble every door runs — the same call as @gnldev/chat-adapter's route. In
-  // production a route with no `identify` refuses to start.
+  // every environment a route with no `identify` and no `allowOpenAccess: true` refuses to start.
   const admit = doorGate({
     door: 'createAguiRoute',
     identify: opts.identify,
     authorize: opts.authorize,
     allowedHosts: opts.allowedHosts,
     allowCrossSite: opts.allowCrossSite,
+    allowOpenAccess: opts.allowOpenAccess,
     protectionsBanner: opts.protectionsBanner,
     restMount: 'createRestApi(config, { auth, surfaces: [aguiSurface()] })',
   });
@@ -441,7 +451,7 @@ export function aguiSurface(opts: { path?: string } = {}): StreamSurface<Context
 }
 
 /** Every option createAguiRoute takes in its SECOND argument, held to `CreateAguiRouteOptions` by `pnpm typecheck` below. */
-const AGUI_ROUTE_OPTION_KEYS = doorOptionKeys<CreateAguiRouteOptions>()(['resolveThreadId', 'identify', 'authorize', 'onDecision', 'allowedHosts', 'allowCrossSite', 'protectionsBanner']);
+const AGUI_ROUTE_OPTION_KEYS = doorOptionKeys<CreateAguiRouteOptions>()(['resolveThreadId', 'identify', 'authorize', 'onDecision', 'allowedHosts', 'allowCrossSite', 'allowOpenAccess', 'protectionsBanner']);
 
 /** The AG-UI route as a fetch handler — mount with `app.mount(path, ...)` on a Hono host. */
 export function createAguiRoute(config: CreateGnlConfig, opts: CreateAguiRouteOptions = {}): FetchHandler {

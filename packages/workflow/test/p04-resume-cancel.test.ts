@@ -4,32 +4,10 @@ import { describe, it, expect } from 'vitest';
 import {
   workflow, step, asStep, waitForResume,
   cancelWorkflowRun, getWorkflowRunStatus, listWorkflowRuns,
-  type JournalLike,
 } from '../src/index.js';
+import { storeJournal, outputOf, putResume } from './fixtures/store-journal.js';
 
-/** Same minimal in-memory journal shape used by the other workflow tests (cas.test.ts/step-through.test.ts),
- *  extended with listKeys (P0.4's listWorkflowRuns requires it) and putIfAbsent (CAS, closer to real usage). */
-function memJournal() {
-  const m = new Map<string, unknown>();
-  const j: JournalLike & { map: Map<string, unknown> } = {
-    map: m,
-    async get<T = unknown>(k: string): Promise<T | undefined> {
-      return m.has(k) ? (structuredClone(m.get(k)) as T) : undefined;
-    },
-    async put(k: string, v: unknown): Promise<void> {
-      m.set(k, structuredClone(v));
-    },
-    async putIfAbsent(k: string, v: unknown): Promise<boolean> {
-      if (m.has(k)) return false;
-      m.set(k, structuredClone(v));
-      return true;
-    },
-    async listKeys(prefix: string): Promise<string[]> {
-      return [...m.keys()].filter((k) => k.startsWith(prefix));
-    },
-  };
-  return j;
-}
+const memJournal = storeJournal;
 
 describe('@gnldev/workflow P0.4 — waitForResume', () => {
   it('(a) suspends carrying waitId; runResumable({resume}) completes with the payload AS the step output', async () => {
@@ -42,7 +20,7 @@ describe('@gnldev/workflow P0.4 — waitForResume', () => {
     const r1 = await wf.runResumable('hey', ctx);
     expect(r1).toEqual({ status: 'suspended', stepId: 'approval', waitId: 'approval', reason: { kind: 'resume' } });
     // prepare already ran and is journaled — resume must not re-run it.
-    expect(await journal.get('r-a:wf:prepare')).toBe('hey!');
+    expect(await outputOf(journal, 'r-a', 'prepare')).toEqual({ output: 'hey!' });
 
     const r2 = await wf.runResumable('hey', ctx, { resume: { approval: { ok: true } } });
     expect(r2).toEqual({ status: 'completed', output: { ok: true } });
@@ -63,7 +41,7 @@ describe('@gnldev/workflow P0.4 — waitForResume', () => {
 
     await expect(wf.runResumable('hey', ctx, { resume: { approval: { ok: 'nope' } } })).rejects.toThrow('bad payload');
     // not consumed: no journaled step output, and the run is still resumable (not terminal).
-    expect(await journal.get('r-b:wf:approval')).toBeUndefined();
+    expect(await outputOf(journal, 'r-b', 'approval')).toBeUndefined();
 
     // the operator overwrites the payload with a corrected one — the SAME waitId, delivered again.
     const r2 = await wf.runResumable('hey', ctx, { resume: { approval: { ok: true } } });
@@ -77,10 +55,10 @@ describe('@gnldev/workflow P0.4 — waitForResume', () => {
     await wf.runResumable('hey', ctx1); // suspends
 
     // Simulate: an operator/process delivers the resume payload directly into the journal (the documented
-    // key shape from StepCtx.resumeData's JSDoc: `<runId>:wf:_resume:<waitId>`) and then "crashes" WITHOUT
+    // store's own write of a resume payload, the one runResumable({resume}) makes) and then "crashes" WITHOUT
     // the delivering runResumable call ever consuming it (here: we never even ran runResumable with
     // `resume` — we write the exact same record runResumable({resume}) would have written).
-    await journal.put('r-c:wf:_resume:approval', { ok: true });
+    await putResume(journal, 'r-c', 'approval', { ok: true });
 
     // A brand-new process picks it up: a FRESH ctx object (same journal instance), no `resume` option at all.
     const ctx2 = { runId: 'r-c', journal };
@@ -134,17 +112,17 @@ describe('@gnldev/workflow P0.4 — cancelWorkflowRun', () => {
     const r1 = await wf.runResumable(1, ctx, { signal: ctrl.signal });
     expect(r1).toEqual({ status: 'canceled', stepId: 'a', reason: 'signal' });
     // step 'a' never actually ran — the cancel check fires BEFORE the step at that position.
-    expect(await journal.get('r-e:wf:a')).toBeUndefined();
+    expect(await outputOf(journal, 'r-e', 'a')).toBeUndefined();
 
     // the durable `_canceled` flag now applies even to a resume WITHOUT any signal at all.
     const r2 = await wf.runResumable(1, ctx);
     expect(r2.status).toBe('canceled');
-    expect(await journal.get('r-e:wf:a')).toBeUndefined(); // still never ran
+    expect(await outputOf(journal, 'r-e', 'a')).toBeUndefined(); // still never ran
   });
 });
 
 describe('@gnldev/workflow P0.4 — listWorkflowRuns / getWorkflowRunStatus registry', () => {
-  it('(f) filters by status with stepId/waitId; a completed run moves out of "suspended" into "completed"; throws without listKeys', async () => {
+  it('(f) filters by status with stepId/waitId; a completed run moves out of "suspended" into "completed"; is refused on an object with no store port', async () => {
     const journal = memJournal();
     const wf = workflow<string>().then(waitForResume('approval'));
     const ctx = { runId: 'r-f', journal };
@@ -165,9 +143,10 @@ describe('@gnldev/workflow P0.4 — listWorkflowRuns / getWorkflowRunStatus regi
     const all = await listWorkflowRuns(journal);
     expect(all.some((r) => r.runId === 'r-f' && r.status === 'completed')).toBe(true);
 
-    // without listKeys → a clear, explicit error (not a silent empty list).
-    const noListKeysJournal = { get: journal.get.bind(journal), put: journal.put.bind(journal) };
-    await expect(listWorkflowRuns(noListKeysJournal as any, {})).rejects.toThrow(/listKeys/);
+    // an object with no store port (a hand-made { get, put, listKeys }) → a clear, explicit error, not a silent empty list
+    // (CHANGELOG: "An object without the link ... is refused at run time with `StorePortMissingError` ... `listWorkflowRuns` ... take the same object").
+    const handMade = { get: async () => undefined, put: async () => undefined, listKeys: async () => [] };
+    await expect(listWorkflowRuns(handMade as any, {})).rejects.toMatchObject({ name: 'StorePortMissingError' });
   });
 });
 
@@ -197,14 +176,14 @@ describe('FLOW-08 — workflowName mirrored into the wfrun: status record', () =
     });
   });
 
-  it('(b) omitted workflowName → the wfrun: record is byte-for-byte the pre-FLOW-08 shape (no workflowName key at all)', async () => {
+  it('(b) omitted workflowName → the status is exactly the pre-FLOW-08 shape (no workflowName key at all)', async () => {
     const journal = memJournal();
     const wf = workflow<string>().then(waitForResume('approval'));
     const ctx = { runId: 'r-flow08-b', journal };
 
     await wf.runResumable('hey', ctx); // no workflowName passed
 
-    const raw = journal.map.get('wfrun:r-flow08-b') as Record<string, unknown>;
+    const raw = (await getWorkflowRunStatus(journal, 'r-flow08-b')) as Record<string, unknown>;
     expect(raw).not.toHaveProperty('workflowName');
     expect(raw).toEqual({
       runId: 'r-flow08-b',
@@ -234,12 +213,12 @@ describe('@gnldev/workflow P0.4 — nested asStep + waitForResume', () => {
     const r1 = await outer.runResumable('start', ctx);
     expect(r1).toEqual({ status: 'suspended', stepId: 'inner', waitId: 'innerApproval', reason: { kind: 'resume' } });
     // the outer step BEFORE the nested workflow already ran and is journaled.
-    expect(await journal.get('r-g:wf:outerPrep')).toBe('start-prepped');
+    expect(await outputOf(journal, 'r-g', 'outerPrep')).toEqual({ output: 'start-prepped' });
 
     const r2 = await outer.runResumable('start', ctx, { resume: { innerApproval: { approved: true } } });
     expect(r2).toEqual({ status: 'completed', output: { finished: { approved: true } } });
     // outerPrep did NOT re-run (still the same journaled value; no way to observe a re-run here directly,
     // but the nested step's namespaced key proves the resume reached the INNER step, not a top-level one).
-    expect(await journal.get('r-g:wf:inner:innerApproval')).toEqual({ approved: true });
+    expect(await outputOf(journal, 'r-g', 'inner:innerApproval')).toEqual({ output: { approved: true } });
   });
 });

@@ -16,6 +16,11 @@ import { InMemoryStorage, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import type { DurableCtx, Journal } from '../src/journal.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { anotherProcess } from './own-journal.js';
+import { hookCalls } from './fixtures/hook-writes.js';
+import { scopeOf } from '../src/store-scope.js';
+import { ageCallRows, ageSideRows } from './store-side-rows.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 const ends: Array<() => Promise<unknown>> = [];
@@ -37,56 +42,40 @@ const gate = () => { let open!: () => void; const p = new Promise<void>((r) => {
 const unique = () => `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
 /**
- * The journal of a process that dies at its first write `dies` picks: that write never lands and never
- * returns, and nothing after it runs — the process is gone.
+ * A process that dies at the first SUCCEEDED ending of a call it makes (`toolCalls.endCall`: a success lands the call's record and
+ * its duplicate marker in ONE transaction): that write never lands and never returns, and nothing it does after it reaches the
+ * store (its heartbeat included) — the process is gone. The store's operations are hooked in place (hook-writes.ts: a wrapper has no
+ * store port); only calls made inside `run` are this process's, so every other caller of the store is unaffected.
  */
-function diesAt(journal: Journal, dies: (key: string, value: unknown) => boolean, onDeath: () => void = () => {}): Journal {
+async function dyingProcess(storage: Storage, onDeath: () => void = () => {}, when: 'success' | 'now' = 'success') {
+  const mine = new AsyncLocalStorage<boolean>();
   let dead = false;
-  return new Proxy(journal as any, {
-    get(t, p) {
-      // Another process, with no liveness on the store (as one cut off from it is judged, its session gone):
-      // its claims are judged by their age (process-liveness.ts bindOwnLiveness, liveness.ts stampIsLive).
-      if (p === 'processLiveness') return undefined;
-      const v = t[p];
-      if (typeof v !== 'function') return v;
-      return async (...args: unknown[]) => {
-        if (dead) return new Promise(() => {});
-        if ((p === 'put' || p === 'putIfAbsent' || p === 'putIfMatch') && dies(args[0] as string, args[p === 'putIfMatch' ? 2 : 1])) {
-          dead = true;
-          onDeath();
-          return new Promise(() => {});
-        }
-        return v.apply(t, args);
-      };
-    },
-  }) as Journal;
+  await hookCalls(storage.runs as object, (call, next) => {
+    if (!mine.getStore()) return next();
+    if (dead) return new Promise(() => {});
+    if (when === 'success' && call.name === 'toolCalls.endCall' && (call.input as { ending?: { state?: string } } | undefined)?.ending?.state === 'succeeded') { dead = true; onDeath(); return new Promise(() => {}); }
+    return next();
+  }, { scopeOf });
+  return { run: <T,>(f: () => T): T => mine.run(true, f), die: () => { dead = true; } };
 }
 
-/** The same journal, read by a process whose shared clock is `ms` later. */
-function later(journal: Journal, ms: number): Journal {
-  return new Proxy(journal as any, {
-    get(t, p) {
-      // Another process, with no liveness on the store (as one cut off from it is judged, its session gone):
-      // its claims are judged by their age (process-liveness.ts bindOwnLiveness, liveness.ts stampIsLive).
-      if (p === 'processLiveness') return undefined;
-      if (p === 'now') return async () => (t.now ? await t.now() : Date.now()) + ms;
-      const v = t[p];
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  }) as Journal;
+/**
+ * Another process, `ms` after: the store's clock has passed the dead process's leases and windows (its claim and side rows are aged
+ * by `ms`, cumulative), and the journal it reads through is another store identity with no liveness of its own — its claims are judged
+ * by their age (process-liveness.ts bindOwnLiveness, liveness.ts stampIsLive).
+ */
+async function later(storage: Storage, ms: number): Promise<Journal> {
+  await ageCallRows(storage.runs, ms);
+  await ageSideRows(storage.runs, { kinds: ['dup', 'xid', 'sem'] }, ms);
+  return anotherProcess(storage.runs as never, () => ({ processLiveness: undefined })) as unknown as Journal;
 }
-
-const isFinishedMarker = (key: string, value: unknown) =>
-  key.includes(':proc:dup-') && typeof value === 'object' && value !== null && !(value as { inFlight?: boolean }).inFlight && !(value as { released?: boolean }).released;
-const isSucceededRecord = (key: string, value: unknown) =>
-  key.includes(':tool:c1') && (value as { status?: string })?.status === 'succeeded';
 
 describe.each(STORES)('a recorded success and its duplicate marker — %s', (_name, make) => {
   for (const action of ['block', 'suspend'] as const) {
-    for (const [where, dies] of [
-      ['between the record and the marker', isFinishedMarker],
-      ['between the marker and the record', isSucceededRecord],
-    ] as const) {
+    // The success lands the call's record and its duplicate marker in one transaction (`endCall`'s `sides`): "between the record and
+    // the marker" is no state the store can be left in (CHANGELOG: a success lands on its side rows in the call's own transaction); the
+    // process dies where the store's own write is: before the success lands, the effect done, the marker still in flight.
+    for (const where of ['before the success lands (the effect has run)'] as const) {
       it(`'${action}': the process dies ${where}; a repeat of the call does not run again`, async () => {
         const storage = await make();
         const runId = `r-dup-${action}-${unique()}`;
@@ -96,12 +85,13 @@ describe.each(STORES)('a recorded success and its duplicate marker — %s', (_na
 
         // The first process runs c1 and dies at the chosen write; its call never returns.
         const died = gate();
-        void durableTool(tool as any, ctx(diesAt(storage.runs, dies, died.open)), 'charge').execute!({ amount: 5 }, { toolCallId: 'c1' } as any);
+        const proc = await dyingProcess(storage, died.open);
+        void proc.run(() => durableTool(tool as any, ctx(storage.runs), 'charge').execute!({ amount: 5 }, { toolCallId: 'c1' } as any));
         await died.p;
         expect(executions).toBe(1);
 
         // Another process, after the in-flight marker's claim TTL: the model repeats the call.
-        const out = await durableTool(tool as any, ctx(later(storage.runs, 120_000)), 'charge')
+        const out = await durableTool(tool as any, ctx(await later(storage, 120_000)), 'charge')
           .execute!({ amount: 5 }, { toolCallId: 'c2' } as any);
         expect(executions).toBe(1);
         if (action === 'block') expect((out as { __gnl_limit_exceeded?: { kind?: string } }).__gnl_limit_exceeded?.kind).toBe('duplicateSideEffect');
@@ -123,14 +113,16 @@ describe.each(STORES)('a recorded success and its duplicate marker — %s', (_na
     const ctx = (journal: Journal) => ({ journal, runId, limits: { sideEffectDuplicates: 'block' } }) as unknown as DurableCtx;
     // The first process dies in the body, before anything reached the provider.
     const inBody = gate();
-    void durableTool({ ...tool, execute: async () => { executions++; inBody.open(); return new Promise(() => {}); } } as any, ctx(storage.runs), 'charge')
-      .execute!({ amount: 6 }, { toolCallId: 'c1' } as any);
+    const proc = await dyingProcess(storage, undefined, 'now');
+    void proc.run(() => durableTool({ ...tool, execute: async () => { executions++; inBody.open(); return new Promise(() => {}); } } as any, ctx(storage.runs), 'charge')
+      .execute!({ amount: 6 }, { toolCallId: 'c1' } as any));
     await inBody.p;
-    const out = await durableTool(tool as any, ctx(later(storage.runs, 120_000)), 'charge').execute!({ amount: 6 }, { toolCallId: 'c1' } as any);
+    proc.die(); // the process is gone: its heartbeat reaches the store no more
+    const out = await durableTool(tool as any, ctx(await later(storage, 120_000)), 'charge').execute!({ amount: 6 }, { toolCallId: 'c1' } as any);
     expect(out).toEqual({ chargeId: 'ch_2', amount: 6 });
     expect(executions).toBe(2); // one attempt that never reached the provider, one that did
     // And a repeat of it now meets a finished marker.
-    const again = await durableTool(tool as any, ctx(later(storage.runs, 120_000)), 'charge').execute!({ amount: 6 }, { toolCallId: 'c2' } as any);
+    const again = await durableTool(tool as any, ctx(await later(storage, 120_000)), 'charge').execute!({ amount: 6 }, { toolCallId: 'c2' } as any);
     expect((again as { __gnl_limit_exceeded?: { kind?: string } }).__gnl_limit_exceeded?.kind).toBe('duplicateSideEffect');
     expect(executions).toBe(2);
   });
@@ -142,13 +134,14 @@ describe.each(STORES)('a recorded success and its duplicate marker — %s', (_na
     const tool = { sideEffect: true, execute: async (a: { amount: number }) => { executions++; return { chargeId: `ch_${executions}`, amount: a.amount }; } };
     const ctx = (journal: Journal) => ({ journal, runId, limits: { sideEffectDuplicates: { action: 'block', ttlMs: 60_000 } } }) as unknown as DurableCtx;
     const died = gate();
-    void durableTool(tool as any, ctx(diesAt(storage.runs, isFinishedMarker, died.open)), 'charge').execute!({ amount: 7 }, { toolCallId: 'c1' } as any);
+    const proc = await dyingProcess(storage, died.open);
+    void proc.run(() => durableTool(tool as any, ctx(storage.runs), 'charge').execute!({ amount: 7 }, { toolCallId: 'c1' } as any));
     await died.p;
     expect(executions).toBe(1);
     // Inside the window it is a duplicate; past it, it is not.
-    const inside = await durableTool(tool as any, ctx(later(storage.runs, 45_000)), 'charge').execute!({ amount: 7 }, { toolCallId: 'c2' } as any);
+    const inside = await durableTool(tool as any, ctx(await later(storage, 45_000)), 'charge').execute!({ amount: 7 }, { toolCallId: 'c2' } as any);
     expect((inside as { __gnl_limit_exceeded?: { kind?: string } }).__gnl_limit_exceeded?.kind).toBe('duplicateSideEffect');
-    const past = await durableTool(tool as any, ctx(later(storage.runs, 120_000)), 'charge').execute!({ amount: 7 }, { toolCallId: 'c3' } as any);
+    const past = await durableTool(tool as any, ctx(await later(storage, 75_000)), 'charge').execute!({ amount: 7 }, { toolCallId: 'c3' } as any);
     expect(past).toEqual({ chargeId: 'ch_2', amount: 7 });
   });
 }, 60_000);

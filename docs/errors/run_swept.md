@@ -4,17 +4,16 @@
 
 ## What happened
 
-This `runId` was deleted by a retention sweep, and a late retry arrived afterwards. A `${runId}:swept`
-tombstone records that it existed; the journal records that would have deduplicated this retry are
-gone.
-
-This refusal is part of the `critical` profile (`tombstonePolicy: 'reject'`). By default the policy is
-`ignore` and a swept runId simply runs again. **On an engine-derived (`run1_`) id the refusal does not
-wait for a profile**: that id was minted from a `workKey`, so the caller never chose it and cannot
-choose a different one — see "For this particular request" below.
+This `runId` was deleted by a retention sweep, and a repeat arrived afterwards. The journal records that would
+have deduplicated it are gone; a **tombstone** (`__run_swept__:<sha256 of the id>`, written in the same atomic
+write as the deletion) says the id existed, and while it exists the id is refused. This holds for every profile and
+every way in: a raw `runId`, an id derived from a `workKey`, a queue redelivery or `retryJob`, a trigger's fire, REST
+`/run` and `/stream`, a workflow run.
 
 **What the tombstone keeps, and what it deliberately does not.** A swept run leaves behind its sweep
-instant, its `workScope` kind, and a **hash** of its `workKey` — never the key itself. The key is a
+instant, its `workScope` kind, and a **hash** of its `workKey` — never the key itself. The tombstone is
+found by a **digest of the run id**, never by the id: after a sweep no stored key or value contains the
+run id, the work key, the resource id or any input text. The key is a
 business name and frequently personal data; reading it back out of storage to put in an error body
 would undo the deletion that just happened. So `detail.workKeyHash` is what you get from the run, and
 the workKey in the response is the one **your request sent** — reflected back, not recovered. If the
@@ -26,9 +25,14 @@ Retention deletes a run's journal entries — and a run's journal entries *are* 
 they are gone, re-running the same id is not a replay: it is a first execution that repeats every side
 effect the deleted records used to suppress.
 
-`ignore` and `reject` are two honest answers to that, and which one is right depends on what the run
-does. `reject` refuses rather than repeat; the caller learns the request is too old instead of being
-charged twice.
+So the id is refused rather than run: the caller learns the request is too old instead of being charged
+twice. Tombstones are kept **indefinitely** by default (about 270 bytes each, index included: 1 000 000 are
+about 257 MB on Postgres; the check at a run's birth is one primary-key read). An operator may give the sweep an
+explicit horizon, `sweepRuns(journal, { olderThanMs, tombstoneTtlMs })`: only then are tombstones at least that old removed,
+and such an id can run again. The ordinary run-retention horizon never removes one. A run that was
+erased (`eraseSubject`, `purgeRun`) keeps its erasure fence until the sweep's horizon; when the fence is removed
+the sweep leaves a tombstone in the same write, so an erased id does not become free either. While the fence
+exists the answer is `run_erased`. Deleting an organization (`purgeOrganization`) removes its tombstones with the rest of its partition, so an organization created again under the same id starts with no history.
 
 ## What to do
 
@@ -48,11 +52,13 @@ only question the tombstone answers is whether you find that out here or in your
 
 **If you sent a `workKey` rather than a runId**, "use a fresh runId" is not advice you can act on:
 the id is derived, and the same four inputs will keep producing the same dead id. Name the work
-differently — the `workKey` is the half you own. Before you do, check the external system: the
-sweep removed the record that would have told you whether the effects already happened, which is the
-entire reason this refusal exists.
+differently — a new `workKey` is new work, and there is no "run again" for a derived id. Before you do,
+check the external system: the sweep removed the record that would have told you whether the effects
+already happened, which is the entire reason this refusal exists.
 
-**If repeating is genuinely safe**, `tombstonePolicy: 'ignore'` is the default for exactly that case,
-and a per-call `RunOptions.tombstonePolicy` overrides the profile.
+**If repeating a raw id is genuinely safe** (you checked the external system), pass
+`tombstonePolicy: 'ignore'` on that call: the id runs once more, the tombstone is removed in the same write that
+gives the new run its birth, and from then on it is a normal run — its record answers a repeat, and a later sweep
+leaves a fresh tombstone.
 
 `detail.sweptAt` says when the run was removed.

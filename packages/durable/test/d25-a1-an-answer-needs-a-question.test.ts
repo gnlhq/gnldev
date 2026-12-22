@@ -20,10 +20,16 @@
 //   LATER — an answer for a call the run has NOT asked yet, sent with the answer to the one it HAS asked:
 //           the second call still stops, and a plain resume afterwards (no answers) does not release it;
 //   ASKED — regression: the asked question's yes runs the effect once, its no runs nothing.
+//
+// A call whose side-effecting body THREW is not a question for approvals at all (K-1/R12): its outcome is
+// unknown and only declareInDoubtDone / declareInDoubtNotDone answer. The last two groups pin that: an approval,
+// sent before or after, neither runs it nor is written for it.
 import { describe, it, expect, beforeAll, vi } from 'vitest';
 import { z } from 'zod';
-import { InMemoryStorage, createGnl, runDurable, runKeys, STAFF, InMemoryJournal, providerIdOf, mintCallId, type Storage } from '../src/index.js';
+import { InMemoryStorage, createGnl, runDurable, runKeys, STAFF, InMemoryJournal, providerIdOf, mintCallId, OutcomeUnknownError, pendingWork, declareInDoubtNotDone, type Storage } from '../src/index.js';
 import { createMockModel, toolCallResult, finalTextResult, countToolResults } from './mock.js';
+import { scopeOf } from '../src/store-scope.js';
+import { nestedAgentRunId } from '../src/journal.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 
@@ -43,13 +49,25 @@ const prov = (id: string): string => id.split('/').map(providerIdOf).join('/');
 const ids = (r: any): string[] => (r?.interrupts ?? []).map((i: any) => prov(i.toolCallId));
 /** The id the system gave the question (what a client answers): read from the interrupt, never built. */
 const askedId = (r: any, n = 0): string => r.interrupts[n].toolCallId;
-/** The id the run asked a question about, as a provider issued it (the failed call's refusal names the remedy's key). */
-const remedyId = (e: any): string => /approvals\['([^']+)'\]/.exec(String(e?.message))![1]!;
+/**
+ * Every recorded answer for the provider's `toolCallId`, in the run and its sub-agents' runs: a call-mode call's answer is
+ * the store's (`readAnswers`: its question's answer, a kept "no").
+ */
+async function answersFor(storage: Storage, toolCallId: string, runId: string): Promise<unknown[]> {
+  const out: unknown[] = [];
+  const s = await scopeOf(storage.runs, 'test');
+  const runs = [runId];
+  for (let i = 0; i < runs.length; i++) {
+    for (const a of await s.store.toolCalls.readAnswers({ ...s.at, runId: runs[i]! })) if (providerIdOf(a.id.slice(a.id.lastIndexOf('/') + 1)) === toolCallId) out.push(a);
+    for (const r of await s.store.toolCalls.listRunCalls({ ...s.at, runId: runs[i]! })) if (r.delegation) runs.push(nestedAgentRunId(runs[i], r.toolCallId));
+  }
+  return out;
+}
 
-/** Every approval row the journal holds for the provider's `toolCallId`, whatever run it sits under (a sub-agent's run too). */
-async function answersFor(storage: Storage, toolCallId: string): Promise<unknown[]> {
-  const keys = (await storage.runs.listKeys('')).filter((k) => k.includes(':approval:') && providerIdOf(k.slice(k.lastIndexOf(':approval:') + ':approval:'.length)) === toolCallId);
-  return Promise.all(keys.map((k) => storage.runs.get(k)));
+/** The store's recorded answers of a run (`readAnswers`). */
+async function storeAnswers(journal: unknown, runId: string): Promise<Array<{ id: string; decision: boolean }>> {
+  const s = await scopeOf(journal, 'test');
+  return s.store.toolCalls.readAnswers({ ...s.at, runId });
 }
 
 interface Kind {
@@ -125,7 +143,7 @@ describe('an answer needs a question — engine (gnl.run)', () => {
         const r: any = await gnl.run(k.agent, { runId: 'pre', prompt: 'go', ...identity, ...(limits ? { limits } : {}), approvals: { [k.asked]: true } } as any);
         expect(effects.n - (k.priorEffects ?? 0), `the pre-supplied answer let '${k.asked}' run without its question being asked`).toBe(0);
         expect(ids(r), 'the run did not stop at the question').toEqual([k.asked]);
-        expect(await answersFor(storage, k.asked.split('/').at(-1)!), 'an answer to an unasked question was written to the journal').toEqual([]);
+        expect(await answersFor(storage, k.asked.split('/').at(-1)!, 'pre'), 'an answer to an unasked question was written').toEqual([]);
       });
     }
 
@@ -153,8 +171,8 @@ describe('an answer needs a question — engine (gnl.run)', () => {
         expect(effects.n - (k.priorEffects ?? 0)).toBe(0);
         await gnl.run(k.agent, { runId: `asked-${decision}`, ...base, approvals: { [askedId(first)]: decision } } as any);
         expect([decision, effects.n - (k.priorEffects ?? 0)]).toEqual([decision, decision ? 1 : 0]);
-        const rows = await answersFor(storage, k.asked.split('/').at(-1)!);
-        expect(rows.length, 'the asked question\'s answer is in the journal').toBeGreaterThan(0);
+        const rows = await answersFor(storage, k.asked.split('/').at(-1)!, `asked-${decision}`);
+        expect(rows.length, 'the asked question\'s answer is recorded').toBeGreaterThan(0);
       }
     });
   }
@@ -183,7 +201,7 @@ describe('an answer needs a question — LATER: an answer for a call the run has
       const second: any = await gnl.run('a', { runId: 'later', prompt: 'go', caller: STAFF, approvals: { [askedId(first)]: true, call_1: true } } as any);
       expect(effects.n, 'call_1 ran on an answer given before its question existed').toBe(1);
       expect(ids(second)).toEqual(['call_1']);
-      expect(await answersFor(storage, 'call_1'), 'the unasked answer for call_1 was written').toEqual([]);
+      expect(await answersFor(storage, 'call_1', 'later'), 'the unasked answer for call_1 was written').toEqual([]);
       const third: any = await gnl.run('a', { runId: 'later', prompt: 'go', caller: STAFF } as any);
       expect(effects.n, 'a plain resume released call_1 (first-decision-wins merged a stored unasked answer)').toBe(1);
       expect(ids(third)).toEqual(['call_1']);
@@ -215,11 +233,11 @@ describe('an answer needs a question — LATER, inside a sub-agent (addressed id
   });
 });
 
-describe('an answer needs a question — a question over an attempt in doubt ("may already have happened")', () => {
-  // A refund whose first attempt FAILED after it may have reached the provider. The model asks again
-  // with a new id (call_1); in 'args' mode that id lands on the same record, and the guard's question
-  // over it says the effect MAY already have happened. An answer for call_1 sent before that question
-  // existed (with the answer to call_0) must not run it.
+describe('an answer needs a question — an attempt in doubt ("may already have happened") is no approval question', () => {
+  // A refund whose approved first attempt THREW after it may have reached the provider. K-1/R12: its outcome is
+  // unknown; the run waits (OutcomeUnknownError, wire code outcome_unknown) and the call is listed in
+  // pendingWork().inDoubt. No approval answers that — one sent before the failure (for the first attempt or for
+  // the model's next call, call_1) or after it is ignored; only declareInDoubtNotDone lets the call run again.
   function build(effects: { n: number }) {
     let attempts = 0;
     const refund = {
@@ -234,31 +252,39 @@ describe('an answer needs a question — a question over an attempt in doubt ("m
       },
     };
   }
+  const rejected = (p: Promise<unknown>) => p.then((v) => ({ ok: true as const, v }), (e: any) => ({ ok: false as const, e }));
 
-  it('regression precondition: the question over the failed attempt is asked and says the effect may have happened', async () => {
+  it('regression precondition: the approved first attempt throws → the run waits on the outcome question; "it did not run" lets it run once more', async () => {
     const effects = { n: 0 };
-    const gnl = createGnl({ storage: new InMemoryStorage(), agents: build(effects) } as any);
+    const storage = new InMemoryStorage();
+    const gnl = createGnl({ storage, agents: build(effects) } as any);
     const first: any = await gnl.run('a', { runId: 'doubt0', prompt: 'go', caller: STAFF } as any);
-    const r: any = await gnl.run('a', { runId: 'doubt0', prompt: 'go', caller: STAFF, approvals: { [askedId(first)]: true } } as any);
+    const r = await rejected(gnl.run('a', { runId: 'doubt0', prompt: 'go', caller: STAFF, approvals: { [askedId(first)]: true } } as any));
     expect(effects.n, 'the approved first attempt ran (and failed)').toBe(1);
-    expect(ids(r)).toEqual(['call_1']);
-    expect(String(r.interrupts[0].reason)).toMatch(/MAY already have happened/);
-    await gnl.run('a', { runId: 'doubt0', prompt: 'go', caller: STAFF, approvals: { [askedId(r)]: true } } as any);
-    expect(effects.n, 'the asked in-doubt question\'s yes runs the retry once').toBe(2);
+    expect(r.ok === false && r.e, 'the failed side effect is the outcome question, not an approval question').toBeInstanceOf(OutcomeUnknownError);
+    expect(r.ok === false && r.e?.code).toBe('outcome_unknown');
+    const call = (await pendingWork(storage.runs)).inDoubt.find((c) => c.runId === 'doubt0');
+    expect(call, 'the call is listed in doubt').toBeDefined();
+    expect(await declareInDoubtNotDone(storage.runs, call!, { by: 'operator' })).toBe(true);
+    await gnl.run('a', { runId: 'doubt0', prompt: 'go', caller: STAFF } as any); // a plain resume, no approvals
+    expect(effects.n, 'the answered "it did not run" call runs once more').toBe(2);
   });
 
-  it('an answer for the in-doubt call sent before its question existed does not run it', async () => {
+  it('an approval for the in-doubt call (and one for call_1, sent before it existed) neither runs it nor is written; a plain resume does not run it either', async () => {
     const effects = { n: 0 };
     const storage = new InMemoryStorage();
     const gnl = createGnl({ storage, agents: build(effects) } as any);
     const first: any = await gnl.run('a', { runId: 'doubt1', prompt: 'go', caller: STAFF } as any);
-    const r: any = await gnl.run('a', { runId: 'doubt1', prompt: 'go', caller: STAFF, approvals: { [askedId(first)]: true, call_1: true } } as any);
-    expect(effects.n, 'the in-doubt retry ran on an answer given before the question "it may already have happened" was asked').toBe(1);
-    expect(ids(r)).toEqual(['call_1']);
-    expect(await answersFor(storage, 'call_1')).toEqual([]);
-    const again: any = await gnl.run('a', { runId: 'doubt1', prompt: 'go', caller: STAFF } as any);
-    expect(effects.n, 'a plain resume released the in-doubt question').toBe(1);
-    expect(ids(again)).toEqual(['call_1']);
+    const r = await rejected(gnl.run('a', { runId: 'doubt1', prompt: 'go', caller: STAFF, approvals: { [askedId(first)]: true, call_1: true } } as any));
+    expect(effects.n, 'precondition: the approved first attempt ran (and failed)').toBe(1);
+    expect(r.ok === false && r.e).toBeInstanceOf(OutcomeUnknownError);
+    expect(await answersFor(storage, 'call_1', 'doubt1'), 'an answer to a call nobody asked about was written').toEqual([]);
+    for (const approvals of [undefined, { [askedId(first)]: true }, { call_1: true }]) {
+      const again = await rejected(gnl.run('a', { runId: 'doubt1', prompt: 'go', caller: STAFF, ...(approvals ? { approvals } : {}) } as any));
+      expect(again.ok === false && again.e, 'the in-doubt call was released without the outcome question being answered').toBeInstanceOf(OutcomeUnknownError);
+      expect(effects.n, 'a resume ran the in-doubt side effect again').toBe(1);
+    }
+    expect(await answersFor(storage, 'call_1', 'doubt1'), 'an answer to a call nobody asked about was written').toEqual([]);
   });
 });
 
@@ -270,7 +296,7 @@ describe('an answer needs a question — engine (runDurable, no registry)', () =
     const r: any = await runDurable({ journal, runId: 'rd1', model: model(), prompt: 'go', caller: STAFF, tools: { refund: refundTool(effects) }, guard: requireApproval('refund'), approvals: { call_0: true } } as any);
     expect(effects.n, 'runDurable: the pre-supplied answer skipped the guard').toBe(0);
     expect(ids(r)).toEqual(['call_0']);
-    expect(await journal.get(runKeys.approval('rd1', mintCallId('call_0', 'rd1', 0, 0)))).toBeUndefined();
+    expect(await storeAnswers(journal, 'rd1'), 'an answer to an unasked question was recorded').toEqual([]);
   });
 
   it('regression: runDurable resumed with the answer to the asked question runs it once', async () => {
@@ -284,11 +310,11 @@ describe('an answer needs a question — engine (runDurable, no registry)', () =
   });
 });
 
-describe('an answer needs a question — the in-doubt refusal (SideEffectRetryBlockedError, README "re-run with approvals")', () => {
-  // A side-effect call that FAILED is not retried without a human: the next run throws
-  // SideEffectRetryBlockedError naming `approvals['<id>']=true` as the remedy (durable README). That refusal
-  // IS the question — the record stays open ('failed'), and the answer the error asks for must keep working.
-  // An answer sent BEFORE the call ever failed is not an answer to that question.
+describe('an answer needs a question — the outcome question (K-1/R12; it replaces the old "re-run with approvals" refusal)', () => {
+  // A side-effect call whose body THREW is not retried without a person, and an approval is not that person's
+  // answer: the next run rejects with OutcomeUnknownError (outcome_unknown) and the call is listed in
+  // pendingWork().inDoubt. The answers are declareInDoubtDone / declareInDoubtNotDone. An approval sent BEFORE
+  // the call ever failed is no answer to the later question either.
   const setup = () => {
     let n = 0;
     const journal = new InMemoryJournal();
@@ -299,23 +325,31 @@ describe('an answer needs a question — the in-doubt refusal (SideEffectRetryBl
     return { run, journal, effects: () => n };
   };
 
-  it('regression: after the refusal, re-running with approvals { call_0: true } retries the call once (the documented remedy)', async () => {
-    const { run, effects } = setup();
-    await run(); // the first attempt fails
+  it('regression: the failed call asks the outcome question; an approval does not retry it, "it did not run" does (once)', async () => {
+    const { run, journal, effects } = setup();
+    const failed = await run(); // the first attempt throws
+    expect(failed.ok === false && failed.e?.name, 'precondition: the failed side effect asks the outcome question').toBe('OutcomeUnknownError');
     const refused = await run();
-    expect(refused.ok === false && refused.e?.name, 'precondition: the in-doubt call is refused and named').toBe('SideEffectRetryBlockedError');
-    const answered = await run({ [remedyId((refused as any).e)]: true });
-    expect(answered.ok, 'the documented remedy failed').toBe(true);
+    expect(refused.ok === false && refused.e?.name, 'precondition: the in-doubt call is still asked about').toBe('OutcomeUnknownError');
+    const call = (await pendingWork(journal)).inDoubt.find((c) => c.runId === 'doubt-rd');
+    expect(call, 'the call is listed in doubt').toBeDefined();
+    const approved = await run({ [call!.toolCallId!]: true }); // the old remedy
+    expect(approved.ok === false && approved.e?.name, 'an approval answered the outcome question').toBe('OutcomeUnknownError');
+    expect(effects(), 'an approval re-ran the call whose outcome is unknown').toBe(1);
+    expect(await declareInDoubtNotDone(journal, call!, { by: 'operator' })).toBe(true);
+    const answered = await run(); // a plain resume, no approvals
+    expect(answered.ok, 'the answered call did not continue').toBe(true);
     expect(effects()).toBe(2);
   });
 
-  it('an answer sent with the FIRST attempt (before anything failed) is not an answer to the later refusal: the next run is still refused', async () => {
+  it('an answer sent with the FIRST attempt (before anything failed) is not an answer to the later question: the next run still waits', async () => {
     const { run, journal, effects } = setup();
-    await run({ call_0: true }); // unasked: call_0 has not run, nothing is in doubt yet; it then fails
+    const first = await run({ call_0: true }); // unasked: call_0 has not run, nothing is in doubt yet; it then throws
     expect(effects()).toBe(1);
-    expect(await journal.get(runKeys.approval('doubt-rd', mintCallId('call_0', 'doubt-rd', 0, 0))), 'an answer to an unasked question was written').toBeUndefined();
+    expect(first.ok === false && first.e?.name).toBe('OutcomeUnknownError');
+    expect((await storeAnswers(journal, 'doubt-rd')).filter((a) => a.decision === true), 'an answer to an unasked question was recorded').toEqual([]);
     const next = await run();
     expect(effects(), 'the failed side effect was retried on an answer given before the doubt existed').toBe(1);
-    expect(next.ok === false && next.e?.name).toBe('SideEffectRetryBlockedError');
+    expect(next.ok === false && next.e?.name).toBe('OutcomeUnknownError');
   });
 });

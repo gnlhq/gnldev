@@ -2,6 +2,7 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage } from '@gnldev/durable';
 import { AgentMemory } from '../src/index.js';
+import { obsOnStore } from './store-rows.js';
 
 function observerModel(counter: { calls: number }): any {
   return {
@@ -23,7 +24,7 @@ describe('OM pluggable countTokens', () => {
     await mem.append('th', [u('a'), u('b'), u('c')]); // 3×100=300 > 150
     await mem.loadContext('th', {});
     expect(counter.calls).toBeGreaterThanOrEqual(1);
-    expect((await storage.memory.getObservations('th')).length).toBeGreaterThanOrEqual(1);
+    expect((await obsOnStore(storage, 'th')).length).toBeGreaterThanOrEqual(1);
   });
 
   it('countTokens=()=>0 → the threshold is never exceeded → no compaction', async () => {

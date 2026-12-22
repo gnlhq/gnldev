@@ -2,7 +2,7 @@
 // and POST /workflows/runs/:id/cancel (durable cross-process cancel, write-gated, audited to the ROOT
 // journal) — see runs-cancel.test.ts (P0.3) for the sibling agent-run cancel this mirrors.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, listLog } from '@gnldev/durable';
+import { InMemoryJournal, readAuditPage } from '@gnldev/durable';
 import { workflow, step, waitForResume } from '@gnldev/workflow';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
@@ -24,7 +24,7 @@ const runWf = (api: any, runId: string, org: string, extra: Record<string, unkno
 describe('@gnldev/server GET /workflows/runs (P0.4)', () => {
   it('?status= filters; org-scoped — org A does not see org B\'s workflow runs', async () => {
     const journal = new InMemoryJournal();
-    const api = createRestApi({ journal, workflows: { wf: makeWf() } }, { org: {} });
+    const api = createRestApi({ journal, workflows: { wf: makeWf() } }, { allowOpenAccess: true, org: {} });
 
     const r1 = await runWf(api, 'wf-acme-1', 'acme');
     expect(r1.status).toBe(200);
@@ -56,7 +56,7 @@ describe('@gnldev/server GET /workflows/runs (P0.4)', () => {
 
   it('invalid ?status= → 400', async () => {
     const journal = new InMemoryJournal();
-    const api = createRestApi({ journal, workflows: { wf: makeWf() } });
+    const api = createRestApi({ journal, workflows: { wf: makeWf() } }, { allowOpenAccess: true });
     const res = await call(api, '/workflows/runs?status=bogus');
     expect(res.status).toBe(400);
     expect((await res.json()).error).toMatch(/invalid status/);
@@ -64,9 +64,9 @@ describe('@gnldev/server GET /workflows/runs (P0.4)', () => {
 });
 
 describe('@gnldev/server POST /workflows/runs/:id/cancel (P0.4)', () => {
-  it('cancels a suspended run — a later resume attempt with the SAME runId reports canceled; audit lands in the ROOT journal', async () => {
+  it('cancels a suspended run — a later resume attempt with the SAME runId reports canceled; the audit line is filed under the organization it is about', async () => {
     const journal = new InMemoryJournal();
-    const api = createRestApi({ journal, workflows: { wf: makeWf() } }, { org: {} });
+    const api = createRestApi({ journal, workflows: { wf: makeWf() } }, { allowOpenAccess: true, org: {} });
     await runWf(api, 'wf-acme-2', 'acme');
 
     const cancelRes = await call(api, '/workflows/runs/wf-acme-2/cancel', { method: 'POST', headers: { 'x-gnl-org': 'acme' } });
@@ -85,16 +85,23 @@ describe('@gnldev/server POST /workflows/runs/:id/cancel (P0.4)', () => {
     const again = await call(api, '/workflows/runs/wf-acme-2/cancel', { method: 'POST', headers: { 'x-gnl-org': 'acme' } });
     expect(again.status).toBe(200);
 
-    // audit: the 'workflow.cancel' record is in the ROOT journal's __audit__ namespace (not org-prefixed).
-    const auditItems = await listLog(journal, '__audit__');
-    const entry = auditItems.find((it: any) => it.payload.action === 'workflow.cancel' && it.payload.target === 'wf-acme-2');
+    // audit: the 'workflow.cancel' line is a row of the store's audit table, filed under the organization it is about
+    // (CHANGELOG: "A line is filed under the organization it is about (the root when none)"); the operator's view on the
+    // root's journal merges every organization's lines.
+    const acmeLines = (await readAuditPage(journal, { limit: 100, orgId: 'acme' })).items;
+    const entry = acmeLines.find((it) => it.action === 'workflow.cancel' && it.target === 'wf-acme-2');
     expect(entry).toBeDefined();
-    expect((entry!.payload as any).org).toBe('acme');
+    expect(entry!.org).toBe('acme');
+    const operatorView = (await readAuditPage(journal, { limit: 100 })).items;
+    expect(operatorView.some((it) => it.action === 'workflow.cancel' && it.target === 'wf-acme-2')).toBe(true);
+    // Another organization's scope does not hold acme's line.
+    const globexLines = (await readAuditPage(journal, { limit: 100, orgId: 'globex' })).items;
+    expect(globexLines.some((it) => it.target === 'wf-acme-2')).toBe(false);
   });
 
   it('unknown run id / a run belonging to a different organization → 404 (no existence leak)', async () => {
     const journal = new InMemoryJournal();
-    const api = createRestApi({ journal, workflows: { wf: makeWf() } }, { org: {} });
+    const api = createRestApi({ journal, workflows: { wf: makeWf() } }, { allowOpenAccess: true, org: {} });
     await runWf(api, 'wf-acme-3', 'acme');
 
     const unknown = await call(api, '/workflows/runs/does-not-exist/cancel', { method: 'POST', headers: { 'x-gnl-org': 'acme' } });

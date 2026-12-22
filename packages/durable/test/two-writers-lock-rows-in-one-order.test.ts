@@ -12,7 +12,7 @@
 // otherwise hide it), not `pg_stat_database` (other suites share the database).
 import { it, expect, afterAll } from 'vitest';
 import pg from 'pg';
-import { toJournal } from '@gnldev/durable';
+import { toJournal } from '../src/index.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 
 const PG_URL = process.env.GNL_PG_URL;
@@ -56,48 +56,23 @@ async function storage(): Promise<{ j: any; deadlocks: () => number }> {
 
 const ROUNDS = 20;
 
-it.skipIf(!PG_URL)('two batches writing the same two records of one run in opposite orders — no deadlock', async () => {
-  const { j, deadlocks } = await storage();
-  await j.put('d:tool:x', { status: 'succeeded' });
-  await j.put('d:tool:y', { status: 'succeeded' });
-  for (let i = 0; i < ROUNDS; i++) {
-    await Promise.all([
-      j.applyBatch({ puts: [{ key: 'd:tool:x', value: { status: 'succeeded', output: i } }, { key: 'd:tool:y', value: { status: 'succeeded', output: i } }] }),
-      j.applyBatch({ puts: [{ key: 'd:tool:y', value: { status: 'succeeded', output: -i } }, { key: 'd:tool:x', value: { status: 'succeeded', output: -i } }] }),
-    ]);
-  }
-  expect(deadlocks()).toBe(0);
-}, 120_000);
+// The first two cases of this file (two `applyBatch` calls writing the same journal records in opposite orders) went with the
+// key-value journal: CHANGELOG "No handle, journal or view can be read or written by key (K34)" removes `put`/`get`/`applyBatch`.
+// The promise they held (no two transactions of one version deadlock on the rows they lock) is asserted on the store's own
+// writes by store/transaction.test.ts (each transaction's lock record in the order the store decides; a real deadlock of two
+// transactions locking in opposite orders is run again on every leg, Postgres included) and store/endings/races.test.ts
+// (two endings of two runs sharing counter rows: no deadlock, every count once).
 
-it.skipIf(!PG_URL)('two batches writing records of two runs in opposite orders, one of them through its claim — no deadlock, and a lost claim still writes nothing', async () => {
-  const { j, deadlocks } = await storage();
-  await j.put('d1:tool:x', { status: 'succeeded' });
-  await j.put('d2:tool:y', { status: 'succeeded' });
-  let lost = 0;
-  for (let i = 0; i < ROUNDS; i++) {
-    const [a, b] = await Promise.all([
-      j.applyBatch({ claim: { key: `d2:tool:claim${i}`, value: { status: 'running' } }, puts: [{ key: 'd2:tool:y', value: { status: 'succeeded', output: i } }, { key: 'd1:tool:x', value: { status: 'succeeded', output: i } }] }),
-      j.applyBatch({ claim: { key: `d2:tool:claim${i}`, value: { status: 'running' } }, puts: [{ key: 'd1:tool:x', value: { status: 'succeeded', output: -i } }, { key: 'd2:tool:y', value: { status: 'succeeded', output: -i } }] }),
-    ]);
-    expect([a, b].filter(Boolean)).toHaveLength(1); // one claim wins
-    if (!a || !b) lost++;
-    // The winner's puts, both of them: never a mix of the two batches.
-    const [x, y] = [await j.get('d1:tool:x'), await j.get('d2:tool:y')] as Array<{ output: number }>;
-    expect(x.output).toBe(y.output);
-    expect(x.output).toBe(a ? i : -i);
-  }
-  expect(lost).toBe(ROUNDS);
-  expect(deadlocks()).toBe(0);
-}, 120_000);
-
-it.skipIf(!PG_URL)('two batches incrementing the same counters in opposite orders, and two incrBy naming one key\'s fields in opposite orders — no deadlock, exact totals', async () => {
+it.skipIf(!PG_URL)('two incrBy calls naming one key\'s fields in opposite orders, and two keys incremented concurrently in opposite orders — no deadlock, exact totals', async () => {
   const { j, deadlocks } = await storage();
   for (let i = 0; i < ROUNDS; i++) {
     await Promise.all([
-      j.applyBatch({ incrs: [{ key: 'c:a', fields: { n: 1 } }, { key: 'c:b', fields: { n: 1 } }], puts: [{ key: 'c:run:tool:t', value: { i } }] }),
-      j.applyBatch({ incrs: [{ key: 'c:b', fields: { n: 1 } }, { key: 'c:a', fields: { n: 1 } }] }),
       j.incrBy('c:f', { p: 1, q: 1 }),
       j.incrBy('c:f', { q: 1, p: 1 }),
+      j.incrBy('c:a', { n: 1 }),
+      j.incrBy('c:b', { n: 1 }),
+      j.incrBy('c:b', { n: 1 }),
+      j.incrBy('c:a', { n: 1 }),
     ]);
   }
   expect(await j.getCounters('c:a')).toEqual({ n: 2 * ROUNDS });

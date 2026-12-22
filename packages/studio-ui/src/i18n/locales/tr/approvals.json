@@ -4,6 +4,7 @@
   "emptyTitle": "Bekleyen onay yok",
   "emptyDescription": "Şu an onayınızı bekleyen bir şey yok. İnsan girdisi için duraklayan run'lar burada görünür.",
   "decisionNotice": "Kararlar hemen uygulanır. Bu işlem geri alınamaz.",
+  "outcomeQuestion": "Bu çağrının etkisi gerçekleşti mi? Onay bunu cevaplamaz; `gnl pending` içinde cevaplanır.",
   "openInInspector": "Inspector'da aç",
   "approve": "Onayla",
   "deny": "Reddet",

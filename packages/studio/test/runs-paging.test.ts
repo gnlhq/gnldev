@@ -2,21 +2,47 @@
 import { describe, it, expect, vi } from 'vitest';
 import { InMemoryJournal, purgeRun, pageRunsFromArray } from '@gnldev/durable';
 import type { RunSummary } from '@gnldev/durable';
+import { seedModelStep } from '../../durable/test/store-seed.js';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the seeding helper and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
+const STEP = { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' };
+/** A run on the store: admitted, its model step answered, ended by the engine's finish (what the old `:model:0` key stood for). */
+const seedRun = (journal: InMemoryJournal, runId: string, opts: Parameters<typeof seedModelStep>[3] = {}) => seedModelStep(journal, runId, STEP, opts);
 
 /** Seeds N ordered runs (journal append order = oldest → newest). */
 async function seedRuns(journal: InMemoryJournal, n: number) {
   for (let i = 1; i <= n; i++) {
-    await journal.put(`run-${i}:model:0`, { content: [{ type: 'text', text: `answer ${i}` }], finishReason: 'stop' });
+    await seedRun(journal, `run-${i}`);
   }
+}
+
+/**
+ * A store-made journal whose runs are on the store, its array method `listRuns` shadowed (an own property over the
+ * method; the store link stays) by one that throws, and its `listRunsPaged` spied. A fake reader that carries no
+ * store port cannot stand for a push-down backend any more: the root view's counts are the store's, so a source
+ * with no port is refused there. What is asserted is the same: the paged capability answers, the array method is
+ * never touched.
+ */
+async function makePagedReader(ids: string[]) {
+  const journal = new InMemoryJournal();
+  for (const id of ids) await seedRun(journal, id);
+  const listRuns = vi.fn(async () => {
+    throw new Error('listRuns must not be called when listRunsPaged + countRunsByStatus are both available');
+  });
+  Object.defineProperty(journal, 'listRuns', { value: listRuns, configurable: true, writable: true });
+  const listRunsPaged = vi.spyOn(journal, 'listRunsPaged');
+  return { journal, listRuns, listRunsPaged };
 }
 
 describe('GET /runs pagination', () => {
   it('returns a Page envelope when limit is given: newest first, nextCursor + total', async () => {
     const journal = new InMemoryJournal();
     await seedRuns(journal, 5);
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     const p1 = await (await call(app, '/runs?limit=2')).json();
     expect(p1.total).toBe(5);
@@ -39,7 +65,7 @@ describe('GET /runs pagination', () => {
   it('a row-number cursor from 0.10 is refused with a 400 that says so', async () => {
     const journal = new InMemoryJournal();
     await seedRuns(journal, 3);
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     for (const old of ['9999', '0', '2']) {
       const res = await call(app, `/runs?limit=2&cursor=${old}`);
       expect(res.status).toBe(400);
@@ -47,13 +73,12 @@ describe('GET /runs pagination', () => {
     }
   });
 
-  it('page items carry threadId (from the run\'s :input entry); absent if there is none', async () => {
+  it('page items carry threadId (from the run\'s admission); absent if there is none', async () => {
     // For grouping by thread: durable persistInput stamps threadId onto `:input`; /runs reads it.
     const journal = new InMemoryJournal();
-    await journal.put('run-1:model:0', { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
-    await journal.put('run-1:input', { prompt: 'hi', threadId: 'th-9', _v: 1 });
-    await journal.put('run-2:model:0', { content: [{ type: 'text', text: 'y' }], finishReason: 'stop' }); // no :input
-    const app = createStudioApi({ reader: journal });
+    await seedRun(journal, 'run-1', { threadId: 'th-9' });
+    await seedRun(journal, 'run-2'); // no thread
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     const p = await (await call(app, '/runs?limit=10')).json();
     const byId = Object.fromEntries(p.items.map((r: any) => [r.runId, r]));
@@ -64,7 +89,7 @@ describe('GET /runs pagination', () => {
   it('a call without parameters returns a backward-compatible flat array', async () => {
     const journal = new InMemoryJournal();
     await seedRuns(journal, 3);
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await (await call(app, '/runs')).json();
     expect(Array.isArray(res)).toBe(true);
     expect(res).toHaveLength(3);
@@ -73,7 +98,7 @@ describe('GET /runs pagination', () => {
   it('a malformed limit falls back to a safe default; a malformed cursor is a 400', async () => {
     const journal = new InMemoryJournal();
     await seedRuns(journal, 3);
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     // limit=abc → clamped to a minimum of 1.
     const res = await (await call(app, '/runs?limit=abc')).json();
     expect(res.items).toHaveLength(1);
@@ -89,35 +114,11 @@ describe('GET /runs pagination', () => {
   // ONLY (its own listRuns is never touched); (b) a bare reader without the paged capability still
   // produces the exact same newest-first/nextCursor/total result via the legacy scan.
   describe('API-01: listRunsPaged push-down', () => {
-    /** A minimal JournalReader whose listRunsPaged/countRunsByStatus are independent of listRuns
-     *  (unlike InMemoryJournal's reference impl, which derives both FROM listRuns internally — fine for
-     *  an in-memory backend, but it would hide the exact regression this test is pinned against: a real
-     *  push-down backend, like Postgres, never calls the array method at all). `items` is in ASCENDING
-     *  (oldest → newest) order, mirroring every real adapter's `ORDER BY created_at`. */
-    function makePagedReader(items: RunSummary[]) {
-      return {
-        listRuns: vi.fn(async () => {
-          throw new Error('listRuns must not be called when listRunsPaged + countRunsByStatus are both available');
-        }),
-        readRun: vi.fn(async () => []),
-        // The real contract (run cursors, `order`), over an array the test controls.
-        listRunsPaged: vi.fn(async (q?: { limit?: number; cursor?: string; order?: 'asc' | 'desc' }) => pageRunsFromArray(items, q)),
-        countRunsByStatus: vi.fn(async () => {
-          const out: Record<string, number> = {};
-          for (const r of items) out[r.status] = (out[r.status] ?? 0) + 1;
-          return out;
-        }),
-      };
-    }
-    const fixture: RunSummary[] = Array.from({ length: 5 }, (_, i) => ({
-      runId: `run-${i + 1}`,
-      status: 'completed' as const,
-      steps: 0,
-    }));
+    const fixtureIds = ['run-1', 'run-2', 'run-3', 'run-4', 'run-5'];
 
     it('(a) uses the listRunsPaged push-down (never calls listRuns) and preserves newest-first/nextCursor/total', async () => {
-      const reader = makePagedReader(fixture);
-      const app = createStudioApi({ reader: reader as any });
+      const reader = await makePagedReader(fixtureIds);
+      const app = createStudioApi({ allowOpenAccess: true, reader: reader.journal });
 
       const p1 = await (await call(app, '/runs?limit=2')).json();
       expect(p1.items.map((r: RunSummary) => r.runId)).toEqual(['run-5', 'run-4']);
@@ -133,7 +134,6 @@ describe('GET /runs pagination', () => {
       expect(p3.nextCursor).toBeUndefined();
 
       expect(reader.listRunsPaged).toHaveBeenCalled();
-      expect(reader.countRunsByStatus).toHaveBeenCalled();
       expect(reader.listRuns).not.toHaveBeenCalled();
     });
 
@@ -144,7 +144,7 @@ describe('GET /runs pagination', () => {
       // e.g. a custom host-provided JournalReader that never implemented the optional capability.
       const bareReader = { listRuns: journal.listRuns.bind(journal), readRun: journal.readRun.bind(journal) };
       const listSpy = vi.spyOn(bareReader, 'listRuns');
-      const app = createStudioApi({ reader: bareReader as any });
+      const app = createStudioApi({ allowOpenAccess: true, reader: bareReader as any });
 
       const p1 = await (await call(app, '/runs?limit=2')).json();
       expect(p1.items.map((r: RunSummary) => r.runId)).toEqual(['run-5', 'run-4']);
@@ -175,15 +175,15 @@ describe('GET /runs pagination', () => {
     // that already exists. Both branches are pinned because a session can start in one and continue
     // in the other (see the cursor note in server.ts).
     it('a run written between page 1 and page 2 does not repeat or skip rows — push-down', async () => {
-      const items = [...fixture];
-      const app = createStudioApi({ reader: makePagedReader(items) as any });
+      const reader = await makePagedReader(fixtureIds);
+      const app = createStudioApi({ allowOpenAccess: true, reader: reader.journal });
 
       const p1 = await (await call(app, '/runs?limit=2')).json();
       expect(p1.items.map((r: RunSummary) => r.runId)).toEqual(['run-5', 'run-4']);
 
-      // Two runs land. `makePagedReader` closes over `items`, so the fake now serves 7.
-      items.push({ runId: 'run-6', status: 'completed', steps: 0 } as RunSummary);
-      items.push({ runId: 'run-7', status: 'completed', steps: 0 } as RunSummary);
+      // Two runs land on the store.
+      await seedRun(reader.journal, 'run-6');
+      await seedRun(reader.journal, 'run-7');
 
       const p2 = await (await call(app, `/runs?limit=2&cursor=${p1.nextCursor}`)).json();
       expect(p2.items.map((r: RunSummary) => r.runId)).toEqual(['run-3', 'run-2']);
@@ -197,6 +197,7 @@ describe('GET /runs pagination', () => {
       // Every one of the five runs the reader started with was shown exactly once.
       const seen = [p1, p2, p3].flatMap((p) => p.items.map((r: RunSummary) => r.runId));
       expect([...seen].sort()).toEqual(['run-1', 'run-2', 'run-3', 'run-4', 'run-5']);
+      expect(reader.listRuns, 'the push-down branch ran').not.toHaveBeenCalled();
     });
   });
 
@@ -211,13 +212,13 @@ describe('GET /runs pagination', () => {
     const journal = new InMemoryJournal();
     await seedRuns(journal, 5);
     const bareReader = { listRuns: journal.listRuns.bind(journal), readRun: journal.readRun.bind(journal) };
-    const app = createStudioApi({ reader: bareReader as any });
+    const app = createStudioApi({ allowOpenAccess: true, reader: bareReader as any });
 
     const p1 = await (await call(app, '/runs?limit=2')).json();
     expect(p1.items.map((r: RunSummary) => r.runId)).toEqual(['run-5', 'run-4']);
 
-    await journal.put('run-6:model:0', { content: [{ type: 'text', text: 'answer 6' }], finishReason: 'stop' });
-    await journal.put('run-7:model:0', { content: [{ type: 'text', text: 'answer 7' }], finishReason: 'stop' });
+    await seedRun(journal, 'run-6');
+    await seedRun(journal, 'run-7');
 
     const p2 = await (await call(app, `/runs?limit=2&cursor=${p1.nextCursor}`)).json();
     expect(p2.items.map((r: RunSummary) => r.runId)).toEqual(['run-3', 'run-2']);
@@ -239,9 +240,10 @@ describe('GET /runs pagination', () => {
   describe('API-09: status/agent/q filters', () => {
     it('status=suspended returns only suspended runs; total reflects the filtered count', async () => {
       const journal = new InMemoryJournal();
-      await seedRuns(journal, 3); // run-1..3, all completed
-      await journal.put('run-2:tool:0', { status: 'suspended', output: {} }); // run-2 becomes suspended
-      const app = createStudioApi({ reader: journal });
+      await seedRun(journal, 'run-1');
+      await seedRun(journal, 'run-2', { end: 'suspended' }); // run-2 waits on a person
+      await seedRun(journal, 'run-3');
+      const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
       const suspended = await (await call(app, '/runs?limit=10&status=suspended')).json();
       expect(suspended.items.map((r: { runId: string }) => r.runId)).toEqual(['run-2']);
@@ -255,30 +257,28 @@ describe('GET /runs pagination', () => {
     it('an invalid status value is rejected (400), same contract as @gnldev/server', async () => {
       const journal = new InMemoryJournal();
       await seedRuns(journal, 1);
-      const app = createStudioApi({ reader: journal });
+      const app = createStudioApi({ allowOpenAccess: true, reader: journal });
       const res = await call(app, '/runs?limit=10&status=bogus');
       expect(res.status).toBe(400);
     });
 
     it('q filters by a runId substring, server-side; total reflects the filtered count', async () => {
       const journal = new InMemoryJournal();
-      await journal.put('alpha-1:model:0', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
-      await journal.put('beta-1:model:0', { content: [{ type: 'text', text: 'b' }], finishReason: 'stop' });
-      await journal.put('alpha-2:model:0', { content: [{ type: 'text', text: 'c' }], finishReason: 'stop' });
-      const app = createStudioApi({ reader: journal });
+      await seedRun(journal, 'alpha-1');
+      await seedRun(journal, 'beta-1');
+      await seedRun(journal, 'alpha-2');
+      const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
       const res = await (await call(app, '/runs?limit=10&q=alpha')).json();
       expect(res.items.map((r: { runId: string }) => r.runId).sort()).toEqual(['alpha-1', 'alpha-2']);
       expect(res.total).toBe(2);
     });
 
-    it("agent filters by the run's registered agent name (from :input, same field GET /runs already surfaces)", async () => {
+    it("agent filters by the run's registered agent name (from the run's admission, same field GET /runs already surfaces)", async () => {
       const journal = new InMemoryJournal();
-      await journal.put('run-1:model:0', { content: [{ type: 'text', text: 'x' }], finishReason: 'stop' });
-      await journal.put('run-1:input', { prompt: 'hi', agent: 'support-bot', _v: 1 });
-      await journal.put('run-2:model:0', { content: [{ type: 'text', text: 'y' }], finishReason: 'stop' });
-      await journal.put('run-2:input', { prompt: 'hi', agent: 'billing-bot', _v: 1 });
-      const app = createStudioApi({ reader: journal });
+      await seedRun(journal, 'run-1', { entityName: 'support-bot' });
+      await seedRun(journal, 'run-2', { entityName: 'billing-bot' });
+      const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
       const res = await (await call(app, '/runs?limit=10&agent=support-bot')).json();
       expect(res.items.map((r: { runId: string }) => r.runId)).toEqual(['run-1']);
@@ -288,25 +288,18 @@ describe('GET /runs pagination', () => {
     it('a filter param with no limit is ignored — identical to the no-params flat-array contract', async () => {
       const journal = new InMemoryJournal();
       await seedRuns(journal, 3);
-      const app = createStudioApi({ reader: journal });
+      const app = createStudioApi({ allowOpenAccess: true, reader: journal });
       const res = await (await call(app, '/runs?status=suspended')).json();
       expect(Array.isArray(res)).toBe(true);
       expect(res).toHaveLength(3); // status ignored without `limit` — matches today's contract
     });
 
     it('status is delegated to listRunsPaged (never falls back to listRuns) when the engine supports it', async () => {
-      const fixture: RunSummary[] = [
-        { runId: 'run-1', status: 'completed', modelSteps: 1, toolCalls: 0 },
-        { runId: 'run-2', status: 'suspended', modelSteps: 1, toolCalls: 1 },
-        { runId: 'run-3', status: 'completed', modelSteps: 1, toolCalls: 0 },
-      ];
-      const reader = {
-        listRuns: vi.fn(async () => { throw new Error('must not be called — status is push-down-capable'); }),
-        readRun: vi.fn(async () => []),
-        listRunsPaged: vi.fn(async (q?: { limit?: number; cursor?: string; status?: RunSummary['status']; order?: 'asc' | 'desc' }) => pageRunsFromArray(fixture, q)),
-        countRunsByStatus: vi.fn(async () => ({ completed: 2, suspended: 1 })),
-      };
-      const app = createStudioApi({ reader: reader as any });
+      const reader = await makePagedReader([]);
+      await seedRun(reader.journal, 'run-1');
+      await seedRun(reader.journal, 'run-2', { end: 'suspended' });
+      await seedRun(reader.journal, 'run-3');
+      const app = createStudioApi({ allowOpenAccess: true, reader: reader.journal });
 
       const res = await (await call(app, '/runs?limit=10&status=suspended')).json();
       expect(res.items.map((r: RunSummary) => r.runId)).toEqual(['run-2']);
@@ -317,10 +310,10 @@ describe('GET /runs pagination', () => {
 
     it('agent/q filters fall back to the full-scan path even when listRunsPaged is available (no cheap filtered total)', async () => {
       const journal = new InMemoryJournal(); // implements BOTH listRunsPaged and countRunsByStatus
-      await journal.put('alpha-1:model:0', { content: [{ type: 'text', text: 'a' }], finishReason: 'stop' });
-      await journal.put('beta-1:model:0', { content: [{ type: 'text', text: 'b' }], finishReason: 'stop' });
+      await seedRun(journal, 'alpha-1');
+      await seedRun(journal, 'beta-1');
       const listSpy = vi.spyOn(journal, 'listRuns');
-      const app = createStudioApi({ reader: journal });
+      const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
       const res = await (await call(app, '/runs?limit=10&q=alpha')).json();
       expect(res.items.map((r: { runId: string }) => r.runId)).toEqual(['alpha-1']);
@@ -345,19 +338,6 @@ describe('GET /runs pagination', () => {
  * not bridge it.
  */
 describe('GET /runs — what the coverage above misses', () => {
-  const seedPaged = (n: number): RunSummary[] =>
-    Array.from({ length: n }, (_, i) => ({ runId: `run-${String(i + 1).padStart(2, '0')}`, status: 'completed' as const, steps: 0 }));
-
-  /** Push-down reader over a MUTABLE array, so a test can delete rows between requests. */
-  function pagedOver(items: RunSummary[]) {
-    return {
-      listRuns: vi.fn(async () => { throw new Error('listRuns must not be called on the push-down path'); }),
-      readRun: vi.fn(async () => []),
-      listRunsPaged: vi.fn(async (q?: { limit?: number; cursor?: string; order?: 'asc' | 'desc' }) => pageRunsFromArray(items, q)),
-      countRunsByStatus: vi.fn(async () => ({ completed: items.length })),
-    };
-  }
-
   /** Walks the whole chain the way a client does: echo the cursor, never look inside it. */
   async function walk(app: any, query: string) {
     const pages: any[] = [];
@@ -383,7 +363,7 @@ describe('GET /runs — what the coverage above misses', () => {
   it('a client that only echoes the cursor sees every run exactly once', async () => {
     const journal = new InMemoryJournal();
     await seedRuns(journal, 12);
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     const pages = await walk(app, '/runs?limit=3');
     const seen = pages.flatMap((p) => p.items.map((r: RunSummary) => r.runId));
@@ -405,7 +385,7 @@ describe('GET /runs — what the coverage above misses', () => {
   it('encoding note: the cursor names a run today (`r1:`) — that is not a promise', async () => {
     const journal = new InMemoryJournal();
     await seedRuns(journal, 5);
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const p1 = await (await call(app, '/runs?limit=2')).json();
     expect(p1.nextCursor).toMatch(/^r1:/);
   });
@@ -420,7 +400,7 @@ describe('GET /runs — what the coverage above misses', () => {
   it('rejects a cursor it cannot interpret instead of silently restarting', async () => {
     const journal = new InMemoryJournal();
     await seedRuns(journal, 5);
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     const res = await call(app, '/runs?limit=2&cursor=k_2026_r5');
     expect(res.status).toBe(400);
@@ -441,18 +421,22 @@ describe('GET /runs — what the coverage above misses', () => {
    * empty `items` beside a `total` of 10 — page one of a list that visibly had runs in it.
    */
   it('never answers with an empty page while claiming the list is not empty', async () => {
-    const items = seedPaged(10);
-    const reader = pagedOver(items);
-    // The sweep happens between the count and the page read: `countRunsByStatus` reports the table
-    // as it was, then removes six rows before `listRunsPaged` runs.
-    reader.countRunsByStatus.mockImplementationOnce(async () => {
-      const before = { completed: items.length };
-      items.splice(0, 6);
-      return before;
+    const reader = await makePagedReader(Array.from({ length: 10 }, (_, i) => `run-${String(i + 1).padStart(2, '0')}`));
+    // The sweep happens between the count and the page read: the store's count reports the table as it was, then six
+    // rows go before the page is read.
+    const paged = reader.journal.listRunsPaged.bind(reader.journal);
+    let swept = false;
+    Object.defineProperty(reader.journal, 'listRunsPaged', {
+      value: async (q: Parameters<typeof paged>[0]) => {
+        if (!swept) { swept = true; for (let i = 1; i <= 6; i++) await purgeRun(reader.journal, `run-${String(i).padStart(2, '0')}`); }
+        return paged(q);
+      },
+      configurable: true, writable: true,
     });
-    const app = createStudioApi({ reader: reader as any });
+    const app = createStudioApi({ allowOpenAccess: true, reader: reader.journal });
 
     const p = await (await call(app, '/runs?limit=3')).json();
+    expect(swept, 'the sweep ran between the count and the page read').toBe(true);
     expect(p.total).toBeGreaterThan(0);
     expect(p.items.length).toBeGreaterThan(0);
   });
@@ -465,7 +449,7 @@ describe('GET /runs — what the coverage above misses', () => {
   it('a retention purge between pages may repeat rows, but never hides a surviving one', async () => {
     const journal = new InMemoryJournal();
     await seedRuns(journal, 10);
-    const app = createStudioApi({ reader: journal });
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
     const p1 = await (await call(app, '/runs?limit=3')).json();
     for (let i = 1; i <= 6; i++) await purgeRun(journal, `run-${i}`);
@@ -494,7 +478,7 @@ describe('GET /runs — what the coverage above misses', () => {
       readRun: journal.readRun.bind(journal),
       listRunsPaged: vi.fn(journal.listRunsPaged.bind(journal)),
     };
-    const app = createStudioApi({ reader: noCount as any });
+    const app = createStudioApi({ allowOpenAccess: true, reader: noCount as any });
 
     const pages = await walk(app, '/runs?limit=2');
     expect(noCount.listRunsPaged).not.toHaveBeenCalled();

@@ -1,30 +1,37 @@
-// P1.6 (AUDIT-R2): materialized metrics layer — incremental per-day/per-agent counters +
-// a per-run fast-path row, written once at completion (see metrics.ts). Mirrors budget.ts's H8a
-// incrBy/getCounters test style (budget-inflight.test.ts) and organization.test.ts's withOrg isolation style.
-import { describe, it, expect, vi } from 'vitest';
+// P1.6 (AUDIT-R2): materialized metrics layer. B5-S2: the counters live on the store — every run's ending counts itself
+// into `daily_stats` in its ending transaction, and a run's metrics row is its own `runs` row (`listRunMetrics`).
+// Tests seed through the store's own operations and read the store's counters back (see metrics.ts).
+import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import type { Journal, JournalReader } from '../src/journal.js';
 import { withOrg } from '../src/organization.js';
-import { recordRunOutcome, runStarted } from '../src/outcome.js';
+import { completeRunOnStore, failRunOnStore } from '../src/outcome.js';
+import { admitIn, STAFF } from '../src/run-identity.js';
+import { scopeOf } from '../src/store-scope.js';
+import { engineOf } from '../src/store/port.js';
+import { seedModelStep, seedToolCall } from './store-seed.js';
+import { setInputAt } from './store/endings/fixture.js';
 import {
-  recordRunMetrics, backfillMetrics, rebuildMetrics, readMetricsSummary,
-  metricsRunKey, metricsDoneKey, METRICS_ALL_KEY,
+  backfillMetrics, rebuildMetrics, readMetricsSummary, listRunMetrics,
+  METRICS_ALL_KEY, metricsDayKey, metricsAgentDayKey,
   readCounter,
 } from '../src/metrics.js';
+
+const today = () => new Date().toISOString().slice(0, 10);
 
 /** A model-step record with the given total token usage (the shape getRunCost/usageAndCostFromModelValue reads). */
 function modelUsage(totalTokens: number) {
   return { usage: { inputTokens: totalTokens / 2, outputTokens: totalTokens / 2, totalTokens } };
 }
+/** The step's spend as the store counts it (the run row's tokens come from here). */
+const spendOf = (totalTokens: number) => ({ spend: { inputTokens: Math.ceil(totalTokens / 2), outputTokens: Math.floor(totalTokens / 2) } });
 
-describe('metrics.ts — recordRunMetrics', () => {
-  it('writes counters + a run row on the first call; a second call is a no-op (no double count)', async () => {
+describe('metrics.ts — a run\'s ending counts itself (was recordRunMetrics)', () => {
+  it('the ending writes the counters and the run\'s row once; a repeated ending is a no-op (no double count)', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('r1:model:0', modelUsage(1500));
-    await journal.put('r1:tool:c1', { status: 'succeeded', output: {} });
-
-    const first = await recordRunMetrics(journal, journal, 'r1', { agentName: 'support' });
-    expect(first).toBe(true);
+    const epoch = await seedModelStep(journal, 'r1', modelUsage(1500), { ...spendOf(1500), end: 'open', entityName: 'support' });
+    await seedToolCall(journal, 'r1', epoch, 'c1');
+    expect(await completeRunOnStore(journal, 'r1', epoch)).toBe('completed'); // the run ends after its call
 
     const all = await readCounter(journal, METRICS_ALL_KEY);
     expect(all?.runs).toBe(1);
@@ -32,31 +39,24 @@ describe('metrics.ts — recordRunMetrics', () => {
     expect(all?.modelSteps).toBe(1);
     expect(all?.toolCalls).toBe(1);
 
-    const row = await journal.get(metricsRunKey('r1'));
-    expect(row).toMatchObject({ runId: 'r1', agentName: 'support', status: 'completed', totalTokens: 1500, modelSteps: 1, toolCalls: 1 });
+    const rows = await listRunMetrics(journal);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ runId: 'r1', status: 'completed', totalTokens: 1500, modelSteps: 1, toolCalls: 1 });
 
-    const second = await recordRunMetrics(journal, journal, 'r1', { agentName: 'support' });
-    expect(second).toBe(false); // claim already held — no-op
-
+    await completeRunOnStore(journal, 'r1', epoch); // the same ending asked again
     const allAfter = await readCounter(journal, METRICS_ALL_KEY);
     expect(allAfter?.runs).toBe(1); // unchanged — NOT double-counted
     expect(allAfter?.tokens).toBe(1500);
   });
 
-  it('day bucketing: two runs recorded on different (stubbed) days land in different day-key counters', async () => {
+  it('day bucketing: the run lands in its ending day\'s counter and in the all-time counter (the store keys the day by its own clock)', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('run-a:model:0', modelUsage(10));
-    (journal as unknown as { now: () => Promise<number> }).now = async () => Date.UTC(2026, 0, 1); // 2026-01-01
-    await recordRunMetrics(journal, journal, 'run-a');
+    await seedModelStep(journal, 'run-a', modelUsage(10), spendOf(10));
+    await seedModelStep(journal, 'run-b', modelUsage(20), spendOf(20));
 
-    await journal.put('run-b:model:0', modelUsage(20));
-    (journal as unknown as { now: () => Promise<number> }).now = async () => Date.UTC(2026, 0, 2); // 2026-01-02
-    await recordRunMetrics(journal, journal, 'run-b');
-
-    const day1 = await readCounter(journal, '__metrics__:d:2026-01-01');
-    const day2 = await readCounter(journal, '__metrics__:d:2026-01-02');
-    expect(day1).toEqual(expect.objectContaining({ runs: 1, tokens: 10 }));
-    expect(day2).toEqual(expect.objectContaining({ runs: 1, tokens: 20 }));
+    const day = await readCounter(journal, metricsDayKey(today()));
+    expect(day).toEqual(expect.objectContaining({ runs: 2, tokens: 30 }));
+    expect(await readCounter(journal, metricsDayKey('2000-01-01'))).toBeUndefined(); // no other day has a row
 
     const all = await readCounter(journal, METRICS_ALL_KEY);
     expect(all?.runs).toBe(2);
@@ -64,82 +64,80 @@ describe('metrics.ts — recordRunMetrics', () => {
   });
 
   it('duration histogram: exactly one bucket incremented per run (a 3s run lands in durLt5s)', async () => {
-    vi.useFakeTimers();
-    try {
-      vi.setSystemTime(0);
-      const journal = new InMemoryJournal();
-      await journal.put('r1:model:0', modelUsage(10));
-      vi.setSystemTime(3_000); // 3s later
-      await journal.put('r1:tool:c1', { status: 'succeeded', output: {} });
+    const journal = new InMemoryJournal();
+    const epoch = await seedModelStep(journal, 'r1', modelUsage(10), { ...spendOf(10), end: 'open' });
+    await seedToolCall(journal, 'r1', epoch, 'c1');
+    // The run's start is the input's freeze instant; it is moved 3s before the store's clock, then the run ends.
+    const s = await scopeOf(journal, 'test');
+    await setInputAt(s.store, s.at.orgId ?? '', 'r1', 3_000);
+    await completeRunOnStore(journal, 'r1', epoch);
 
-      await recordRunMetrics(journal, journal, 'r1');
-      const all = await readCounter(journal, METRICS_ALL_KEY);
-      expect(all?.durLt5s).toBe(1);
-      expect(all?.durLt1s ?? 0).toBe(0);
-      expect(all?.durLt15s ?? 0).toBe(0);
-      expect(all?.durLt60s ?? 0).toBe(0);
-      expect(all?.durGte60s ?? 0).toBe(0);
-    } finally {
-      vi.useRealTimers();
-    }
+    const all = await readCounter(journal, METRICS_ALL_KEY);
+    expect(all?.durLt5s).toBe(1);
+    expect(all?.durLt1s ?? 0).toBe(0);
+    expect(all?.durLt15s ?? 0).toBe(0);
+    expect(all?.durLt60s ?? 0).toBe(0);
+    expect(all?.durGte60s ?? 0).toBe(0);
+    expect((await listRunMetrics(journal))[0]!.durationMs).toBeGreaterThanOrEqual(3_000);
   });
 
-  it('per-agent per-day counter is written only when agentName is given; agentName with \':\' is sanitized', async () => {
+  it('per-agent per-day counter is written only for a run that has an agent name; a name with \':\' is sanitized', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('r1:model:0', modelUsage(10));
-    (journal as unknown as { now: () => Promise<number> }).now = async () => Date.UTC(2026, 0, 5);
-    await recordRunMetrics(journal, journal, 'r1', { agentName: 'billing:v2' });
-
-    const agentDay = await readCounter(journal, '__metrics__:agent:billing_v2:d:2026-01-05');
+    await seedModelStep(journal, 'r1', modelUsage(10), { ...spendOf(10), entityName: 'billing:v2' });
+    const agentDay = await readCounter(journal, metricsAgentDayKey('billing:v2', today()));
     expect(agentDay?.runs).toBe(1);
 
-    await journal.put('r2:model:0', modelUsage(5));
-    await recordRunMetrics(journal, journal, 'r2'); // no agentName → no per-agent counter
-    // (no assertion needed beyond "doesn't throw" — there is no agent-scoped key to check for r2)
+    await seedModelStep(journal, 'r2', modelUsage(5), spendOf(5)); // no agent name → no per-agent counter
+    expect((await readCounter(journal, metricsAgentDayKey('billing:v2', today())))?.runs).toBe(1);
+    expect((await readCounter(journal, METRICS_ALL_KEY))?.runs).toBe(2);
   });
 
-  // D5: the row's `status` is the verdict its settled cost belongs to — a finalize-time record, never
-  // the run's live status. It was typed `RunStatus` (five values) while the producer could only ever
-  // write two of them, and Studio's /metrics/runs read it as if it were live: a run that succeeded and
-  // was later re-run into failure showed 'failed' on GET /runs and 'completed' on GET /metrics/runs.
-  it('the row records the FINALIZE-TIME verdict only — a later outcome never rewrites it', async () => {
+  // D5 (re-aimed): the row used to hold a finalize-time verdict that a later outcome never rewrote, so Studio's
+  // /metrics/runs could disagree with GET /runs. Now the row is the run's own `runs` row and its status is LIVE
+  // (CHANGELOG: `MetricsRunRow` now carries the live `status`), so the two cannot disagree; and a finished run's ending
+  // is final, so a re-run that fails does not rewrite a completed ending.
+  it('the metrics row\'s status is the run\'s live status, the same one the run list answers', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('r1:model:0', modelUsage(10));
-    // The write-ahead 'running' that is genuinely there when recordRunMetrics runs: run.ts calls it
-    // BEFORE runSucceeded at both completion choke points (measured — a successful run's outcome still
-    // reads {status:'running'} at this instant). Feeding this record into summarizeRun would therefore
-    // label a succeeded run 'running'; the row stays outcome-blind on purpose.
-    await runStarted(journal, 'r1', Date.now());
-    await recordRunMetrics(journal, journal, 'r1');
-    expect(await journal.get(metricsRunKey('r1'))).toMatchObject({ status: 'completed' });
+    await seedModelStep(journal, 'r1', modelUsage(10), { ...spendOf(10), end: 'open' });
+    expect((await listRunMetrics(journal)).find((r) => r.runId === 'r1')?.status).toBe('running');
+    const epoch = (await admitIn(journal, { runId: 'r1', caller: STAFF, kind: 'agent' })).attemptEpoch;
+    await completeRunOnStore(journal, 'r1', epoch);
+    expect((await listRunMetrics(journal)).find((r) => r.runId === 'r1')?.status).toBe('completed');
 
-    // The run is re-run and fails. The row is claimed exactly-once, so it does NOT move — which is why
-    // status has to be served from the journal (deriveRunStatus over the outcome), not from here.
-    await recordRunOutcome(journal, 'r1', { status: 'failed', at: Date.now(), error: 'boom' });
-    expect(await recordRunMetrics(journal, journal, 'r1')).toBe(false);
-    expect(await journal.get(metricsRunKey('r1'))).toMatchObject({ status: 'completed' });
-    expect((await journal.listRuns()).find((r) => r.runId === 'r1')?.status).toBe('failed');
+    // A later failing attempt cannot re-decide a completed run: the ending is final, the row and the list agree.
+    const again = (await admitIn(journal, { runId: 'r1', caller: STAFF, kind: 'agent' })).attemptEpoch;
+    expect(await failRunOnStore(journal, 'r1', again, new Error('boom'))).not.toBe('failed');
+    expect((await listRunMetrics(journal)).find((r) => r.runId === 'r1')?.status).toBe('completed');
+    expect((await journal.listRuns()).find((r) => r.runId === 'r1')?.status).toBe('completed');
+    expect((await readCounter(journal, METRICS_ALL_KEY))?.runs).toBe(1);
   });
 
-  it('a suspended run\'s row records \'suspended\' — the other value the finalize-time verdict can take', async () => {
+  it('a failed run\'s row says failed, and so does the run list', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('r1:model:0', modelUsage(10));
-    await journal.put('r1:tool:c1', { status: 'suspended', output: {} });
-    await recordRunMetrics(journal, journal, 'r1');
-    expect(await journal.get(metricsRunKey('r1'))).toMatchObject({ status: 'suspended' });
+    await seedModelStep(journal, 'rf', modelUsage(10), { ...spendOf(10), outcome: 'failed' });
+    expect((await listRunMetrics(journal)).find((r) => r.runId === 'rf')?.status).toBe('failed');
+    expect((await journal.listRuns()).find((r) => r.runId === 'rf')?.status).toBe('failed');
+    expect((await readMetricsSummary(journal)).all?.failed).toBe(1);
   });
 
-  // P1.6b: money is accumulated as INTEGER micro-USD (costUsdMicros); readMetricsSummary derives the
-  // float `costUsd` back — including folding in a legacy float `costUsd` field (pre-P1.6b data).
-  it('costUsdMicros is an integer counter; readMetricsSummary derives costUsd back (incl. legacy costUsd fold)', async () => {
+  it('a suspended run\'s row says \'suspended\' and the run is not counted as ended', async () => {
     const journal = new InMemoryJournal();
-    // A model record with a real modelId (DEFAULT_PRICING has an exact match) → a KNOWN, non-zero cost:
+    await seedModelStep(journal, 'r1', modelUsage(10), { ...spendOf(10), end: 'suspended' });
+    expect((await listRunMetrics(journal)).find((r) => r.runId === 'r1')?.status).toBe('suspended');
+    expect((await readMetricsSummary(journal)).all?.completed ?? 0).toBe(0);
+  });
+
+  // P1.6b: money is accumulated as INTEGER micro-USD (costUsdMicros); readMetricsSummary derives the float `costUsd` back.
+  // The old legacy-fold half (a plain journal `costUsd` float added via incrBy, expected to fold into the summary) is
+  // removed on purpose: CHANGELOG (B5-S2) says "`readMetricsSummary` ... read[s] the store" and the `__metrics__`
+  // journal counters "are no longer written" or read; there is no journal counter left to fold.
+  it('costUsdMicros is an integer counter; readMetricsSummary derives costUsd back', async () => {
+    const journal = new InMemoryJournal();
     // 1000 input + 1000 output tokens @ claude-sonnet-4 ($3/$15 per 1M) = 0.003 + 0.015 = 0.018 USD.
-    await journal.put('r1:model:0', {
+    await seedModelStep(journal, 'r1', {
       usage: { inputTokens: 1000, outputTokens: 1000, totalTokens: 2000 },
       response: { modelId: 'claude-sonnet-4' },
-    });
-    await recordRunMetrics(journal, journal, 'r1');
+    }, { spend: { inputTokens: 1000, outputTokens: 1000, costUsd: '0.018', model: 'claude-sonnet-4' } });
 
     const all = await readCounter(journal, METRICS_ALL_KEY);
     expect(all?.costUsdMicros).toBe(18000); // Math.round(0.018 * 1e6) — an INTEGER, not a float
@@ -147,56 +145,41 @@ describe('metrics.ts — recordRunMetrics', () => {
 
     const summary = await readMetricsSummary(journal);
     expect(summary.all?.costUsd).toBeCloseTo(0.018, 10);
-
-    // Legacy fold: a pre-P1.6b counter written as a plain float `costUsd` field (no `costUsdMicros`)
-    // still contributes correctly when it coexists with a costUsdMicros counter (mixed data adds up).
-    await journal.incrBy(METRICS_ALL_KEY, { costUsd: 0.5 }); // simulates old (pre-switch) data
-    const summary2 = await readMetricsSummary(journal);
-    expect(summary2.all?.costUsd).toBeCloseTo(0.518, 10); // 0.5 legacy + 0.018 micros-derived
   });
 
-  // P1.6b atomicity: with a journal exposing applyBatch, recordRunMetrics MUST use the atomic batch path
-  // exclusively — never falling back to the sequential incrBy/putIfAbsent calls (which this stub makes
-  // throw, so any accidental use of the sequential path would fail the test loudly).
-  it('atomicity: recordRunMetrics uses applyBatch exclusively when available (never touches incrBy/putIfAbsent)', async () => {
-    const real = new InMemoryJournal();
-    await real.put('r1:model:0', modelUsage(10));
-    const stub = {
-      get: (k: string) => real.get(k),
-      put: (k: string, v: unknown) => real.put(k, v),
-      applyBatch: (b: Parameters<typeof real.applyBatch>[0]) => real.applyBatch(b),
-      now: () => real.now(),
-      incrBy: async () => { throw new Error('sequential path must not be used when applyBatch exists'); },
-      putIfAbsent: async () => { throw new Error('sequential path must not be used when applyBatch exists'); },
-    } as unknown as Journal;
-    const reader: JournalReader = { listRuns: () => real.listRuns(), readRun: (id: string) => real.readRun(id) };
-
-    const ok = await recordRunMetrics(stub, reader, 'r1');
-    expect(ok).toBe(true);
-    const all = await readCounter(real, METRICS_ALL_KEY);
+  // P1.6b atomicity (was: a stub that throws on the sequential incrBy/putIfAbsent path). The fact: a run's count is ONE
+  // atomic, exactly-once write. On the store the count rides the ending's own transaction, so two executors ending the
+  // same run at once count it once and the counters stay whole (runs, tokens, steps agree).
+  it('atomicity: concurrent endings of one run count it exactly once, the counters whole', async () => {
+    const journal = new InMemoryJournal();
+    const epoch = await seedModelStep(journal, 'r1', modelUsage(10), { ...spendOf(10), end: 'open' });
+    const ends = await Promise.all(Array.from({ length: 6 }, () => completeRunOnStore(journal, 'r1', epoch)));
+    expect(ends.every((x) => x === 'completed' || x === 'ended')).toBe(true);
+    const all = await readCounter(journal, METRICS_ALL_KEY);
     expect(all?.runs).toBe(1);
+    expect((await readMetricsSummary(journal)).all?.completed).toBe(1);
     expect(all?.tokens).toBe(10);
+    expect(all?.modelSteps).toBe(1);
   });
-
 });
 
 describe('metrics.ts — backfillMetrics', () => {
-  it('records every completed run exactly once, skips suspended runs; re-running skips everything', async () => {
+  // Every ending counts itself, so a backfill records nothing new: it restores scores only and reports the completed runs as skipped.
+  it('records nothing (every ending counted itself), skips the completed runs, and re-running changes nothing', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('done-1:model:0', modelUsage(10));
-    await journal.put('done-2:model:0', modelUsage(20));
-    await journal.put('susp-1:model:0', modelUsage(5));
-    await journal.put('susp-1:tool:c1', { status: 'suspended', output: {} });
+    await seedModelStep(journal, 'done-1', modelUsage(10), spendOf(10));
+    await seedModelStep(journal, 'done-2', modelUsage(20), spendOf(20));
+    await seedModelStep(journal, 'susp-1', modelUsage(5), { ...spendOf(5), end: 'suspended' });
 
-    const first = await backfillMetrics(journal, journal);
-    expect(first).toEqual({ recorded: 2, skipped: 1, scoresRestored: 0 });
+    const first = await backfillMetrics(journal);
+    expect(first).toEqual({ recorded: 0, skipped: 2, scoresRestored: 0 });
 
     const all = await readCounter(journal, METRICS_ALL_KEY);
     expect(all?.runs).toBe(2);
     expect(all?.tokens).toBe(30);
 
-    const second = await backfillMetrics(journal, journal);
-    expect(second).toEqual({ recorded: 0, skipped: 3, scoresRestored: 0 }); // 2 already-claimed + 1 still-suspended
+    const second = await backfillMetrics(journal);
+    expect(second).toEqual({ recorded: 0, skipped: 2, scoresRestored: 0 });
 
     const allAfter = await readCounter(journal, METRICS_ALL_KEY);
     expect(allAfter?.runs).toBe(2); // unchanged
@@ -204,56 +187,45 @@ describe('metrics.ts — backfillMetrics', () => {
 });
 
 describe('metrics.ts — rebuildMetrics', () => {
-  it('restores exact counter values after tampering', async () => {
+  it('recounts the daily stats from the runs: a corrupted counter row returns to the exact values, and a second rebuild converges', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('r1:model:0', modelUsage(10));
-    await journal.put('r2:model:0', modelUsage(20));
-    await backfillMetrics(journal, journal);
+    await seedModelStep(journal, 'r1', modelUsage(10), spendOf(10));
+    await seedModelStep(journal, 'r2', modelUsage(20), spendOf(20));
     const before = await readCounter(journal, METRICS_ALL_KEY);
     expect(before?.runs).toBe(2);
 
-    // Tamper directly with the counter (simulates drift/corruption).
-    await journal.incrBy(METRICS_ALL_KEY, { runs: 999, tokens: -12345 });
+    // Tamper directly with the store's counter rows (simulates drift/corruption): one more row lands in the all-time stats.
+    const s = await scopeOf(journal, 'test');
+    const e: any = engineOf(s.store);
+    const d = e.dialect;
+    await e.query(`UPDATE ${d.table('daily_stats')} SET runs = runs + 999, total_tokens = total_tokens - 12345 WHERE org_id = $1`, [s.at.orgId ?? '']);
     const tampered = await readCounter(journal, METRICS_ALL_KEY);
     expect(tampered?.runs).not.toBe(before?.runs);
 
-    const result = await rebuildMetrics(journal, journal);
-    expect(result).toEqual({ recorded: 2, skipped: 0, scoresRestored: 0 });
+    const result = await rebuildMetrics(journal);
+    expect(result).toMatchObject({ recorded: 2, skipped: 0, scoresRestored: 0 });
 
     const after = await readCounter(journal, METRICS_ALL_KEY);
     expect(after).toEqual(before);
-  });
-
-  it('throws a clear error when the journal does not implement deletePrefix', async () => {
-    const bare = {
-      get: async () => undefined,
-      put: async () => {},
-      putIfAbsent: async () => true,
-      incrBy: async () => {},
-      getCounters: async () => undefined,
-    } as unknown as Journal;
-    const reader: JournalReader = { listRuns: async () => [], readRun: async () => [] };
-    await expect(rebuildMetrics(bare, reader)).rejects.toThrow(/deletePrefix/);
+    await rebuildMetrics(journal);
+    expect(await readCounter(journal, METRICS_ALL_KEY)).toEqual(before);
   });
 });
 
 describe('metrics.ts — org isolation', () => {
-  it('withOrg-wrapped writes land under the org prefix; another org reads nothing', async () => {
+  it('an organization\'s ending counts under its own scope; another org reads nothing', async () => {
     const shared = new InMemoryJournal();
     const acme = withOrg(shared, 'acme') as unknown as Journal & JournalReader;
     const globex = withOrg(shared, 'globex') as unknown as Journal & JournalReader;
 
-    await acme.put('r1:model:0', modelUsage(10));
-    await recordRunMetrics(acme, acme, 'r1');
+    await seedModelStep(acme, 'r1', modelUsage(10), spendOf(10));
 
     const acmeAll = await readCounter(acme, METRICS_ALL_KEY);
     expect(acmeAll?.runs).toBe(1);
     const globexAll = await readCounter(globex, METRICS_ALL_KEY);
     expect(globexAll).toBeUndefined(); // isolation — globex sees nothing
-
-    // The physical key really is org-prefixed in the shared store (the mechanism behind isolation).
-    expect(shared.keys().some((k) => k.startsWith('org:acme:__metrics__:'))).toBe(true);
-    expect(shared.keys().some((k) => k.startsWith('org:globex:__metrics__:'))).toBe(false);
+    expect(await listRunMetrics(globex)).toHaveLength(0);
+    expect((await listRunMetrics(acme)).map((r) => r.runId)).toEqual(['r1']);
   });
 });
 
@@ -261,8 +233,7 @@ describe('metrics.ts — readMetricsSummary', () => {
 
   it('returns all-time totals + N day buckets (default 14, clamped 0..90)', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('r1:model:0', modelUsage(10));
-    await backfillMetrics(journal, journal);
+    await seedModelStep(journal, 'r1', modelUsage(10), spendOf(10));
 
     const summary = await readMetricsSummary(journal);
     expect(summary.all?.runs).toBe(1);
@@ -270,12 +241,8 @@ describe('metrics.ts — readMetricsSummary', () => {
     // Today's bucket (last entry, oldest-first order) should carry the run just recorded.
     expect(summary.byDay.at(-1)?.fields?.runs).toBe(1);
 
-    // `days: 0` means zero buckets, not one. Each bucket costs `1 + METRICS_SHARDS` point reads, so
-    // a caller that only wants the running totals (GET /organizations) was paying for fourteen day
-    // buckets it discarded. The floor used to round "no days" up to one, which made the cheap read
-    // impossible to ask for. `GET /metrics?days=0` still answers with today's bucket — that clamp
-    // moved to the route, since the URL's meaning is published and this widening is for in-process
-    // callers.
+    // `days: 0` means zero buckets, not one: a caller that only wants the running totals (GET /organizations) must not pay
+    // for day buckets it discards. `GET /metrics?days=0` still answers with today's bucket — that clamp is in the route.
     const noDays = await readMetricsSummary(journal, { days: 0 });
     expect(noDays.byDay).toHaveLength(0);
     expect(noDays.all?.runs).toBe(1); // the totals still come back — that is the point of asking

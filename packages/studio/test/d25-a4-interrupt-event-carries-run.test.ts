@@ -31,7 +31,7 @@ describe('A4 (Studio): the playground stream\'s interrupt event carries its runI
   it('/api/agents/:name/stream interrupt has runId', async () => {
     const journal = new InMemoryJournal();
     const config = { journal, agents: { a: { model, tools, guard: () => ({ action: 'require-approval' as const }), maxSteps: 4 } } } as any;
-    const app = createStudioApp({ reader: journal, gnl: createStudioRunner(createGnl(config) as never, config) as any });
+    const app = createStudioApp({ allowOpenAccess: true, reader: journal, gnl: createStudioRunner(createGnl(config) as never, config) as any });
     const res = await call(app, '/api/agents/a/stream', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId: 'a4-studio', prompt: 'x' }) });
     expect(res.headers.get('content-type') ?? '').toContain('text/event-stream');
     const ev = await sse(res);

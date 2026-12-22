@@ -19,7 +19,7 @@ const fakeDatasets: StudioDatasets = {
 
 describe('studio evals/datasets + swagger', () => {
   it('when datasets is provided: capability + list + run', async () => {
-    const app = createStudioApp({ reader: new InMemoryJournal(), datasets: fakeDatasets });
+    const app = createStudioApp({ allowOpenAccess: true, reader: new InMemoryJournal(), datasets: fakeDatasets });
 
     const caps = await (await call(app, '/api/capabilities')).json();
     expect(caps.datasets).toBe(true);
@@ -36,7 +36,7 @@ describe('studio evals/datasets + swagger', () => {
   });
 
   it('when datasets is not provided: capability false + run 501', async () => {
-    const app = createStudioApp({ reader: new InMemoryJournal() });
+    const app = createStudioApp({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const caps = await (await call(app, '/api/capabilities')).json();
     expect(caps.datasets).toBe(false);
     expect((await (await call(app, '/api/datasets')).json())).toEqual([]);
@@ -45,7 +45,7 @@ describe('studio evals/datasets + swagger', () => {
   });
 
   it('openapi.json + swagger (apiBase injected)', async () => {
-    const app = createStudioApp({ reader: new InMemoryJournal(), apiBase: '/studio' });
+    const app = createStudioApp({ allowOpenAccess: true, reader: new InMemoryJournal(), apiBase: '/studio' });
     const spec = (await (await call(app, '/openapi.json')).json()) as any;
     expect(spec.openapi).toBe('3.0.0');
     expect(spec.servers[0].url).toBe('/studio/api');

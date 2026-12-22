@@ -11,7 +11,7 @@ async function chat(model: any, id: string, extra: Record<string, unknown> = {})
   const log: string[] = [];
   const grab = (...a: unknown[]) => { log.push(a.map((x) => (x instanceof Error ? `${x.name}: ${x.message}` : String(x))).join(' ')); };
   vi.spyOn(console, 'error').mockImplementation(grab); vi.spyOn(console, 'warn').mockImplementation(grab);
-  const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model } }, ...extra } as any, { identify: () => ({ userId: 'u1' }) as any, allowedHosts: ['localhost'] } as any);
+  const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model } }, ...extra } as any, { allowOpenAccess: true, identify: () => ({ userId: 'u1' }) as any, allowedHosts: ['localhost'] } as any);
   const res = await app.request('http://localhost/agents/chat/chat', { method: 'POST', headers: { 'content-type': 'application/json', host: 'localhost' }, body: JSON.stringify({ id, messages: [{ id: 'm1', role: 'user', parts: [{ type: 'text', text: 'hi' }] }] }) });
   return { text: await res.text(), log: log.join('\n') };
 }

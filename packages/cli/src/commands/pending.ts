@@ -2,19 +2,22 @@
 //
 // Three groups (@gnldev/durable pendingWork): calls in doubt and running work BLOCK; runs awaiting an
 // approval do not. A call in doubt is put to its tool's recover() first, with the key it carried; what
-// that cannot answer, a person decides — in a terminal. Without one nothing is asked: the list is
+// that cannot answer, a person decides — in a terminal: it happened, or it did not (any call in doubt, a failed one too). An approval given before the call ran is not that answer. Without one nothing is asked: the list is
 // printed and the exit code says whether something blocks (2), so a deploy script can stop on it.
 // The list is read again after every decision; nothing is decided on a list that may have moved.
+// "It did not run" runs the work again, so it is confirmed first with @gnldev/durable's one sentence (AM2) — in a
+// terminal by a second choice, without one (`--not-done <call key>`) by `--yes`, or refused with that sentence.
 import type * as Durable from '@gnldev/durable';
 import type { Journal, InDoubtCall, PendingWork, RunningWork, AwaitingApproval } from '@gnldev/durable';
 import type { Command } from './types.js';
-import { flag, flagBool } from '../args.js';
+import { flag, flagBool, strictFlags } from '../args.js';
 import { loadConfig, type GnlDevConfig } from '../config.js';
 import { getJournal, parseDuration } from '../journal-util.js';
 import { loadDurable, projectDirOf } from '../runtime.js';
 import { selectPrompt } from '../prompt.js';
 import { bold, dim, green, yellow } from '../ansi.js';
 import { resumeRunCore } from './resume.js';
+import { recoverClaimLine } from './calls.js';
 
 /** The exit code while something blocks — a deploy script stops on it. */
 export const PENDING_BLOCKS_EXIT = 2;
@@ -48,6 +51,14 @@ function render(p: PendingWork, notes: string[]): string[] {
   if (p.inDoubt.length) {
     out.push(bold('in doubt — blocks') + dim('  a side-effecting call stopped without an outcome; its effect may have happened'));
     for (const c of p.inDoubt) out.push(`  ${where(c)}  ${callName(c)}  ${dim(`${c.status}, attempt ${c.attempts}${c.idempotencyKey ? `, key ${c.idempotencyKey}` : ''}`)}`);
+  }
+  const erased = p.erasedClaims ?? [];
+  if (erased.length) {
+    out.push(bold('erased claims in doubt — do not block') + dim('  a call was in flight when its run was deleted; only your verdict settles it'));
+    for (const c of erased) {
+      out.push(`  ${c.scope !== undefined ? `${c.scope}/` : ''}${c.toolName}  ${dim(`${c.kind} ${c.scopeKind}:${c.scopeId}${c.runId ? `, run ${c.runId}` : ''}${c.holderAlive ? ', its holder is alive: "it did not run" is refused until it ends' : ''}`)}`);
+      out.push(`    ${recoverClaimLine(c)}`);
+    }
   }
   if (p.running.length) {
     out.push(bold('running — blocks') + dim('  a live process is executing it'));
@@ -91,12 +102,7 @@ export interface SettleOptions {
 export async function settlePending(config: GnlDevConfig, d: typeof Durable, opts: SettleOptions): Promise<PendingWork & { timedOut?: true }> {
   if (typeof d.pendingWork !== 'function') throw new Error("gnl pending: this project's @gnldev/durable is older than the CLI — it has no pendingWork(). Upgrade @gnldev/durable.");
   const journal = getJournal(config, d) as unknown as Journal;
-  // Whether a holder is alive is asked of its process — the store's liveness, as every process asks it.
-  const storage = config.storage as { processLiveness?: () => Durable.ProcessLiveness | undefined | Promise<Durable.ProcessLiveness | undefined> } | undefined;
-  // One per store (process-liveness.ts): made here only when nothing answers for this store yet, and then
-  // ended here.
-  const live = d.livenessFor(journal) ? undefined
-    : await d.storeLiveness(journal, { own: () => storage?.processLiveness?.() }).catch(() => undefined);
+  const release = await establishLiveness(config, d, journal);
   const log = (l: string) => { if (!opts.quiet) console.log(l); };
   const notes: string[] = [];
   const idOf = (c: InDoubtCall) => `${where(c)}#${c.key}`;
@@ -117,16 +123,36 @@ export async function settlePending(config: GnlDevConfig, d: typeof Durable, opt
         const r = await d.recoverInDoubt(journal, c, toolOf(config, c));
         if (r === 'happened') { notes.push(`${green('✓')} ${where(c)} ${callName(c)}: recover() found the effect — recorded as its result`); acted = true; continue; }
         if (r === 'moved') { acted = true; continue; }
+        // Refused: the store knows its holder's process is alive — its body is running, no answer is taken (AI4, AI6).
+        // It stays listed and blocks; a person is not asked a question whose answer would be refused too.
+        if (r === false) continue;
         if (r === 'not-happened') { notes.push(`${green('✓')} ${where(c)} ${callName(c)}: recover() says it never happened — the run re-runs it, safely`); safeToRerun.add(id); continue; }
         if (!opts.interactive) continue;
         const choice = await selectPrompt([
           { id: 'done', label: 'It happened — record it as done', hint: 'your declaration is recorded with the result' },
+          // For every call in doubt, one whose body threw included (AR1): a person who checked the outside system
+          // and knows it did not happen can say so; the confirmation below is asked either way.
+          { id: 'not-done', label: 'It did not happen — run it again', hint: `attempt ${c.attempts + 1}; if it dies too, you are asked again` },
           { id: 'cancel', label: 'Cancel the run' },
           { id: 'keep', label: 'Leave it — finish it with the version that started it', hint: 'the shutdown or upgrade waits' },
-        ], { title: `${where(c)} ${callName(c)} — in doubt (${c.status}, attempt ${c.attempts})` });
+        // Starts on "Leave it" (K-12 AT1/AT4): Enter pressed without moving writes nothing — no answer is recorded blind,
+        // whether or not the terminal is tall enough to show the choices. "It happened" means the work is never done again.
+        ], { title: `${where(c)} ${callName(c)} — in doubt (${c.status}, attempt ${c.attempts})`, initial: 'keep' });
         if (choice === 'done') {
           const by = process.env.USER ?? 'operator';
           if (await d.declareInDoubtDone(journal, c, { by })) notes.push(`${green('✓')} ${where(c)} ${callName(c)}: recorded as done (declared by ${by})`);
+          acted = true;
+        } else if (choice === 'not-done') {
+          const by = process.env.USER ?? 'operator';
+          if (typeof d.declareInDoubtNotDone !== 'function') throw new Error("gnl pending: this project's @gnldev/durable is older than the CLI — it has no declareInDoubtNotDone(). Upgrade @gnldev/durable.");
+          // Asked to confirm first (AM2): a wrong "it did not run" does the work a second time. Declined: nothing is
+          // written, the call stays unanswered and blocks — as "leave it".
+          const sure = await selectPrompt([
+            { id: 'confirm', label: 'Yes — it did not happen: run it again' },
+            { id: 'keep', label: 'No — leave it unanswered', hint: 'the work waits and is not lost; the shutdown or upgrade waits' },
+          ], { title: confirmationOf(d), initial: 'keep' });
+          if (sure !== 'confirm') { leftToItsVersion.add(id); continue; }
+          if (await d.declareInDoubtNotDone(journal, c, { by })) notes.push(`${green('✓')} ${where(c)} ${callName(c)}: recorded as not done (declared by ${by}) — the run runs it again when it continues`);
           acted = true;
         } else if (choice === 'cancel') {
           await d.cancelPendingRun(journal, c, 'canceled by an operator (gnl pending)');
@@ -177,10 +203,65 @@ export async function settlePending(config: GnlDevConfig, d: typeof Durable, opt
       return timedOut ? { ...settled, timedOut: true } : settled;
     }
   } finally {
+    await release();
+  }
+}
+
+/**
+ * Whether a holder is alive is asked of its process — the store's liveness, as every process asks it. One per store
+ * (process-liveness.ts): made here only when nothing answers for this store yet, and ended by the returned function.
+ * When the store offers one and none could be established (a transaction-mode pooler URL, a session that could not be
+ * opened), a holder whose claim is old is read as dead even if its process is alive: said ONCE, on stderr — so it never
+ * mixes into a `--json` answer on stdout — on every path of this command, before the list or the answer (AR3, AS2).
+ * Nothing is refused.
+ */
+async function establishLiveness(config: GnlDevConfig, d: typeof Durable, journal: Journal): Promise<() => Promise<void>> {
+  const storage = config.storage as { processLiveness?: () => Durable.ProcessLiveness | undefined | Promise<Durable.ProcessLiveness | undefined> } | undefined;
+  const live = d.livenessFor(journal) ? undefined
+    : await d.storeLiveness(journal, { own: () => storage?.processLiveness?.() }).catch(() => undefined);
+  if (typeof storage?.processLiveness === 'function' && d.livenessFor(journal) === undefined) {
+    console.error(yellow('note: this tool could not establish process liveness for the store (a transaction-mode pooler URL, or a session that could not be opened), so a holder whose claim is old is read as dead even if its process is alive. Check the outside system before answering "it did not run", or give gnl.config a direct database URL.'));
+  }
+  return async () => {
     if (live) {
       d.unbindLiveness(journal);
       await live.close().catch(() => {});
     }
+  };
+}
+
+/** The sentence shown before "it did not run" is taken (AM2): @gnldev/durable's, the one place it lives. */
+function confirmationOf(d: typeof Durable): string {
+  if (typeof d.DID_NOT_RUN_CONFIRMATION !== 'string') throw new Error("gnl pending: this project's @gnldev/durable is older than the CLI — it has no DID_NOT_RUN_CONFIRMATION. Upgrade @gnldev/durable.");
+  return d.DID_NOT_RUN_CONFIRMATION;
+}
+
+/**
+ * `gnl pending --not-done <call key> --yes`: "it did not run" for one call in doubt, without a terminal (AM2, AP3). The
+ * confirmation is stated by `--yes`; without it nothing is read or written and the command is refused with the sentence.
+ * The call is the one listed in doubt under that key now; the answer is refused (nothing written) when the call is not
+ * listed, or its record moved, or the store knows its holder is alive (the settler asks the store's liveness itself).
+ */
+async function answerNotDone(configPath: string, key: string, confirmed: boolean): Promise<void> {
+  const config = await loadConfig(configPath);
+  try {
+    const d = await loadDurable(projectDirOf(configPath));
+    const sentence = confirmationOf(d);
+    if (!confirmed) throw new Error(`gnl pending --not-done: ${sentence} To answer "it did not run" for ${key}, add --yes.`);
+    if (typeof d.declareInDoubtNotDone !== 'function') throw new Error("gnl pending: this project's @gnldev/durable is older than the CLI — it has no declareInDoubtNotDone(). Upgrade @gnldev/durable.");
+    const journal = getJournal(config, d) as unknown as Journal;
+    const release = await establishLiveness(config, d, journal);
+    try {
+      const c = (await d.pendingWork(journal)).inDoubt.find((x) => x.key === key);
+      if (!c) throw new Error(`gnl pending --not-done: ${key} is not a call in doubt now — nothing was answered. See them with: gnl pending`);
+      const by = process.env.USER ?? 'operator';
+      if (!(await d.declareInDoubtNotDone(journal, c, { by }))) {
+        throw new Error(`gnl pending --not-done: the answer for ${key} was not taken — its record changed since it was listed, or its holder's process is alive (its body may still be running). Nothing was written. See it again with: gnl pending`);
+      }
+      console.log(`${green('✓')} ${where(c)} ${callName(c)}: recorded as not done (declared by ${by}) — the run runs it again when it continues`);
+    } finally { await release(); }
+  } finally {
+    await (config.storage as { close?: () => Promise<void> } | undefined)?.close?.().catch(() => {});
   }
 }
 
@@ -188,11 +269,19 @@ export const pendingCommand: Command = {
   name: 'pending',
   group: 'operate',
   summary: 'What the store still has in hand: calls in doubt and running work block a shutdown or an upgrade; approvals do not',
-  usage: 'gnl pending [--wait [--timeout 10m]] [--json] [--config gnl.config.ts]',
+  usage: 'gnl pending [--wait [--timeout 10m]] [--json] [--not-done <call key> --yes] [--config gnl.config.ts]',
   async run(ctx) {
-    const configPath = flag(ctx.argv, 'config') ?? 'gnl.config.ts';
-    const json = flagBool(ctx.argv, 'json');
-    const { wait, timeoutMs } = waitOptionsOf(ctx.argv); // a bad duration is refused before anything is read
+    // Every `--` flag is read strictly (AR5, AR10): `--not-done=K` is `--not-done K`; a flag not listed here — `--done`
+    // included, `gnl pending` has none — is refused with a sentence, and nothing is read or written.
+    const argv = strictFlags('pending', ctx.argv, { value: ['config', 'timeout', 'not-done'], bool: ['wait', 'json', 'yes'] });
+    const configPath = flag(argv, 'config') ?? 'gnl.config.ts';
+    const notDone = flag(argv, 'not-done');
+    if (argv.includes('--not-done')) {
+      if (!notDone || notDone.startsWith('--')) throw new Error('gnl pending --not-done: name the call — gnl pending --not-done <call key> --yes (the keys are in: gnl pending --json)');
+      return answerNotDone(configPath, notDone, flagBool(argv, 'yes'));
+    }
+    const json = flagBool(argv, 'json');
+    const { wait, timeoutMs } = waitOptionsOf(argv); // a bad duration is refused before anything is read
     const config = await loadConfig(configPath);
     const d = await loadDurable(projectDirOf(configPath));
     const interactive = !json && Boolean(process.stdin.isTTY && process.stdout.isTTY);
@@ -206,7 +295,7 @@ export const pendingCommand: Command = {
     }
     if (json) {
       const strip = <T extends object>(xs: T[]) => xs.map((x) => { const { record: _r, ...rest } = x as T & { record?: unknown }; return rest; });
-      console.log(JSON.stringify({ blocking: p.blocking, ...(p.timedOut ? { timedOut: true } : {}), inDoubt: strip(p.inDoubt), running: strip<RunningWork>(p.running), awaitingApproval: strip<AwaitingApproval>(p.awaitingApproval) }, null, 2));
+      console.log(JSON.stringify({ blocking: p.blocking, ...(p.timedOut ? { timedOut: true } : {}), inDoubt: strip(p.inDoubt), erasedClaims: (p.erasedClaims ?? []).map((c) => ({ ...c, recover: recoverClaimLine(c) })), running: strip<RunningWork>(p.running), awaitingApproval: strip<AwaitingApproval>(p.awaitingApproval) }, null, 2));
     }
     if (p.blocking) process.exitCode = PENDING_BLOCKS_EXIT;
   },

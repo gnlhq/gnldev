@@ -10,8 +10,9 @@
 import { streamFromGenerate } from './mock.js';
 import { describe, it, expect } from 'vitest';
 import {
-  runDurable, InMemoryStorage, listRunsArray, readRunOutcome, deriveRunStatus, runStarted,
+  runDurable, InMemoryStorage, listRunsArray, readRunOutcome, deriveRunStatus, STAFF,
 } from '../src/index.js';
+import { admitIn } from '../src/run-identity.js';
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 const base = { specificationVersion: 'v2', provider: 'scripted', modelId: 'm', supportedUrls: {}, doStream: async function (this: any, o: any) { return streamFromGenerate(this, o); } };
@@ -96,9 +97,11 @@ describe('the write-ahead start marker', () => {
     const settled = await readRunOutcome(journal, 'done');
     expect(settled?.status).toBe('completed');
 
-    // A parallel starter's write-ahead lands late, from an attempt that began before the one that
-    // finished — monotonicity holds. (The time it is written at is the store's; the attempt says which one it is.)
-    await runStarted(journal, 'done', Date.now(), (settled!.attempt ?? settled!.at) - 60_000);
+    // A parallel starter enters the finished run late (its entry is the store's admission, which writes the `running`
+    // write-ahead for a new run only; CHANGELOG: "A recorded `completed` or `canceled` is final: an entry of the finished
+    // run keeps it") — monotonicity holds.
+    const entered = await admitIn(journal, { runId: 'done', caller: STAFF, kind: 'agent', newRun: false } as never);
+    expect(entered).toMatchObject({ outcome: 'entered', status: 'completed' }); // the entry is made, and finds the verdict
     expect(await statusOf(journal, 'done'), 'the verdict stands').toBe('completed');
   });
 

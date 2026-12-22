@@ -27,9 +27,10 @@
 //
 // Every exit that is not a question writes an incident (the caller does the writing) — 'different',
 // 'unsure', timeout, budget, parse failure and outage all leave a trace. Nothing here is silent.
-import { claim, runKeys } from './journal.js';
-import { assertThreadId } from './journal.js';
 import type { Journal } from './journal.js';
+import { callIdOf, callStoreOf } from './call-row.js';
+import { keyedDigest } from './side-rows.js';
+import type { StoreScope } from './store-scope.js';
 import type { SemDupRecord, SemPlan } from './semantic-dup.js';
 import { SEM_RULESET_VERSION } from './semantic-rules.js';
 import type { RuleTrace } from './semantic-rules.js';
@@ -124,31 +125,6 @@ export type JudgeOutcome =
       staleReplaced?: true;
     }
   | { kind: 'skipped'; cause: JudgeCause };
-
-/** Journal value at `xthr:<threadId>:semjudge-<toolName>-<minHash>-<maxHash>`. */
-export interface SemJudgeRecord {
-  v: 1;
-  verdict: JudgeVerdict;
-  judgeModelId: string;
-  judgePromptVersion: string;
-  rulesetVersion: string;
-  fixtureSetId: string;
-  score: number;
-  toolCallId: string;
-  at: number;
-}
-
-/**
- * SYMMETRIC by construction (heyet H7): "is A the same job as B" and "is B the same job as A" are
- * one question, so the hashes are sorted into the key. The tombstone key beside it stays ORDERED on
- * purpose — a human's "these are different work" ruling is about a specific direction of arrival,
- * and conflating the two would let one ruling silence a question it never saw.
- */
-export const semJudgeKey = (threadId: string, toolName: string, h1: string, h2: string): string => {
-  assertThreadId(threadId);
-  const [lo, hi] = h1 <= h2 ? [h1, h2] : [h2, h1];
-  return `xthr:${threadId}:semjudge-${toolName}-${lo}-${hi}`;
-};
 
 // ── prompt ────────────────────────────────────────────────────────────────────────────────────
 
@@ -272,17 +248,22 @@ export function validateJudgeConfig(j: SemanticJudgeConfig, now = Date.now()): {
 // ── the call ──────────────────────────────────────────────────────────────────────────────────
 
 /**
- * Journal-persistent slot budget. Slots are claimed, not counted: two workers replaying the same run
- * cannot both spend slot 3, and a crash loop resumes into the slots it already burned instead of
- * buying the budget again. Attempts consume slots — including the ones that time out, which is the
- * point (an unreachable provider must cost a bounded number of waits, not one per retry forever).
+ * The slot budget (`judge_slots`, first wins per slot number). Slots are claimed, not counted: two workers replaying the
+ * same run cannot both spend slot 3, and a crash loop resumes into the slots it already burned instead of buying the
+ * budget again. Attempts consume slots — including the ones that time out, which is the point (an unreachable provider
+ * must cost a bounded number of waits, not one per retry forever).
  */
-async function takeSlot(journal: Journal, runId: string, max: number, toolCallId: string): Promise<boolean> {
+async function takeSlot(s: StoreScope, runId: string, max: number, toolCallId: string): Promise<boolean> {
   for (let n = 0; n < max; n++) {
-    if (await claim(journal, runKeys.proc(runId, `semjudge-slot-${n}`), { at: Date.now(), toolCallId })) return true;
+    const got = await s.store.toolCalls.claimJudgeSlot({ ...s.at, runId, slotNo: n, toolCallId });
+    if (got === 'claimed') return true;
+    if (got === 'no-run') return false;
   }
   return false;
 }
+
+const VERDICTS: ReadonlySet<string> = new Set(['same', 'different', 'unsure']);
+const verdictOf = (v: string): JudgeVerdict | undefined => (VERDICTS.has(v) ? v as JudgeVerdict : undefined);
 
 export interface GrayPair {
   rec: SemDupRecord;
@@ -309,24 +290,18 @@ export async function judgeGrayPair(
   gray: GrayPair,
   cfg: SemanticJudgeConfig,
 ): Promise<JudgeOutcome> {
-  const key = semJudgeKey(plan.threadId, plan.toolName, gray.rec.argsHash, plan.argsHash);
+  const st = await callStoreOf(journal, 'judgeGrayPair');
+  // The pair's row (`semantic_pairs` `kind = 'judge'`): symmetric (heyet H7, the store orders the two keyed digests).
+  const pair = { ...st.at, threadId: plan.threadId, toolName: plan.toolName, digests: [keyedDigest(st, gray.rec.argsHash), keyedDigest(st, plan.argsHash)] as [string, string] };
+  const stamp = { judgeModel: cfg.judgeModelId, promptVersion: JUDGE_PROMPT_VERSION, rulesetVersion: SEM_RULESET_VERSION };
 
   // 1. Cached verdict — stamped, so a verdict produced by another model, another prompt version or
   //    an older ruleset is not served (it answered a question this build no longer asks).
-  let staleStamp = false;
-  const cached = await journal.get<SemJudgeRecord>(key).catch(() => undefined);
-  if (cached && cached.v === 1) {
-    if (
-      cached.judgeModelId === cfg.judgeModelId &&
-      cached.judgePromptVersion === JUDGE_PROMPT_VERSION &&
-      cached.rulesetVersion === SEM_RULESET_VERSION
-    ) {
-      return { kind: 'verdict', verdict: cached.verdict, cached: true, latencyMs: 0 };
-    }
-    // Stale stamp: fall through, ask again, and REPLACE below — reported via `staleReplaced` so the
-    // swap's invalidation cost is visible instead of being absorbed silently.
-    staleStamp = true;
-  }
+  const cached = await st.store.toolCalls.readJudgeVerdict({ ...pair, stamp }).catch(() => ({ state: 'none' as const }));
+  if (cached.state === 'fresh' && verdictOf(cached.verdict)) return { kind: 'verdict', verdict: verdictOf(cached.verdict)!, cached: true, latencyMs: 0 };
+  // Stale stamp: fall through, ask again, and REPLACE below — reported via `staleReplaced` so the
+  // swap's invalidation cost is visible instead of being absorbed silently.
+  const stale = cached.state === 'stale' ? cached.seen : undefined;
 
   // 2. Length gate before anything is spent.
   if (plan.canonical.length > JUDGE_CANONICAL_MAX || gray.rec.canonical.length > JUDGE_CANONICAL_MAX) {
@@ -335,7 +310,7 @@ export async function judgeGrayPair(
 
   // 3. Budget.
   const max = cfg.maxCallsPerRun ?? DEFAULT_JUDGE_CALLS_PER_RUN;
-  if (!(await takeSlot(journal, runId, max, toolCallId).catch(() => false))) {
+  if (!(await takeSlot(st, runId, max, toolCallId).catch(() => false))) {
     return { kind: 'skipped', cause: 'budget' };
   }
 
@@ -366,36 +341,18 @@ export async function judgeGrayPair(
   //    worker beside a crash-resume, or two batch items), and a model can answer 'same' to one and
   //    'different' to the other. A plain put would let the last writer install a PERMANENT cached
   //    verdict that contradicts the question a human was actually asked, and would overwrite the
-  //    winner's provenance (toolCallId/at) too. The claim also settles which answer this call
-  //    reports: the loser serves the winner's, so both workers agree.
-  const rec: SemJudgeRecord = {
-    v: 1,
-    verdict,
-    judgeModelId: cfg.judgeModelId,
-    judgePromptVersion: JUDGE_PROMPT_VERSION,
-    rulesetVersion: SEM_RULESET_VERSION,
-    fixtureSetId: cfg.qualification.fixtureSetId,
-    score: gray.score,
-    toolCallId,
-    at: journal.now ? await journal.now().catch(() => Date.now()) : Date.now(),
-  };
-  // A stale-stamped record is the one case where OVERWRITING is correct — it answered a question this
-  // build no longer asks. But "overwrite" is not "write blindly": two workers can reach this branch
-  // from the same stale record, and a plain put would let each return its OWN verdict while the
-  // survivor is whichever landed last. Replacing CONDITIONALLY on the exact record that was read
-  // keeps the agreement the claim path provides — the loser re-reads and serves the winner's answer.
-  if (staleStamp) {
-    const replaced = await journal.putIfMatch(key, cached, rec).catch(() => true);
-    if (!replaced) {
-      const winner = await journal.get<SemJudgeRecord>(key).catch(() => undefined);
-      if (winner && winner.v === 1) return { kind: 'verdict', verdict: winner.verdict, cached: true, latencyMs };
-    }
-    return { kind: 'verdict', verdict, cached: false, latencyMs, staleReplaced: true };
+  //    winner's provenance too. The store's write answers the verdict that STANDS after it (the
+  //    winner's when this one lost), and that is the one this call reports: both workers agree.
+  //    A stale-stamped row is the one case where OVERWRITING is correct — it answered a question this
+  //    build no longer asks — and it is replaced CONDITIONALLY on the row as read (`over`), never blindly.
+  let standing: string;
+  try {
+    standing = await st.store.toolCalls.recordJudgeVerdict({ ...pair, verdict, stamp, byCallRef: callIdOf(runId, toolCallId), ...(stale ? { over: stale } : {}) });
+  } catch {
+    // A store that refused the write: nothing was written, so no winner is known — this call's own answer, uncached.
+    return { kind: 'verdict', verdict, cached: false, latencyMs, ...(stale ? { staleReplaced: true as const } : {}) };
   }
-  const won = await claim(journal, key, rec).catch(() => true); // a journal hiccup must not lose the answer
-  if (!won) {
-    const winner = await journal.get<SemJudgeRecord>(key).catch(() => undefined);
-    if (winner && winner.v === 1) return { kind: 'verdict', verdict: winner.verdict, cached: true, latencyMs };
-  }
-  return { kind: 'verdict', verdict, cached: false, latencyMs };
+  const winner = verdictOf(standing);
+  if (winner !== undefined && winner !== verdict) return { kind: 'verdict', verdict: winner, cached: true, latencyMs };
+  return { kind: 'verdict', verdict, cached: false, latencyMs, ...(stale ? { staleReplaced: true as const } : {}) };
 }

@@ -8,7 +8,8 @@
 // Measured before this file: the journal record was redacted, but the error was "rethrown untouched",
 // so the raw text reached the model, the thread log and GET /threads/:id/messages.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '../src/index.js';
+import { InMemoryStorage, toJournal } from '../src/index.js';
+import { seedRun, readToolEntry } from './store-seed.js';
 import { durableTools, toolErrorText } from '../src/durable-tool.js';
 
 const EMAIL = 'ayse@acme.com';
@@ -21,11 +22,12 @@ class NotFoundError extends Error {
 }
 
 async function thrownBy(execute: () => Promise<unknown>, processors: unknown[] = [mask]) {
-  const journal = new InMemoryJournal();
-  const tools = durableTools({ lookupUser: { execute } } as any, { journal, runId: 'r', toolResultProcessors: processors } as any);
+  const journal = toJournal(new InMemoryStorage().runs);
+  await seedRun(journal, 'r');
+  const tools = durableTools({ lookupUser: { sideEffect: false, execute } } as any, { journal, runId: 'r', toolResultProcessors: processors } as any);
   let thrown: any;
   try { await (tools as any).lookupUser.execute({ id: 'u1' }, opts); } catch (e) { thrown = e; }
-  return { thrown, record: await journal.get<any>('r:tool:c1') };
+  return { thrown, record: await readToolEntry(journal as never, 'r', 'r:tool:c1') };
 }
 
 describe('a thrown tool error is masked at its source', () => {

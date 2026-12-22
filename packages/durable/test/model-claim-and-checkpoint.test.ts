@@ -9,6 +9,7 @@ import { stepCountIs } from 'ai';
 import { InMemoryJournal } from '../src/journal.js';
 import { withDurableModel } from '../src/durable-model.js';
 import { runDurable } from '../src/run.js';
+import { readStepClaim, readStepRecord, seedModelStep } from './store-seed.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 describe('Model-step write-ahead claim', () => {
@@ -23,15 +24,15 @@ describe('Model-step write-ahead claim', () => {
     const wrapped = withDurableModel(model, { journal, runId: 'cl1' });
 
     await expect((wrapped as any).doGenerate({ prompt: [] })).rejects.toThrow('transient-error');
-    const afterFail = await journal.get<any>('cl1:proc:__gnl_model_claim:0');
+    const afterFail = await readStepClaim(journal, 'cl1', 0);
     expect(afterFail?.status).toBe('failed');
-    expect(await journal.get('cl1:model:0')).toBeUndefined(); // NO final record — the retry will use the same step
+    expect(await readStepRecord(journal, 'cl1', 0)).toBeUndefined(); // NO final record — the retry will use the same step
 
     const result = await (wrapped as any).doGenerate({ prompt: [] });
     expect((result.content[0] as any).text).toBe('ok');
-    const afterOk = await journal.get<any>('cl1:proc:__gnl_model_claim:0');
+    const afterOk = await readStepClaim(journal, 'cl1', 0);
     expect(afterOk?.status).toBe('succeeded');
-    expect(await journal.get('cl1:model:0')).toBeDefined();
+    expect(await readStepRecord(journal, 'cl1', 0)).toBeDefined();
   });
 
   it('a real crash scenario: the prefix step\'s claim stays succeeded, the crashed step is reclaimed as failed (exactly 1 charge)', async () => {
@@ -50,29 +51,27 @@ describe('Model-step write-ahead claim', () => {
       runDurable({ runId: 'r-claim', journal, model: makeModel(true), tools, stopWhen: stepCountIs(6), prompt: 'x' }),
     ).rejects.toThrow('CRASH');
     expect(charges.n).toBe(1);
-    expect((await journal.get<any>('r-claim:proc:__gnl_model_claim:0'))?.status).toBe('succeeded');
-    expect((await journal.get<any>('r-claim:proc:__gnl_model_claim:1'))?.status).toBe('failed');
+    expect((await readStepClaim(journal, 'r-claim', 0))?.status).toBe('succeeded');
+    expect((await readStepClaim(journal, 'r-claim', 1))?.status).toBe('failed');
 
     const r2 = await runDurable({
       runId: 'r-claim', journal, model: makeModel(false), tools, stopWhen: stepCountIs(6), prompt: 'x',
     });
     expect(charges.n).toBe(1); // NO charge again on resume — exactly-once is preserved
     expect(r2.text).toBe('done');
-    expect((await journal.get<any>('r-claim:proc:__gnl_model_claim:1'))?.status).toBe('succeeded');
+    expect((await readStepClaim(journal, 'r-claim', 1))?.status).toBe('succeeded');
   });
 });
 
 describe('Replay divergence: opt-in + ALWAYS soft', () => {
   function seed(journal: InMemoryJournal, runId: string) {
-    return Promise.all([
-      journal.put(`${runId}:model:0`, {
-        content: [{ type: 'text', text: 'stored-reply' }],
-        finishReason: 'stop',
-        usage: {},
-        warnings: [],
-      }),
-      journal.put(`${runId}:proc:__gnl_model_claim:0`, { status: 'succeeded', startedAt: Date.now(), reqHash: 'DEADBEEF' }),
-    ]);
+    // The step answered, with the request hash its claim was taken under, both through the store.
+    return seedModelStep(journal, runId, {
+      content: [{ type: 'text', text: 'stored-reply' }],
+      finishReason: 'stop',
+      usage: {},
+      warnings: [],
+    }, { reqHash: 'deadbeef', end: 'none' });
   }
 
   it('default (lenient): stays SILENT on request drift — NO noise for a user who has not opted in', async () => {
@@ -101,12 +100,11 @@ describe('Replay divergence: opt-in + ALWAYS soft', () => {
 
   it('strict opt-in + the SAME request: no warning is PRODUCED (no false positive)', async () => {
     const journal = new InMemoryJournal();
-    await journal.put('dv3:model:0', { content: [{ type: 'text', text: 'stored' }], finishReason: 'stop', usage: {}, warnings: [] });
     const seedPrompt = [{ role: 'user', content: [{ type: 'text', text: 'same-request' }] }];
     // Write the claim with the hash a REAL call would produce (over the same prompt).
     const { argsHash } = await import('../src/hash.js');
     const reqHash = argsHash({ prompt: seedPrompt });
-    await journal.put('dv3:proc:__gnl_model_claim:0', { status: 'succeeded', startedAt: Date.now(), reqHash });
+    await seedModelStep(journal, 'dv3', { content: [{ type: 'text', text: 'stored' }], finishReason: 'stop', usage: {}, warnings: [] }, { reqHash, end: 'none' });
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const model = createMockModel(async () => { throw new Error('MUST NOT BE CALLED LIVE'); });
     const wrapped = withDurableModel(model, { journal, runId: 'dv3', replay: 'strict' });
@@ -157,12 +155,15 @@ describe('Streaming mid-checkpoint', () => {
     const got = await collect(stream);
     expect(got.length).toBe(27);
 
-    const final = await journal.get<{ parts: any[] }>('ck1:model:0');
+    const final = await readStepRecord(journal, 'ck1', 0);
     expect(final?.parts.length).toBe(27); // the final record contains all parts — SAME BEHAVIOR
 
     // The periodic copy (every 10 parts, the whole step each time) is gone: nothing read it, and it was most of
     // a streamed run's WAL. A detached run's event log is what keeps a text stream's progress now.
-    expect(await journal.get('ck1:proc:__gnl_stream_checkpoint:0')).toBeUndefined();
+    // (the run has rows — the step's final record — and none of them is a checkpoint copy)
+    const ck1Keys = (await journal.readRun('ck1')).map((e) => e.key);
+    expect(ck1Keys.length).toBeGreaterThan(0);
+    expect(ck1Keys.filter((k) => k.includes('__gnl_stream_checkpoint'))).toEqual([]);
 
     // Replay: a second instance with the same journal → produces the same stream WITHOUT touching the underlying doStream AT ALL.
     const wrapped2 = withDurableModel(model, { journal, runId: 'ck1' });
@@ -214,9 +215,12 @@ describe('Streaming mid-checkpoint', () => {
 
     // No forensic copy of the parts (removed: nothing read it). A text stream's progress lives in a detached
     // run's event log; a step with a tool call is written ahead at the call (the safety record).
-    expect(await journal.get('ck2:proc:__gnl_stream_checkpoint:0')).toBeUndefined();
-    expect(await journal.get('ck2:model:0')).toBeUndefined(); // no final record — the stream broke
+    // (the run has its step's claim row — read through the store — and none of its entries is a checkpoint copy)
+    expect(await readStepClaim(journal, 'ck2', 0)).toBeDefined();
+    const ck2Keys = (await journal.readRun('ck2')).map((e) => e.key);
+    expect(ck2Keys.filter((k) => k.includes('__gnl_stream_checkpoint'))).toEqual([]);
+    expect(await readStepRecord(journal, 'ck2', 0)).toBeUndefined(); // no final record — the stream broke
     // the claim says so (succeeded was never reached) — the break is VISIBLE, as a failed doStream's is.
-    expect((await journal.get<any>('ck2:proc:__gnl_model_claim:0'))?.status).toBe('failed');
+    expect((await readStepClaim(journal, 'ck2', 0))?.status).toBe('failed');
   });
 });

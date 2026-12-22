@@ -8,7 +8,8 @@
 //                    ANOTHER run), then the old run is asked.
 //   takeover-first : the dead run is taken over and stopped first; then the new message, approved; then the old run.
 // Expected (decision A): the old run's question says another run already did this work; a person who approves it
-// anyway gets the work done (3rd effect = conscious human decision); without approval the effects stay at 2. Uses the acceptance harness' process driver unchanged (k3/proc.ts, same env switches).
+// anyway does NOT get it run again: the question is the outcome question, which an approval does not answer (K-1);
+// with or without the approval the effects stay at 2. Uses the acceptance harness' process driver unchanged (k3/proc.ts, same env switches).
 import { describe, it, expect, afterAll } from 'vitest';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -81,15 +82,16 @@ describe.each(BACKENDS)('k3 b2 [%s] — the dead run\'s question after another r
       const other = new RegExp(`${String(t2.runId).replace(/[^a-z0-9_]/gi, '.')}|\\b(another|other)\\s+run\\b|already completed the same work`, 'i');
       expect(old, 'the old run\'s question names the other run that did the same work').toMatch(other);
     }, 240_000);
-    // Decision (A): the question SAYS another run did the work; a person who sees that and approves anyway gets the
-    // work done (the 3rd effect is a conscious human decision, the framework does not block it); no approval, no effect.
-    it.concurrent(`${order}: the question carries the "another run did it" information, and an informed approval runs the work (3rd effect)`, async () => {
+    // Decision (A): the question SAYS another run did the work. It is the outcome question (did the dead call's
+    // effect happen?), which an approval does not answer (K-1): approving it runs nothing — the effects stay at 2.
+    // "It did not run" is answered through gnl pending (declareInDoubtNotDone), not through an approval.
+    it.concurrent(`${order}: the question carries the "another run did it" information, and an approval of it runs nothing (still 2)`, async () => {
       const { serve } = await cell(backend, order, true);
       expect(serve.lines.AFTER_T2?.effects, 'precondition: the other run paid (2)').toBe(2);
       const t2 = serve.lines.T2_APPROVED ?? serve.lines.T2;
       const old = questionText(serve.lines.OLD_Q);
       expect(old, 'before approving, the question names the other run').toMatch(new RegExp(`${String(t2.runId).replace(/[^a-z0-9_]/gi, '.')}|\\b(another|other)\\s+run\\b|already completed the same work`, 'i'));
-      expect(serve.lines.FINAL?.effects, 'after the informed approval the work ran: 3 effects').toBe(3);
+      expect(serve.lines.FINAL?.effects, 'an approval answered the outcome question and ran the dead call again').toBe(2);
     }, 240_000);
     it.concurrent(`${order}: without an approval of the old question the effects stay at 2 (negative control)`, async () => {
       const { serve } = await cell(backend, order, false);

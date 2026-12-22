@@ -6,6 +6,7 @@ import { describe, it, expect } from 'vitest';
 import { tool } from 'ai';
 import { z } from 'zod';
 import { InMemoryStorage, BasicMemory, createGnl, gnlTool } from '../../src/index.js';
+import { runOwnerOf } from '../../src/run-identity.js';
 import { mintCallId } from '../../src/call-identity.js';
 import { model, turn, until, sleep } from '../audit-b/helpers.js';
 
@@ -33,11 +34,13 @@ describe('derived run ids cannot be taken first through the workflow door (sibli
     const r = await turn(gnl, { runId: 'h2', threadId: 'T', prompt: 'research', resourceId: 'alice' });
     const results = (await r.steps).flatMap((s: any) => [...s.toolResults.map((x: any) => x.output), ...(s.content ?? []).filter((p: any) => p.type === 'tool-error').map((p: any) => ({ error: String(p.error?.message ?? p.error) }))]);
     await until(() => effects.length === 1, 3_000);
+    const taskOwner = await runOwnerOf(storage.runs as any, taskId);
+    expect(taskOwner.state, 'the background call is born, as the owner\'s').toBe('owned');
     expect({
       strangerRefused,
       launcherResult: results,
       effects: effects.length,
-      taskOwnedByStranger: JSON.stringify((await storage.runs.get(`${taskId}:input`)) ?? null).includes('mallory'),
+      taskOwnedByStranger: JSON.stringify(taskOwner.state === 'owned' ? taskOwner.owner : null).includes('mallory'),
     }).toEqual({ strangerRefused: true, launcherResult: [{ status: 'started', taskId }], effects: 1, taskOwnedByStranger: false });
   });
 });

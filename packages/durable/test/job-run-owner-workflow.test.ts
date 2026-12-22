@@ -2,7 +2,10 @@
 // The worker has already recorded the job's owner on that runId, so the workflow runs as the owner
 // with ctx.caller, is refused without it, and suspends/resumes as the owner.
 import { describe, it, expect } from 'vitest';
-import { InMemoryStorage, createGnl, scopeConfigToOrg, runOwnerOf, toJournal, withOrgStorage, withSubjectJournal, user } from '../src/index.js';
+// PL135: durable is loaded from the same module graph as the queue package (`@gnldev/durable`, as the other cross-package
+// tests do): the queue's own birth of the job's run takes a store-made journal, and a store object made by the `src` copy
+// has no port in the built copy the queue loads (StorePortMissingError).
+import { InMemoryStorage, createGnl, scopeConfigToOrg, runOwnerOf, toJournal, withOrgStorage, withSubjectJournal, listWorkflowStepRows, user } from '@gnldev/durable';
 import { workflow, step, sleep } from '../../workflow/src/index.js';
 import { enqueue, createWorker } from '../../queue/src/index.js';
 
@@ -18,7 +21,9 @@ describe('a job that runs a workflow', () => {
     const acme = toJournal(withOrgStorage(storage, 'acme').runs);
     const o = await runOwnerOf(acme, `job:${id}`);
     expect(o.state === 'owned' ? o.owner : o.state).toEqual(user('ayse', 'acme'));
-    expect(await acme.get(`job:${id}:wf:s`)).toEqual({ text: 'W39' });
+    const steps = await listWorkflowStepRows(acme, `job:${id}`);
+    expect(steps.length, 'the workflow recorded its step under the job run').toBeGreaterThan(0);
+    expect(steps.find((r) => r.stepId === 's')?.output).toEqual({ text: 'W39' });
     const listed = async (who: string) => ((await withSubjectJournal(acme as never, who).listRuns!()) as Array<{ runId: string }>).map((r) => r.runId);
     expect(await listed('ayse')).toContain(`job:${id}`);
     expect(await listed('mallory')).not.toContain(`job:${id}`);

@@ -3,8 +3,7 @@ import { describe, it, expect } from 'vitest';
 import { workflow, step, waitFor } from '../../workflow/src/workflow.js';
 import { createStudioApp } from '../../studio/src/server.js';
 import { createStudioRunner } from '../../studio/src/runner.js';
-import { createGnl } from '../src/registry.js';
-import { InMemoryJournal } from '../src/journal.js';
+import { createGnl, InMemoryJournal } from '@gnldev/durable';
 import { call } from './call.js';
 
 function setup() {
@@ -14,7 +13,7 @@ function setup() {
   const journal = new InMemoryJournal();
   const config = { journal, workflows: { demo: wf } };
   const gnl = createGnl(config);
-  const app = createStudioApp({ reader: journal, gnl: createStudioRunner(gnl, config) });
+  const app = createStudioApp({ allowOpenAccess: true, reader: journal, gnl: createStudioRunner(gnl, config) });
   return { app };
 }
 
@@ -74,7 +73,7 @@ describe('studio workflows live + run state', () => {
     const journal = new InMemoryJournal();
     const config = { journal, workflows: { flow: wf } };
     const gnl = createGnl(config);
-    const app = createStudioApp({ reader: journal, gnl: createStudioRunner(gnl, config) });
+    const app = createStudioApp({ allowOpenAccess: true, reader: journal, gnl: createStudioRunner(gnl, config) });
     const rid = 'wf-flow-1700000000000';
     const run = () => call(app, '/api/workflows/flow/run', {
       method: 'POST', headers: { 'content-type': 'application/json' },

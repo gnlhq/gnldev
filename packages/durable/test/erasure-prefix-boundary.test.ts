@@ -4,79 +4,94 @@
 // lesson counter were all gone after `purgeResource(journal, 'bob')`.
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage, InMemoryJournal, toJournal, purgeResource } from '../src/index.js';
-import { xidKey } from '../src/xid.js';
-import { personalLessonKey } from '../src/suggestions.js';
-import { ownershipTraceKey } from '../src/retention.js';
+import { createGnl } from '../src/registry.js';
+import { xidRowsOnStore } from './store-side-rows.js';
+import { createMockModel, countToolResults, finalTextResult, toolCallResult } from './mock.js';
+import { personalLessonKey } from '../src/store/system/rules.js';
+import { bornRun, counterRows, injectInto, seedPersonal, sysOf } from './store-suggestion-rows.js';
+import type { Journal } from '../src/journal.js';
 
-const xid = (rid: string, tool: string) => ({ key: xidKey(rid, tool, { order: 'o-1' }), value: { v: 1, toolName: tool, identity: { order: 'o-1' }, amounts: {}, first: { runId: 'r', toolCallId: 't', at: 1 } } });
-
-async function seed() {
-  const journal = toJournal(new InMemoryStorage().runs);
-  const keys: Record<string, string> = {};
-  for (const [name, rid, tool] of [['bobXid', 'bob', 'send'], ['evilXid', 'bob:evil', 'send'], ['bobNsTool', 'bob', 'ns:send'], ['pctXid', 'bob%3Aevil', 'send']] as const) {
-    const x = xid(rid, tool);
-    await journal.put(x.key, x.value);
-    keys[name] = x.key;
-  }
-  keys.bobLesson = personalLessonKey('bob', '5b2d4f0e-1111-4222-8333-944455556666');
-  keys.evilLesson = personalLessonKey('bob:evil', '5b2d4f0e-1111-4222-8333-944455556666');
-  keys.bobStats = `suggstats:${keys.bobLesson}`;
-  keys.evilStats = `suggstats:${keys.evilLesson}`;
-  keys.bobTrace = ownershipTraceKey('bob', 'th-b');
-  keys.evilTrace = ownershipTraceKey('bob:evil', 'th-e');
-  for (const k of [keys.bobLesson, keys.evilLesson, keys.bobStats, keys.evilStats, keys.bobTrace, keys.evilTrace]) await journal.put(k!, { at: 1 });
-  // bob:evil's thread state, which a misread trace (`evil:th-e`) must not reach either.
-  await journal.put('mem:th-e:messages', [{ text: 'EVIL-THREAD' }]);
-  return { journal, keys };
+/** A person's call-mode `pay` call, approved and run: its cross-channel id is a side row of the person's scope on the store. */
+async function payAs(storage: InMemoryStorage, who: string, ref: string, runId: string) {
+  const model = createMockModel(async ({ prompt }: any) => (countToolResults(prompt) === 0 ? toolCallResult('pay', `c-${runId}`, { ref, amount: 5 }) : finalTextResult('ok')));
+  const pay = { description: 'pay', sideEffect: true, effectClass: 'transactional', recover: async () => ({ done: false as const }), semanticIdentity: { keys: ['ref'], amountFields: ['amount'] }, execute: async () => ({ ok: true }) };
+  const gnl = createGnl({ storage, preset: 'assistant', agents: { p: { model, tools: { pay } } } } as never);
+  const first = await gnl.run('p', { runId, prompt: 'x', threadId: `t-${runId}`, resourceId: who });
+  await gnl.run('p', { runId, prompt: 'x', threadId: `t-${runId}`, resourceId: who, approvals: Object.fromEntries(first.interrupts.map((i: any) => [i.toolCallId, true])) });
 }
 
+async function seed() {
+  const storage = new InMemoryStorage();
+  const journal = toJournal(storage.runs);
+  // Cross-channel ids: bob's, bob:evil's and a percent-encoded namesake's (what a key's `:` would be written as).
+  await payAs(storage, 'bob', 'B-1', 'rb');
+  await payAs(storage, 'bob:evil', 'E-1', 're');
+  await payAs(storage, 'bob%3Aevil', 'P-1', 'rp');
+  for (const who of ['bob', 'bob:evil', 'bob%3Aevil']) expect(await xidRowsOnStore(journal, who), `${who} has a cross-channel id`).toBe(1);
+  // bob:evil's thread (a `threads` row), which a misread person id must not reach either.
+  await storage.memory!.upsertThread({ id: 'th-e', resourceId: 'bob:evil', createdAt: 1, updatedAt: 1 });
+  await seedLessons(journal, [['bob', BOB_ID], ['bob:evil', EVIL_ID]]);
+  return { journal, storage };
+}
+
+// A lesson is the store's `person_records` row of its person, its injection count a `suggstats` counter row.
+const BOB_ID = '5b2d4f0e-1111-4222-8333-944455556666';
+const EVIL_ID = '5b2d4f0e-1111-4222-8333-944455557777';
+async function seedLessons(journal: Journal, who: Array<[string, string]>) {
+  for (const [subject, id] of who) {
+    await seedPersonal(journal, id, subject, 'approved');
+    await bornRun(journal, `inj-${id}`, subject);
+    await injectInto(journal, `inj-${id}`, subject, [personalLessonKey(subject, id)]);
+  }
+}
+const lessonKeys = async (journal: Journal, subject: string) => {
+  const { sys, at } = await sysOf(journal);
+  return (await sys.lessons({ ...at, subjectId: subject })).map((l) => l.key).filter((k) => k.startsWith('lesson:res:'));
+};
+const statKeys = async (journal: Journal) => (await counterRows(journal, 'suggstats')).map((r) => r.key);
+
 describe('a person-keyed family ends where the person\'s id ends', () => {
-  it('erasing bob keeps every key of bob:evil — xid, lesson, counter, trace, thread', async () => {
-    const { journal, keys } = await seed();
+  it('erasing bob keeps every row of bob:evil — xid, lesson, counter, thread', async () => {
+    const { journal, storage } = await seed();
     await purgeResource(journal, 'bob');
-    const left = async (k: string) => (await journal.get(k)) !== undefined;
     expect({
-      evilXid: await left(keys.evilXid!), evilLesson: await left(keys.evilLesson!), evilStats: await left(keys.evilStats!),
-      evilTrace: await left(keys.evilTrace!), evilThread: await left('mem:th-e:messages'), pctXid: await left(keys.pctXid!),
-    }).toEqual({ evilXid: true, evilLesson: true, evilStats: true, evilTrace: true, evilThread: true, pctXid: true });
+      evilXid: await xidRowsOnStore(journal, 'bob:evil'), evilLesson: (await lessonKeys(journal, 'bob:evil')).includes(personalLessonKey('bob:evil', EVIL_ID)),
+      evilStats: (await statKeys(journal)).includes(personalLessonKey('bob:evil', EVIL_ID)),
+      evilThread: (await storage.memory!.getThread('th-e')) !== undefined, pctXid: await xidRowsOnStore(journal, 'bob%3Aevil'),
+    }).toEqual({ evilXid: 1, evilLesson: true, evilStats: true, evilThread: true, pctXid: 1 });
   });
 
-  it('and still erases all of bob\'s own — including a tool name that contains a colon', async () => {
-    const { journal, keys } = await seed();
+  // (0.18's `xid:` key with a tool name that contains a colon, and its ownership traces `resthr:…`, are not rows of the store:
+  // a cross-channel id is a side row with the person and the tool as columns, so no key text is cut at a `:`.)
+  it('and still erases all of bob\'s own', async () => {
+    const { journal } = await seed();
     await purgeResource(journal, 'bob');
-    const gone = async (k: string) => (await journal.get(k)) === undefined;
     expect({
-      bobXid: await gone(keys.bobXid!), bobNsTool: await gone(keys.bobNsTool!), bobLesson: await gone(keys.bobLesson!),
-      bobStats: await gone(keys.bobStats!), bobTrace: await gone(keys.bobTrace!),
-    }).toEqual({ bobXid: true, bobNsTool: true, bobLesson: true, bobStats: true, bobTrace: true });
+      bobXid: await xidRowsOnStore(journal, 'bob'), bobLesson: (await lessonKeys(journal, 'bob')).length,
+      bobStats: (await statKeys(journal)).includes(personalLessonKey('bob', BOB_ID)),
+    }).toEqual({ bobXid: 0, bobLesson: 0, bobStats: false });
   });
 
   it('erasing bob:evil takes only bob:evil\'s, not bob\'s', async () => {
-    const { journal, keys } = await seed();
+    const { journal } = await seed();
     await purgeResource(journal, 'bob:evil');
-    expect(await journal.get(keys.evilXid!)).toBeUndefined();
-    expect(await journal.get(keys.evilLesson!)).toBeUndefined();
-    expect(await journal.get(keys.evilTrace!)).toBeUndefined();
-    expect(await journal.get(keys.bobXid!)).toBeDefined();
-    expect(await journal.get(keys.bobLesson!)).toBeDefined();
-    expect(await journal.get(keys.bobTrace!)).toBeDefined();
+    expect(await xidRowsOnStore(journal, 'bob:evil')).toBe(0);
+    expect(await lessonKeys(journal, 'bob:evil')).toEqual([]);
+    expect(await statKeys(journal)).not.toContain(personalLessonKey('bob:evil', EVIL_ID));
+    expect(await xidRowsOnStore(journal, 'bob')).toBe(1);
+    expect(await lessonKeys(journal, 'bob')).toEqual([personalLessonKey('bob', BOB_ID)]);
+    expect(await statKeys(journal)).toContain(personalLessonKey('bob', BOB_ID));
   });
 
-  it('lesson COUNTER rows (invisible to a key listing): bob\'s go, bob:evil\'s stay', async () => {
+  it('lesson COUNTER rows (invisible to a lesson listing): bob\'s go, bob:evil\'s stay', async () => {
     const journal = new InMemoryJournal();
-    const id = '5b2d4f0e-1111-4222-8333-944455556666';
-    await journal.put(personalLessonKey('bob', id), { v: 1 });
-    await journal.put(personalLessonKey('bob:evil', id), { v: 1 });
-    await journal.incrBy!(`suggstats:${personalLessonKey('bob', id)}`, { injected: 2 });
-    await journal.incrBy!(`suggstats:${personalLessonKey('bob:evil', id)}`, { injected: 5 });
+    await seedLessons(journal, [['bob', BOB_ID], ['bob:evil', EVIL_ID]]);
+    await bornRun(journal, 'inj-more', 'bob:evil');
+    await injectInto(journal, 'inj-more', 'bob:evil', [personalLessonKey('bob:evil', EVIL_ID)]); // a second run: bob:evil's counter reads 2
     await purgeResource(journal, 'bob');
-    expect(await journal.getCounters!(`suggstats:${personalLessonKey('bob', id)}`)).toBeUndefined();
-    expect((await journal.getCounters!(`suggstats:${personalLessonKey('bob:evil', id)}`))?.injected).toBe(5);
-    expect(await journal.get(personalLessonKey('bob:evil', id))).toBeDefined();
-  });
-
-  it('an id with neither ":" nor "%" keeps its trace key byte for byte', () => {
-    expect(ownershipTraceKey('ayse', 'tenant:7:chat')).toBe('resthr:ayse:tenant:7:chat');
-    expect(ownershipTraceKey('bob:evil', 't')).toBe('resthr:bob%3Aevil:t');
+    const rows = await counterRows(journal, 'suggstats');
+    expect(rows.filter((r) => r.key === personalLessonKey('bob', BOB_ID))).toEqual([]);
+    expect(rows.find((r) => r.key === personalLessonKey('bob:evil', EVIL_ID))?.value).toBe(2);
+    expect(await lessonKeys(journal, 'bob:evil')).toEqual([personalLessonKey('bob:evil', EVIL_ID)]);
   });
 });

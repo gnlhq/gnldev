@@ -16,13 +16,15 @@ import { InMemoryJournal } from '../src/journal.js';
 import { resolveApprovals, decisionOf, type ApprovalRecord } from '../src/run.js';
 import { runKeys } from '../src/journal.js';
 import { claimRunOwner, STAFF } from '../src/run-identity.js';
+import { scopeOf } from '../src/store-scope.js';
+import { upgraded018 } from './store-seed.js';
+import { legacy018 } from './legacy-018.js';
+import { askQuestion, endCallOf, answersOf, callFacts } from './fixtures/question-seed.js';
 
-const KEY = (r: string, t: string) => runKeys.approval(r, t);
-/** The question an answer is for (d25 step 1: an approval is written only for a question that is waiting). */
-const ask = (j: InMemoryJournal, run: string, id: string, status: 'suspended' | 'failed' = 'suspended') =>
-  j.put(runKeys.tool(run, id), status === 'suspended'
-    ? { status: 'suspended', output: { __gnl_suspend: { toolCallId: id, toolName: 'pay', args: {}, reason: 'q', kind: 'confirm', needs: 'confirm' } } }
-    : { status: 'failed', sideEffect: true });
+/** The question an answer is for (d25 step 1: an answer is written only for a question that is waiting): the store's. */
+const ask = (j: InMemoryJournal, run: string, id: string) => askQuestion(j, run, id, { kind: 'confirm' });
+/** The answer the store holds for `id`. */
+const rec = (j: InMemoryJournal, run: string, id: string) => answersOf(j, run, id);
 
 describe('onay kaydı — imza', () => {
   it('karar KİM ve NE ZAMAN ile birlikte yazılır', async () => {
@@ -31,11 +33,15 @@ describe('onay kaydı — imza', () => {
     for (const id of ['r1', 'r2', 'r3', 'r4', 'r5', 'r6']) await claimRunOwner(j, id, STAFF); // decisions are a run's records
     await ask(j, 'r1', 'call-1');
     await resolveApprovals(j, 'r1', { 'call-1': true }, { actor: 'ayse' });
-    const rec = await j.get<ApprovalRecord>(KEY('r1', 'call-1'));
-    expect(rec?.v).toBe(1);
-    expect(rec?.decision).toBe(true);
-    expect(rec?.actor).toBe('ayse');
-    expect(typeof rec?.at).toBe('number');
+    const r = await rec(j, 'r1', 'call-1');
+    expect(r?.decision).toBe(true);
+    expect(r?.actor).toBe('ayse');
+    expect(r?.from).toBe('question');
+    // The answer sits on the question's row (the store exposes no `at` of it: the time is not asserted here).
+    const st = await scopeOf(j, 'test');
+    const q = (await st.store.toolCalls.readQuestions({ ...st.at, runId: 'r1', callAddress: 'r1:tool:call-1' } as never))[0]!;
+    expect(q.status).toBe('answered');
+    expect(q.decision).toBe(true);
   });
 
   it('aktör bilinmiyorsa alan HİÇ yazılmaz — boş bir imza uydurulmaz', async () => {
@@ -43,9 +49,11 @@ describe('onay kaydı — imza', () => {
 
     for (const id of ['r1', 'r2', 'r3', 'r4', 'r5', 'r6']) await claimRunOwner(j, id, STAFF); // decisions are a run's records
     await resolveApprovals(j, 'r2', { 'call-1': false });
-    const rec = await j.get<ApprovalRecord>(KEY('r2', 'call-1'));
+    // A "no" with no question waiting is the store's (`call_denials`): recorded, with no actor made up.
+    const st = await scopeOf(j, 'test');
+    const rec = (await st.store.toolCalls.readAnswers({ ...st.at, runId: 'r2' })).find((a) => a.id === 'call-1');
     expect(rec?.decision).toBe(false);
-    expect('actor' in (rec ?? {})).toBe(false);
+    expect(rec?.actor).toBeNull();
   });
 });
 
@@ -56,12 +64,9 @@ describe('onay kaydı — durum', () => {
     for (const id of ['r1', 'r2', 'r3', 'r4', 'r5', 'r6']) await claimRunOwner(j, id, STAFF); // decisions are a run's records
     await ask(j, 'r3', 'call-1'); // tool kaydı 'suspended' (terminal değil) — tur çökse de öyle kalır
     await resolveApprovals(j, 'r3', { 'call-1': true }, { actor: 'op' });
-    const merged = await resolveApprovals(j, 'r3', { 'call-1': false }, {
-      actor: 'op',
-      hasRun: async (t) => ((await j.get<{ status?: string }>(runKeys.tool('r3', t)))?.status ?? '') !== 'suspended',
-    });
+    const merged = await resolveApprovals(j, 'r3', { 'call-1': false }, { actor: 'op' });
     expect(merged?.['call-1']).toBe(false);
-    expect((await j.get<ApprovalRecord>(KEY('r3', 'call-1')))?.decision).toBe(false);
+    expect((await rec(j, 'r3', 'call-1'))?.decision).toBe(false);
   });
 
   it('İŞ YAPILDIYSA karar dondu: sonraki cevap yok sayılır', async () => {
@@ -70,22 +75,42 @@ describe('onay kaydı — durum', () => {
     for (const id of ['r1', 'r2', 'r3', 'r4', 'r5', 'r6']) await claimRunOwner(j, id, STAFF); // decisions are a run's records
     await ask(j, 'r4', 'call-1');
     await resolveApprovals(j, 'r4', { 'call-1': true });
-    await j.put(runKeys.tool('r4', 'call-1'), { status: 'succeeded' }); // etki gerçekleşti
-    const merged = await resolveApprovals(j, 'r4', { 'call-1': false }, {
-      hasRun: async () => true,
-    });
+    await endCallOf(j, 'r4', 'call-1'); // etki gerçekleşti: the call ran and succeeded on the store
+    const merged = await resolveApprovals(j, 'r4', { 'call-1': false });
     // Olmuş bir işi "reddetmek" onu geri almaz; kararı değiştirmek sonucu yeniden yazmak olurdu.
     expect(merged?.['call-1']).toBe(true);
   });
 
-  it('hasRun bilinmiyorsa DEĞİŞTİRME — belirsizlik güvenli yöne yatar', async () => {
+  // The old "hasRun unknown -> do not change" state no longer exists: the store decides under the call row's lock and always
+  // knows whether the call ran. The fact that replaces it: the row decides — not run: the answer changes; ran: it is final.
+  it('hasRun bilinmiyorsa DEĞİŞTİRME → artık satır karar verir: çalışmadıysa değişir, çalıştıysa değişmez; kilit yarışında ikisi birden olmaz', async () => {
     const j = new InMemoryJournal();
-
-    for (const id of ['r1', 'r2', 'r3', 'r4', 'r5', 'r6']) await claimRunOwner(j, id, STAFF); // decisions are a run's records
+    for (const id of ['r5', 'r5b', 'r5c']) await claimRunOwner(j, id, STAFF);
+    // Not run: no probe is given, the row says so, the answer changes.
     await ask(j, 'r5', 'call-1');
     await resolveApprovals(j, 'r5', { 'call-1': true });
-    const merged = await resolveApprovals(j, 'r5', { 'call-1': false }); // hasRun verilmedi
-    expect(merged?.['call-1']).toBe(true);
+    expect((await resolveApprovals(j, 'r5', { 'call-1': false }))?.['call-1']).toBe(false);
+    // Ran: no probe is given, the row says so, the answer is final.
+    await ask(j, 'r5b', 'call-1');
+    await resolveApprovals(j, 'r5b', { 'call-1': true });
+    await endCallOf(j, 'r5b', 'call-1');
+    expect((await resolveApprovals(j, 'r5b', { 'call-1': false }))?.['call-1']).toBe(true);
+    // The race: a change of mind against the call's claim. Exactly one of {the no stands and nothing ran, the call ran and the yes is final}.
+    for (let n = 0; n < 6; n++) {
+      const run = `r5c${n}`;
+      await claimRunOwner(j, run, STAFF);
+      const epoch = await askQuestion(j, run, 'call-1', { kind: 'confirm' });
+      await resolveApprovals(j, run, { 'call-1': true });
+      const st = await scopeOf(j, 'test');
+      const call = callFacts(run, 'call-1');
+      const seen = (await st.store.toolCalls.readCall({ ...st.at, callId: call.callId } as never))!;
+      const [, taken] = await Promise.all([
+        resolveApprovals(j, run, { 'call-1': false }),
+        st.store.toolCalls.takeClaim({ ...st.at, runId: run, attemptEpoch: epoch, call, claimTtlMs: 60_000, holdId: `h-${n}`, over: { state: seen.state, claimEpoch: seen.claimEpoch }, refusal: { __denied: true, reason: 'refused' } } as never),
+      ]);
+      const decision = (await rec(j, run, 'call-1'))?.decision;
+      expect(taken.outcome === 'taken' ? decision === true : decision === false, `claim ${taken.outcome}, decision ${decision}`).toBe(true);
+    }
   });
 
   it('aynı cevabın tekrarı bir çatışma değildir (at-least-once istemcinin re-POSTu)', async () => {
@@ -94,36 +119,46 @@ describe('onay kaydı — durum', () => {
     for (const id of ['r1', 'r2', 'r3', 'r4', 'r5', 'r6']) await claimRunOwner(j, id, STAFF); // decisions are a run's records
     await ask(j, 'r6', 'call-1');
     await resolveApprovals(j, 'r6', { 'call-1': true }, { actor: 'ayse' });
-    const before = await j.get<ApprovalRecord>(KEY('r6', 'call-1'));
+    const before = await rec(j, 'r6', 'call-1');
+    const st = await scopeOf(j, 'test');
+    const qs = () => st.store.toolCalls.readQuestions({ ...st.at, runId: 'r6', callAddress: 'r6:tool:call-1' } as never);
+    const rowBefore = await qs();
     await resolveApprovals(j, 'r6', { 'call-1': true }, { actor: 'ayse', hasRun: async () => false });
     // Aynı karar yeniden yazılmaz: imza ve zaman damgası İLK cevaba ait kalır.
-    expect(await j.get<ApprovalRecord>(KEY('r6', 'call-1'))).toEqual(before);
+    expect(await rec(j, 'r6', 'call-1')).toEqual(before);
+    expect(await qs()).toEqual(rowBefore);
   });
 });
 
 describe('onay kaydı — geriye uyum', () => {
   it('sahadaki ÇIPLAK boolean hâlâ bir karardır', async () => {
     // Migration yok: eski satırlar anlamını korur, yoksa yayınlanmış journalların yarısı
-    // "cevap yok" diye okunur ve bekleyen her iş yeniden sorulur.
-    const j = new InMemoryJournal();
-
-    for (const id of ['r1', 'r2', 'r3', 'r4', 'r5', 'r6']) await claimRunOwner(j, id, STAFF); // decisions are a run's records
-    await j.put(KEY('r7', 'call-1'), true);
+    // "cevap yok" diye okunur ve bekleyen her iş yeniden sorulur. The 0.18 data is upgraded; the answer is the store's.
+    const { journal: j } = await upgraded018(async (old) => {
+      const o = await legacy018(); // the 0.18 journal is the published 0.18's: its own owner claim writes the run's owner
+      await o.durable.claimRunOwner(old, 'r7', o.durable.STAFF);
+      await old.put(runKeys.tool('r7', 'call-1'), { status: 'suspended', toolName: 'pay', output: { __gnl_suspend: { toolCallId: 'call-1', toolName: 'pay', args: {}, reason: 'q', kind: 'confirm', needs: 'confirm' } } });
+      await old.put(runKeys.approval('r7', 'call-1'), true);
+    });
     const merged = await resolveApprovals(j, 'r7', undefined);
     expect(merged?.['call-1']).toBe(true);
+    expect((await rec(j, 'r7', 'call-1'))?.decision).toBe(true);
     expect(decisionOf(true)).toBe(true);
   });
 
   it('harcanmış yuva (attempt kapsamı) hâlâ "cevap yok"', async () => {
-    const j = new InMemoryJournal();
-
-    for (const id of ['r1', 'r2', 'r3', 'r4', 'r5', 'r6']) await claimRunOwner(j, id, STAFF); // decisions are a run's records
-    await j.put(KEY('r8', 'call-1'), { __gnl_approval_spent: true, at: 1 });
-    expect(decisionOf(await j.get(KEY('r8', 'call-1')))).toBeUndefined();
+    const { journal: j } = await upgraded018(async (old) => {
+      const o = await legacy018();
+      await o.durable.claimRunOwner(old, 'r8', o.durable.STAFF);
+      await old.put(runKeys.tool('r8', 'call-1'), { status: 'suspended', toolName: 'pay', output: { __gnl_suspend: { toolCallId: 'call-1', toolName: 'pay', args: {}, reason: 'q', kind: 'confirm', needs: 'confirm' } } });
+      await old.put(runKeys.approval('r8', 'call-1'), { __gnl_approval_spent: true, at: 1 });
+    });
+    expect(decisionOf({ __gnl_approval_spent: true, at: 1 })).toBeUndefined();
+    // The spent slot is no answer on the store ...
+    expect(await rec(j, 'r8', 'call-1')).toBeUndefined();
     // Ve insanın TAZE cevabı onu devralır (mevcut davranış korunuyor) — soru yeniden sorulmuşsa.
-    await ask(j, 'r8', 'call-1');
     await resolveApprovals(j, 'r8', { 'call-1': true }, { actor: 'ayse' });
-    expect((await j.get<ApprovalRecord>(KEY('r8', 'call-1')))?.decision).toBe(true);
+    expect((await rec(j, 'r8', 'call-1'))?.decision).toBe(true);
   });
 
   it('tanınmayan bir satır ONAY olarak okunmaz', async () => {

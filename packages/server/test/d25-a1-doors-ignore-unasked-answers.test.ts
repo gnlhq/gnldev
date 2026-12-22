@@ -24,7 +24,7 @@ import { createAguiRoute, aguiSurface } from '../../agui/src/index.js';
 import { createA2AServer } from '../../a2a/src/server.js';
 
 // Call ids are GNL ids (`c1.gnl-<run>-<step>-<n>`, the provider's id is the prefix): an approval row is found by the provider's id.
-const isApprovalOf = (key: string, providerId: string): boolean => key.includes(':approval:') && providerIdOf(key.slice(key.lastIndexOf(':approval:') + ':approval:'.length)) === providerId;
+import { answersForCall } from './answers-of.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 
@@ -94,8 +94,7 @@ const askedIn = (text: string): string => /"toolCallId":\s*"([^"]+)"/.exec(text)
 
 /** Every approval row for `toolCallId` in this journal, whatever run (or org partition) it sits under. */
 async function answersFor(journal: Journal, toolCallId: string): Promise<unknown[]> {
-  const keys = (await journal.listKeys('')).filter((k) => isApprovalOf(k, toolCallId));
-  return Promise.all(keys.map((k) => journal.get(k)));
+  return answersForCall(journal as never, toolCallId, providerIdOf);
 }
 
 /** One door: how a client starts a run, how it answers, and where its journal is. */
