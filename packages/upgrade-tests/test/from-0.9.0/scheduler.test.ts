@@ -3,22 +3,28 @@
 // of `at | every`, and a leap-day cron 0.9.0 refused in a non-leap year (again after writing it).
 import { describe, expect, it } from 'vitest';
 import { toJournal } from '@gnldev/durable';
-import { listTriggers, pollScheduler, scheduleWorkflow } from '@gnldev/scheduler';
+import { listTriggers, pollScheduler, scheduleWorkflow, schedulerUpgrade } from '@gnldev/scheduler';
 import * as S from '../../generate/shapes.mjs';
-import { itMigrates, notes090, openFixture } from '../support.js';
+import { itMigrates, notes090, openFixture, rawQuery } from '../support.js';
 
 const T = S.SCHED_T0;
 const spec = (id: string) => S.SCHEDULES.find((s) => s.id === id)!;
 /** Run ids 0.9.0 already fired: a fire after the upgrade must never reuse one (it would replay, not run). */
 const runIdsOn090 = new Set((notes090.scheduler.firedOn090 as string[]).map((f) => f.split('@')[1]));
 
+/** The scheduler's own triggers table, raw (the journal's `sched:def:` keys are gone after the upgrade). */
+const triggerRow = (path: string, id: string) => rawQuery(path, "SELECT * FROM gnl_triggers WHERE org_id = '' AND trigger_id = ?", id);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 async function setup() {
-  const f = await openFixture('scheduler.db');
+  // The app registers the scheduler's step, as a scheduler app's `gnl upgrade` does: with it the upgrade tells a broken cron
+  // from a lost state (CHANGELOG, "The upgrade tells a broken cron from a lost state with today's cron grid").
+  const f = await openFixture('scheduler.db', '0.9.0', [schedulerUpgrade]);
   const j = toJournal(f.storage.runs);
   const fired: string[] = [];
   const runner = { runWorkflow: async (name: string, _in: unknown, o?: { runId?: string }) => { fired.push(`${name}@${o?.runId}`); return { runId: o?.runId ?? 'x' }; } };
   const poll = (at: number) => pollScheduler(j, runner as any, at);
-  return { j, fired, poll };
+  return { f, j, fired, poll };
 }
 const quiet = <T>(f: () => Promise<T>) => {
   const warn = console.warn;
@@ -38,30 +44,37 @@ describe('upgrade from 0.9.0 — scheduler', () => {
 
   it('the first polls after the upgrade fire the valid trigger under new run ids, and nothing that cannot fire', async () => {
     const { fired, poll } = await setup();
-    await quiet(async () => { await poll(T + 2600); await poll(T + 3700); });
+    // A trigger is due by the store's clock, not by the time handed to the poll (CHANGELOG: "`pollScheduler`'s `now` is only
+    // the time handed to `budgetGuard`"): the second fire of the every-second trigger is waited for in real time.
+    await quiet(async () => { await poll(T + 2600); await sleep(1100); await poll(T + 3700); });
     expect(fired.filter((f) => f.startsWith('w-ok@'))).toHaveLength(2);
     expect(fired.filter((f) => !f.startsWith('w-ok@'))).toEqual([]);
     for (const f of fired) expect(runIdsOn090.has(f.split('@')[1])).toBe(false);
   });
 
-  it('a stored trigger that cannot fire is marked failed with the reason, naming the way through', async () => {
-    const { j, poll } = await setup();
+  // CHANGELOG, "A 0.18 trigger the upgrade does not carry keeps its fire counter": a definition the store refuses (0.9.0's
+  // `every: 0`, `maxAttempts: 0`) is listed `unplaced` with its reason and not carried — not listed, never due — and the way
+  // through is registering the id again (the corrected-spec case below: it fires, never under a 0.9.0 run id).
+  it('a stored trigger that cannot fire is named by the upgrade with the reason, never fires, and the valid one stays pending', async () => {
+    const { f, j, fired, poll } = await setup();
+    const unplaced = new Map(((f.stepsNow.find((x) => x.name === 'legacy-triggers')?.detail?.unplaced ?? []) as Array<{ id: string; reason: string }>).map((u) => [u.id, u.reason]));
+    expect(unplaced.get('zero')).toMatch(/everyMs must be a whole number from 1, got 0/);
+    expect(unplaced.get('ma0')).toMatch(/maxAttempts must be a whole number from 1, got 0/);
     await quiet(() => poll(T + 2600));
     const t = new Map((await listTriggers(j)).map((x) => [x.id, x]));
-    for (const id of ['zero', 'ma0']) {
-      expect(t.get(id)?.status).toBe('failed');
-      expect(t.get(id)?.lastError).toMatch(/cannot fire.*Call scheduleWorkflow again with a valid spec/);
-    }
+    for (const id of ['zero', 'ma0']) expect(t.has(id), `${id} is listed`).toBe(false);
+    expect(fired.filter((x) => x.startsWith('w-zero@') || x.startsWith('w-ma0@'))).toEqual([]);
     expect(t.get('ok')?.status).toBe('pending');
   });
 
   it('re-registering the 0.9.0 specs on boot: the valid one is a no-op, each spec that cannot fire is refused and writes nothing', async () => {
-    const { j } = await setup();
+    const { f, j } = await setup();
     expect(await scheduleWorkflow(j, spec('ok'), T + 4000)).toBe('ok');
     for (const id of ['bad', 'zero', 'ma0', 'two']) {
-      const before = await j.get(`sched:def:${id}`);
+      const before = triggerRow(f.path, id);
+      expect(before, `the upgrade left a row for ${id}`).toHaveLength(1);
       await expect(scheduleWorkflow(j, spec(id), T + 4000)).rejects.toThrow(new RegExp(`trigger '${id}'`));
-      expect(await j.get(`sched:def:${id}`)).toEqual(before);
+      expect(triggerRow(f.path, id)).toEqual(before);
     }
   });
 
@@ -89,17 +102,19 @@ describe('upgrade from 0.9.0 — scheduler', () => {
     for (const f of two) expect(runIdsOn090.has(f.split('@')[1]), `${f} was already fired by 0.9.0`).toBe(false);
   });
 
-  it('the leap-day cron 0.9.0 refused in 2026: registered again, it fires on 2028-02-29 and not before, then 2032-02-29', async () => {
+  // A trigger is due by the store's clock, which a test cannot move to 2028 (CHANGELOG: "`pollScheduler`'s `now` is only the
+  // time handed to `budgetGuard`. A trigger's error, deferral and retry times are the store's clock"). What runs here: the
+  // 0.9.0 trigger registered again is pending for 2028-02-29 and fires nothing before; that a past leap-day slot fires once
+  // and moves to the next leap day is proven on the store's clock in packages/scheduler/test/trigger-validity-over-time.test.ts.
+  it('the leap-day cron 0.9.0 refused in 2026: registered again, it is pending for 2028-02-29 and fires nothing before', async () => {
     const { j, fired, poll } = await setup();
     await quiet(async () => {
       await scheduleWorkflow(j, spec('leap'), T + 5);
       for (const at of [T + 10, Date.UTC(2027, 1, 28, 23, 59), Date.UTC(2028, 1, 28, 23, 59)]) await poll(at);
     });
     expect(fired.filter((f) => f.startsWith('w-leap@'))).toEqual([]);
-    await quiet(() => poll(Date.UTC(2028, 1, 29, 0, 0, 30)));
-    expect(fired.filter((f) => f.startsWith('w-leap@'))).toHaveLength(1);
     const leap = (await listTriggers(j)).find((t) => t.id === 'leap');
     expect(leap?.status).toBe('pending');
-    expect(leap?.nextRunAt).toBe(Date.UTC(2032, 1, 29));
+    expect(leap?.nextRunAt).toBe(Date.UTC(2028, 1, 29));
   });
 });

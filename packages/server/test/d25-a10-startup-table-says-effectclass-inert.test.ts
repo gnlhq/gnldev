@@ -9,7 +9,7 @@ afterEach(() => vi.restoreAllMocks());
 it('A10 (server): the startup protections table names effectClass, not "declarations", as inert', () => {
   const out: string[] = [];
   for (const m of ['log', 'info', 'warn', 'error'] as const) vi.spyOn(console, m).mockImplementation((...a: unknown[]) => { out.push(a.map(String).join(' ')); });
-  createRestApi({ journal: new InMemoryJournal(), agents: {} });
+  createRestApi({ journal: new InMemoryJournal(), agents: {} }, { allowOpenAccess: true });
   const printed = out.join('\n');
   expect(printed, 'the table was printed').toContain('dedup profile');
   expect(printed).not.toMatch(/declarations inert/);

@@ -1,13 +1,13 @@
 // @gnldev/durable — an exactly-once + deterministic-replay layer for Vercel AI SDK agents.
 // Drop-in: generateText -> runDurable. Composable: withDurableModel + durableTools.
 
-export { InMemoryJournal, JOURNAL_GUARANTEES, missingGuarantees, assertJournalGuarantees, type JournalGuarantee, parseJournalKey, assertThreadId, summarizeRun, claim, frozenGet, runKeys, deriveRunStatus, nestedAgentRunId, listRunsArray, asReaderJournal, runIdOfKey, outcomeStatusOf, runRecordOf, isRunRecorded } from './journal.js';
+export { InMemoryJournal, JOURNAL_GUARANTEES, missingGuarantees, assertJournalGuarantees, type JournalGuarantee, assertThreadId, summarizeRun, claim, runKeys, deriveRunStatus, nestedAgentRunId, listRunsArray, asReaderJournal, runIdOfKey, outcomeStatusOf, runRecordOf, isRunRecorded } from './journal.js';
 export { isRunCursor, pageRunsFromArray, type RunOrder } from './run-cursor.js';
 // H13 — journal format versioning: an API that keeps old records readable across SDK-major transitions.
 export { JOURNAL_FORMAT_VERSION, JournalFormatError, registerFormatUpgrade, stampFormat, upgradeFormat, isVersionedKey } from './format.js';
 export { acquireRunLock } from './run-lock.js';
 export type { RunLock } from './run-lock.js';
-export { reconstructState, forkRun, beginFork, settleModelContent } from './time-travel.js';
+export { reconstructState, forkRun, beginFork, settleModelContent, listWorkflowRunRows, cancelWorkflowRunFromStudio, forkWorkflowRunFromStudio, workflowStepOutputOf, listWorkflowStepRows, workflowRunStatusOf, type WorkflowRunRow } from './time-travel.js';
 export { appendLog, listLog, countLog, consumeOnce } from './durable-log.js';
 export type { LogItem } from './durable-log.js';
 export type { ReconstructedState, ReconstructSeed, ForkResult } from './time-travel.js';
@@ -25,27 +25,27 @@ export type {
   RunOutcomeRecord,
   RunRecord,
 } from './journal.js';
-export { BasicMemory, type BasicThread, appendToJournalLog, retractFromJournalLog, readJournalLog, JournalLogContentionError, JOURNAL_LOG_MAX_ATTEMPTS, PROVENANCE_RECENT_CAP, messagePreview, memKey, MEM_LEAVES, OM_LEAVES, OM_VECTOR_SOURCE, semanticLogKey, SEMANTIC_LOG_PREFIX, SEMANTIC_LOG_SUFFIX, type OmLeaf } from './memory.js';
+export { BasicMemory, type BasicThread, STORE_KEPT, type StoreKept, keptMessages, type KeptMessages, keptWorkingMemory, type KeptWorkingMemory, PROVENANCE_RECENT_CAP, messagePreview, memKey, MEM_LEAVES, OM_VECTOR_SOURCE, observationEmbedding, conversationStoreOf, type ConversationStore, builderStep, type BuilderStepOutcome } from './memory.js';
 export type { Memory, MemoryContextProvenance, RecalledMessageRef, MemLeaf } from './memory.js';
-export { getRunCost, toTraceSpans } from './cost.js';
+export { getRunCost, getRunCosts, toTraceSpans } from './cost.js';
 // Sibling packages (@gnldev/otel's span builder) read the same journal records and hit the same
 // AI-SDK shape churn. Exporting the two readers keeps ONE implementation of that knowledge instead
 // of a copy per package — the copies are what drift, and drift here is silent.
 export { flattenUsage, finishReasonText, type FlatUsage } from './sdk-compat.js';
 export type { RunCost, RunCostOptions, TraceSpan } from './cost.js';
-export { DEFAULT_PRICING, priceFor, costOf, PRICING_KEY, readPricing, effectivePricingTable } from './pricing.js';
+export { DEFAULT_PRICING, priceFor, costOf, PRICING_KEY, readPricing, readPricingRecord, writePricing, writePricingIfUnchanged, effectivePricingTable } from './pricing.js';
 // Exported for consumers that need the usage/modelId of ONE model step and their own pricing
 // decision on top — `getRunCost` prices an unknown model at 0, which is right for a total and wrong
 // for a report that has to distinguish "free" from "we have no price for this".
 export { usageAndCostFromModelValue, modelRecordFacts } from './cost.js';
 export type { ModelPricing, PricingDoc } from './pricing.js';
 export {
-  DivergenceError, RunBusyError, SideEffectRetryBlockedError, RetryLimitExceededError, OutcomeUnknownError,
+  DivergenceError, RunBusyError, SideEffectRetryBlockedError, RetryLimitExceededError, OutcomeUnknownError, ToolDidNotRunError, DuplicateMarkerContendedError,
   SuiteVersionMismatchError, RunThreadMismatchError, RunTargetMismatchError, ThreadRunsInFlightError,
-  RunInputMismatchError, RunActorMismatchError, RunOwnerMismatchError, RunNotFoundError, ThreadOwnerMismatchError, IdempotencyOwnerMismatchError, VectorOwnerConflictError, VectorFilterError, VectorDimensionError, RunSweptError, RunUnfinishedError, BatchPlanMismatchError, AmbiguousApprovalKeyError, ApprovalNotPermittedError, AdoptionConflictError, MemoryNotSplittableError,
+  RunInputMismatchError, RunActorMismatchError, RunOwnerMismatchError, RunNotFoundError, ThreadOwnerMismatchError, IdempotencyOwnerMismatchError, VectorOwnerConflictError, VectorFilterError, VectorDimensionError, RunSweptError, RunUnfinishedError, RunLimitsUnreadableError, InvalidLimitsError, LimitsRecordContendedError, BatchPlanMismatchError, AmbiguousApprovalKeyError, ApprovalNotPermittedError, AdoptionConflictError, AdoptionBlockedError, MemoryNotSplittableError,
   CALLER_CONFLICT_CODES, callerConflictCode, callerConflictAnswer, OWNERSHIP_CONFLICT_CODES, publicConflictDetail, FOREIGN_PARTY_DETAIL_FIELDS,
   BLOCKED_ERROR_CODES, FINISHED_ERROR_CODES, blockedErrorCode, endAnswerOf, withRunHandle, endUserError, upstreamRunHandle, type RunEndAnswer, upstreamFailure, upstreamWire, safeUpstreamUrl, safeUpstreamBody, UPSTREAM_ERROR_CODES, LIMIT_ERROR_CODES,
-  RESERVED_ID_ERROR_CODES, VISIBILITY_ERROR_CODES, APPROVAL_ERROR_CODES, runNotFound, REQUEST_ERROR_CODES, ADOPTION_ERROR_CODES, DRAIN_ERROR_CODES, requestRefusal,
+  RESERVED_ID_ERROR_CODES, VISIBILITY_ERROR_CODES, APPROVAL_ERROR_CODES, runNotFound, REQUEST_ERROR_CODES, ADOPTION_ERROR_CODES, DRAIN_ERROR_CODES, UPGRADE_ERROR_CODES, UpgradeRequiredError, requestRefusal,
   // The HTTP status of every wire code, for a client or a door that maps a code to a response.
   WIRE_ERROR_STATUS,
   // The error→note→help formatter. Exported because the refusals a user actually meets are split
@@ -98,44 +98,49 @@ export { withIdempotency, releaseFailedClaim } from './idempotent-tools.js';
 export type { WithIdempotencyOptions } from './idempotent-tools.js';
 export type { ModelInput, AnyTool, ToolSet } from './types.js';
 export { gnlTool } from './types.js';
+/** @internal — the one `maxRetries` rule, for a door package that defines tools (an MCP server). */
+export { refuseBadMaxRetries } from './types.js';
 // Shared with @gnldev/studio: rendering a tool list has no call context, so a dynamic description
 // must resolve to nothing rather than to a stringified function.
 export { toolDescriptionText } from './types.js';
 export type { ToolDurability } from './types.js';
 export { fourEyes, answererOfCaller, needsOfSuspend, type Answerer, type AnsweredAs, type Approvers, type ApproverContext, type QuestionNeeds } from './approval-authority.js';
 export { runDurable, resumeRun, streamDurable, admitAgentRun, limitBreachFromSteps, blockedFromSteps, surfacedInterrupts, resolveApprovals, decisionOf, hasRunProbe, assertRunIdSafe, type ApprovalRecord } from './run.js';
-export type { RunDurableArgs, StreamDurableArgs, DurableResult, ResumeAgentConfig, StreamBreach, MemoryContextRecord } from './run.js';
+export type { RunDurableArgs, StreamDurableArgs, DurableResult, OutcomeUnknownInfo, ResumeAgentConfig, StreamBreach, MemoryContextRecord } from './run.js';
 export { readMemoryLayout, readRunMemoryLayout, memoryRowsOf, cutWorkingMemory } from './memory-layout.js';
 export type { MemoryLayout, MemoryLayoutReading, SystemSpans, Span as MemoryLayoutSpan, LayoutPart as MemoryLayoutPart, MemoryRows } from './memory-layout.js';
 // K1/W1 (B): sentinel→error conversion helper for code that consumes streamDurable directly.
 export { streamFinishError } from './run.js';
 // Greenfield storage contracts (ports + Storage + capability + composite).
 // The one reader of a run's limits and of a budget limit, for a door that takes them as its own options.
+export { limitValueProblem } from './limit-values.js';
 export { refuseRunLimitNames, refuseBudgetLimitNames, refuseConfigNames, PROJECT_CONFIG_NAMES } from './option-names.js';
-export { threadRecordOwner, CapabilityError, requireCapability, portOf, storageOf, journalOf, isStorage, composite, toJournal, storageOfWork, matchFilter, visibleToSubject, SHARED_ONLY, vectorWriteBatch, vectorQueryScope, vectorDeletePlan, vectorDeleteMatcher, vectorInOrganization, VECTOR_OUTSIDE_ORGANIZATIONS_SQL, vectorMetadataMatches, assertVectorFilter, compareVectorMatches, rankVectorMatches, assertVectorDimension, OBSERVATION_VECTOR_KEY, VECTOR_DOCUMENT_KEY, vectorDocumentOf, vectorFilterDocument, vectorItemCopy, assertSameVectorOwner, assertUniformSeq, workingMemoryScope, legacyWorkingMemoryScope, orgVectorId, VECTOR_PARTITION, VECTOR_ALL_PARTITIONS, type VectorAllPartitionsOption, assertRootOutsideOrganizations, ReservedVectorNameError, assertRootVectorNames, type VectorPartitionOption } from './storage.js';
+export { threadRecordOwner, CapabilityError, requireCapability, portOf, storageOf, isStorage, toJournal, storageOfWork, matchFilter, visibleToSubject, SHARED_ONLY, vectorWriteBatch, vectorQueryScope, vectorDeletePlan, vectorDeleteMatcher, vectorInOrganization, VECTOR_OUTSIDE_ORGANIZATIONS_SQL, vectorMetadataMatches, assertVectorFilter, compareVectorMatches, rankVectorMatches, assertVectorDimension, OBSERVATION_VECTOR_KEY, VECTOR_DOCUMENT_KEY, vectorDocumentOf, vectorFilterDocument, vectorItemCopy, assertSameVectorOwner, assertUniformSeq, workingMemoryScope, legacyWorkingMemoryScope, orgVectorId, VECTOR_PARTITION, VECTOR_ALL_PARTITIONS, type VectorAllPartitionsOption, assertRootOutsideOrganizations, ReservedVectorNameError, assertRootVectorNames, type VectorPartitionOption } from './storage.js';
 // ADR-0002: the caller a door hands the engine, the one identity channel to tools and child runs, and
 // the one answer to "does this run exist, and whose is it" (run-identity.ts).
 export {
   STAFF, UNKNOWN, user, staff, userIdOf, sealFieldsOf, resolveCaller, type SealFields, runIdentity, childIdentity, toolContextFor, identityOf,
   runOwnerOf, decideRunAccess, decideDoorRunAccess, decideRun, admitRun, claimRunOwner, refuseRunIdThatCannotBeBorn, inheritRunOwner, existingRun, withBirth, type RunBirth, type RunLease, assertRunTarget, runTargetOf, type RunTarget, SUBJECT_VIEW,
   type Caller, type UserCaller, type StaffCaller, type UnknownCaller, type RunIdentity, type GnlToolContext,
-  type RunOwner, type RunKind, type RunDecision, type RawJournal,
+  type RunOwner, type RunKind, type RunDecision, type RawJournal, type OwnerRecord,
 } from './run-identity.js';
 export type { AdoptIntoOrgResult,
   Page, ListQuery,
   RunJournal, MemoryStore, VectorStore, WorkStore, CacheStore, MetaStore,
   ThreadRecord, MessageRecord, MessageAppend, Observation, RecallOptions,
-  VectorDoc, VectorItem, VectorMatch, VectorQueryOptions, VectorDeleteWhere, LogRecord, ReadyEntry, ReadyTake, ReadyItem, ReadyHolder, ReadyHeld, WorkRecord,
-  Storage, CapabilityLevel, CapabilityMatrix, StoreName, CompositeConfig,
+  VectorDoc, VectorItem, VectorMatch, VectorQueryOptions, VectorDeleteWhere, LogRecord, ReadyEntry, ReadyTake, ReadyItem, ReadyHolder, ReadyHeld, WorkRecord, CreatedRecord,
+  Storage, CapabilityLevel, CapabilityMatrix, StoreName,
 } from './storage.js';
+export { oneExisted, manyExisted } from './storage.js';
 export { InMemoryStorage } from './in-memory-storage.js';
 export type { Guard, GuardCall, GuardDecision, Interrupt, SuspendSentinel } from './guard.js';
-export { taintGuardian } from './guard.js';
+export { taintGuardian, isOutcomeQuestion } from './guard.js';
 export { durableProcessorStep, createProcessorCtx, ProcessorTripwire, recordProcessorReport, readProcessorReports } from './processor.js';
 // D4-retry turn-level retry-with-feedback ladder (see run.ts).
 export { ProcessorRetry, RetryExhaustedByProcessorError } from './processor.js';
 export { recordIncident, readIncidents } from './incidents.js';
-export { readRunOutcome, recordRunOutcome, runStarted, runCanceled, isRunFailure, attemptEndOf } from './outcome.js';
+export { readRunInput, readRunMemoryContext } from './store-run-view.js';
+export { readRunOutcome, completeRunOnStore, failRunOnStore, currentAttemptEpoch, isRunFailure, attemptEndOf } from './outcome.js';
 export { executionGrant, ExecutionRevokedError, revokedWhy, continuesElsewhere, type ExecutionGrant, type RevokeWhy, type UnheededText } from './execution-grant.js';
 export { acquireLease, releaseLease, readLease } from './lease.js';
 export type { Lease } from './lease.js';
@@ -165,18 +170,19 @@ export type { ProtectionRow, ProtectionMark, ProtectionSource, ProtectionContext
 // Dynamic multi-agent routing (Supervisor/`.network()` parity) — decisions are CAS-frozen.
 export { runNetwork, getNetworkTrace, netKeys } from './network.js';
 export type { NetworkResult, NetworkStep, NetworkTarget, NetworkChildRun, RouteDecision, RunNetworkOptions } from './network.js';
-export { withOrg, withRootScope, orgScopeOf, orgPrefix, isOrganizationKey, parseOrganizationKey, orgSpaceSql, ORG_KEY_PREFIX, isPlatformKey, assertOrgRegistered, ORG_RECORD_PRE, ADOPTABLE_RESERVED_PREFIXES, ENGINE_META_KEYS } from './organization.js';
+export { withOrg, withRootScope, orgScopeOf, orgPrefix, isOrganizationKey, parseOrganizationKey, ORG_KEY_PREFIX, isPlatformKey, assertOrgRegistered, isOrganizationRegistered, registeredOrganizations, ADOPTABLE_RESERVED_PREFIXES, ENGINE_META_KEYS } from './organization.js';
 export { assertNoRunsInFlight, personRecordKey, personRecordPrefix } from './model.js';
 export { withOrgStorage, orgStorageScopeOf, scopeConfigToOrg, splitMemoryForOrganization, assertMemorySplitsByOrganization } from './org-storage.js';
-export { MEMORY_PARTITION, memoryPartitionOf, inMemoryPartition, assertRootThreadId, ReservedThreadIdError, type MemoryPartition, type MemoryPartitionOption } from './storage.js';
+export { MEMORY_PARTITION, assertRootThreadId, ReservedThreadIdError, type MemoryPartition, type MemoryPartitionOption } from './storage.js';
 export { withSubjectJournal, withSubjectMemory, type SubjectViewOptions, type SubjectMemoryOptions } from './subject-view.js';
 export { threadOwnerOf, admitThreadRun, threadOwnerKey, threadSeenKey, THREAD_RECORDS_KEY, copyThreadOwnership, assignThreadOwner, recordThreadCreated, type ThreadOwnership } from './thread-owner.js';
 export { ownedName, ownerOfName, assertSystemName, ownedPrefix, ownerIdProblem, assertOwnerId, OwnerIdError, RESERVED_OWNER_PREFIXES } from './owned-name.js';
-export { eraseSubject, subjectRuns, assertRootWorkForErasure, findReservedRootThreads, type ReservedRootThread, type EraseOptions, type EraseReport, type SubjectEraser, type SubjectRun } from './erase.js';
-export { orgPurgedKey, purgeRun, isRealRun, purgeThread, purgeThreadState, purgeResource, purgeBatch, purgeOrganization, sweepRuns, sweepLog, sweepThreads, listOrphanThreadState, createRetentionSweeper } from './retention.js';
+export { eraseSubject, subjectRuns, findErasures, assertRootWorkForErasure, type EraseOptions, type EraseReport, type SubjectEraser, type SubjectRun, type ErasureReceipt } from './erase.js';
+export { attachVectorStore, detachVectorStore, attachedVectorStore, VectorStoreErasureError, type AttachVectorStoreOptions } from './attached-vectors.js';
+export { purgeRun, isRealRun, purgeThread, purgeThreadState, purgeResource, purgeBatch, purgeOrganization, purgeCrossRunClaims, type PurgeCrossRunClaimsOptions, sweepRuns, previewSweepRuns, sweepLog, sweepThreads, listOrphanThreadState, createRetentionSweeper } from './retention.js';
 export type { LogSweepTarget, RetentionSweeperOptions, RetentionSweepSummary, RetentionSweeper, OrganizationErasureReport } from './retention.js';
 export { recordIdemConflict, readIdemLedger } from './idem-ledger.js';
-export { semKey, semTombKey, SEM_TEMPLATE_VERSION } from './semantic-dup.js';
+export { semKey, SEM_TEMPLATE_VERSION } from './semantic-dup.js';
 export type { SemanticDupConfig, SemanticIdentity, SemDupRecord, GrayCandidate } from './semantic-dup.js';
 // FAZ-7 (v2): the rule ladder is exported so a deployment can unit-test its own gazetteers and
 // dictionaries against the same function the engine runs — a dictionary nobody can test is a
@@ -187,23 +193,23 @@ export type { SemanticRulesConfig, RuleId, RuleClass, RuleDir, RuleTrace, Ladder
 // bench (@gnldev/semantic-qualify) must examine a judge with the EXACT question production asks and
 // score it against the EXACT numbers the runtime enforces. Two copies would be two contracts.
 export {
-  renderJudgePrompt, parseJudgeVerdict, validateJudgeConfig, semJudgeKey,
+  renderJudgePrompt, parseJudgeVerdict, validateJudgeConfig,
   JUDGE_PROMPT_VERSION, JUDGE_CANONICAL_MAX, JUDGE_MIN_RECALL, JUDGE_MAX_FP, JUDGE_MIN_PAIRS, JUDGE_CERT_MAX_AGE_MS,
 } from './semantic-judge.js';
-export type { SemanticJudgeConfig, JudgeCert, JudgeVerdict, JudgeOutcome, JudgeCause, SemJudgeRecord } from './semantic-judge.js';
+export type { SemanticJudgeConfig, JudgeCert, JudgeVerdict, JudgeOutcome, JudgeCause } from './semantic-judge.js';
 // Heyet matrisi: kullanım profili × yan-etki sınıfı tekrar politikası.
 export { PRESET_MATRIX, PRESET_DEFAULT } from './policy-matrix.js';
-export { xidKey, xidPlanOf, writeXid, readXid, xidWhen, amountsDifferOf } from './xid.js';
+export { xidKey, xidPlanOf, xidWhen, amountsDifferOf } from './xid.js';
 // Batch: planla → tek onay → koş → raporla (heyet wf_b92e393e).
 export { createBatch } from './batch.js';
 export type { BatchConfig, BatchPlan, BatchReport, BatchItemOutcome } from './batch.js';
 export type { XidRecord, XidPlan } from './xid.js';
 export type { EffectClass, DupSpec, DupAction } from './policy-matrix.js';
 // HERMES v1: approval-gated suggestions/lessons (two switches, evidence discipline, optional promotion).
-export {
-  createSuggestions, validateSuggestionsConfig, evidenceQualityOf, normalizeRule,
-  suggKey, personalLessonKey, orgLessonKey, lessonProvenanceKey,
-} from './suggestions.js';
+export { createSuggestions, validateSuggestionsConfig, evidenceQualityOf, normalizeRule } from './suggestions.js';
+// The lesson keys `gnl.suggestions.lessons()` and a frozen block's `ids` name (rebuilt from the store's rows).
+export { personalLessonKey, orgLessonKey } from './store/system/rules.js';
+export { OrganizationNotFoundError } from './store/errors.js';
 export type {
   SuggestionsConfig, SuggestionsApi, SuggestionRecord, SuggestionEvidence, LessonRecord, EvidenceQuality,
 } from './suggestions.js';
@@ -212,25 +218,23 @@ export type { IdemConflictRecord } from './idem-ledger.js';
 export { createPollLoop, pollLoopsIdle } from './polling.js';
 export type { PollLoopOptions, PollLoop } from './polling.js';
 // H3: hand off a long-lived run to a new period (the safe, core-untouched solution for journal compaction).
-export { rolloverRun, toModelMessages, rolloverKey } from './rollover.js';
+export { rolloverRun, toModelMessages } from './rollover.js';
 export type { RolloverOptions, RolloverResult } from './rollover.js';
-export { policyGuard, evaluatePolicy, POLICY_KEY } from './policy.js';
+export { policyGuard, evaluatePolicy, POLICY_KEY, readPolicy, writePolicy } from './policy.js';
 export type { PolicyRule, PolicyDoc } from './policy.js';
 export {
-  checkBudget, readBudget, getOrgUsage, isBudgetExceeded, budgetsEnforceable, assertBudget,
-  BudgetExceededError, BUDGET_PRE, USAGE_KEY, usageCountedKey, recordRunUsage,
+  checkBudget, readBudget, readOwnBudget, writeBudget, getOrgUsage, isBudgetExceeded, budgetsEnforceable, assertBudget,
+  BudgetExceededError,
   BoundedUsageCostCache, createBoundedUsageCache,
 } from './budget.js';
 export type { BudgetLimit, OrganizationUsage, BudgetCheck, UsageCostCache } from './budget.js';
-// P1.6 materialized metrics layer (incremental per-day/per-agent counters +
-// per-run fast-path row, riding incrBy/getCounters/putIfAbsent/deletePrefix) — see metrics.ts.
+// The materialized metrics, read from the store (per-day/per-agent counters, per-run rows) — see metrics.ts.
 export {
-  recordRunMetrics, recordRunScores, backfillMetrics, rebuildMetrics, readMetricsSummary, readCounter,
-  metricsDayKey, metricsAgentDayKey, metricsRunKey, metricsDoneKey, metricsScoresDoneKey,
-  METRICS_ALL_KEY, METRICS_COUNTERS_PRE, METRICS_RUN_PRE, METRICS_DONE_PRE, METRICS_SCORES_DONE_PRE,
+  recordRunScores, backfillMetrics, rebuildMetrics, readMetricsSummary, readCounter, listRunMetrics,
+  metricsDayKey, metricsAgentDayKey, METRICS_ALL_KEY, METRICS_COUNTERS_PRE,
 } from './metrics.js';
 export type { MetricsRunRow, MetricsDayEntry } from './metrics.js';
-export type { SweepOptions, SweepResult, LogSweepOptions, LogSweepResult, ThreadSweepOptions, ThreadSweepResult } from './retention.js';
+export type { SweepOptions, SweepResult, SweepPreview, SweepPreviewRun, LogSweepOptions, LogSweepResult, ThreadSweepOptions, ThreadSweepResult } from './retention.js';
 export { DuplicateSideEffectError, RunLimitExceededError, TaintedSideEffectError, ToolLoopDetectedError } from './limits.js';
 export { markRunTainted, readRunTaint, readThreadTaint, readTaintProvenance } from './taint.js';
 export type { RunTaint, TaintProvenance } from './taint.js';
@@ -240,7 +244,15 @@ export { compensateRun, assertNotCompensated, runCompensated, CompensatedRunErro
 export type { CompensationEntry, CompensationReport, SharedEffect } from './compensation.js';
 // P2-cancel durable cross-worker agent-run cancel — see cancel.ts.
 export { cancelAgentRun, agentRunCanceled, assertNotCanceled, RunCanceledError } from './cancel.js';
-export { RunErasedError } from './erasure-fence.js';
+export { RunErasedError, orgPurgedAt, registerOrganizationOnStore, listOrganizationsOnStore } from './erasure-fence.js';
+export { appendAuditLine, readAuditPage, type AuditLine, type AuditTargetKind, type AuditItem, type AuditPage } from './audit-trail.js';
+// "Same id, different content" — the one warning the queue and the MCP door call (run-input-warning.ts). @internal
+export { warnSameIdDifferentContentIn, warnSameIdDifferentContent, queueJobKind, mcpCallKind, MAX_WARNED_IDENTITIES, type SameIdKind, type SameIdWording, type IdNamedBy } from './run-input-warning.js';
+// The serialised form's fingerprint (workflow input, queue payload) and the doors' "what the caller holds" mark (run.ts). @internal
+export { contentFingerprint } from './hash.js';
+export { RUN_ID_NAMED_BY } from './run.js';
+export { readRunTombstone, sweptRunRefusal, assertTombstoneTtl, RUN_TOMBSTONE_PREFIX } from './run-tombstone.js';
+export type { RunTombstone } from './run-tombstone.js';
 // Agent approval registry — governance gate for code-defined agents (opt-in via server requireAgentApproval).
 export {
   fingerprintAgent, recordAgent, approveAgent, blockAgent, agentApprovalStatus, isAgentServable,
@@ -262,9 +274,7 @@ export type {
 // Persistent storage: `@gnldev/durable/sqlite` (SqliteStorage) · `@gnldev/durable/postgres`
 // (PostgresStorage). For a bare durable run use `new SqliteStorage(path).runs` (RunJournal = journal).
 // P2-migrate schema introspection/migration façade — see migrate.ts.
-export { runMigrationCheck, tablesFromDDL } from './migrate.js';
 export { UPGRADE_STEPS, FORMAT_STEPS, registerUpgradeSteps, isPackageStep, markUpgradeDue, clearUpgradeDue, UpgradeFailedError, type UpgradeStep, type UpgradeStepFactory, type UpgradeDue, type UpgradeDueTarget, type UpgradeStepName, type UpgradeOptions, type UpgradeReport, type UpgradeStepReport } from './upgrade.js';
-export type { SchemaCheckResult, SchemaMigrationResult, MissingColumn, MigratableStorage, MigrationCheckResult } from './migrate.js';
 export { agentStreamEvents, attachStreamFacts, reachesClient, clientFeedOf, interruptsFromSteps, type AgentStreamEvent, type AgentStreamCodes } from './agent-stream.js';
 export type { StreamSurface, StreamSurfaceInput } from './stream-surface.js';
 // The one reading of a request body as a JSON object, for every door.
@@ -276,12 +286,12 @@ export { formatCursor, parseCursor, readCursor, InvalidCursorError, type RunCurs
 export { RUN_EVENT_VERSION, encodePart, decodeEvent, errorData, errorOf, type ErrorData } from './event-codec.js';
 export { executorFor, drainExecutors } from './executors.js';
 export { drainProcess, drainOnSignal, DRAIN_DEADLINE_MS, type DrainOptions, type DrainOnSignalOptions } from './drain.js';
-export { pendingWork, effectsRanIn, recoverInDoubt, declareInDoubtDone, cancelPendingRun, type PendingWork, type InDoubtCall, type RunningWork, type AwaitingApproval } from './pending-work.js';
+export { pendingWork, effectsRanIn, recoverInDoubt, recoverEndedRunCall, type EndedCallRecovery, recoverErasedClaim, type ErasedClaimRecovery, type ErasedClaimKey, type ErasedClaimInDoubt, declareInDoubtDone, declareInDoubtNotDone, DID_NOT_RUN_CONFIRMATION, cancelPendingRun, type PendingWork, type InDoubtCall, type RunningWork, type AwaitingApproval } from './pending-work.js';
 export { followedRun, type FollowedRun, type RunEnding } from './followed-run.js';
 export { appendRunEvent, readRunEvents, lastRunEvent, endsFollow, runEventKey, type RunEvent, type RunState } from './run-events.js';
 export {
   installProcessLiveness, processLiveness, storeLiveness, bindOwnLiveness, livenessFor, unbindLiveness, inMemoryLiveness, sqliteLiveness, postgresLiveness, beginDrain, isDraining, endDrain,
-  holdWhile, settledExceptOwn, handNamePrefix, type HandFace, RunDrainedError, LivenessUnavailableError, LivenessConflictError, TransactionPoolerError, procLockKey, isProcessLocal, type ProcessLiveness, type PgProcessSession, type PostgresLivenessOptions,
+  holdWhile, settledExceptOwn, releaseHostHolds, type HandFace, RunDrainedError, LivenessUnavailableError, LivenessConflictError, TransactionPoolerError, procLockKey, isProcessLocal, type ProcessLiveness, type PgProcessSession, type PostgresLivenessOptions,
 } from './process-liveness.js';
 // A ready entry held by the one ownership rule (liveness.ts `stampIsLive`), not a duration: @gnldev/queue's take.
 export { takeReadyHeld, letGoReady, reclaimReady, type ReadyTaken } from './ready-hold.js';
@@ -293,3 +303,6 @@ export {
   type RunRecordFamily, type ListedRunRecordFamily, type RunIdFamily, type RunKeyedFamily,
 } from './run-id-grammar.js';
 export { requireOptionalPeer, importOptionalPeer } from './optional-peer.js';
+
+/** @internal — the whole-record operations of a handle's store, for evals, optimizer, lab and Studio (also the `./records-store` subpath). */
+export { recordsOf, type RecordsStore, type PersonRecordRow } from './records-store.js';

@@ -10,6 +10,7 @@ import { durableTool } from '../src/durable-tool.js';
 import { runDurable } from '../src/run.js';
 import { DivergenceError } from '../src/errors.js';
 import { mintCallId } from '../src/call-identity.js';
+import { readToolEntry, seedModelStep, seedToolCall } from './store-seed.js';
 import { countToolResults, toolCallResult, finalTextResult, createMockModel } from './mock.js';
 
 describe('M2 determinism boundary', () => {
@@ -30,13 +31,13 @@ describe('M2 determinism boundary', () => {
       );
 
     await runDurable({ runId: 'r', journal, model: model(), tools, stopWhen: stepCountIs(6), prompt: 'x' });
-    const after1 = await journal.get(`r:tool:${mintCallId('call-now', 'r', 0, 0)}`);
+    const after1 = await readToolEntry(journal, 'r', `r:tool:${mintCallId('call-now', 'r', 0, 0)}`);
     expect(bodyCalls).toBe(1);
 
     // Repeat with the same runId (resume): the tool replays from the journal → the body does NOT run again, the value stays fixed.
     await runDurable({ runId: 'r', journal, model: model(), tools, stopWhen: stepCountIs(6), prompt: 'x' });
     expect(bodyCalls).toBe(1);
-    expect(await journal.get(`r:tool:${mintCallId('call-now', 'r', 0, 0)}`)).toEqual(after1);
+    expect(await readToolEntry(journal, 'r', `r:tool:${mintCallId('call-now', 'r', 0, 0)}`)).toEqual(after1);
   });
 
   it('(b) full resume: the live model is NOT CONSUMED; the tool-call chain replays from the journal', async () => {
@@ -54,7 +55,7 @@ describe('M2 determinism boundary', () => {
 
     const r1 = await runDurable({ runId: 'r', journal, model, tools, stopWhen: stepCountIs(6), prompt: 'x' });
     expect(gen).toBe(1); // live once in run1 (step0)
-    expect(await journal.get(`r:tool:${mintCallId('call-1', 'r', 0, 0)}`)).toBeDefined();
+    expect(await readToolEntry(journal, 'r', `r:tool:${mintCallId('call-1', 'r', 0, 0)}`)).toBeDefined();
 
     // Resume: SAME model instance. All steps replay from the journal → doGenerate is NEVER called → gen=1.
     const r2 = await runDurable({ runId: 'r', journal, model, tools, stopWhen: stepCountIs(6), prompt: 'x' });
@@ -98,10 +99,12 @@ describe('M2 determinism boundary', () => {
   });
 
   it('(d) strict drift → DivergenceError; lenient → only a warning, returns the recorded output', async () => {
-    // Plant a prior succeeded record (with a mismatched argsHash) → force drift.
-    const seed = () => {
+    // Plant a prior succeeded call (through the store, with an argsHash that does not match the args) → force drift.
+    const seed = async () => {
       const j = new InMemoryJournal();
-      return j.put('r:tool:call-x', { status: 'succeeded', output: { ok: true }, argsHash: 'DEADBEEF' }).then(() => j);
+      const epoch = await seedModelStep(j, 'r', {}, { end: 'none' });
+      await seedToolCall(j, 'r', epoch, 'call-x', { ok: true });
+      return j;
     };
 
     const jStrict = await seed();

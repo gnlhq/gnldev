@@ -187,6 +187,7 @@ describe('the end-users answer writes a file, and only a file', () => {
       for (const rel of res.files) {
         if (rel === 'gnl.config.ts') continue;              // the config is where lines are allowed
         if (rel === join('src', 'identity.ts')) continue;    // a NEW file, also allowed
+        if (rel === '.env') continue;                        // the project's own random GNL_ADMIN_TOKEN: a secret per project, not a fork
         const text = readFileSync(join(dir, rel), 'utf8');
         // package.json is the OTHER place a line is allowed, and only in the ONE field that holds
         // lines. An answer that puts a config line in gnl.config.ts may have to make that line

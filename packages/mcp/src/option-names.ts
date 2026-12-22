@@ -6,7 +6,7 @@ import { optionNames } from '@gnldev/options';
 export const CREATE_MCP_TOOLS_OPTS_NAMES = optionNames<NonNullable<Parameters<typeof import('./index.js').createMcpTools>[1]>>()(['prefix', 'idempotencyKey']);
 export const CONNECT_MCP_INFO_NAMES = optionNames<NonNullable<Parameters<typeof import('./index.js').connectMcp>[1]>>()(['name', 'version']);
 export const MCP_TOOLS_NAMES = optionNames<NonNullable<Parameters<typeof import('./index.js').mcpTools>[0]>>()(['transport', 'prefix', 'info', 'idempotencyKey']);
-export const CREATE_MCP_SERVER_NAMES = optionNames<NonNullable<Parameters<typeof import('./server.js').createMcpServer>[0]>>()(['tools', 'journal', 'identify', 'workKey', 'allowTool', 'rateLimit', 'workScope', 'allowedHosts', 'allowCrossSite', 'protectionsBanner']);
+export const CREATE_MCP_SERVER_NAMES = optionNames<NonNullable<Parameters<typeof import('./server.js').createMcpServer>[0]>>()(['tools', 'journal', 'identify', 'workKey', 'allowTool', 'rateLimit', 'workScope', 'allowedHosts', 'allowCrossSite', 'allowOpenAccess', 'protectionsBanner']);
 export const SERVE_MCP_INFO_NAMES = optionNames<NonNullable<Parameters<typeof import('./server.js').serveMcp>[2]>>()(['name', 'version']);
 export const MCP_FIREWALL_NAMES = optionNames<NonNullable<Parameters<typeof import('./firewall.js').mcpFirewall>[0]>>()(['server', 'journal', 'tools', 'allow', 'deny', 'maxCallsPerRun']);
 export const RATE_LIMIT_NAMES = optionNames<Exclude<NonNullable<import('./server.js').McpServerOptions['rateLimit']>, (...args: never[]) => unknown>>()(['maxCalls', 'windowMs']);

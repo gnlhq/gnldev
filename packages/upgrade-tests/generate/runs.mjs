@@ -11,7 +11,7 @@
 
 export const SUBJECTS = ['alice', 'bob', 'carol', 'dave', 'erin', 'frank', 'mallory'];
 export const THREADS = ['t-alice-1', 't-alice-2', 't-alice-3', 't-bob-1', 't-bob-2', 't-carol-1', 't-carol-2', 't-erin-1', 't-dave-1', 't-frank-1', 't-frank-2', 't-alice-acme', 't-never'];
-const STATUSES = ['completed', 'suspended', 'failed', 'running', 'canceled'];
+const STATUSES = ['completed', 'suspended', 'failed', 'running', 'canceled', 'pending'];
 export const ORG = 'acme';
 
 const usage = { inputTokens: { total: 10, noCache: 10 }, outputTokens: { total: 5, text: 5 } };
@@ -102,7 +102,11 @@ export async function writeRuns(m, storage, hooks = {}) {
   hooks.stop = async () => { unhang(); await hanging; };
   await hangStarted;
 
-  await d.toJournal(storage.runs).put(d.ORG_RECORD_PRE + ORG, { id: ORG, createdAt: 1 });
+  // The organization's registration: 0.10.0 wrote the journal key `__org__:<id>`; this version registers on the store
+  // (CHANGELOG: "`ORG_RECORD_PRE` is removed ... A deployment that wrote `__org__:<id>` itself registers through
+  // `registerOrganizationOnStore` instead").
+  if (d.registerOrganizationOnStore) await d.registerOrganizationOnStore(d.toJournal(storage.runs), ORG);
+  else await d.toJournal(storage.runs).put(d.ORG_RECORD_PRE + ORG, { id: ORG, createdAt: 1 });
   const acme = org();
   out['o-done-dave'] = await run(acme, 'plain', 'o-done-dave', 'dave', 't-dave-1');
   out['o-susp-dave'] = await run(acme, 'payer', 'o-susp-dave', 'dave', 't-dave-1');

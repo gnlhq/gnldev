@@ -36,7 +36,7 @@ describe('k3 Studio inbox — two questions of one run with a repeated call id',
       const paid: number[] = [];
       const RUN = `k3-studio-${ids}`;
       await gnlOf(journal, paid, ids).run('pay', { runId: RUN, prompt: 'pay 5 then 7' } as never);
-      const api = drive(createStudioApi({ reader: journal, resume: async (runId, approvals) => gnlOf(journal, paid, ids).run('pay', { runId, prompt: 'pay 5 then 7', approvals } as never) as never }));
+      const api = drive(createStudioApi({ allowOpenAccess: true, reader: journal, resume: async (runId, approvals) => gnlOf(journal, paid, ids).run('pay', { runId, prompt: 'pay 5 then 7', approvals } as never) as never }));
       const inbox = async () => ((await (await api(new Request('http://s/approvals'))).json()) as { items: Array<{ runId: string; toolCallId: string; args?: any }> }).items.filter((i) => i.runId === RUN);
       const rows1 = await inbox();
       expect(rows1.length, 'precondition: pay 5 is listed').toBe(1);

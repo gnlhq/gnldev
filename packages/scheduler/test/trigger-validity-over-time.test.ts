@@ -34,19 +34,32 @@ describe('a cron that fires less often than once a year', () => {
     expect((await listTriggers(j))[0]).toMatchObject({ id: 'leap', status: 'pending', nextRunAt: at(2028, 2, 29) });
   });
 
-  it('registered 2027-03-01 and due 2028-02-29: it fires once, the poll does not throw, and the next one is 2032-02-29', async () => {
+  // A trigger is due by the STORE's clock, which a test cannot steer (CHANGELOG: "`pollScheduler`'s `now` is only the time handed to
+  // `budgetGuard`"), so the poll cannot be made at 2028-02-29. What can be run for real: a leap-day cron whose slot is already past is
+  // polled today, the poll fires it once, does not throw, and the next one is the next leap day (more than a year away from the poll
+  // until 2027-03-01: from then on the cell still pins the same contract, only no longer on the >366-day shape). The poll-time half of the
+  // old cell, `nextCronTime` asked at 2028-02-29 00:00:30 (what the poller asked with its new `now` and found nothing within a year of),
+  // is pinned on the function itself in the next cell.
+  it('a leap-day cron whose slot is past: it fires once, the poll does not throw, and the next one is the next leap day', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const j = journal();
-    await scheduleWorkflow(j, { id: 'a-leap', name: 'leapWf', cron: '0 0 29 2 *' }, at(2027, 3, 1));
-    await scheduleWorkflow(j, { id: 'b-daily', name: 'dailyWf', cron: '0 0 * * *' }, at(2027, 3, 1));
+    await scheduleWorkflow(j, { id: 'a-leap', name: 'leapWf', cron: '0 0 29 2 *' }, at(2024, 1, 1)); // first slot 2024-02-29: due
+    await scheduleWorkflow(j, { id: 'b-daily', name: 'dailyWf', cron: '0 0 * * *' }, at(2024, 1, 1));
     const r = runner();
-    const due = at(2028, 2, 29) + 30_000;
-    await pollScheduler(j, r, due);
-    await pollScheduler(j, r, due + 1000);
+    const before = Date.now();
+    await pollScheduler(j, r, 0);
+    await pollScheduler(j, r, 0);
+    const after = Date.now();
     expect(r.fired.filter((f) => f.startsWith('leapWf'))).toEqual(['leapWf@sched:a-leap:0']);
     expect(r.fired.some((f) => f.startsWith('dailyWf'))).toBe(true);
     const leap = (await listTriggers(j)).find((t) => t.id === 'a-leap')!;
-    expect({ status: leap.status, nextRunAt: leap.nextRunAt, lastError: leap.lastError }).toEqual({ status: 'pending', nextRunAt: at(2032, 2, 29), lastError: undefined });
+    expect(leap).toMatchObject({ status: 'pending', fireCount: 1 });
+    expect(leap.lastError).toBeUndefined();
+    expect([nextCronTime('0 0 29 2 *', before), nextCronTime('0 0 29 2 *', after)]).toContain(leap.nextRunAt);
+  });
+
+  it('the calendar asked at the due leap day finds the leap day after it, not "nothing within a year"', () => {
+    expect(nextCronTime('0 0 29 2 *', at(2028, 2, 29) + 30_000)).toBe(at(2032, 2, 29));
   });
 
   it('SIBLING — across a century that is not a leap year: from 2096-03-01 the next leap day is 2104-02-29', () => {
@@ -70,7 +83,7 @@ describe('a cron that fires less often than once a year', () => {
     for (const now of [at(2026, 1, 1), at(2027, 3, 1), at(2096, 3, 1)]) {
       const j = journal();
       await expect(scheduleWorkflow(j, { id: 'never', name: 'w', cron }, now)).rejects.toThrow(/trigger 'never'.*cron.*can never fire/s);
-      expect(await j.listKeys!('sched:')).toEqual([]);
+      expect(await listTriggers(j), 'nothing was registered').toEqual([]);
     }
   });
 
@@ -105,9 +118,12 @@ describe('re-registering an id with a different spec', () => {
     await scheduleWorkflow(j, { id: 'two', name: 'wtwo', at: T0 + 500 }, T0);
     const r = runner();
     await pollScheduler(j, r, T0 + 600);
-    await scheduleWorkflow(j, { id: 'two', name: 'wtwo', every: 1000, ifExists: 'replace' }, T0 + 4000);
-    await pollScheduler(j, r, T0 + 5000);
-    await pollScheduler(j, r, T0 + 6000);
+    // On the store's clock: registered so that its first slot is due now, its second one second later (real time).
+    const reg = Date.now() - 1000;
+    await scheduleWorkflow(j, { id: 'two', name: 'wtwo', every: 1000, ifExists: 'replace' }, reg);
+    await pollScheduler(j, r, 0);
+    while (Date.now() < reg + 2000 + 30) await new Promise((res) => setTimeout(res, 20));
+    await pollScheduler(j, r, 0);
     expect(r.fired).toEqual(['wtwo@sched:two:0', 'wtwo@sched:two:1', 'wtwo@sched:two:2']);
   });
 
@@ -159,6 +175,6 @@ describe('re-registering an id with a different spec', () => {
   it('SIBLING — an unknown ifExists is refused before anything is written', async () => {
     const j = journal();
     await expect(scheduleWorkflow(j, { id: 'u', name: 'w', every: 1000, ifExists: 'overwrite' as never }, 0)).rejects.toThrow(/ifExists/);
-    expect(await j.listKeys!('sched:')).toEqual([]);
+    expect(await listTriggers(j), 'nothing was registered').toEqual([]);
   });
 });

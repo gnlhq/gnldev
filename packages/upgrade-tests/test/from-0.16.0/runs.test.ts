@@ -10,7 +10,8 @@
 //
 // What has to hold, on Sqlite and on a real Postgres:
 //
-//   R1 opening it, `storage.upgrade({ dryRun })`, `pendingWork`, listing and reading change no record;
+//   R1 as 0.16.0 left it, opening it, a dry-run upgrade and listing are refused and change nothing; upgraded, `pendingWork`,
+//      listing and reading change no record;
 //   R2 the completed run reads as it did, its thread's messages are there, and asking for the run again
 //      returns its answer and runs no tool;
 //   R3 `pendingWork` names the two calls in doubt (with the key they carried and the arguments the model
@@ -21,10 +22,10 @@
 //      body runs once, and a second continuation runs nothing;
 //   R5 a tool with no recover() is not run again either: the continuation is refused (the same refusal
 //      each time) and the call stays in doubt until a person decides — declares it done (the record
-//      `gnl pending` writes), or says it did not happen (`approvals`), and then the body runs once;
+//      `gnl pending` writes), or says it did not happen (`declareInDoubtNotDone`), and then the body runs once; an approval alone answers neither;
 //   R6 the run awaiting an approval stays suspended without one, runs its tool once with it, and not again
 //      when it is approved twice;
-//   R7 after all of it, no record 0.16.0 wrote is gone;
+//   R7 after all of it, no record 0.16.0 wrote is gone (read through `readRun`, the store's rows);
 //   R8 a process that merely starts on the store (its sweeper on) takes the dead process's runs over by
 //      itself, and does R4 and R5 without being asked: the run with a recover() hook finishes, the one
 //      without stays a person's, the one awaiting an approval stays suspended.
@@ -42,6 +43,8 @@ import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { PostgresStorage } from '@gnldev/durable/postgres';
 import { z } from 'zod';
 import { RUNS, THREAD, gnlOf } from '../../generate/crash-runs.mjs';
+import { describeChain } from '../support.js';
+import { sqliteSnapshot, upgradeWith018At } from './chain.js';
 
 const FIXTURES = fileURLToPath(new URL('../../fixtures/0.16.0/', import.meta.url));
 const m = { durable, z };
@@ -60,25 +63,29 @@ afterEach(async () => {
 
 interface Backend {
   name: string;
-  /** The 0.16.0 store, loaded fresh from the fixture: a new storage object on it each call. */
-  old(): Promise<{ open(): durable.Storage }>;
+  /**
+   * The 0.16.0 store, loaded fresh from the fixture: a new storage object on it each call. Upgraded through the chain
+   * (0.18's `gnl upgrade`, then this version's), or with `'as-left'` as 0.16.0 left it (`snapshot` is SQLite's raw content).
+   */
+  old(asLeft?: 'as-left'): Promise<{ open(): durable.Storage; snapshot?(): string }>;
 }
 
 const sqlite: Backend = {
   name: 'Sqlite',
-  async old() {
+  async old(asLeft) {
     const dir = mkdtempSync(join(tmpdir(), 'gnl-upgrade-0160-'));
     const file = join(dir, 'runs.db');
     copyFileSync(join(FIXTURES, 'runs.db'), file);
     const opened: durable.Storage[] = [];
     cleanups.push(async () => { for (const s of opened) await s.close?.(); rmSync(dir, { recursive: true, force: true }); });
-    return { open() { const s = new SqliteStorage(file); opened.push(s); return s; } };
+    if (asLeft !== 'as-left') await chain(upgradeWith018At('sqlite', file), new SqliteStorage(file));
+    return { open() { const s = new SqliteStorage(file); opened.push(s); return s; }, snapshot: () => sqliteSnapshot(file) };
   },
 };
 
 const postgres: Backend = {
   name: 'Postgres',
-  async old() {
+  async old(asLeft) {
     const pg = require('pg');
     const admin = new pg.Client({ connectionString: PG_URL });
     await admin.connect();
@@ -90,6 +97,7 @@ const postgres: Backend = {
     await client.connect();
     await client.query(readFileSync(join(FIXTURES, 'postgres-runs.sql'), 'utf8'));
     await client.end();
+    if (asLeft !== 'as-left') await chain(upgradeWith018At('postgres', u.toString()), new PostgresStorage({ connectionString: u.toString() }));
     const opened: durable.Storage[] = [];
     cleanups.push(async () => {
       for (const s of opened) await s.close?.();
@@ -100,6 +108,15 @@ const postgres: Backend = {
   },
 };
 
+/** The second half of the chain: 0.18's upgrade ran without error, then this version's upgrade runs every step. */
+async function chain(s018: Array<{ name: string; ran: boolean; error: unknown }>, now: durable.Storage): Promise<void> {
+  expect(s018.filter((x) => x.error), JSON.stringify(s018)).toEqual([]);
+  try {
+    const r = await now.upgrade!();
+    expect(r.steps.filter((x) => x.ran).map((x) => x.name)).toEqual(expect.arrayContaining(['legacy-rename', 'legacy-runs', 'legacy-drop']));
+  } finally { await now.close?.(); }
+}
+
 /** The current code over the store, with a fresh gateway and effect log: what a restarted process has. */
 function process_(storage: durable.Storage, gateway = new Map<string, unknown>(), sweep = false) {
   const env = { effects: [] as string[], gateway };
@@ -108,30 +125,56 @@ function process_(storage: durable.Storage, gateway = new Map<string, unknown>()
 }
 const bodies = (effects: string[]) => effects.filter((e) => !e.startsWith('recover:'));
 const inDoubt = async (j: durable.Journal, runId: string) => (await durable.pendingWork(j)).inDoubt.filter((c) => c.runId === runId);
-/** Every key and value of the four runs, as stored. */
-async function records(j: durable.Journal): Promise<Record<string, unknown>> {
+/** Every record of the four runs, as the store reads them back (`readRun`: the store's rows; the key methods are gone). */
+async function records(s: durable.Storage): Promise<Record<string, unknown>> {
   const out: Record<string, unknown> = {};
-  for (const id of ALL) for (const k of await j.listKeys(`${id}:`)) out[k] = await j.get(k);
+  for (const id of ALL) for (const e of await s.runs.readRun(id)) out[e.key] = e.value;
   return out;
 }
+/**
+ * Every model and tool record 0.16.0 wrote for the four runs (its run journal's rows with a run id, read raw from the committed
+ * SQLite fixture; the Postgres fixture holds the same history). The ones `readRun` returns; 0.16.0's other keys (input, owner,
+ * markers) are the store's own columns and rows now, read by the assertions on runs, threads and calls.
+ */
+const RECORDS_0160: string[] = (() => {
+  const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+  const db = new DatabaseSync(join(FIXTURES, 'runs.db'), { readOnly: true });
+  try { return (db.prepare(`SELECT key FROM gnl_run_journal WHERE run_id IS NOT NULL AND kind IN ('model', 'tool') ORDER BY key`).all() as Array<{ key: string }>).map((r) => r.key); } finally { db.close(); }
+})();
+const recordOf = async (s: durable.Storage, runId: string, key: string) => (await s.runs.readRun(runId)).find((e) => e.key === key)?.value;
 
 for (const b of [sqlite, ...(RUN_PG ? [postgres] : [])]) {
-  describe(`upgrade from 0.16.0 — runs, ${b.name}`, () => {
-    it('R1: opening it, a dry-run upgrade, pendingWork, listing and reading change no record', async () => {
+  describeChain(`upgrade from 0.16.0 — runs, ${b.name}`, () => {
+    it('R1: as 0.16.0 left it, opening it, a dry-run upgrade and listing are refused and change nothing', async () => {
+      if (b.name !== 'Sqlite') return; // the raw content is read on SQLite; Postgres asserts the upgraded half below
+      const old = await b.old('as-left');
+      const before = old.snapshot!();
+      const s = old.open();
+      // CHANGELOG: "a database holding 0.18's tables is refused (`StoreUpgradeRequiredError`) until `gnl upgrade` carries it in place".
+      await s.runs.listRuns({ limit: 50 }).then(() => { throw new Error('a 0.16.0 store was served'); }, (e) => expect((e as Error)?.name, String(e)).toBe('StoreUpgradeRequiredError'));
+      // CHANGELOG: "A store written by an earlier release is refused with 'upgrade to 0.18 first'".
+      await expect(s.upgrade!({ dryRun: true })).rejects.toThrow(/Upgrade to 0\.18 first/);
+      await expect(s.upgrade!()).rejects.toThrow(/Upgrade to 0\.18 first/);
+      expect(old.snapshot!(), 'a refused open or upgrade wrote to the file').toEqual(before);
+    });
+
+    it('R1: upgraded, pendingWork, listing and reading change no record', async () => {
       const old = await b.old();
       const s = old.open();
       const p = process_(s);
-      const before = await records(p.journal);
-      expect(Object.keys(before).length).toBeGreaterThan(40);
-      const dry = await s.upgrade!({ dryRun: true });
-      expect(dry.steps.filter((x) => x.pending).map((x) => x.name)).toEqual([]);
+      const before = await records(s);
+      expect(RECORDS_0160.length).toBe(13);
+      expect(Object.keys(before).sort(), 'a record 0.16.0 wrote is not read back after the upgrade').toEqual(RECORDS_0160);
+      const raw = old.snapshot?.();
+      expect((await s.upgrade!({ dryRun: true })).steps.filter((x) => x.pending).map((x) => x.name)).toEqual([]);
       await durable.pendingWork(p.journal);
       const listed = (await s.runs.listRuns({ limit: 50 })).items;
       expect(listed.map((r) => r.runId).sort()).toEqual([...ALL].sort());
       await p.memory.getMessages(THREAD.done);
-      expect(await records(p.journal)).toEqual(before);
+      expect(await records(s)).toEqual(before);
+      if (raw !== undefined) expect(old.snapshot!() === raw, 'reading wrote to the store').toBe(true);
       // A second open (a restart, another process) finds the same.
-      expect(await records(process_(old.open()).journal)).toEqual(before);
+      expect(await records(old.open())).toEqual(before);
     });
 
     it('R2: the completed run reads as it did, its thread is there, and asking for it again runs no tool', async () => {
@@ -190,25 +233,31 @@ for (const b of [sqlite, ...(RUN_PG ? [postgres] : [])]) {
     it('R5: a tool with no recover() is not run again: refused each time, and in doubt until a person decides', async () => {
       const s = (await b.old()).open();
       const p = process_(s);
-      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('error:SideEffectRetryBlockedError');
-      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('error:SideEffectRetryBlockedError');
+      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('error:OutcomeUnknownError');
+      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('error:OutcomeUnknownError');
       expect(p.env.effects).toEqual([]);
       const [call] = await inDoubt(p.journal, RUNS.midHuman);
       expect(call).toMatchObject({ toolName: 'wire', idempotencyKey: `${RUNS.midHuman}:call_wire` });
       // What `gnl pending` writes when the person says it happened: the call's result, with who said so.
       expect(await durable.declareInDoubtDone(p.journal, call!, { by: 'ops', note: 'seen in the bank' })).toBe(true);
-      expect(await p.journal.get<any>(`${RUNS.midHuman}:tool:call_wire`)).toMatchObject({ status: 'succeeded', declaredBy: { by: 'ops', note: 'seen in the bank' } });
+      expect(await recordOf(s, RUNS.midHuman, `${RUNS.midHuman}:tool:call_wire`)).toMatchObject({ status: 'succeeded', declaredBy: { by: 'ops', note: 'seen in the bank' } });
       expect(await inDoubt(p.journal, RUNS.midHuman)).toEqual([]);
       expect(p.env.effects).toEqual([]);
     });
 
-    it('R5: ... and when the person says it did not happen (`approvals`), the body runs once and the run finishes', async () => {
+    it('R5: ... an approval alone does not run the body; when the person says it did not happen (`declareInDoubtNotDone`), the body runs once and the run finishes', async () => {
       const s = (await b.old()).open();
       const p = process_(s);
-      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('error:SideEffectRetryBlockedError');
-      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1', { approvals: { call_wire: true }, caller: durable.STAFF })).toBe('ok:ok');
+      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('error:OutcomeUnknownError');
+      // An approval answers "may this call run?", never "did it already run?": the call is still refused.
+      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1', { approvals: { call_wire: true }, caller: durable.STAFF })).toBe('error:OutcomeUnknownError');
+      expect(p.env.effects).toEqual([]);
+      const [call] = await inDoubt(p.journal, RUNS.midHuman);
+      expect(call).toMatchObject({ toolName: 'wire', idempotencyKey: `${RUNS.midHuman}:call_wire` });
+      expect(await durable.declareInDoubtNotDone(p.journal, call!, { by: 'ops' })).toBe(true);
+      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('ok:ok');
       expect(p.env.effects).toEqual(['wire:{"to":"acme"}']);
-      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1', { approvals: { call_wire: true }, caller: durable.STAFF })).toBe('ok:ok');
+      expect(await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1')).toBe('ok:ok');
       expect(p.env.effects).toEqual(['wire:{"to":"acme"}']);
       expect(await inDoubt(p.journal, RUNS.midHuman)).toEqual([]);
     });
@@ -229,16 +278,17 @@ for (const b of [sqlite, ...(RUN_PG ? [postgres] : [])]) {
       const old = await b.old();
       const s = old.open();
       const p = process_(s, new Map([[`${RUNS.midRecover}:call_charge`, { charged: true }]]));
-      const before = await records(p.journal);
+      const before = await records(s);
+      expect(Object.keys(before).sort(), 'a record 0.16.0 wrote is not read back after the upgrade').toEqual(RECORDS_0160);
       await p.run('noter', RUNS.done, 'alice', THREAD.done);
       await p.run('twostep', RUNS.midRecover, 'alice', 't-alice-2');
       await p.run('twohuman', RUNS.midHuman, 'bob', 't-bob-1');
       await p.run('payer', RUNS.pending, 'alice', THREAD.pending, { approvals: { call_pay: true } });
-      const after = await records(p.journal);
+      const after = await records(s);
       expect(Object.keys(before).filter((k) => !(k in after))).toEqual([]);
       // What 0.16.0 recorded as a result stays that result: every old field the same; the first replay may add `resolvedBy` (once).
       for (const k of Object.keys(before).filter((k) => /:(model|tool):/.test(k) && (before[k] as any)?.status === 'succeeded')) { const { resolvedBy, ...rest } = after[k] as any; expect(rest).toEqual(before[k]); if (resolvedBy !== undefined) expect(Array.isArray(resolvedBy)).toBe(true); }
-      expect(await records(process_(old.open()).journal)).toEqual(after);
+      expect(await records(old.open())).toEqual(after);
     });
 
     it('R8: a process that starts on it takes over the runs of the one that died by itself: recover() answered, no body run, nobody guessed for', async () => {

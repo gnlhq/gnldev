@@ -13,7 +13,7 @@ const del = (app: any, path: string, actor = 'dev@acme.co') =>
 
 describe('managed agent versions', () => {
   it('first version is AUTOMATICALLY active; later versions are drafts; promote/rollback moves the pointer; audit is complete', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
 
     // Create v1 → the FIRST version is auto-promoted to prod (active === 1); create v2 → draft, active stays (1)
     expect((await (await post(app, '/managed-agents', { name: 'writer', model: 'anthropic/claude-sonnet-5', system: 'Write briefly.' })).json())).toMatchObject({ ok: true, version: 1, active: 1 });
@@ -50,6 +50,7 @@ describe('managed agent versions', () => {
   it('runtime binding: the active version becomes a run/stream override; a user override OVERRIDES it', async () => {
     const received: any[] = [];
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       gnl: {
         // 'writer' + 'other' are code-defined → managed versions may govern them (see the 422 guard test below).
@@ -80,6 +81,7 @@ describe('managed agent versions', () => {
     // Managed versions govern CODE-defined agents; they are not a no-code agent factory. When a runner is
     // wired, creating a version for a name absent from the code registry is rejected (would never run).
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       gnl: { listAgents: () => [{ name: 'writer', model: 'm/1', hasTools: false, maxSteps: 4 }], run: async () => ({ text: 'ok' }) },
     });
@@ -93,7 +95,7 @@ describe('managed agent versions', () => {
   });
 
   it('validations: missing field → 400, unknown agent → 404, nonexistent version → 400; capabilities flag', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     expect((await post(app, '/managed-agents', { name: 'x' })).status).toBe(400); // no model
     expect((await post(app, '/managed-agents/nope/promote', { version: 1 })).status).toBe(404);
     await post(app, '/managed-agents', { name: 'a', model: 'm/1' });
@@ -106,7 +108,7 @@ describe('managed agent versions', () => {
 
 describe('DELETE /managed-agents/:name (PERMANENTLY delete a managed agent record)', () => {
   it('deletes it with ALL its versions (NOT a tombstone — a real delete), lands in audit, no longer appears in the GET list', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     await post(app, '/managed-agents', { name: 'dd', model: 'anthropic/claude-sonnet-5' });
     await post(app, '/managed-agents', { name: 'dd', model: 'anthropic/claude-fable-5' });
     await post(app, '/managed-agents/dd/promote', { version: 1 });
@@ -124,7 +126,7 @@ describe('DELETE /managed-agents/:name (PERMANENTLY delete a managed agent recor
   });
 
   it('unknown agent → 404', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     expect((await del(app, '/managed-agents/nope')).status).toBe(404);
   });
 
@@ -149,7 +151,7 @@ describe('DELETE /managed-agents/:name (PERMANENTLY delete a managed agent recor
     // agent's name ('dd2'). A naive deletePrefix('...:dd') would sweep the neighbor too (see the run
     // purge test against the same class of bug in governance.test.ts's 'del-1'/'del-10' case) — verified
     // here for the agent store.
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     await post(app, '/managed-agents', { name: 'dd', model: 'm/1' });
     await post(app, '/managed-agents', { name: 'dd2', model: 'm/2' });
 
@@ -163,7 +165,7 @@ describe('DELETE /managed-agents/:name (PERMANENTLY delete a managed agent recor
 
 describe('DELETE /managed-agents/:name/versions/:version (delete a single version)', () => {
   it('deletes a version that is NOT active; active stays unchanged; lands in audit', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     await post(app, '/managed-agents', { name: 'a', model: 'm/1' }); // v1 → auto-active
     await post(app, '/managed-agents', { name: 'a', model: 'm/2' }); // v2 draft
 
@@ -180,7 +182,7 @@ describe('DELETE /managed-agents/:name/versions/:version (delete a single versio
   });
 
   it('the ACTIVE (prod) version cannot be deleted → 409; the record is unchanged', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     await post(app, '/managed-agents', { name: 'a', model: 'm/1' }); // v1 active
     await post(app, '/managed-agents', { name: 'a', model: 'm/2' });
 
@@ -192,7 +194,7 @@ describe('DELETE /managed-agents/:name/versions/:version (delete a single versio
   });
 
   it('nonexistent version → 400; unknown agent → 404', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     await post(app, '/managed-agents', { name: 'a', model: 'm/1' });
     expect((await del(app, '/managed-agents/a/versions/9')).status).toBe(400);
     expect((await del(app, '/managed-agents/nope/versions/1')).status).toBe(404);
@@ -201,7 +203,7 @@ describe('DELETE /managed-agents/:name/versions/:version (delete a single versio
   it('deleting the last (only) version removes the agent record entirely', async () => {
     // No evalGate, but a single active version → promoting another one is required first to delete it.
     // Here: a two-drafts scenario — eval gate on → neither auto-activates, both stay drafts; delete one, then the other.
-    const app = createStudioApi({ reader: new InMemoryJournal(), evalGate: { datasetId: 'd' }, datasets: { run: async () => ({ aggregate: {} }) } as any });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), evalGate: { datasetId: 'd' }, datasets: { run: async () => ({ aggregate: {} }) } as any });
     await post(app, '/managed-agents', { name: 'a', model: 'm/1' }); // draft (gate on → not active)
     await post(app, '/managed-agents', { name: 'a', model: 'm/2' }); // draft
 

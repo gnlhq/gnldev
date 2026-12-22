@@ -1,7 +1,7 @@
 // Per-request multi-organization: x-gnl-org header → journal + registry scoped to the org.
 // The same runId is independent across different orgs; GET /runs is isolated per org; required → 400.
 import { describe, it, expect, vi } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { InMemoryJournal, InMemoryStorage, toJournal, registerOrganizationOnStore, purgeOrganization } from '@gnldev/durable';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
 
@@ -30,7 +30,7 @@ describe('@gnldev/server org', () => {
     const counter = { calls: 0 };
     const api = createRestApi(
       { journal: new InMemoryJournal(), agents: { a: { model: mkModel('ok', counter) } } },
-      { org: {} },
+      { allowOpenAccess: true, org: {} },
     );
     expect((await run(api, 'acme')).status).toBe(200);
     expect((await run(api, 'globex')).status).toBe(200);
@@ -43,7 +43,7 @@ describe('@gnldev/server org', () => {
   it('GET /runs is isolated per org; an org-less request sees the shared space, and no organization\'s run', async () => {
     const api = createRestApi(
       { journal: new InMemoryJournal(), agents: { a: { model: mkModel('ok') } } },
-      { org: {} },
+      { allowOpenAccess: true, org: {} },
     );
     await run(api, 'acme', 'r-acme');
     await run(api, undefined, 'r-shared');
@@ -62,7 +62,7 @@ describe('@gnldev/server org', () => {
     try {
       const api = createRestApi(
         { journal: new InMemoryJournal(), agents: { a: { model: mkModel('ok') } } },
-        { org: {} }, // multi-org configured, required NOT set → org-less request lands in shared scope
+        { allowOpenAccess: true, org: {} }, // multi-org configured, required NOT set → org-less request lands in shared scope
       );
       await run(api, undefined, 'r1'); // org-less
       await run(api, undefined, 'r2'); // org-less again
@@ -75,20 +75,21 @@ describe('@gnldev/server org', () => {
   });
 
   it('HARDENING requireRegistration: an UNregistered org is rejected 403; registering it lets it run; a deleted (tombstone) org is rejected again', async () => {
-    const journal = new InMemoryJournal();
+    const storage = new InMemoryStorage();
+    const journal = toJournal(storage.runs);
     const api = createRestApi(
       { journal, agents: { a: { model: mkModel('ok') } } },
-      { org: { requireRegistration: true } },
+      { allowOpenAccess: true, org: { requireRegistration: true } },
     );
-    // Unregistered org → 403 (no __org__:acme record).
+    // Unregistered org → 403 (the store has no registration of acme).
     expect((await run(api, 'acme')).status).toBe(403);
 
-    // Register it the way studio's POST /organizations does (write the __org__:<id> record).
-    await journal.put('__org__:acme', { id: 'acme', createdAt: 1 });
+    // Register it the way studio's POST /organizations does (the store's organizations row).
+    await registerOrganizationOnStore(journal, 'acme');
     expect((await run(api, 'acme', 'r-ok')).status).toBe(200); // now it runs
 
-    // Delete it (studio writes a null tombstone) → its ghost requests are rejected again.
-    await journal.put('__org__:acme', null);
+    // Delete it (the purge clears the registration) → its ghost requests are rejected again.
+    await purgeOrganization(storage, 'acme');
     expect((await run(api, 'acme', 'r-ghost')).status).toBe(403);
 
     // A DIFFERENT, never-registered org is also rejected (no silent namespace fork).
@@ -98,7 +99,7 @@ describe('@gnldev/server org', () => {
   it('requireRegistration OFF (default) → an unregistered org runs implicitly (backward compat unchanged)', async () => {
     const api = createRestApi(
       { journal: new InMemoryJournal(), agents: { a: { model: mkModel('ok') } } },
-      { org: {} }, // requireRegistration not set
+      { allowOpenAccess: true, org: {} }, // requireRegistration not set
     );
     expect((await run(api, 'never-registered')).status).toBe(200); // implicit org still works
   });
@@ -106,7 +107,7 @@ describe('@gnldev/server org', () => {
   it('required:true → an org-less request gets 400; an invalid org (:) → 400', async () => {
     const api = createRestApi(
       { journal: new InMemoryJournal(), agents: { a: { model: mkModel('ok') } } },
-      { org: { required: true } },
+      { allowOpenAccess: true, org: { required: true } },
     );
     expect((await run(api)).status).toBe(400);
     expect((await run(api, 'a:b')).status).toBe(400);
@@ -125,7 +126,7 @@ describe('@gnldev/server org', () => {
           },
         },
       },
-      { org: {} },
+      { allowOpenAccess: true, org: {} },
     );
     await run(api, 'acme');
     expect(seen).toEqual(['acme']);
@@ -134,7 +135,7 @@ describe('@gnldev/server org', () => {
   it('the org is resolved via the x-gnl-org header', async () => {
     const api = createRestApi(
       { journal: new InMemoryJournal(), agents: { a: { model: mkModel('ok') } } },
-      { org: {} },
+      { allowOpenAccess: true, org: {} },
     );
     const res = await call(api, '/agents/a/run', {
       method: 'POST',

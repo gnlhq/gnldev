@@ -11,10 +11,18 @@
 // Kural: belleğin OKUDUĞU sahip ile journal'ın YAZDIĞI sahip aynı olmalı. İki gerçeklik olursa
 // kapı yanlış olanı okur.
 import { describe, it, expect } from 'vitest';
-import { STAFF } from '../src/run-identity.js';
+import { STAFF, runOwnerOf } from '../src/run-identity.js';
 import { InMemoryJournal } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { createMockModel, finalTextResult } from './mock.js';
+
+// PL135: the run's owner record (`<runId>:input`.resourceId) is the store's run row now (`runs.subject_id`);
+// `runOwnerOf` rebuilds it. The same fact, read there; the run must exist (state 'owned'), so an absent row is not read as "no owner".
+const ownerOfRun = async (journal: InMemoryJournal, runId: string) => {
+  const o = await runOwnerOf(journal as never, runId);
+  expect(o.state, `run ${runId} has a row`).toBe('owned');
+  return (o.state === 'owned' ? o.record : undefined) as { resourceId?: string } | undefined;
+};
 
 function memoryWithOwner(owner: string) {
   return {
@@ -33,7 +41,7 @@ describe('benimsenen sahip', () => {
   it('a staff run on a user thread adopts the thread owner; an unknown run is refused', async () => {
     const journal = new InMemoryJournal();
     await go(journal, { runId: 'ad-1', threadId: 't-ayse', caller: STAFF, memory: memoryWithOwner('u-ayse') });
-    expect((await journal.get<{ resourceId?: string }>('ad-1:input'))?.resourceId).toBe('u-ayse');
+    expect((await ownerOfRun(journal, 'ad-1'))?.resourceId).toBe('u-ayse');
     await expect(go(journal, { runId: 'ad-1u', threadId: 't-ayse', memory: memoryWithOwner('u-ayse') })).rejects.toMatchObject({ name: 'ThreadOwnerMismatchError' });
   });
 
@@ -51,7 +59,7 @@ describe('benimsenen sahip', () => {
   it('beyan sahiple UYUŞUYORSA sorun yok', async () => {
     const journal = new InMemoryJournal();
     await go(journal, { runId: 'ad-2b', threadId: 't-ayse', resourceId: 'u-ayse', memory: memoryWithOwner('u-ayse') });
-    expect((await journal.get<{ resourceId?: string }>('ad-2b:input'))?.resourceId).toBe('u-ayse');
+    expect((await ownerOfRun(journal, 'ad-2b'))?.resourceId).toBe('u-ayse');
   });
 
   it('thread sahipsizse koşum da sahipsiz kalır — sahip UYDURULMAZ', async () => {
@@ -59,12 +67,12 @@ describe('benimsenen sahip', () => {
     // yanlış bir isimle kilitlemek olurdu.
     const journal = new InMemoryJournal();
     await go(journal, { runId: 'ad-3', threadId: 't-yeni', memory: { getThreadResource: async () => undefined, getMessages: async () => [], append: async () => {} } as any });
-    expect((await journal.get<{ resourceId?: string }>('ad-3:input'))?.resourceId).toBeUndefined();
+    expect((await ownerOfRun(journal, 'ad-3'))?.resourceId).toBeUndefined();
   });
 
   it('bellek yoksa davranış değişmez', async () => {
     const journal = new InMemoryJournal();
     await go(journal, { runId: 'ad-4', threadId: 't-x' });
-    expect((await journal.get<{ resourceId?: string }>('ad-4:input'))?.resourceId).toBeUndefined();
+    expect((await ownerOfRun(journal, 'ad-4'))?.resourceId).toBeUndefined();
   });
 });

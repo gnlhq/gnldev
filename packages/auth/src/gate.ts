@@ -10,13 +10,14 @@ import { bindsIdentity } from './adapter.js';
 import { openSurfaceGuard, type HostRuleAuth, type OpenSurfaceRefusal } from './open-surface.js';
 import { isReadPermission } from './permission.js';
 import { notePrincipal, noteVerdict, settleDecision, authErrorResponse } from './decision.js';
+import { startDoor, signedOutRefusal } from './closed-door.js';
 
 export interface Gate {
-  /** Is access allowed? true if there's no provider (opt-in: gate not set up → open; see makeGate in production). */
+  /** Is access allowed? A gate with no provider exists only with `allowOpenAccess: true` (see `makeGate`); then it is open. */
   allow(req: Request, action: 'read' | 'write', resource?: string): Promise<boolean>;
   /**
    * Fine-grained variant of allow(): checks a SPECIFIC permission (e.g. 'agents:run', 'users:write').
-   *   • No provider (auth off) → true (unchanged opt-in behavior).
+   *   • No provider (only possible with `allowOpenAccess: true`) → true.
    *   • EE / RBAC provider → the permission is passed through `AuthContext.permission` and matched against
    *     the principal's EFFECTIVE permissions (explicit `permissions[]` ?? role grants) — see rbac.ts.
    *   • Free / read-write provider → the permission is REDUCED to read/write (`isReadPermission`: what
@@ -53,11 +54,14 @@ export function principalOf(req: Request): Principal | null {
 
 export interface GateOptions {
   /**
-   * DELIBERATE permission for a providerless gate in production. Auth stays opt-in; but silent
-   * fail-open is impossible under NODE_ENV=production — either a provider is given or this flag is
-   * explicitly set to true (audit #2).
+   * The ONE named choice to serve callers with no identity. Without a provider, a gate refuses to be built
+   * (`OpenAccessNotChosenError`) unless this is the literal `true` — in every environment; `NODE_ENV` plays
+   * no part. With it the gate is built, prints one startup warning, and — beside a provider that binds
+   * identities — also serves a request that carries none (otherwise that request is answered 401).
    */
   allowOpenAccess?: boolean;
+  /** The host, as it names itself in the refusal and the warning: `'createRestApi'`, `'createStudioApp'`. Default `'makeGate'`. */
+  door?: string;
   /**
    * Host names a surface with NO identity to authenticate (no provider, or a `{read,write}` pair) also
    * answers, besides `localhost`, `*.localhost` and any IP address — which it always answers. Any other
@@ -108,15 +112,8 @@ export function permissionContext(req: Request, permission: string): { path: str
 
 export function makeGate(provider?: AuthProvider, opts?: GateOptions): Gate {
   refuseUnknownNames('makeGate', opts, GATE_NAMES);
-  // Fail-open audit at SETUP time: in production, a providerless gate can only be set up with the deliberate flag.
-  // (If left to request time, the error would blow up on the first request after deploy — an early, clear failure was preferred.)
-  if (!provider && process.env.NODE_ENV === 'production' && opts?.allowOpenAccess !== true) {
-    throw new Error(
-      'auth is required in production; for deliberately open access, set allowOpenAccess: true (see @gnldev/auth makeGate / host options)',
-    );
-  }
-  // Non-production providerless gate: warn ONCE on the first request (no silent openness), then open.
-  let warnedOpen = false;
+  // ONE rule for every door (closed-door.ts): no provider and no `allowOpenAccess: true` → refuse to be built.
+  const openAccess = startDoor({ door: opts?.door ?? 'makeGate', hasProvider: !!provider, allowOpenAccess: opts?.allowOpenAccess, providerOption: 'auth' });
   // Every host (createRestApi, createStudioApp, `gnl dev`, `gnl studio`, a project's own server) builds
   // its gate through this function, so GNL_ALLOWED_HOSTS reaches all of them with no plumbing — `gnl dev`
   // builds its hosts from the PROJECT's installed packages and could not pass an option through them
@@ -131,24 +128,6 @@ export function makeGate(provider?: AuthProvider, opts?: GateOptions): Gate {
     ...(opts?.allowCrossSite !== undefined ? { allowCrossSite: opts.allowCrossSite } : {}),
   });
 
-  function openSurfaceAllows(req: Request): boolean {
-    // The warning is an INSTRUCTION ("for deliberate open access use allowOpenAccess: true"), so it
-    // must stop once the instruction has been followed. It did not: the flag suppressed the
-    // production throw but not this line, so a developer who set it kept being told to set it — which
-    // teaches that the flag is inert and that this package's auth warnings can be ignored. Under
-    // NODE_ENV=production the same flag is already accepted as the whole declaration of intent; there
-    // is no reason for dev to demand it twice and then not honour it.
-    //
-    // Openness WITHOUT the flag still warns, every process, exactly as before — that is the case the
-    // message was written for.
-    if (!warnedOpen && opts?.allowOpenAccess !== true && process.env.NODE_ENV !== 'production') {
-      warnedOpen = true;
-      console.warn(
-        '@gnldev/auth: no provider given → ALL endpoints are open (opt-in gate not set up). Add auth before production; for deliberate open access use allowOpenAccess: true.',
-      );
-    }
-    return true;
-  }
   /**
    * One request through the gate, for `allow` and `allowP` alike — in the order every door runs (`doorGate`):
    *   1. who: the provider authenticates the request (no provider: nobody);
@@ -169,12 +148,22 @@ export function makeGate(provider?: AuthProvider, opts?: GateOptions): Gate {
         return false;
       }
     }
+    // A provider that names identities answered "allowed" for a request it authenticated to NOBODY (a signed-out
+    // visitor): the one rule in closed-door.ts. (A `{ read, write }` pair names none by construction — its predicates
+    // are the identity.)
+    if (provider && bindsIdentity(provider)) {
+      const signedOut = signedOutRefusal(req, { open: openAccess }, principal, false);
+      if (signedOut) {
+        decisions.set(req, { allow: false, status: signedOut.status, reason: signedOut.error });
+        return false;
+      }
+    }
     const refused = openSurface(req, principal);
     if (refused) {
       openRefusals.set(req, refused);
       return false;
     }
-    return provider ? true : openSurfaceAllows(req);
+    return true;
   }
 
   return {
@@ -200,4 +189,4 @@ export function makeGate(provider?: AuthProvider, opts?: GateOptions): Gate {
   };
 }
 
-const GATE_NAMES = optionNames<GateOptions>()(['allowOpenAccess', 'allowedHosts', 'allowCrossSite']);
+const GATE_NAMES = optionNames<GateOptions>()(['allowOpenAccess', 'door', 'allowedHosts', 'allowCrossSite']);

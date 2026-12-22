@@ -9,6 +9,7 @@ import { InMemoryStorage } from '../src/in-memory-storage.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { toJournal } from '../src/storage.js';
 import { createGnl } from '../src/registry.js';
+import { scopeOf } from '../src/store-scope.js';
 
 const journals: Array<[string, () => any]> = [
   ['in-memory', () => toJournal(new InMemoryStorage().runs)],
@@ -52,15 +53,19 @@ describe.each(journals)('void step on the real journal — %s', (_n, mk) => {
     expect(sends).toBe(1);
   });
 
-  it('a 0.9.0 journal (claim + raw undefined output) replays the side-effect step instead of blocking', async () => {
+  it('a run holding a side-effect claim and the void record replays the side-effect step instead of blocking', async () => {
     const journal = mk();
-    await journal.put('old:wf:sendEmail:_claim', { startedAt: Date.now() });
-    await journal.put('old:wf:sendEmail', undefined);
+    // The state a crash leaves after the body ran and before the claim was settled: the step's row claimed, its output the void record.
+    const caller = { kind: 'staff', runId: 'old' } as never;
+    const sc = await scopeOf(journal, 'test');
+    expect(await sc.store.workflow.beginRun({ ...sc.at, runId: 'old', caller } as never)).toEqual({ outcome: 'born' });
+    const ref = { ...sc.at, runId: 'old', stepKey: 'wf:sendEmail' };
+    expect(await sc.store.workflow.claimStep({ ...ref, claimTtlMs: 60_000 } as never)).toEqual({ outcome: 'claimed' });
+    expect(await sc.store.workflow.writeStepOutput({ ...ref, output: { __gnlStepRecord: 'void' } } as never)).toEqual({ outcome: 'written' });
     let sends = 0;
     const wf = workflow<number>()
       .then(step('sendEmail', async () => { sends++; }, { sideEffect: true, recover: async () => ({ done: false }) }))
       .then(step('after', async () => 'ok'));
-    // A run written before owners were recorded is staff's (runOwnerOf): the operator resumes it as staff.
     expect(await wf.run(1, { runId: 'old', journal, identity: { kind: 'staff', runId: 'old' } })).toBe('ok');
     expect(sends).toBe(0);
   });

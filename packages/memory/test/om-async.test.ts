@@ -2,6 +2,7 @@
 // the Observer runs once a worker calls memory.compact().
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage } from '@gnldev/durable';
+import { obsOnStore } from './store-rows.js';
 import { enqueue, createWorker } from '@gnldev/queue';
 import { AgentMemory } from '../src/index.js';
 
@@ -38,6 +39,6 @@ describe('OM async-buffering (@gnldev/queue)', () => {
     const worker = createWorker(storage, { 'om-compact': async (p: any) => mem.compact(p.threadId) });
     await worker.drain();
     expect(counter.calls).toBeGreaterThanOrEqual(1);
-    expect((await storage.memory.getObservations('th')).length).toBeGreaterThanOrEqual(1);
+    expect((await obsOnStore(storage, 'th')).length).toBeGreaterThanOrEqual(1);
   });
 });

@@ -141,7 +141,7 @@ const rowsFor = (t: string, c: string): StudioDeadEvent[] => [{
 
 describe('GET /dead-events', () => {
   it('lists the quarantine for ONE topic+consumer pair', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
     const res = await call(app, '/dead-events?topic=orders.created&consumer=billing');
 
     expect(res.status).toBe(200);
@@ -150,7 +150,7 @@ describe('GET /dead-events', () => {
   });
 
   it('a different consumer gets its OWN records for the same event id (fan-out is per consumer)', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
     const body = await (await call(app, '/dead-events?topic=orders.created&consumer=search')).json();
 
     expect(body).toHaveLength(1);
@@ -159,7 +159,7 @@ describe('GET /dead-events', () => {
 
   it('400 without a topic AND a consumer — half a triple names nothing', async () => {
     const events = fakeEvents(DEAD);
-    const app = createStudioApi({ reader: new InMemoryJournal(), events });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events });
     for (const qs of ['', '?topic=orders.created', '?consumer=billing']) {
       const res = await call(app, `/dead-events${qs}`);
       expect(res.status, `'${qs}' should not be treated as a complete address`).toBe(400);
@@ -168,7 +168,7 @@ describe('GET /dead-events', () => {
   });
 
   it('answers an empty list, not an error, when the host wired no events object', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const res = await call(app, '/dead-events?topic=t&consumer=c');
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual([]);
@@ -191,7 +191,7 @@ describe('GET /dead-events', () => {
    * would notice.
    */
   it('does not live under /events — that path is still the SSE change stream', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
     const res = await call(app, '/events');
     expect(res.headers.get('content-type') ?? '').toContain('text/event-stream');
     await res.body?.cancel();
@@ -298,7 +298,7 @@ describe('the event body', () => {
   it('the free tier is untouched — no provider means no permission model to fail', async () => {
     // The whole `events:read` gate reduces to `action: 'read'` for a coarse provider, and to nothing
     // at all when auth is off. A deployment that never heard of permissions must be unaffected.
-    const app = createStudioApi({ reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
     const rows = await (await call(app, '/dead-events?topic=orders.created&consumer=billing&payload=1')).json();
     expect(rows[0].payload).toEqual(PII);
   });
@@ -318,7 +318,7 @@ describe('the event body', () => {
 describe('the scan limit', () => {
   it('coalesces identical concurrent requests onto ONE scan, and answers all of them', async () => {
     const events = slowEvents();
-    const app = createStudioApi({ reader: new InMemoryJournal(), events });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events });
 
     const res = await Promise.all(Array.from({ length: 10 },
       () => call(app, '/dead-events?topic=orders.created&consumer=billing')));
@@ -377,7 +377,7 @@ describe('the scan limit', () => {
    */
   it('QUEUES a different scan instead, when the deployment cannot tell its callers apart', async () => {
     const events = slowEvents();
-    const app = createStudioApi({ reader: new InMemoryJournal(), events });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events });
 
     const [first, second] = await Promise.all([
       call(app, '/dead-events?topic=orders.created&consumer=billing'),
@@ -395,7 +395,7 @@ describe('the scan limit', () => {
 
   it('lets the next scan through once the first finishes — this is a brake, not a lock', async () => {
     const events = slowEvents(5);
-    const app = createStudioApi({ reader: new InMemoryJournal(), events });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events });
 
     expect((await call(app, '/dead-events?topic=orders.created&consumer=billing')).status).toBe(200);
     expect((await call(app, '/dead-events?topic=orders.created&consumer=search')).status).toBe(200);
@@ -447,7 +447,7 @@ describe('the scan limit', () => {
         return DEAD;
       },
     };
-    const app = createStudioApi({ reader: new InMemoryJournal(), events });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events });
 
     await call(app, '/dead-events?topic=orders.created&consumer=billing').catch(() => {});
     const after = await call(app, '/dead-events?topic=orders.created&consumer=billing');
@@ -457,7 +457,7 @@ describe('the scan limit', () => {
 
 describe('GET /dead-events/topics', () => {
   it('names the topic/consumer pairs the list can be pointed at', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
     const body = await (await call(app, '/dead-events/topics')).json();
     expect(body).toEqual([{ topic: 'orders.created', consumers: ['billing', 'search'] }]);
   });
@@ -465,7 +465,7 @@ describe('GET /dead-events/topics', () => {
   it('is empty — not an error — when the host does not enumerate them', async () => {
     const events = fakeEvents(DEAD);
     delete (events as { topics?: unknown }).topics;
-    const app = createStudioApi({ reader: new InMemoryJournal(), events });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events });
     expect(await (await call(app, '/dead-events/topics')).json()).toEqual([]);
   });
 });
@@ -473,7 +473,7 @@ describe('GET /dead-events/topics', () => {
 describe('POST /dead-events/release', () => {
   it('releases a quarantined event IN PLACE — one row, now released, not a second row', async () => {
     const events = fakeEvents(DEAD);
-    const app = createStudioApi({ reader: new InMemoryJournal(), events });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events });
 
     const before = await (await call(app, '/dead-events?topic=orders.created&consumer=billing')).json();
     const res = await post(app, '/dead-events/release', { topic: 'orders.created', consumer: 'billing', id: 'e1' },
@@ -490,7 +490,7 @@ describe('POST /dead-events/release', () => {
   });
 
   it('lands in the audit trail with the topic and consumer, since the id alone is ambiguous', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
     await post(app, '/dead-events/release', { topic: 'orders.created', consumer: 'search', id: 'e1' },
       { 'x-gnl-actor': 'ops@acme.co' });
 
@@ -502,7 +502,7 @@ describe('POST /dead-events/release', () => {
   });
 
   it('releasing an ALREADY-released event succeeds again — that re-assertion is the way out of the rescan race', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
     const body = { topic: 'orders.created', consumer: 'billing', id: 'e1' };
 
     expect((await post(app, '/dead-events/release', body)).status).toBe(200);
@@ -513,7 +513,7 @@ describe('POST /dead-events/release', () => {
   });
 
   it('a DELIVERED or unknown event → 409, and nothing is audited', async () => {
-    const app = createStudioApi({ reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events: fakeEvents(DEAD) });
     for (const id of ['e2', 'no-such-event']) {
       const res = await post(app, '/dead-events/release', { topic: 'orders.created', consumer: 'billing', id });
       expect(res.status, `'${id}' is not releasable`).toBe(409);
@@ -527,7 +527,7 @@ describe('POST /dead-events/release', () => {
 
   it('400 on a partial address, before the host is reached at all', async () => {
     const events = fakeEvents(DEAD);
-    const app = createStudioApi({ reader: new InMemoryJournal(), events });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events });
     for (const body of [{}, { id: 'e1' }, { topic: 'orders.created', id: 'e1' }, { consumer: 'billing', id: 'e1' }, { topic: 'orders.created', consumer: 'billing' }]) {
       expect((await post(app, '/dead-events/release', body)).status).toBe(400);
     }
@@ -546,8 +546,8 @@ describe('POST /dead-events/release', () => {
   it('501 if release is not implemented (listDead only), and also if events was never given', async () => {
     const readOnly = fakeEvents(DEAD);
     delete (readOnly as { release?: unknown }).release;
-    const withHost = createStudioApi({ reader: new InMemoryJournal(), events: readOnly });
-    const withoutHost = createStudioApi({ reader: new InMemoryJournal() });
+    const withHost = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events: readOnly });
+    const withoutHost = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() });
     const body = { topic: 'orders.created', consumer: 'billing', id: 'e1' };
 
     expect((await post(withHost, '/dead-events/release', body)).status).toBe(501);
@@ -559,7 +559,7 @@ describe('POST /dead-events/release', () => {
 describe('capabilities', () => {
   it('deadEvents/eventsManage follow the host object and its optional release method', async () => {
     const caps = async (opts: object) =>
-      await (await call(createStudioApi({ reader: new InMemoryJournal(), ...opts } as never), '/capabilities')).json();
+      await (await call(createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), ...opts } as never), '/capabilities')).json();
 
     expect(await caps({})).toMatchObject({ deadEvents: false, eventsManage: false });
 
@@ -571,7 +571,7 @@ describe('capabilities', () => {
   });
 
   it('is not confused with the /events SSE stream, which needs no host object at all', async () => {
-    const c = await (await call(createStudioApi({ reader: new InMemoryJournal() }), '/capabilities')).json();
+    const c = await (await call(createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal() }), '/capabilities')).json();
     expect(c.deadEvents).toBe(false);
     expect('events' in c, 'a bare `events` capability would read as "the SSE stream is off"').toBe(false);
   });
@@ -599,6 +599,7 @@ describe('the coalescing key cannot be forged from the query string', () => {
     let started = 0;
 
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       // Echoes back whichever pair it was asked for, so a substituted answer is visible in the rows.
       events: {
@@ -645,6 +646,7 @@ describe('the coalescing key cannot be forged from the query string', () => {
     let started = 0;
 
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       events: {
         listDead: async (t: string, c: string) => {
@@ -704,7 +706,7 @@ describe('the admission budget’s key', () => {
 
   it('a deployment with NO auth provider does not let one caller starve the rest', async () => {
     const events = slowEvents(15);
-    const app = createStudioApi({ reader: new InMemoryJournal(), events });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), events });
 
     // PRECONDITION, printed as its own claim: the victim's request is well-formed and is served when
     // nobody is competing with it. Without this the count below could be 0 for a trivial reason.
@@ -779,6 +781,7 @@ describe('the admission budget’s key', () => {
   it('does not charge one organization for another’s scan when the org comes from a header', async () => {
     const seen: string[] = [];
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       org: {},
       events: () => ({
@@ -810,6 +813,7 @@ describe('the scan queue', () => {
   it('refuses with the SATURATION message once the wait budget is spent — never “your own scan”', async () => {
     // No auth: this caller has no admission entry at all, so a 429 can only have come from the queue.
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       deadEventScan: { queueWaitMs: 20 },
       events: slowEvents(300),
@@ -834,6 +838,7 @@ describe('the scan queue', () => {
   it('stops enqueueing past `queueDepth`, and says so', async () => {
     const events = slowEvents(300);
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       deadEventScan: { queueDepth: 1, queueWaitMs: 5_000 },
       events,
@@ -981,7 +986,7 @@ describe('the scan deadline', () => {
 
   it('answers 504 — not 500 — and releases the slot', async () => {
     const events = wedged();
-    const app = createStudioApi({ reader: new InMemoryJournal(), deadEventScan: { timeoutMs: 20 }, events });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), deadEventScan: { timeoutMs: 20 }, events });
 
     const res = await call(app, '/dead-events?topic=t1&consumer=c1');
     expect(res.status, 'a store that does not answer was reported as a Studio failure').toBe(504);
@@ -996,7 +1001,7 @@ describe('the scan deadline', () => {
 
   it('stops starting new scans once `maxAbandonedScans` are outstanding', async () => {
     const events = wedged();
-    const app = createStudioApi({ reader: new InMemoryJournal(), deadEventScan: { timeoutMs: 20 }, events });
+    const app = createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), deadEventScan: { timeoutMs: 20 }, events });
 
     const codes: number[] = [];
     for (let i = 0; i < 8; i++) codes.push((await call(app, `/dead-events?topic=t${i}&consumer=c`)).status);
@@ -1012,6 +1017,7 @@ describe('the scan deadline', () => {
     const gate = new Promise<void>((r) => { unblock = r; });
     let started = 0;
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       deadEventScan: { timeoutMs: 20 },
       events: { listDead: async () => { started++; await gate; return []; } },
@@ -1034,6 +1040,7 @@ describe('the scan deadline', () => {
     // the cap — which is the difference the AbortController is there to make.
     let started = 0;
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       deadEventScan: { timeoutMs: 20 },
       events: {
@@ -1111,6 +1118,7 @@ describe('host records are projected, not forwarded', () => {
     // `[null, 42]` answered 500 (measured). Not a denial of service — the slot is released either way
     // — which is exactly why the inconsistency was worth removing rather than arguing about.
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       events: { listDead: () => [null, 42, { id: 'e1', topic: 't', consumer: 'c', status: 'quarantined', attempts: 1, at: 1 }] as never },
     });
@@ -1136,6 +1144,7 @@ describe('the projection allowlist is a shape, not just a name', () => {
 
   it('a nested object under an allowlisted TOPIC field does not ride out on it', async () => {
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       events: {
         topics: () => [{
@@ -1159,6 +1168,7 @@ describe('the projection allowlist is a shape, not just a name', () => {
 
   it('a structured value under an allowlisted DEAD-EVENT field does not ride out on it', async () => {
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       events: {
         listDead: () => [{
@@ -1182,6 +1192,7 @@ describe('the projection allowlist is a shape, not just a name', () => {
   it("a `toJSON` on the field VALUE is not a second way in — the row's own is already skipped", async () => {
     const leaky = { name: 'billing', toJSON: () => ({ name: 'billing', dsn: DSN }) };
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       events: { topics: () => [{ topic: 'orders.created', consumers: [leaky] }] as never, listDead: () => [] },
     });
@@ -1196,6 +1207,7 @@ describe('the projection allowlist is a shape, not just a name', () => {
     // `Internal Server Error` with a stack pointing into `pickFields`. Not a denial of service (no
     // slot is held), which is why it is worth fixing rather than arguing about.
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       events: {
         topics: () => [
@@ -1225,6 +1237,7 @@ describe('the abandoned-scan brake is not bypassable by queueing', () => {
   it('requests already waiting for the slot do not each open a new read on a wedged store', async () => {
     let started = 0;
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: new InMemoryJournal(),
       // deadline SHORTER than the queue wait: a waiter outlives the scans in front of it.
       deadEventScan: { timeoutMs: 40, queueWaitMs: 4_000, maxAbandonedScans: 2 },

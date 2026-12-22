@@ -13,6 +13,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execSync } from 'node:child_process';
 import { PostgresStorage } from '../src/postgres-storage.js';
+import { admitIn, STAFF } from '../src/run-identity.js';
+import { scopeOf } from '../src/store-scope.js';
 
 const RUN = process.env.GNL_FAILOVER === '1';
 const PRIMARY_URL = process.env.GNL_FAILOVER_PRIMARY ?? 'postgres://gnl:gnl@localhost:55440/gnl';
@@ -23,6 +25,13 @@ const N = 30; // number of CAS writes to be acked before failover
 
 const SEED = `fo${Date.now().toString(36)}`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// The first-wins write of today's store: a run's processor step decides ONCE (the first value stored wins; every
+// later caller is given that value and its own is dropped). It stands where the removed key-value `putIfAbsent` stood.
+async function decide(s: object, runId: string, v: unknown): Promise<unknown> {
+  const sc = await scopeOf(s, 'decide');
+  return sc.store.records.processorStep({ ...sc.at, runId, name: 'claim', compute: async () => v } as never);
+}
+const born = (s: object, runId: string) => admitIn(s, { runId, caller: STAFF, kind: 'agent', newRun: true } as never);
 
 describe.skipIf(!RUN)('REAL failover: primary kill → replica promote → is CAS/exactly-once preserved?', () => {
   let primary: PostgresStorage;
@@ -37,7 +46,7 @@ describe.skipIf(!RUN)('REAL failover: primary kill → replica promote → is CA
     for (let i = 0; ; i++) {
       try {
         await primary.init();
-        await primary.runs.put(`${SEED}:readiness`, { ok: true });
+        await born(primary, `${SEED}:readiness`);
         break;
       } catch (e) {
         if (i >= 60) throw e;
@@ -60,7 +69,9 @@ describe.skipIf(!RUN)('REAL failover: primary kill → replica promote → is CA
   it('under synchronous replication, acked writes are COMPLETE after promotion; CAS atomicity holds on the new primary', async () => {
     // 1) N acked CAS writes — if putIfAbsent returns true, the write is ACKED (the replica received it too, in sync mode).
     for (let i = 0; i < N; i++) {
-      expect(await primary.runs.putIfAbsent(`${SEED}:claim:${i}:tool:t`, { w: 'pre-failover', i })).toBe(true);
+      await born(primary, `${SEED}:claim:${i}`);
+      const first = { w: 'pre-failover', i };
+      expect(await decide(primary, `${SEED}:claim:${i}`, first), 'the first writer is given its own value').toEqual(first);
     }
 
     // 2) Kill the primary INSTANTLY (SIGKILL — no chance to flush/checkpoint; a real failure).
@@ -85,7 +96,7 @@ describe.skipIf(!RUN)('REAL failover: primary kill → replica promote → is CA
     try {
       for (let i = 0; ; i++) {
         try {
-          await promoted.runs.put(`${SEED}:promote-probe`, { ok: true }); // is it writable?
+          await born(promoted, `${SEED}:promote-probe`); // is it writable?
           break;
         } catch (e) {
           if (i >= 60) throw e;
@@ -97,26 +108,27 @@ describe.skipIf(!RUN)('REAL failover: primary kill → replica promote → is CA
       // (Under asynchronous replication, loss would be observed here — proof of the README's sync precondition.)
       let survived = 0;
       for (let i = 0; i < N; i++) {
-        if ((await promoted.runs.get(`${SEED}:claim:${i}:tool:t`)) !== undefined) survived++;
+        // A decision that survived is given back in place of the value this call offers.
+        if (JSON.stringify(await decide(promoted, `${SEED}:claim:${i}`, 'probe')) !== JSON.stringify('probe')) survived++;
       }
       expect(survived).toBe(N);
 
       // (b) EXACTLY-ONCE continues: claims won before the failover cannot be won again on the new primary.
       for (let i = 0; i < N; i++) {
-        expect(await promoted.runs.putIfAbsent(`${SEED}:claim:${i}:tool:t`, { w: 'post-failover' })).toBe(false);
+        expect(await decide(promoted, `${SEED}:claim:${i}`, { w: 'post-failover' })).toMatchObject({ w: 'pre-failover' });
       }
-      expect(await promoted.runs.get(`${SEED}:claim:0:tool:t`)).toMatchObject({ w: 'pre-failover' }); // value preserved
+      expect(await decide(promoted, `${SEED}:claim:0`, 'again')).toMatchObject({ w: 'pre-failover' }); // value preserved
 
       // (c) ATOMICITY on the promoted node: two SEPARATE pools racing a fresh CAS → exactly one winner (10 rounds).
       const second = new PostgresStorage({ connectionString: REPLICA_URL });
       try {
         for (let round = 0; round < 10; round++) {
-          const key = `${SEED}:post:${round}:tool:t`;
-          const results = await Promise.all([
-            promoted.runs.putIfAbsent(key, { w: 'a' }),
-            second.runs.putIfAbsent(key, { w: 'b' }),
-          ]);
-          expect(results.filter(Boolean).length).toBe(1);
+          const key = `${SEED}:post:${round}`;
+          await born(promoted, key);
+          const results = await Promise.all([decide(promoted, key, { w: 'a' }), decide(second, key, { w: 'b' })]);
+          // One decision is stored, and both writers are given it: exactly one winner.
+          expect(results[0]).toEqual(results[1]);
+          expect(['a', 'b']).toContain((results[0] as { w: string }).w);
         }
       } finally {
         await second.close();

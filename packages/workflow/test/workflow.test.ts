@@ -1,18 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import { workflow, step } from '../src/index.js';
 
-// A tiny JournalLike with no package dependency (in reality, @gnldev/durable's journal is provided).
-function memJournal() {
-  const m = new Map<string, unknown>();
-  return {
-    async get<T>(k: string): Promise<T | undefined> {
-      return m.has(k) ? (structuredClone(m.get(k)) as T) : undefined;
-    },
-    async put(k: string, v: unknown): Promise<void> {
-      m.set(k, structuredClone(v));
-    },
-  };
-}
+import { InMemoryJournal } from '../../durable/src/index.js';
+
+// The store-made journal: every step output is a row of the store's workflow domain.
+const memJournal = () => new InMemoryJournal();
 
 describe('@gnldev/workflow — durable steps', () => {
   it('sequential: a completed step does not run again after a crash (exactly-once)', async () => {

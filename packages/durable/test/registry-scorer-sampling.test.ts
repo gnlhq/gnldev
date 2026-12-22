@@ -3,6 +3,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { createGnl } from '../src/registry.js';
+import { readScoreMemos } from './fixtures/network-records.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
 function mkGnl(journal: InMemoryJournal, rate: number, scorerRuns: { n: number }) {
@@ -27,7 +28,7 @@ describe('registry: scorer sampling (P1.2)', () => {
     const r1: any = await gnl.run('a', { runId: 'r-zero-1', prompt: 'x' });
     expect(r1.scores).toBeUndefined();
     expect(scorerRuns.n).toBe(0);
-    expect(await journal.get('r-zero-1:proc:eval:len')).toBeUndefined();
+    expect(await readScoreMemos(journal, 'r-zero-1')).toEqual([]);
 
     // different runId, same outcome (rate 0 always skips regardless of runId)
     const r2: any = await gnl.run('a', { runId: 'r-zero-2', prompt: 'x' });

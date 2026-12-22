@@ -6,20 +6,29 @@
 //   T4 (door)      B is a createRestApi server, built and never called.
 // T0, T2, T3, T4 run on Postgres; T1 runs on Sqlite, libSQL, Postgres, MySQL and MongoDB.
 //   T1d (MongoDB)  A is killed inside the transaction of its tool call's claim.
+// Where A dies is controlled: the test kills A once its tool call's claim is `running` and names A (inside the
+// tool), except for the drain scenario (A leaves by itself) and T1d (A dies in the claim's own transaction).
 // Pass: B continues the run — its execution record is held by someone other than A (running) or has been
 // given back by B (parked) — within 15 s, and B reaches the ending that is right for where A died
 // (`expectRightEnding`): the tool's body ran exactly once, or nobody can tell and a human is asked.
 // K1_START=1: the B process calls `start()` on its root registry when the registry has one.
 import { describe, it, expect, afterAll } from 'vitest';
+import { scopeOf } from '../../dist/store-scope.js';
+
+/** The executor's records on the store (the dist build the child processes use), as plain objects. */
+const execRecordsOf = async (journal: object) => {
+  const sc = await scopeOf(journal, 'k1-takeover');
+  return (await sc.store.reads.readExecutions({ via: sc.at.via })).map((r) => ({ runId: r.runId, status: r.execStatus as string, owner: (r.holderProcessId ?? r.lastHolder) ?? undefined }));
+};
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdtempSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, existsSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { kinds, freshDatabase, openStore, type Conn, type Kind } from './stores.js';
 import { distMods } from './dist-mods.js';
-import { createGnl, mintCallId } from '@gnldev/durable';
+import { createGnl, readRunOutcome, readRunEvents, withOrg } from '@gnldev/durable';
 import { streamingModel } from '../detached/models.js';
 import { tool } from 'ai';
 import { z } from 'zod';
@@ -68,57 +77,84 @@ const SCENARIOS = [
   { name: 'T4 door: B is a createRestApi server that served nothing', kinds: ['postgres'], a: {}, b: { server: true } },
 ] as const;
 
-/** The run's `outcome` records, in whichever organization's keys the run lives. */
-async function outcomes(conn: Conn, runId: string): Promise<Array<[string, string]>> {
+/** The journal a run is read through: the organization's own view for a run that lives in one, the root's otherwise. */
+const viewOf = (storage: any, org?: string): any => (org ? withOrg(storage.runs, org) : storage.runs);
+
+/** The run's ending as the store holds it (one row per run), read in `org`'s view or the root's; undefined while it has none. */
+async function outcomeOf(conn: Conn, runId: string, org?: string): Promise<any> {
   const storage = openStore(distMods, conn);
-  try {
-    const keys = (await storage.runs.listKeys('')).filter((k: string) => k.endsWith(`${runId}:outcome`));
-    return await Promise.all(keys.map(async (k: string) => [k, JSON.stringify(await storage.runs.get(k))] as [string, string]));
-  } finally { await storage.close(); }
+  try { return await readRunOutcome(viewOf(storage, org) as never, runId).catch(() => undefined); } finally { await storage.close(); }
+}
+
+/** The run's one tool call as the store's row holds it (its state and the process that holds it), or undefined. */
+async function claimOf(storage: any, runId: string, org?: string): Promise<any> {
+  const sc = await scopeOf(viewOf(storage, org), 'k1-takeover');
+  return (await sc.store.toolCalls.listRunCalls({ ...sc.at, runId } as never))[0];
 }
 
 /** B's decision: the run's `outcome` row once it says `completed` or B has parked the run; 20 s to reach either. */
-async function bDecided(conn: Conn, dir: string, runId: string): Promise<Array<[string, string]>> {
-  let rows: Array<[string, string]> = [];
+async function bDecided(conn: Conn, dir: string, runId: string, org?: string): Promise<any> {
+  let outcome: any;
   for (let i = 0; i < 200; i++) {
-    rows = await outcomes(conn, runId);
-    if (rows.some(([, v]) => v.includes('"completed"')) || lastExec(dir, runId) === 'parked') break;
+    outcome = await outcomeOf(conn, runId, org);
+    if (outcome?.status === 'completed' || lastExec(dir, runId) === 'parked') break;
     await sleep(100);
   }
-  return rows;
+  return outcome;
 }
 const lastExec = (dir: string, runId: string) => read(join(dir, 'B.log')).trim().split('\n').filter((l) => l.includes(' exec ') && l.includes(runId)).pop()?.split(' ')[3];
 
+/** Waits (20 s) until A's tool call's claim is `running` and names A: A is inside the tool, its effect may have landed. */
+async function waitClaimedByA(storage: any, runId: string, aOwner: string, org?: string): Promise<void> {
+  for (let i = 0; i < 400; i++) {
+    const c = await claimOf(storage, runId, org);
+    if (c?.state === 'running' && c?.processId === aOwner) return;
+    await sleep(50);
+  }
+  throw new Error(`timeout waiting for A's claim on ${runId}`);
+}
+
+/** Waits (10 s) until A's tool body has appended `effect A`: the claim turns `running` a moment before the body starts. */
+async function waitEffectA(dir: string): Promise<void> {
+  for (let i = 0; i < 500; i++) {
+    if (read(join(dir, 'effects')).split('\n').includes('effect A')) return;
+    await sleep(20);
+  }
+  throw new Error(`timeout waiting for \`effect A\` in ${dir}/effects`);
+}
+
 /**
- * THE ENDING THAT IS RIGHT FOR WHERE A DIED, as T1b's, read from what the run left (the kill moment is not
- * controlled). `effects` is every body that started, in either process:
- *   - completed: the body ran exactly once — B's, or A's when A settled the call before it died;
- *   - not completed: B gave the record back because the call is in doubt — the claim is A's and still
- *     `running`, the ending asks a human (side_effect_retry_blocked), and B ran no body.
+ * THE ENDING THAT IS RIGHT FOR WHERE A DIED, read from what the run left. `effects` is every body that
+ * started, in either process. `arm` is the arm the scenario's kill places the run in; `undefined` accepts either:
+ *   - 'completed': the body ran exactly once — B's, or A's when A settled the call before it died;
+ *   - 'in-doubt': A died inside the tool, so B gave the record back because nobody can tell whether the effect
+ *     happened — the claim is A's and still `running`, the run waits on the outcome question (`waiting-outcome`,
+ *     outcome_unknown), and B ran no body (the only effect is A's).
  * Nothing else passes: a record B holds and never moves, a failure, a body run twice.
  */
-async function expectRightEnding(conn: Conn, dir: string, runId: string, aOwner: string, name: string, rows: Array<[string, string]>) {
+async function expectRightEnding(conn: Conn, dir: string, runId: string, aOwner: string, name: string, outcome: any, arm?: 'completed' | 'in-doubt', org?: string) {
   const storage = openStore(distMods, conn);
   try {
-    const prefix = rows[0]![0].slice(0, -`${runId}:outcome`.length);
-    const claim: any = await storage.runs.get(`${prefix}${runId}:tool:${mintCallId('call-1', runId, 0, 0)}`);
-    const completed = rows.some(([, v]) => v.includes('"completed"'));
+    const claim: any = await claimOf(storage, runId, org);
+    expect(claim, 'the run has its tool call row').toBeDefined();
+    const completed = outcome?.status === 'completed';
     // The outcome row is written a moment before the run's last status event.
-    let ending = await lastStatus(storage, `${prefix}${runId}`);
-    for (let i = 0; completed && ending?.state !== 'completed' && i < 50; i++) { await sleep(100); ending = await lastStatus(storage, `${prefix}${runId}`); }
+    let ending = await lastStatus(viewOf(storage, org), runId);
+    for (let i = 0; completed && ending?.state !== 'completed' && i < 50; i++) { await sleep(100); ending = await lastStatus(viewOf(storage, org), runId); }
     const effects = read(join(dir, 'effects')).trim().split('\n').filter(Boolean);
-    console.log(`[k1] ${name}: completed=${completed} last exec=${lastExec(dir, runId)} claim=${claim?.status} ending=${ending?.state} code=${ending?.error?.code} effects=${JSON.stringify(effects)}`);
+    console.log(`[k1] ${name}: completed=${completed} last exec=${lastExec(dir, runId)} claim=${claim?.state} ending=${ending?.state} code=${ending?.error?.code} effects=${JSON.stringify(effects)}`);
+    if (arm) expect(completed ? 'completed' : 'in-doubt').toBe(arm);
     if (completed) {
-      expect(claim?.status).toBe('succeeded');
+      expect(claim?.state).toBe('succeeded');
       expect(ending?.state).toBe('completed');
       expect(effects.length).toBe(1);
     } else {
       expect(lastExec(dir, runId)).toBe('parked');
-      expect(claim?.status).toBe('running');
-      expect(claim?.proc).toBe(aOwner);
-      expect(ending?.state).toBe('waiting-approval');
-      expect(ending?.error?.code).toBe('side_effect_retry_blocked');
-      expect(effects.filter((l) => l === 'effect B')).toEqual([]);
+      expect(claim?.state).toBe('running');
+      expect(claim?.processId).toBe(aOwner);
+      expect(ending?.state).toBe('waiting-outcome');
+      expect(ending?.error?.code).toBe('outcome_unknown');
+      expect(effects).toEqual(['effect A']);
     }
   } finally { await storage.close(); }
 }
@@ -131,28 +167,40 @@ for (const kind of kinds()) {
         ends.push(() => fresh.dispose());
         const conn = fresh.conn;
         const dir = mkdtempSync(join(tmpdir(), 'k1t-'));
+        ends.push(() => rmSync(dir, { recursive: true, force: true })); // runs after the processes' kills (ends run in reverse)
         const runId = `k1-${Math.random().toString(36).slice(2, 8)}`;
         // B first (built, idle), so the A run is born while B already exists.
         const B = proc({ role: 'B', conn, runId, dir, start: START, ...sc.b });
         await waitFile(join(dir, 'B.pid'));
         await sleep(1500);
+        // The watcher's own connection, opened and read once BEFORE A starts: its first read takes seconds (the store's lazy open),
+        // longer than A's tool call stays `running`.
+        const watch = openStore(distMods, conn);
+        ends.push(() => watch.close());
+        await claimOf(watch, runId, (sc.a as any).org);
         const A = proc({ role: 'A', conn, runId, dir, ...sc.a });
         await waitFile(join(dir, 'a.owner'));
         const aOwner = read(join(dir, 'a.owner'));
         if ((sc.b as any).trigger) writeFileSync(join(dir, 'trigger'), '1');
         const t0 = Date.now();
         if ((sc.a as any).drain) writeFileSync(join(dir, 'drain'), '1');
-        else A.kill('SIGKILL');
+        else {
+          await waitClaimedByA(watch, runId, aOwner, (sc.a as any).org);
+          await waitEffectA(dir); // the claim shows before the body appends its effect; killing earlier leaves effects=[]
+          A.kill('SIGKILL');
+        }
         const ms = await takenOverWithin(dir, runId, aOwner, t0, 15_000);
         console.log(`[k1] ${kind} ${sc.name}: taken over after ${ms} ms (start=${START}) dir=${dir}\n  B.err=${(B as any).err().slice(0, 300)}\n  A.err=${(A as any).err().slice(0, 300)}`);
         expect(ms).toBeGreaterThanOrEqual(0);
         // The run is continued by B: to its end, in its own organization's keys (never the root's) — or, when A
         // died inside a tool call whose result nobody can tell, given back by B (parked: the call is in doubt,
         // and only an answer can move it). Either way B decided; a record B holds and never moves fails here.
-        const rows = await bDecided(conn, dir, runId);
-        expect(rows.length).toBe(1);
-        await expectRightEnding(conn, dir, runId, aOwner, `${kind} ${sc.name}`, rows);
-        if ((sc.a as any).org) expect(rows[0]![0].startsWith(`org:${(sc.a as any).org}:`) || rows[0]![0].includes(`${(sc.a as any).org}`)).toBe(true);
+        const org = (sc.a as any).org as string | undefined;
+        const outcome = await bDecided(conn, dir, runId, org);
+        expect(outcome, 'the run has its ending row').toBeDefined();
+        await expectRightEnding(conn, dir, runId, aOwner, `${kind} ${sc.name}`, outcome, (sc.a as any).drain ? undefined : 'in-doubt', org);
+        // ... in its own organization's rows, never the root's.
+        if (org) expect(await outcomeOf(conn, runId, undefined)).toBeUndefined();
       }, 90_000);
     }
   });
@@ -170,6 +218,7 @@ describe.skipIf(!kinds().includes('mongo'))('k1 takeover of a process killed ins
     ends.push(() => fresh.dispose());
     const conn = fresh.conn;
     const dir = mkdtempSync(join(tmpdir(), 'k1t-'));
+    ends.push(() => rmSync(dir, { recursive: true, force: true })); // runs after the processes' kills (ends run in reverse)
     const runId = `k1-${Math.random().toString(36).slice(2, 8)}`;
     const B = proc({ role: 'B', conn, runId, dir });
     await waitFile(join(dir, 'B.pid'));
@@ -179,11 +228,11 @@ describe.skipIf(!kinds().includes('mongo'))('k1 takeover of a process killed ins
     const aOwner = read(join(dir, 'a.owner'));
     for (let i = 0; i < 400 && A.exitCode === null && A.signalCode === null; i++) await sleep(50);
     expect(A.signalCode).toBe('SIGKILL');
-    const rows = await bDecided(conn, dir, runId);
-    console.log(`[k1] T1d: outcome ${JSON.stringify(rows.map(([, v]) => v))} B.err=${(B as any).err().slice(-300)}`);
-    expect(rows.length).toBe(1);
-    expect(rows[0]![1]).toContain('"completed"');
-    await expectRightEnding(conn, dir, runId, aOwner, 'mongo T1d', rows);
+    const outcome = await bDecided(conn, dir, runId);
+    console.log(`[k1] T1d: outcome ${JSON.stringify(outcome)} B.err=${(B as any).err().slice(-300)}`);
+    expect(outcome, 'the run has its ending row').toBeDefined();
+    expect(outcome.status).toBe('completed');
+    await expectRightEnding(conn, dir, runId, aOwner, 'mongo T1d', outcome, 'completed');
     expect(read(join(dir, 'effects')).trim()).toBe('effect B');
   }, 120_000);
 });
@@ -195,15 +244,15 @@ describe.skipIf(!kinds().includes('mongo'))('k1 takeover of a process killed ins
 // as its execution record is `running`, and its tool (1.5 s in A) may or may not have claimed its call by then.
 //   - killed before the tool's claim → B runs the whole run itself → `completed`.
 //   - killed inside the tool (its claim `running`, naming A) → nobody can tell whether the side effect happened;
-//     B, the crash ladder's reader, must NOT run it again: it parks the run for a human
-//     (`waiting-approval`, side_effect_retry_blocked on that call). Expecting `completed` there would be
+//     B, the crash ladder's reader, must NOT run it again: it parks the run on the outcome question
+//     (`waiting-outcome`, outcome_unknown on that call). Expecting `completed` there would be
 //     expecting the tool to run twice.
 // Measured before this predicate (10 runs, Sqlite): 5 red, every red the second case — record parked by B,
 // ending side_effect_retry_blocked on call-1 whose claim named A. T1c pins the second case deterministically.
-const evKeys = async (storage: any, runId: string) => ((await storage.runs.listKeys(`${runId}:ev:`)) as string[]).sort();
-async function lastStatus(storage: any, runId: string): Promise<any> {
-  const keys = await evKeys(storage, runId);
-  for (let i = keys.length - 1; i >= 0; i--) { const ev: any = await storage.runs.get(keys[i]!); if (ev?.kind === 'status') return ev.data; }
+/** The data of the run's last `status` event, read through the store's event log. */
+async function lastStatus(journal: any, runId: string): Promise<any> {
+  const events = await readRunEvents(journal, runId, 0, 100_000);
+  for (let i = events.length - 1; i >= 0; i--) if (events[i]!.kind === 'status') return events[i]!.data;
   return undefined;
 }
 
@@ -213,6 +262,7 @@ async function oneProcessTakeover(killWhen: (storage: any, runId: string, aOwner
   ends.push(() => fresh.dispose());
   const conn = fresh.conn;
   const dir = mkdtempSync(join(tmpdir(), 'k1t-'));
+  ends.push(() => rmSync(dir, { recursive: true, force: true })); // runs after the processes' kills (ends run in reverse)
   const runId = `k1-${Math.random().toString(36).slice(2, 8)}`;
   const storage = openStore(distMods, conn);
   ends.push(() => storage.close());
@@ -228,27 +278,25 @@ async function oneProcessTakeover(killWhen: (storage: any, runId: string, aOwner
   // The call's claim as A left it: `running` and naming A means A died inside the tool.
   A.kill('SIGKILL');
   await sleep(50);
-  const claim: any = await storage.runs.get(`${runId}:tool:${mintCallId('call-1', runId, 0, 0)}`);
-  const diedInTool = claim?.status === 'running' && claim?.proc === aOwner;
+  const claim: any = await claimOf(storage, runId);
+  const diedInTool = claim?.state === 'running' && claim?.processId === aOwner;
   let heldByOther = false;
   let exec: any;
   let outcome: any;
   for (let i = 0; i < 200; i++) {
-    for (const k of await storage.runs.listKeys('__exec__')) {
-      const rec: any = await storage.runs.get(k);
-      if (k.includes(runId)) exec = rec;
-      if (k.includes(runId) && rec?.owner !== aOwner && (rec?.status === 'running' || rec?.status === 'parked')) heldByOther = true;
+    for (const rec of await execRecordsOf(storage.runs)) {
+      if (rec.runId === runId) exec = rec;
+      if (rec.runId === runId && rec.owner !== aOwner && (rec.status === 'running' || rec.status === 'parked')) heldByOther = true;
     }
-    const rows = (await storage.runs.listKeys('')).filter((k: string) => k.endsWith(`${runId}:outcome`));
-    expect(rows.length).toBeLessThanOrEqual(1);
-    outcome = rows[0] ? await storage.runs.get(rows[0]) : undefined;
+    // The run's ending is the store's (one row per run): read through the store, not a `<run>:outcome` journal key.
+    outcome = await readRunOutcome(storage.runs as never, runId).catch(() => undefined);
     if (outcome?.status === 'completed') break;
     if (exec?.status === 'parked' && exec.owner !== aOwner) break;
     await sleep(100);
   }
   // A's body counted where it ran: the claim read above may already be B's, when the read comes late.
   const aRan = read(join(dir, 'effects')).split('\n').filter(Boolean).length;
-  return { aOwner, claim: claim?.status as string | undefined, diedInTool, heldByOther, exec, outcome, ending: await lastStatus(storage, runId), aRan, bRan };
+  return { aOwner, claim: claim?.state as string | undefined, diedInTool, heldByOther, exec, outcome, ending: await lastStatus(storage.runs, runId), aRan, bRan };
 }
 
 describe.skipIf(!kinds().includes('sqlite'))('k1 takeover by this very process — sqlite', () => {
@@ -263,23 +311,24 @@ describe.skipIf(!kinds().includes('sqlite'))('k1 takeover by this very process �
     } else {
       expect(r.exec?.status).toBe('parked');
       expect(r.exec?.owner).not.toBe(r.aOwner);
-      expect(r.ending?.state).toBe('waiting-approval');
-      expect(r.ending?.error?.code).toBe('side_effect_retry_blocked');
+      expect(r.ending?.state).toBe('waiting-outcome');
+      expect(r.ending?.error?.code).toBe('outcome_unknown');
       expect(r.bRan).toBe(0);
     }
   }, 90_000);
 
-  it('T1c A6: A killed INSIDE its tool — B takes the run over and parks it for a human, never runs the tool again', async () => {
+  it('T1c A6: A killed INSIDE its tool — B takes the run over and parks it on the outcome question, never runs the tool again', async () => {
     const r = await oneProcessTakeover(async (storage, runId, aOwner) => {
-      const c: any = await storage.runs.get(`${runId}:tool:${mintCallId('call-1', runId, 0, 0)}`);
-      return c?.status === 'running' && c?.proc === aOwner;
+      const c: any = await claimOf(storage, runId);
+      return c?.state === 'running' && c?.processId === aOwner;
     });
     expect(r.diedInTool).toBe(true);
     expect(r.heldByOther).toBe(true);
     expect(r.exec?.status).toBe('parked');
     expect(r.exec?.owner).not.toBe(r.aOwner);
-    expect(r.ending?.state).toBe('waiting-approval');
-    expect(r.ending?.error?.code).toBe('side_effect_retry_blocked');
+    // Parked on the outcome question (did the effect happen?), which an approval does not answer.
+    expect(r.ending?.state).toBe('waiting-outcome');
+    expect(r.ending?.error?.code).toBe('outcome_unknown');
     expect(r.outcome?.status).not.toBe('completed');
     expect(r.bRan).toBe(0);
   }, 90_000);

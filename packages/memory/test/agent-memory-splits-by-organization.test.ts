@@ -13,6 +13,7 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage, scopeConfigToOrg, assertMemorySplitsByOrganization, withOrgStorage, requestRefusal } from '@gnldev/durable';
 import { AgentMemory } from '../src/index.js';
+import { messagesOnStore } from './store-rows.js';
 
 const refusal = (fn: () => unknown): { name?: string; code?: string; message: string } | undefined => {
   try { fn(); return undefined; } catch (e) { return e as never; }
@@ -27,8 +28,8 @@ describe('scopeConfigToOrg splits an AgentMemory object', () => {
     expect(scoped.memory).not.toBe(memory);
     expect(scoped.memory.storage).toBe(scoped.storage);
     await scoped.memory.append('T', [{ role: 'user', content: 'ACME-ONLY' }]);
-    expect(JSON.stringify(await withOrgStorage(storage, 'acme').memory!.getMessages('T', { limit: 10 } as never))).toContain('ACME-ONLY');
-    expect(JSON.stringify(await storage.memory!.getMessages('T', { limit: 10 } as never))).not.toContain('ACME-ONLY');
+    expect(JSON.stringify(await messagesOnStore(withOrgStorage(storage, 'acme'), 'T'))).toContain('ACME-ONLY');
+    expect(JSON.stringify(await messagesOnStore(storage, 'T'))).not.toContain('ACME-ONLY');
     // recentN survived the rebuild: 5 messages in, 3 out.
     for (let i = 0; i < 4; i++) await scoped.memory.append('T', [{ role: 'user', content: `m${i}` }]);
     expect(await scoped.memory.getMessages('T')).toHaveLength(3);

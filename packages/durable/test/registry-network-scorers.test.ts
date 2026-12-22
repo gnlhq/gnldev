@@ -4,7 +4,9 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { createGnl } from '../src/registry.js';
+import { readScoreMemos } from './fixtures/network-records.js';
 import { mintCallId } from '../src/call-identity.js';
+import { readStepRecord, readToolEntry } from './store-seed.js';
 import { createMockModel, toolCallResult, finalTextResult, countToolResults } from './mock.js';
 
 describe('registry: runtime scorers (C4)', () => {
@@ -24,8 +26,8 @@ describe('registry: runtime scorers (C4)', () => {
     const r1: any = await gnl.run('a', { runId: 'sc-1', prompt: 'x' });
     expect(r1.scores.len.score).toBe('final answer'.length);
     expect(scorerRuns).toBe(1);
-    // journal-memoized: same key schema as scoreRun
-    expect(await journal.get('sc-1:proc:eval:len')).toEqual({ v: { score: 12 }, basis: expect.any(String) });
+    // memoized on the store as the run's score memo (the one scoreRun reads)
+    expect(await readScoreMemos(journal, 'sc-1')).toEqual([{ scorer: 'len', v: { score: 12 } }]);
 
     const r2: any = await gnl.run('a', { runId: 'sc-1', prompt: 'x' }); // replay
     expect(r2.scores.len.score).toBe(12);
@@ -64,9 +66,9 @@ describe('registry: first-class agent network (C5)', () => {
     expect(r1.text).toBe('Report ready.');
     expect(subCalls.n).toBe(1);
     // Nested run in its own journal namespace, scoped to the parent: agent:<parentRunId>:<toolCallId>
-    expect(await journal.get(`agent:net-1:${cid}:model:0`)).toBeDefined();
+    expect(await readStepRecord(journal, `agent:net-1:${cid}`, 0)).toBeDefined();
     // Parent's tool record memoized the handoff output
-    const toolRec: any = await journal.get(`net-1:tool:${cid}`);
+    const toolRec: any = await readToolEntry(journal, 'net-1', `net-1:tool:${cid}`);
     expect(toolRec?.status).toBe('succeeded');
     expect(toolRec?.output?.text).toBe('RESEARCH RESULT');
 

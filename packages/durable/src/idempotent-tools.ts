@@ -15,6 +15,7 @@
 // `ctx.blockedAsSentinel` is unset). The happy-path dedup + cross-run single-execution work fully;
 // crash-recovery / approval gating still require `runDurable`. This layer gives you "the same argument
 // never runs twice", not full durability.
+import { scopeOf } from './store-scope.js';
 import { durableTool } from './durable-tool.js';
 import { runKeys, assertJournalGuarantees, type Journal } from './journal.js';
 import { identityOf, runIdentity, toolContextFor, UNKNOWN, type Caller } from './run-identity.js';
@@ -102,9 +103,8 @@ export function withIdempotency<T extends ToolSet>(tools: T, opts: WithIdempoten
  * network blip on order o-1 wrote `{status:'failed'}` under a GLOBAL key and every future attempt, in
  * any run, forever, was refused. The error suggested `approvals[<toolCallId>] = true` — unreachable
  * here: `withIdempotency` runs outside runDurable and has no approvals channel, and the toolCallId in
- * the message is a new one each time. The only documented escape was
- * `journal.deletePrefix('xrun:')`, which discards every cross-run dedup record in the journal to fix
- * one of them.
+ * the message is a new one each time. The only documented escape was to discard every cross-run dedup
+ * record (`purgeCrossRunClaims` today) to fix one of them.
  *
  * This releases exactly one, and only when it FAILED. A succeeded claim is refused rather than
  * released: that record is the exactly-once guarantee itself, and a helper that could delete it would
@@ -138,24 +138,40 @@ export async function releaseFailedClaim(
   const claimKey = opts.threadId !== undefined
     ? runKeys.toolThread(opts.threadId, opts.toolName, hash)
     : runKeys.toolCrossRun(opts.toolName, hash);
-  const rec = await journal.get<{ status?: string }>(claimKey);
-  if (rec === undefined) {
-    // `false` on its own is overloaded: "nothing was ever claimed" and "you looked in the wrong place"
-    // produce the identical silent answer, and three ordinary mistakes land here — releasing against
-    // the ROOT journal when the tools ran org-scoped, releasing a `window: 'run'` claim (whose key
-    // carries the runId and is not this one), and omitting the `key` function the tools were built
-    // with (which changes the hash). In all three the operator concludes there was no claim and stops
-    // looking, while the run stays blocked.
-    //
-    // The key that was looked for is printed, because seeing `xrun:args-charge-<hash>` is what tells
-    // them which of the three it was. Sibling claims for the same tool are listed: "this tool has claims, none with these arguments" is a different problem from "this
-    // tool has none", and only one of them is about the arguments.
-    const siblings = (await journal.listKeys(`xrun:args-${opts.toolName}-`).catch(() => [] as string[]))
-      .filter((k) => k !== claimKey).slice(0, 5);
+  // The claim is the window's row on the store (B4 S4, W27): released by the store in one transaction, only when it is
+  // `failed` as read — a compare and a write in one operation, never a read then a delete.
+  const s = await scopeOf(journal, 'releaseFailedClaim');
+  const scopeKind = opts.threadId !== undefined ? 'thread' as const : 'org' as const;
+  // What the operator's decision is about: the row as read here. A row that is not `failed` is refused as it reads.
+  const seen = await s.store.toolCalls.readWindow({ ...s.at, key: { scopeKind, scopeId: opts.threadId ?? '', toolName: opts.toolName, digest: hash } });
+  if (seen !== undefined && seen.state !== 'failed') {
+    throw new Error(
+      `@gnldev/durable: refusing to release '${opts.toolName}' (${claimKey}) — its claim is '${seen.state}', not 'failed'. ` +
+      'Releasing a succeeded claim would let the side effect run a second time.',
+    );
+  }
+  const out = await s.store.toolCalls.releaseFailedWindow({
+    ...s.at, scopeKind, scopeId: opts.threadId ?? '', toolName: opts.toolName, digest: hash, releasedAt: Date.now(),
+  });
+  // Read as `failed`, and no longer that row at the release: it moved meanwhile (a retry settled it).
+  if (seen !== undefined && out.outcome !== 'released') {
+    throw new Error(
+      `@gnldev/durable: '${opts.toolName}' (${claimKey}) changed while it was being released — it is no ` +
+      'longer the failed record that was read. Re-read it before releasing again; releasing blindly here ' +
+      'would discard the outcome of whatever ran in the meantime.',
+    );
+  }
+  if (out.outcome === 'absent') {
+    // `false` on its own is overloaded: "nothing was ever claimed" and "you looked in the wrong place" produce the
+    // identical silent answer — releasing against the ROOT journal when the tools ran org-scoped, releasing a
+    // `window: 'run'` claim, and omitting the `key` function the tools were built with. The key that was looked for is
+    // printed, and sibling claims for the same tool are listed: "this tool has claims, none with these arguments" is a
+    // different problem from "this tool has none".
+    const siblings = out.siblings.slice(0, 5);
     console.warn(
       `@gnldev/durable: releaseFailedClaim found no claim at '${claimKey}' — nothing was released. ` +
       (siblings.length
-        ? `This tool DOES have ${siblings.length === 5 ? '5+' : siblings.length} other claim(s) ` +
+        ? `This tool DOES have ${out.more || siblings.length === 5 ? '5+' : siblings.length} other claim(s) ` +
           `(${siblings.join(', ')}), so the arguments or the \`key\` function may not match the ones ` +
           'the claim was made with.'
         : 'This tool has no cross-run claims at all in this journal — check that you are using the same ' +
@@ -164,18 +180,13 @@ export async function releaseFailedClaim(
     );
     return false; // nothing claimed — releasing is a no-op, not an error
   }
-  if (rec?.status !== 'failed') {
+  if (out.outcome === 'not-failed') {
     throw new Error(
-      `@gnldev/durable: refusing to release '${opts.toolName}' (${claimKey}) — its claim is '${rec?.status}', not 'failed'. ` +
+      `@gnldev/durable: refusing to release '${opts.toolName}' (${claimKey}) — its claim is '${out.state}', not 'failed'. ` +
       'Releasing a succeeded claim would let the side effect run a second time.',
     );
   }
-  // A tombstone rather than a deletion. durable-tool does not recognise this status, so the next call
-  // executes — which is the point — and the record stays as a trace of who unblocked what. Deleting
-  // after the CAS would reopen a smaller version of the same window for no benefit.
-  const released = { status: 'released', previous: 'failed', releasedAt: Date.now(), toolName: opts.toolName };
-  const won = await journal.putIfMatch(claimKey, rec, released);
-  if (!won) {
+  if (out.outcome === 'changed') {
     throw new Error(
       `@gnldev/durable: '${opts.toolName}' (${claimKey}) changed while it was being released — it is no ` +
       'longer the failed record that was read. Re-read it before releasing again; releasing blindly here ' +

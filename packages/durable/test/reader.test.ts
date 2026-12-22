@@ -1,16 +1,16 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage } from '../src/in-memory-storage.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
+import { seedModelStep, seedToolCall } from './store-seed.js';
 import type { RunJournal } from '../src/storage.js';
 
 async function seed(j: RunJournal): Promise<void> {
-  // run "order-1": 2 model steps + 1 successful tool
-  await j.put('order-1:model:0', { content: [], finishReason: 'tool-calls' });
-  await j.put('order-1:tool:call-a', { status: 'succeeded', output: { ok: true } });
-  await j.put('order-1:model:1', { content: [], finishReason: 'stop' });
+  // run "order-1": 2 model steps + 1 successful tool (written through the store, in this order)
+  const epoch = await seedModelStep(j, 'order-1', { content: [], finishReason: 'tool-calls' }, { end: 'none' }); // the run stays open for its call: a run that ended takes no claim
+  await seedToolCall(j, 'order-1', epoch, 'call-a', { ok: true });
+  await seedModelStep(j, 'order-1', { content: [], finishReason: 'stop' }, { step: 1 });
   // run "chat:t0" (runId contains a COLON): 1 model + 1 suspended tool
-  await j.put('chat:t0:model:0', { content: [] });
-  await j.put('chat:t0:tool:call-b', { status: 'suspended', output: {} });
+  await seedModelStep(j, 'chat:t0', { content: [] }, { end: 'suspended' });
 }
 
 describe.each([

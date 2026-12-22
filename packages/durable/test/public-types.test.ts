@@ -227,8 +227,9 @@ export async function main() {
 const reportShape: Same<EraseReport, {
   journalRows: number; workRecords: number; memoryThreads: number; workingMemory: number;
   unreachedThreads: string[]; byEraser: Record<string, number>;
+  keptCrossRunCalls?: number; erasureId?: string;
 }> = true;
-const optionKeys: Same<keyof EraseOptions, 'orgId' | 'erasers' | 'memory'> = true;
+const optionKeys: Same<keyof EraseOptions, 'orgId' | 'erasers' | 'memory' | 'deleteCrossRunCalls'> = true;
 const eraserReturns: Same<ReturnType<SubjectEraser['erase']>, Promise<number>> = true;
 const eraserOwner: Same<Parameters<SubjectEraser['erase']>[0], { resourceId: string; orgId?: string }> = true;
 const reportNotAny: IsAny<EraseReport> = false;

@@ -1,8 +1,9 @@
 // child process for U6: phase 'crash' kills itself inside a tool body; phase 'retry' reopens the same store and re-sends the same turn.
+// Durable comes from the built package, as AgentMemory's own import of it does: a store made by another module copy is refused.
 import { stepCountIs } from 'ai';
 import { z } from 'zod';
-import { createGnl } from '../../src/registry.js';
-import { SqliteStorage } from '../../src/sqlite-storage.js';
+import { createGnl } from '@gnldev/durable';
+import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { AgentMemory } from '../../../memory/src/index.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from '../mock.js';
 

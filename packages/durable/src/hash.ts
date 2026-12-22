@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { types as utilTypes } from 'node:util';
 
 /**
  * The NUL that opens every tag, and the SOURCE of the escaping rule below.
@@ -27,6 +28,9 @@ const NUL = '\u0000';
  * both the discriminator and the payload — no key-order question arises.
  */
 const TAG = `${NUL}gnl:`;
+
+/** The tag as it reads inside serialised JSON (the NUL is written `\u0000`). */
+const TAG_IN_JSON = JSON.stringify(TAG).slice(1, -1);
 
 /** One-key wrapper: `{"\u0000gnl:Date": "2020-01-01T00:00:00.000Z"}`. */
 function tagged(type: string, payload: unknown): Record<string, unknown> {
@@ -109,7 +113,9 @@ export function stableStringify(value: unknown): string {
  * call and never outlives it, so there is nothing for weak references to collect, and it holds at
  * most one entry per level of nesting.
  */
-type Descent = { open: Set<object>; path: string[] };
+const hasOwn = Object.prototype.hasOwnProperty;
+
+type Descent = { open: Set<object>; path: string[]; diverged?: boolean; seen?: object[] };
 
 /**
  * A cycle can never be hashed — not with a bigger stack, not on a retry, not with fewer arguments.
@@ -159,6 +165,10 @@ function descend(state: Descent, segment: string, value: unknown, key: string): 
  * single-argument shape and two concurrent walks cannot see each other's bookkeeping.
  */
 function sortKeys(value: unknown, key = '', state: Descent = { open: new Set(), path: [] }): unknown {
+  if (typeof value === 'function' || typeof value === 'symbol') { // B122: not plain (decided by `typeof`, which runs nothing)
+    state.diverged = true;
+    state.seen = undefined; // B128.2: judged already, so retain nothing
+  }
   // BigInt first: it is a primitive (`typeof 'bigint'`), never reaches the object branch, and made
   // `JSON.stringify` THROW outright. Serialized as a decimal string, tagged so it can't be confused
   // with the plain string "123".
@@ -187,6 +197,7 @@ function sortKeys(value: unknown, key = '', state: Descent = { open: new Set(), 
     // forgotten. Marked open for the duration of the descent only; see `Descent` for why the unwind
     // is what separates a cycle from a shared reference.
     if (state.open.has(value)) throw circularReference(state.path);
+    state.seen?.push(value); // judged afterwards by `mark` (B123: nothing is added to this frame)
     state.open.add(value);
     try {
       return normalizeObject(value, key, state);
@@ -195,6 +206,56 @@ function sortKeys(value: unknown, key = '', state: Descent = { open: new Set(), 
     }
   }
   return value;
+}
+
+/*
+ * Where this encoding departs from the JSON form (K-7b B103/B111/B113/B120/B121/B122) is decided WITHOUT user code the base does not run:
+ * PLAIN is an ALLOW-LIST by type — `null`, a boolean, a finite number, a string, a plain object, a plain array; everything else (a
+ * function, a symbol, a top-level `undefined`, a Proxy, a class instance, ...) is not.
+ *
+ * The walk only RECORDS each object and array it enters (`Descent.seen`, one push beside the cycle guard) and `argsHash` judges them in a
+ * flat loop afterwards (`mark`). Judging inside the recursion put locals and an inlined helper into every nesting level's frame and lowered
+ * the deepest input the digest completes, cold and warm (B123); a flat loop adds nothing to the frame. A function or symbol
+ * is noted at the top of `sortKeys` by `typeof`, which runs nothing.
+ */
+
+/** The one pass over an object's own enumerable keys: an own `__proto__` key or an own accessor makes it non-plain. */
+function scanKeys(value: object, state: Descent): void {
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    const d = k === '__proto__' ? undefined : Object.getOwnPropertyDescriptor(value, k);
+    if (k === '__proto__' || (d !== undefined && (d.get !== undefined || d.set !== undefined))) {
+      state.diverged = true;
+      return;
+    }
+  }
+}
+
+/**
+ * Everything the allow-list asks of one object or array, after the walk. Nothing here runs user code: `util.types` and `hasOwnProperty` on a non-Proxy
+ * run none, and a Proxy is not asked anything after `isProxy`.
+ *  - a boxed primitive (also from another realm) is a bare `{}` here and its primitive in JSON; a Proxy is not plain;
+ *  - an array is plain only if the reads `map` and `JSON.stringify` make (`map`, `constructor`, `toJSON`) land on the intrinsic;
+ *  - an object only if its prototype is `Object.prototype` or `null`, it has no own `toJSON` of any kind (B121), no own `__proto__` key and no
+ *    own accessor (read from the descriptor in this one pass over the keys).
+ */
+function mark(value: object, state: Descent): void {
+  if (state.diverged) return;
+  if (utilTypes.isProxy(value) || utilTypes.isBoxedPrimitive(value)) {
+    state.diverged = true;
+    return;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (Array.isArray(value)) {
+    if (proto !== Array.prototype || hasOwn.call(value, 'map') || hasOwn.call(value, 'constructor') || hasOwn.call(value, 'toJSON')) state.diverged = true;
+    return;
+  }
+  if ((proto !== Object.prototype && proto !== null) || hasOwn.call(value, 'toJSON')) {
+    state.diverged = true;
+    return;
+  }
+  scanKeys(value, state);
 }
 
 /**
@@ -279,12 +340,14 @@ function normalizeObject(value: object, key: string, state: Descent): unknown {
   // inventing a journal key.
   const toJSON = (value as { toJSON?: unknown }).toJSON;
   if (typeof toJSON === 'function') {
+    state.diverged = true; // a `toJSON` method, read here exactly as often as before (a `Date`'s is tagged above)
+    state.seen = undefined; // B128.2: judged already, so the fresh objects `toJSON` returns are not retained
     return descend(state, '.toJSON()', (toJSON as (k: string) => unknown).call(value, key), key);
   }
   // Arrays are checked after `toJSON` for parity with `JSON.stringify`, which consults `toJSON`
   // first; an array without one — every array in plain JSON — is unaffected.
   if (Array.isArray(value)) {
-    return value.map((item, index) => descend(state, `[${index}]`, item, String(index)));
+    return (value as unknown[]).map((item: unknown, index: number) => descend(state, `[${index}]`, item, String(index)));
   }
   const obj = value as Record<string, unknown>;
   // Sorting on the ESCAPED key keeps ordering deterministic; for every key that does not start
@@ -316,8 +379,8 @@ function normalizeObject(value: object, key: string, state: Descent): unknown {
  * type string...` from `createHash`. Nothing here can break compatibility: every one of these inputs
  * threw before, so no journal record was ever written under them.
  */
-function serializeForHash(args: unknown): string {
-  const serialized = stableStringify(args) as string | undefined;
+function serializeForHash(args: unknown, state?: Descent): string {
+  const serialized = (state ? JSON.stringify(sortKeys(args, '', state)) : stableStringify(args)) as string | undefined;
   if (serialized !== undefined) return serialized;
   if (args === undefined) return `${TAG}undefined`;
   throw new TypeError(
@@ -325,9 +388,82 @@ function serializeForHash(args: unknown): string {
   );
 }
 
-/** Secondary integrity signature of tool arguments (the primary key is toolCallId). */
-export function argsHash(args: unknown): string {
-  return createHash('sha256').update(serializeForHash(args)).digest('hex').slice(0, 16);
+/**
+ * Secondary integrity signature of tool arguments (the primary key is toolCallId).
+ *
+ * `form` (@internal) is told, from the very serialisation this hash is taken of, whether the value is PLAIN: it holds
+ * no tagged type (a Date, Map, Set, RegExp, URL, ...), so its serialised form is its JSON form and two plain values with
+ * the same hash have the same content as a store keeps it. No second pass is made.
+ *
+ * @internal — `form` is an out-parameter between this package's modules, not a host options bag.
+ */
+export function argsHash(args: unknown, form?: { plain?: boolean }): string {
+  const walk: Descent | undefined = form ? { open: new Set(), path: [], seen: [] } : undefined;
+  const serialized = serializeForHash(args, walk);
+  if (walk && args === undefined) { // B128.1: only a top-level `undefined` (no input) is not plain; as a field or element it is dropped / `null` in both forms
+    walk.diverged = true;
+    walk.seen = undefined;
+  }
+  if (walk) {
+    const seen = walk.seen;
+    if (seen !== undefined) for (let i = 0; i < seen.length && walk.diverged !== true; i++) mark(seen[i]!, walk);
+  }
+  if (form) form.plain = walk!.diverged !== true && !serialized.includes(TAG_IN_JSON);
+  return createHash('sha256').update(serialized).digest('hex').slice(0, 16);
+}
+
+/**
+ * B11: `argsHash`'s un-cut sha256 (64 lower-case hex); its first 16 hex ARE `argsHash(args)`. The MCP pins table
+ * holds the full digest (design §7b `mcp_pins`, `PinInput.descriptionHash`).
+ * @internal
+ */
+export function argsHashFull(args: unknown): string {
+  return createHash('sha256').update(serializeForHash(args, undefined)).digest('hex');
+}
+
+/**
+ * The full pin (64 hex) of a summary whose `descriptionHash` is NOT derived from its fields (a hand-made one): the
+ * sha256 of that text. One function for the firewall's pin (`system-store.ts` `pinDigestOf`) and the 0.18 upgrade's
+ * carried pin of such a summary (`store/upgrade/pins-ledger.ts`).
+ * @internal
+ */
+export function handMadePinDigest(descriptionHash: string): string {
+  return createHash('sha256').update(descriptionHash).digest('hex');
+}
+
+/** JSON.stringify's replacer that writes every plain object with its keys sorted (arrays and scalars as they are). */
+function sortedKeys(_key: string, value: unknown): unknown {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
+  const keys = Object.keys(value);
+  let sorted = true;
+  for (let i = 1; i < keys.length && sorted; i++) if (keys[i - 1]! > keys[i]!) sorted = false;
+  // A Proxy is always copied: handing it back would make `JSON.stringify` walk it a second time (K-7b B120). The copy is read
+  // through the same traps, once.
+  if (sorted && !utilTypes.isProxy(value)) return value;
+  // No prototype: a `__proto__` key is then an ordinary own key, kept in the fingerprint like any other (K-7b B109).
+  const out: Record<string, unknown> = Object.create(null);
+  for (const k of keys.sort()) out[k] = (value as Record<string, unknown>)[k];
+  return out;
+}
+
+/**
+ * The fingerprint of a value AS A STORE KEEPS IT: its JSON form (what `JSON.stringify` writes — a `Date` is its ISO
+ * text, a field holding a function is dropped), keys in sorted order. So the same content sent in process and then
+ * through a JSON door (a `Date`, then its ISO string) is the same content. One pass over the value.
+ *
+ * `undefined` for a value with no JSON form (a cycle, a BigInt, a top-level function or `undefined`): it has no
+ * fingerprint, and whatever keeps one simply does not keep it. Used for the "same id, different content" warning of
+ * workflow runs and queue jobs (run-input-warning.ts); an agent run's fingerprint is `rawInputFingerprint`, unchanged.
+ * @internal
+ */
+export function contentFingerprint(value: unknown): string | undefined {
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(value, sortedKeys) as string | undefined;
+  } catch {
+    return undefined;
+  }
+  return json === undefined ? undefined : createHash('sha256').update(json).digest('hex').slice(0, 16);
 }
 
 /**

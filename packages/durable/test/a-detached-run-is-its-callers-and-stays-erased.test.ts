@@ -9,6 +9,7 @@
 // T5  The execution record (`__exec__:…`) is not in the erasure model and outlived the erasure.
 import { describe, it, expect } from 'vitest';
 import { InMemoryStorage, DetachedRuns, streamDurable, admitAgentRun, inMemoryLiveness, eraseSubject, readRunEvents } from '../src/index.js';
+import { execRunIds } from './fixtures/exec-store.js';
 import { streamingModel } from './detached/models.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -71,11 +72,14 @@ describe('an erased run stays erased while it runs', () => {
     await sleep(2_500); // whatever the executor still does, it does now
     // T3: nothing of the run is written back, and no completion notice goes out for it.
     expect(await readRunEvents(journal, 'r-er'), 'events written back after the erasure').toEqual([]);
-    const back = (await journal.listKeys('')).filter((k: string) => k.startsWith('r-er:') || k.includes('secret'));
-    expect(back, 'run keys written back').toEqual([]);
+    const page = await journal.listRuns({ limit: 1000 });
+    const ids = ((Array.isArray(page) ? page : page.items) as Array<{ runId: string }>).map((r) => r.runId);
+    const entries = ((await journal.readRun('r-er')) as Array<{ key: string }>).map((e) => e.key);
+    const back = [...ids, ...entries].filter((k: string) => k.startsWith('r-er') || k.includes('secret'));
+    expect(back, 'run rows or entries written back').toEqual([]);
     expect(hooks.filter((h) => h.startsWith('r-er ')), 'a completion notice for an erased run').toEqual([]);
     // T5: the execution record goes with the run.
-    expect((await journal.listKeys('__exec__:')).filter((k: string) => k.includes('r-er')), 'the execution record outlived the erasure').toEqual([]);
+    expect((await execRunIds(journal)).filter((k: string) => k.includes('r-er')), 'the execution record outlived the erasure').toEqual([]);
     await runs.close();
   });
 });

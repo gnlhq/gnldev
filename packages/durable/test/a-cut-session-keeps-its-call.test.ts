@@ -18,7 +18,7 @@ import { durableTool } from '../src/durable-tool.js';
 import { RunBusyError } from '../src/index.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { procLockKey } from '../src/process-liveness.js';
-import { runKeys } from '../src/journal.js';
+import { callRecordOnStore } from './store-side-rows.js';
 import type { DurableCtx, Journal } from '../src/journal.js';
 
 const PG_URL = process.env.GNL_PG_URL;
@@ -80,7 +80,7 @@ describe.skipIf(!PG_URL)('a live process whose liveness session is cut', () => {
     expect(await lockPid(id), 'its lock is held again').toBeDefined();
     finish.open();
     expect(await a).toEqual({ chargeId: 'ch_1' });
-    expect(await A.runs.get(runKeys.tool(runId, 'c1'))).toMatchObject({ status: 'succeeded', output: { chargeId: 'ch_1' } });
+    expect((await callRecordOnStore(A.runs, runId, 'c1'))?.record).toMatchObject({ status: 'succeeded', output: { chargeId: 'ch_1' } });
   }, 60_000);
 
   it('sibling: a process that is really gone is still taken over — once its lock has been gone for the grace', async () => {

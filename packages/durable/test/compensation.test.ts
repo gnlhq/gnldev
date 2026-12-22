@@ -11,6 +11,8 @@ import { InMemoryJournal } from '../src/journal.js';
 import { runDurable, streamDurable } from '../src/run.js';
 import { mintCallId } from '../src/call-identity.js';
 import { compensateRun, CompensatedRunError } from '../src/compensation.js';
+import { stampFormat } from '../src/format.js';
+import { upgraded018 } from './store-seed.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -154,14 +156,18 @@ describe('compensateRun — saga unwind', () => {
   });
 
   it('uncertainty is surfaced, not guessed: no recover → uncertain; recover(done:false) → skipped; recover(done:true) → compensated with the PROVIDER output', async () => {
-    const seed = async (journal: InMemoryJournal, runId: string) => {
-      // Craft the crash shape by hand: a model step ISSUED the call (args live in the step) but the
-      // tool record is stuck at 'failed' — did the provider execute it? The journal cannot know.
-      await journal.put(`${runId}:model:0`, {
-        content: [{ type: 'tool-call', toolCallId: 'call-1', toolName: 'charge', input: JSON.stringify({ id: 'A' }) }],
-      });
-      await journal.put(`${runId}:tool:call-1`, { status: 'failed', error: 'timeout', attempts: 1 });
-    };
+    // Craft the crash shape as a 0.18 store wrote it: a model step ISSUED the call (args live in the step) but the tool
+    // record is stuck at 'failed' — did the provider execute it? The store cannot know. The 0.18 world is moved onto the
+    // store by the upgrade, and the engine reads only the store.
+    const { journal } = await upgraded018(async (j) => {
+      for (const runId of ['u-1', 'u-2', 'u-3']) {
+        await j.put(`${runId}:input`, stampFormat({ prompt: 'x' }));
+        await j.put(`${runId}:model:0`, {
+          content: [{ type: 'tool-call', toolCallId: 'call-1', toolName: 'charge', input: JSON.stringify({ id: 'A' }) }],
+        });
+        await j.put(`${runId}:tool:call-1`, { status: 'failed', error: 'timeout', attempts: 1 });
+      }
+    });
     const compCalls: CompCall[] = [];
     const mkCharge = (recover?: (args: any) => Promise<any>) => {
       const t = tool({ description: 'charge', inputSchema: z.object({ id: z.string() }), execute: async () => ({ ok: 1 }) });
@@ -172,21 +178,18 @@ describe('compensateRun — saga unwind', () => {
     };
 
     // (a) no recover → 'uncertain', hook NOT called (nothing is compensated on a guess).
-    const j1 = new InMemoryJournal();
-    await seed(j1, 'u-1');
+    const j1 = journal;
     const r1 = await compensateRun('u-1', { journal: j1, tools: { charge: mkCharge() } });
     expect(r1.entries[0].status).toBe('uncertain');
 
     // (b) recover says it NEVER happened → skipped-not-executed.
-    const j2 = new InMemoryJournal();
-    await seed(j2, 'u-2');
+    const j2 = journal;
     const r2 = await compensateRun('u-2', { journal: j2, tools: { charge: mkCharge(async () => ({ done: false })) } });
     expect(r2.entries[0].status).toBe('skipped-not-executed');
 
     // (c) recover finds it DID happen → compensated using the PROVIDER's output; recover received the
     // args recovered from the MODEL STEP (the failed record never stored them).
-    const j3 = new InMemoryJournal();
-    await seed(j3, 'u-3');
+    const j3 = journal;
     const seenRecoverArgs: unknown[] = [];
     const r3 = await compensateRun('u-3', {
       journal: j3,
@@ -199,11 +202,14 @@ describe('compensateRun — saga unwind', () => {
   });
 
   it('old-style succeeded record WITHOUT stored input: the hook still receives args (recovered from the model step)', async () => {
-    const journal = new InMemoryJournal();
-    await journal.put('old-1:model:0', {
-      content: [{ type: 'tool-call', toolCallId: 'call-1', toolName: 'charge', input: JSON.stringify({ id: 'LEGACY' }) }],
+    // A 0.18 store: the succeeded record carries no input; the upgrade moves it onto the store as it was.
+    const { journal } = await upgraded018(async (j) => {
+      await j.put('old-1:input', stampFormat({ prompt: 'x' }));
+      await j.put('old-1:model:0', {
+        content: [{ type: 'tool-call', toolCallId: 'call-1', toolName: 'charge', input: JSON.stringify({ id: 'LEGACY' }) }],
+      });
+      await j.put('old-1:tool:call-1', { status: 'succeeded', output: { chargeId: 'c9' }, toolName: 'charge', resolvedToolCallIds: ['call-1'] });
     });
-    await journal.put('old-1:tool:call-1', { status: 'succeeded', output: { chargeId: 'c9' }, toolName: 'charge', resolvedToolCallIds: ['call-1'] });
     const compCalls: CompCall[] = [];
     const charge = tool({ description: 'charge', inputSchema: z.object({ id: z.string() }), execute: async () => ({}) });
     (charge as any).compensate = async (args: unknown, output: unknown, ctx: { idempotencyKey: string }) =>

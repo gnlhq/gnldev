@@ -11,6 +11,7 @@ import { z } from 'zod';
 import { InMemoryJournal } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { compensateRun, cancelAgentRun, withOrg, RunNotFoundError } from '../src/index.js';
+import { runOwnerOf } from '../src/run-identity.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 const once = (toolName: string, args: unknown) => createMockModel(async ({ prompt }: any) =>
@@ -43,11 +44,16 @@ describe('A11: RunNotFoundError on a root journal hints at withOrg', () => {
   it('sibling — cancelAgentRun(root) on an org run: refused with the same hint, and the run is NOT canceled', async () => {
     const root = new InMemoryJournal();
     await orgRun(root, 'org-2');
-    const before = (await root.listKeys('')).sort();
+    const inOrg = withOrg(root, 'yuva');
+    const before = await runOwnerOf(inOrg as never, 'org-2');
+    expect(before.state, 'the org run exists in its organization and is not canceled').not.toBe('canceled');
+    const entriesBefore = JSON.stringify(await inOrg.readRun!('org-2'));
+    expect(entriesBefore.length, 'the org run left records to compare').toBeGreaterThan(2);
     const e = await failure(cancelAgentRun(root, 'org-2'));
     expect(e).toBeInstanceOf(RunNotFoundError);
     expect(e!.message).toMatch(/withOrg/);
-    expect((await root.listKeys('')).sort(), 'no automatic org lookup: nothing written').toEqual(before);
+    expect(await runOwnerOf(inOrg as never, 'org-2'), 'no automatic org lookup: the run is untouched').toEqual(before);
+    expect(JSON.stringify(await inOrg.readRun!('org-2')), 'nothing written').toBe(entriesBefore);
   });
 
   it('sibling — a run that exists nowhere gets the very same message (no lookup, no existence oracle)', async () => {

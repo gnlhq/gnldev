@@ -13,20 +13,27 @@
 // continues it from its journal, as for any execution that ended without its ending.
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal, DetachedRuns, streamDurable, inMemoryLiveness } from '../src/index.js';
+import { scopeOf } from '../src/store-scope.js';
 import { streamingModel, textOf } from './detached/models.js';
 
 const words = ['a ', 'b ', 'c ', 'd '];
 
-/** An in-memory journal whose append of one event kind throws, once — the store cut mid-query. */
+/** An in-memory journal whose store's append of one event kind throws, once — the store cut mid-query. */
 class OnceFailingEventJournal extends InMemoryJournal {
   failed = 0;
   constructor(private readonly failKind: string) { super(); }
-  override async putIfAbsent<T>(key: string, value: T): Promise<boolean> {
-    if (!this.failed && key.includes(':ev:') && (value as { kind?: string })?.kind === this.failKind) {
-      this.failed++;
-      throw new Error('Connection terminated unexpectedly');
-    }
-    return super.putIfAbsent(key, value);
+  /** Arms the failure on the store's own event append (the journal the executor and the engine write through). */
+  async arm(): Promise<this> {
+    const { store } = await scopeOf(this, 'arm');
+    const real = store.toolCalls.appendRunEvent.bind(store.toolCalls);
+    store.toolCalls.appendRunEvent = (async (i: { event: { kind?: string } }) => {
+      if (!this.failed && i.event?.kind === this.failKind) {
+        this.failed++;
+        throw new Error('Connection terminated unexpectedly');
+      }
+      return real(i as never);
+    }) as typeof store.toolCalls.appendRunEvent;
+    return this;
   }
 }
 
@@ -38,7 +45,7 @@ describe('a store error on an event write', () => {
       process.on('unhandledRejection', onUnhandled);
       const warn = console.warn;
       console.warn = () => {};
-      const journal = new OnceFailingEventJournal(kind);
+      const journal = await new OnceFailingEventJournal(kind).arm();
       const model = streamingModel({ words, gapMs: 5 });
       const launch = (signal: AbortSignal) => streamDurable({ journal, runId: 'r-1', model, prompt: 'hi', resourceId: 'alice', abortSignal: signal } as any);
       const runs = new DetachedRuns({ journal, liveness: inMemoryLiveness(), resume: () => launch, sweepMs: 50 });

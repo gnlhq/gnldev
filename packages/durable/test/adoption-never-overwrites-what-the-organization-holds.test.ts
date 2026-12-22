@@ -8,46 +8,56 @@
 //    before anything moves, with `AdoptionConflictError` naming the colliding ids — no store overwrites;
 //  - a counter is SUMMED into the organization's, in the same transaction as the move;
 //  - a content-addressed cache entry is the organization's already: the root's copy is dropped.
-// Stores: InMemory, Sqlite, Postgres on pg-mem; with GNL_PG_URL also a real Postgres, one schema per
-// store in that database, dropped at the end.
+// Stores: InMemory, Sqlite; with GNL_PG_URL a real Postgres (pg-mem cannot hold the store), one fresh database per store.
+// The organization's data is seeded through its own store view (`withOrgStorage`), the root's through the root, and read back
+// through the store's reads; a collision names `<table>:<key>` (CHANGELOG).
 import { describe, it, expect, afterAll } from 'vitest';
-import { newDb } from 'pg-mem';
-import pg from 'pg';
 import {
-  InMemoryStorage, toJournal, withOrg, admitThreadRun, threadOwnerOf, ORG_RECORD_PRE, AdoptionConflictError, ADOPTION_ERROR_CODES,
+  InMemoryStorage, toJournal, withOrgStorage, threadOwnerOf, AdoptionConflictError, ADOPTION_ERROR_CODES,
   type Storage,
 } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { user } from '../src/run-identity.js';
+import { registerOrganizationOnStore } from '../src/index.js';
+import { scopeOf } from '../src/store-scope.js';
+import { freshPostgresDatabase } from './real-backends.js';
+import { seedModelStep, modelRecord } from './store-seed.js';
 
 const PG_URL = process.env.GNL_PG_URL;
 const ends: Array<() => Promise<void> | void> = [];
 afterAll(async () => { for (const e of ends.reverse()) await e(); });
 
-let seq = 0;
 const STORES: Array<[string, () => Promise<Storage>]> = [
   ['InMemory', async () => new InMemoryStorage()],
   ['Sqlite', async () => new SqliteStorage(':memory:')],
-  ['Postgres (pg-mem)', async () => new PostgresStorage({ pool: new (newDb().adapters.createPg().Pool)() })],
 ];
 if (PG_URL) {
   STORES.push(['Postgres (real)', async () => {
-    const schema = `adoptconflict_${process.pid}_${Date.now().toString(36)}_${seq++}`;
-    const admin = new pg.Pool({ connectionString: PG_URL, max: 1 });
-    const pool = new pg.Pool({ connectionString: PG_URL, max: 4, options: `-c search_path=${schema}` });
-    for (const p of [admin, pool]) p.on('error', () => {});
-    await admin.query(`CREATE SCHEMA ${schema}`);
-    ends.push(async () => { await pool.end().catch(() => {}); await admin.query(`DROP SCHEMA ${schema} CASCADE`); await admin.end(); });
-    return new PostgresStorage({ pool });
+    const s = new PostgresStorage({ connectionString: await freshPostgresDatabase(PG_URL) });
+    ends.push(() => s.close());
+    return s;
   }]);
+}
+
+/** A run on a thread, admitted the way production does (the store's admission claims the thread's owner). */
+async function admitRun(j: any, runId: string, threadId: string, who: string): Promise<void> {
+  const s = await scopeOf(j, 'adoption-never-overwrites');
+  await s.store.admission.admit({ ...s.at, runId, caller: user(who), kind: 'agent', startedBy: 'direct', threadId } as never);
 }
 
 async function world(make: () => Promise<Storage>) {
   const s = await make();
   const root = toJournal(s.runs) as any;
-  await root.put(`${ORG_RECORD_PRE}acme`, { id: 'acme' });
-  return { s, root, acme: withOrg(root, 'acme') as any };
+  await registerOrganizationOnStore(root, 'acme');
+  const orgStorage = withOrgStorage(s, 'acme');
+  return { s, root, acme: toJournal(orgStorage.runs) as any, orgStorage };
+}
+
+/** The run ids a journal view lists. */
+async function runIds(j: any): Promise<string[]> {
+  const page = (await j.listRuns({ limit: 1000 })) as Array<{ runId: string }> | { items: Array<{ runId: string }> };
+  return (Array.isArray(page) ? page : page.items).map((r) => r.runId).sort();
 }
 
 /** The refusal adoption gives, or the raw error / `'ok'` it gave instead. */
@@ -65,48 +75,51 @@ for (const [name, make] of STORES) {
   describe(`adoption never overwrites what the organization holds — ${name}`, () => {
     it('a thread both scopes own: refused by name, nothing moved, the organization\'s owner stays', async () => {
       const { s, root, acme } = await world(make);
-      await admitThreadRun(root, undefined, 'T', user('rootUser'));
-      await admitThreadRun(acme, undefined, 'T', user('orgUser'));
-      await root.put('plain', { v: 1 }); // movable data beside the collision
+      // The thread's owner row is born by a run's admission (the store's).
+      await admitRun(root, 'rt', 'T', 'rootUser');
+      await admitRun(acme, 'ot', 'T', 'orgUser');
+      await seedModelStep(root, 'plain', modelRecord(2)); // movable data beside the collision
       for (const dryRun of [true, false]) {
         const r = await adopt(s, dryRun);
         expect(r, `dryRun=${dryRun}`).toBeInstanceOf(AdoptionConflictError);
         const e = r as AdoptionConflictError;
         expect(e.code).toBe(ADOPTION_ERROR_CODES.AdoptionConflictError);
-        expect(e.detail.keys).toContain('org:acme:thread:T:owner');
+        expect(e.detail.keys).toContain('threads:T');
         expect(e.detail.orgId).toBe('acme');
       }
       expect(await threadOwnerOf(acme, undefined, 'T')).toEqual({ exists: true, owner: 'orgUser' });
       expect(await threadOwnerOf(root, undefined, 'T')).toEqual({ exists: true, owner: 'rootUser' });
-      expect(await root.get('plain'), 'nothing moved').toEqual({ v: 1 });
-      expect(await acme.get('plain')).toBeUndefined();
+      expect((await runIds(root)), 'nothing moved').toContain('plain');
+      expect(await runIds(acme)).not.toContain('plain');
     });
 
     it('a run id both scopes hold (different records): refused, naming the run', async () => {
       const { s, root, acme } = await world(make);
-      await root.put('R:model:0', { text: 'root' });
-      await acme.put('R:model:1', { text: 'org' });
+      await seedModelStep(root, 'R', modelRecord(2));
+      await seedModelStep(acme, 'R', modelRecord(4));
       const r = await adopt(s);
       expect(r).toBeInstanceOf(AdoptionConflictError);
-      expect((r as AdoptionConflictError).detail.keys).toEqual(['org:acme:R']);
-      expect(await root.get('R:model:0')).toEqual({ text: 'root' });
+      expect((r as AdoptionConflictError).detail.keys).toEqual(['runs:R']);
+      expect(await runIds(root), 'the root\'s run is still at the root').toContain('R');
+      expect(await runIds(acme), 'the organization\'s run is still its own').toEqual(['R']);
     });
 
     it('a memory thread both scopes hold: refused', async () => {
-      const { s } = await world(make);
+      const { s, orgStorage } = await world(make);
       const t = { resourceId: 'u', createdAt: 1, updatedAt: 1 };
       await s.memory!.upsertThread({ id: 't1', ...t });
-      await s.memory!.upsertThread({ id: 'org:acme:t1', ...t });
+      await orgStorage.memory!.upsertThread({ id: 't1', ...t });
       const r = await adopt(s);
       expect(r).toBeInstanceOf(AdoptionConflictError);
-      expect((r as AdoptionConflictError).detail.keys).toEqual(['org:acme:t1']);
+      expect((r as AdoptionConflictError).detail.keys).toEqual(['threads:t1']);
     });
 
     it('the list is capped and counted', async () => {
       const { s, root, acme } = await world(make);
       for (let i = 0; i < 25; i++) {
-        await root.put(`k${String(i).padStart(2, '0')}`, { i });
-        await acme.put(`k${String(i).padStart(2, '0')}`, { i });
+        const id = `k${String(i).padStart(2, '0')}`;
+        await seedModelStep(root, id, modelRecord(2));
+        await seedModelStep(acme, id, modelRecord(2));
       }
       const r = await adopt(s);
       expect(r).toBeInstanceOf(AdoptionConflictError);
@@ -124,11 +137,11 @@ for (const [name, make] of STORES) {
     });
 
     it('a cache entry both scopes hold stays the organization\'s; the root\'s copy goes', async () => {
-      const { s } = await world(make);
+      const { s, orgStorage } = await world(make);
       await s.cache!.set('h1', { v: 'root' });
-      await s.cache!.set('org:acme:h1', { v: 'org' });
+      await orgStorage.cache!.set('h1', { v: 'org' });
       expect(await adopt(s)).toBe('ok');
-      expect(await s.cache!.get('org:acme:h1')).toEqual({ v: 'org' });
+      expect(await orgStorage.cache!.get('h1')).toEqual({ v: 'org' });
       expect(await s.cache!.get('h1')).toBeUndefined();
     });
   });

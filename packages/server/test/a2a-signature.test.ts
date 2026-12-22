@@ -31,7 +31,7 @@ function sign(secret: string, timestamp: string, body: string, path = '/agents/a
 
 function mkApi(a2aSecret?: string) {
   const journal = new InMemoryJournal();
-  return createRestApi({ journal, agents: { a: { model: mkModel() } } }, a2aSecret ? { a2aSecret } : {});
+  return createRestApi({ journal, agents: { a: { model: mkModel() } } }, a2aSecret ? { allowOpenAccess: true, a2aSecret } : { allowOpenAccess: true });
 }
 
 describe('@gnldev/server A2A signature verification (a2aSecret)', () => {

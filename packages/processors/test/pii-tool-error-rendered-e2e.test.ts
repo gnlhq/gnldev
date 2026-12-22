@@ -11,16 +11,30 @@
 // objects). A tool call's arguments (`lookup({ email })`) reached thread memory and
 // `response.messages` raw, because `redactMessages` masks only text parts.
 import { describe, it, expect } from 'vitest';
-import { InMemoryJournal, BasicMemory, runDurable, streamDurable, mintCallId } from '@gnldev/durable';
+import { InMemoryJournal, BasicMemory, runDurable, streamDurable } from '@gnldev/durable';
 import { toolCallingModel } from '@gnldev/durable/mock';
 import { piiRedactor } from '../src/pii.js';
+// The run's tool call and every table of the store are read from the store itself, through the one (built) durable copy
+// the engine runs on — a second copy's reader would refuse the store.
+import { scopeOf } from '../../durable/dist/store-scope.js';
+import { recordOfRow } from '../../durable/dist/call-row.js';
+import { storeRows } from '../../durable/test/store-rows-dist.js';
 
 const EMAIL = 'ayse@acme.com';
 
-async function journalText(j: any): Promise<string> {
-  let out = '';
-  for (const k of j.keys()) out += `${k}=${JSON.stringify(await j.get(k)) ?? ''}\n`;
-  return out;
+/** Every row of every table of the store, as text (the run's journal records, its calls, steps, messages ...). */
+async function journalText(j: object): Promise<string> {
+  const text = (await storeRows(j)).join('\n');
+  expect(text, 'the store holds the run (the scan is not over an empty store)').toContain('tool_calls|');
+  return text;
+}
+
+/** The record of the run's one tool call, as the store's `tool_calls` row holds it. */
+async function callRecord(journal: object, runId: string): Promise<any> {
+  const s = await scopeOf(journal, 'test');
+  const rows = await s.store.toolCalls.listRunCalls({ ...s.at, runId } as never);
+  expect(rows, 'the run left one tool call row').toHaveLength(1);
+  return recordOfRow(rows[0]!);
 }
 
 async function run(thrown: () => unknown) {
@@ -31,10 +45,10 @@ async function run(thrown: () => unknown) {
   const model = { ...m, doGenerate: async (o: any) => { prompts.push(o.prompt); return m.doGenerate(o); } };
   const r: any = await runDurable({
     runId: 'r1', journal, memory, threadId: 't1', prompt: 'look up u1', model,
-    tools: { lookup: { execute: async () => { throw thrown(); } } },
+    tools: { lookup: { sideEffect: false, execute: async () => { throw thrown(); } } },
     processors: [piiRedactor({ redactToolResults: true })],
   } as any);
-  const record = await journal.get<any>(`r1:tool:${mintCallId('call-1', 'r1', 0, 0)}`); // the GNL id of the model's call-1
+  const record = await callRecord(journal, 'r1');
   return {
     text: r.text,
     record,
@@ -97,7 +111,7 @@ describe('a thrown tool error: the hooks see the rendered text', () => {
     };
     const res: any = await streamDurable({
       runId: 's1', journal, prompt: 'x', model,
-      tools: { lookup: { execute: async () => { const e = new Error('no such account'); e.name = `NotFound<${EMAIL}>`; throw e; } } },
+      tools: { lookup: { sideEffect: false, execute: async () => { const e = new Error('no such account'); e.name = `NotFound<${EMAIL}>`; throw e; } } },
       processors: [piiRedactor({ redactToolResults: true })],
     } as any);
     const parts: any[] = [];

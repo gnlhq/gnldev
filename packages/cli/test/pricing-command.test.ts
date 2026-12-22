@@ -11,11 +11,43 @@
 // every other price intact, and that `test` reports which entry answered — because `priceFor` matches
 // by longest prefix, so a whole model family can silently share one price and the wrong answer looks
 // exactly like the right one.
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pricingCommand } from '../src/commands/pricing.js';
 import { captureLog } from './helpers.js';
+
+// The other writer of a race lands right after the command's read of the document: armed by a test, run once. The
+// command's @gnldev/durable is the project's own (`loadDurable`), so the hook sits on what that loader hands back;
+// every store operation underneath stays the real one.
+let afterRead: (() => Promise<void>) | undefined;
+vi.mock('../src/runtime.js', async (importOriginal) => {
+  const m = await importOriginal<typeof import('../src/runtime.js')>();
+  return {
+    ...m,
+    loadDurable: async (dir: string) => {
+      const d = await m.loadDurable(dir);
+      return {
+        ...d,
+        readPricingRecord: async (j: unknown) => {
+          const r = await d.readPricingRecord(j);
+          const f = afterRead;
+          afterRead = undefined;
+          await f?.();
+          return r;
+        },
+      };
+    },
+  };
+});
+
+/** The project's @gnldev/durable and its configured journal: what the command itself reads and writes through. */
+async function projectStore(cfgPath: string) {
+  const { loadConfig } = await import('../src/config.js');
+  const { loadDurable, projectDirOf } = await import('../src/runtime.js');
+  const config = await loadConfig(cfgPath);
+  return { d: await loadDurable(projectDirOf(cfgPath)), j: (config as { journal: unknown }).journal };
+}
 
 const created: string[] = [];
 afterEach(() => {
@@ -151,12 +183,10 @@ describe('gnl pricing', () => {
     await run(cfg, 'set', 'a/b', '--input', '1', '--output', '2');
 
     // Simulate the other writer landing between this command's read and its write, by writing straight
-    // to the journal the command is about to compare against.
-    const { loadConfig } = await import('../src/config.js');
-    const config = await loadConfig(cfg);
-    const j = (config as { journal: { get: (k: string) => Promise<unknown>; put: (k: string, v: unknown) => Promise<void> } }).journal;
-    const current = await j.get('__pricing__') as { version: number; models: Record<string, unknown> };
-    await j.put('__pricing__', { ...current, version: current.version + 1, models: { ...current.models, 'other/admin': { inputPer1M: 9, outputPer1M: 9 } } });
+    // to the store's document the command is about to compare against.
+    const { d, j } = await projectStore(cfg);
+    const current = (await d.readPricing(j as never))!;
+    await d.writePricing(j, { ...current, version: current.version + 1, models: { ...current.models, 'other/admin': { inputPer1M: 9, outputPer1M: 9 } } });
 
     // The command re-reads, so to force the race the stale operand has to be what it compares with —
     // which is exactly what happens when two processes overlap. Here the second write simply has to
@@ -171,26 +201,17 @@ describe('gnl pricing', () => {
     const cfg = writeFixtureConfig();
     await run(cfg, 'set', 'a/b', '--input', '1', '--output', '2');
 
-    const { loadConfig } = await import('../src/config.js');
-    const config = await loadConfig(cfg);
-    const j = (config as { journal: { get: (k: string) => Promise<unknown>; put: (k: string, v: unknown) => Promise<void> } }).journal;
+    const { d, j } = await projectStore(cfg);
 
-    // Move the document out from under the command AFTER it reads: patch get() to write once, on the way
-    // out, which is the shape of a real overlap.
-    const realGet = j.get.bind(j);
-    let armed = true;
-    j.get = async (k: string) => {
-      const v = await realGet(k);
-      if (armed && k === '__pricing__') {
-        armed = false;
-        const cur = v as { version: number; models: Record<string, unknown> };
-        await j.put('__pricing__', { ...cur, version: cur.version + 1, models: { ...cur.models, sneaky: { inputPer1M: 1, outputPer1M: 1 } } });
-      }
-      return v;
+    // Move the document out from under the command AFTER it reads: another writer lands once, right after
+    // the command's read, which is the shape of a real overlap.
+    afterRead = async () => {
+      const cur = (await d.readPricing(j as never))!;
+      await d.writePricing(j, { ...cur, version: cur.version + 1, models: { ...cur.models, sneaky: { inputPer1M: 1, outputPer1M: 1 } } });
     };
 
     await expect(run(cfg, 'set', 'e/f', '--input', '5', '--output', '6')).rejects.toThrow(/changed while this command was running/);
-    j.get = realGet;
+    expect(afterRead, 'the other writer never landed').toBeUndefined();
 
     // And nothing of this command's landed — the refusal is before the write.
     expect(json(await run(cfg, 'list', '--json')).overrides['e/f']).toBeUndefined();
@@ -219,11 +240,9 @@ describe('gnl pricing', () => {
     // never told.
     const cfg = writeFixtureConfig();
     await run(cfg, 'set', 'only/model', '--input', '1', '--output', '1');
-    const { loadConfig } = await import('../src/config.js');
-    const config = await loadConfig(cfg);
-    const j = (config as { journal: { get: (k: string) => Promise<unknown>; put: (k: string, v: unknown) => Promise<void> } }).journal;
-    const cur = await j.get('__pricing__') as Record<string, unknown>;
-    await j.put('__pricing__', { ...cur, replace: true });
+    const { d, j } = await projectStore(cfg);
+    const cur = (await d.readPricing(j as never))!;
+    await d.writePricing(j, { ...cur, replace: true });
 
     await expect(run(cfg, 'rm', 'only/model')).rejects.toThrow(/prices EVERY model at \$0/);
     // And the row is still there — the refusal happens before the write, not after a partial one.

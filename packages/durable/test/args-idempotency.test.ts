@@ -3,9 +3,9 @@
 // calls a tool multiple times in a single turn with the SAME arguments, EACH TIME with a
 // DIFFERENT toolCallId). Uses the SAME harness/mock-model pattern as the existing tests
 // (durable-tool.test.ts / concurrency.test.ts / reader.test.ts).
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { stepCountIs } from 'ai';
-import { InMemoryJournal, claim } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
 import { durableTool } from '../src/durable-tool.js';
 import { runDurable } from '../src/run.js';
 import { createMockModel, toolCallResult, finalTextResult } from './mock.js';
@@ -181,20 +181,5 @@ describe('args idempotency — different arguments get SEPARATE keys (no false-p
     expect(calls).toBe(2);
     expect(o1).toEqual({ amount: 5 });
     expect(o2).toEqual({ amount: 9 });
-  });
-});
-
-describe('journal.ts claim() — a store with putIfAbsent says nothing', () => {
-
-  it('InMemoryJournal (HAS putIfAbsent) never warns', async () => {
-    const journal = new InMemoryJournal();
-    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    try {
-      await claim(journal, 'k1', { v: 1 });
-      await claim(journal, 'k2', { v: 2 });
-      expect(warnSpy).not.toHaveBeenCalled();
-    } finally {
-      warnSpy.mockRestore();
-    }
   });
 });

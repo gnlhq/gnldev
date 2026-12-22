@@ -19,7 +19,9 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { durableTool } from '../src/durable-tool.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { bindLiveness, unbindLiveness, sessionSignals, LivenessUnavailableError } from '../src/process-liveness.js';
-import { runKeys } from '../src/journal.js';
+import { callStatesOnStore } from './store-side-rows.js';
+import { seedRun } from './store-seed.js';
+import { scopeOf } from '../src/store-scope.js';
 import type { DurableCtx } from '../src/journal.js';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -54,9 +56,10 @@ async function setup() {
   let executions = 0;
   const tool = { sideEffect: true, execute: async () => { executions++; return { charged: executions }; } };
   const runId = `r-blip-${Date.now().toString(36)}`;
-  const key = runKeys.tool(runId, 'c1');
+  await seedRun(storage.runs, runId);
+  const rows = async () => { const sc = await scopeOf(storage.runs, 'blip'); return sc.store.toolCalls.listRunCalls({ ...sc.at, runId } as never); };
   const call = () => durableTool(tool as any, { journal: storage.runs, runId } as unknown as DurableCtx, 'charge').execute!({ amount: 1 }, { toolCallId: 'c1' } as any);
-  return { storage, s, call, key, executions: () => executions };
+  return { storage, s, call, rows, runId, executions: () => executions };
 }
 
 describe('a liveness session that is gone when a call reaches its body', () => {
@@ -70,7 +73,8 @@ describe('a liveness session that is gone when a call reaches its body', () => {
       t.s.back();
       expect(await out).toEqual({ charged: 1 });
       expect(t.executions()).toBe(1);
-      expect(await t.storage.runs.get(t.key)).toMatchObject({ status: 'succeeded', output: { charged: 1 } });
+      expect(await callStatesOnStore(t.storage.runs, t.runId)).toEqual({ c1: 'succeeded' });
+      expect(await t.rows()).toMatchObject([{ toolCallId: 'c1', state: 'succeeded' }]);
     } finally { unbindLiveness(t.storage.runs); await t.storage.close(); }
   });
 
@@ -81,8 +85,9 @@ describe('a liveness session that is gone when a call reaches its body', () => {
       const err = await t.call().then(() => undefined, (e) => e);
       expect(err, 'a retryable refusal, not a call another executor holds').toBeInstanceOf(LivenessUnavailableError);
       expect(t.executions()).toBe(0);
-      const left = (await t.storage.runs.get(t.key)) as { status?: string } | undefined;
-      expect(left?.status === 'running', 'no claim left running by a body that never started').toBe(false);
+      const left = await callStatesOnStore(t.storage.runs, t.runId);
+      expect(Object.keys(left), 'the call has its row (the claim was taken before the body would start)').toEqual(['c1']);
+      expect(left.c1 === 'running', 'no claim left running by a body that never started').toBe(false);
       t.s.back();
       expect(await t.call()).toEqual({ charged: 1 });
       expect(t.executions(), 'a retry runs it once').toBe(1);

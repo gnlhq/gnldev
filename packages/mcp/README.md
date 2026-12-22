@@ -249,15 +249,15 @@ function sharedRateLimit(journal: Journal, o: { maxCalls: number; windowMs: numb
     const subject = runsAs.kind === 'user' ? runsAs.id : runsAs.kind === 'staff' ? `staff:${runsAs.orgId ?? ''}` : '__anonymous';
     // The bucket comes from the clock, so instances agree on it without coordinating.
     const key = `__ratelimit:${subject}:${Math.floor(Date.now() / o.windowMs)}`;
-    await journal.incrBy!(key, { calls: 1 });
-    return ((await journal.getCounters!(key))?.calls ?? 0) <= o.maxCalls;
+    await journal.incrBy(key, { calls: 1 });
+    return ((await journal.getCounters(key))?.calls ?? 0) <= o.maxCalls;
   };
 }
 
 createMcpServer({ tools, journal, rateLimit: sharedRateLimit(journal, { maxCalls: 100, windowMs: 60_000 }) });
 ```
 
-`incrBy` is atomic on every shipped storage (Postgres/SQLite UPSERT arithmetic) — it is what `@gnldev/durable`'s own budget accounting uses. It is an OPTIONAL member of `Journal`, so a custom storage without it cannot use this recipe. `incrBy` then `getCounters` is two operations, so a concurrent caller can push the read above this call's own increment and refuse a call a perfectly serialised counter would have allowed: it errs toward refusing, which is the direction a limiter has to err in.
+`incrBy` is atomic on every shipped storage (Postgres/SQLite UPSERT arithmetic) — it is what `@gnldev/durable`'s own budget accounting uses. It is a required member of `Journal` (a store states it among its guarantees, ADR-0009), so every storage has it. `incrBy` then `getCounters` is two operations, so a concurrent caller can push the read above this call's own increment and refuse a call a perfectly serialised counter would have allowed: it errs toward refusing, which is the direction a limiter has to err in.
 
 Measured on two servers sharing one journal: the built-in counter let **each** allow its own `maxCalls` (6 calls for a limit of 3); the recipe above allowed 3 in total, and they were the first 3. Buckets from earlier windows are left in the journal — inert, but not free, which is the trade against the in-process version's sweep.
 
@@ -303,7 +303,7 @@ SAME idempotencyKey; the work is in flight or awaiting a decision, and retrying 
 collect its result. It has NOT been run twice.
 ```
 
-The code comes from `@gnldev/durable`'s `blockedErrorCode`, the same source `@gnldev/server` uses to map `run_busy` to HTTP 409 + `resumable: true`. Retrying with the same key returns the first call's result and does not run the tool again (asserted, not just documented). `retry_limit_exceeded` is the one that will not succeed on retry, and its message says so.
+The code comes from `@gnldev/durable`'s `blockedErrorCode`, the same source `@gnldev/server` uses to map `run_busy` to HTTP 409 + `resumable: true`. Retrying with the same key returns the first call's result and does not run the tool again (asserted, not just documented). Sending the SAME key with DIFFERENT arguments returns that first result too, and prints one `console.warn` per key per process saying so (what happened, why, and to use a new `idempotencyKey`; it names the key you sent, never the arguments). It replaces the general `divergence` line this door used to print; an agent's own tool calls keep that line. `retry_limit_exceeded` is the one that will not succeed on retry, and its message says so.
 
 ### Serving it over HTTP
 
@@ -372,10 +372,12 @@ A complete, runnable version of this — with a test that asserts every claim on
 
 It takes a transport you built and connects to it; it opens no socket and validates no credential. Whatever authenticates the caller — the SDK's auth middleware on a streamable-HTTP transport, a reverse proxy, mTLS — is yours to put in front, and `identify` is how its result reaches the dedup key. `gnl studio` refuses to serve an unauthenticated surface off loopback because it owns the `listen()` call; this package never binds, so it cannot refuse a bind. What it can do, and now does, is refuse to pretend a client-chosen string identifies a caller.
 
+**What counts as local.** With no `identify` and no `allowOpenAccess: true`, `serveMcp` serves the SDK's own stdio and in-memory transports (including a second copy of the SDK, recognised by class name and the SDK's private fields) and direct in-process calls (`server.callTool(...)`). Every other transport — HTTP, SSE, a wrapper, a hand-written one — needs `identify` or `allowOpenAccess: true`, and the refusal says "this transport is not one gnl recognises as local". A subclass of the SDK's stdio transport that speaks over a socket is served: the check stops accidents, it does not argue with a developer who declares a transport local.
+
 ### A message with no identity: what the server refuses over HTTP
 
 A message carries an identity when `identify` resolved a caller for it. One that did not — the server has
-no `identify`, or `identify` answered nothing for it — has no identity to check, so over HTTP it is refused
+no `identify`, or `identify` answered nothing for it — has no identity to check. Over HTTP it is refused outright unless the server has `allowOpenAccess: true` (`serveMcp` throws `OpenAccessNotChosenError` for every transport except the SDK's own stdio and in-memory ones when there is no `identify` and no opt-in, in every environment — a wrapper or hand-written transport counts as not known local; over stdio or in process nothing changes, the process boundary is the trust boundary). With the opt-in it is refused
 what a REST API with no auth refuses — the same two checks, from the same `@gnldev/auth` functions (`doorGate`):
 
 - a request addressed by a name other than `localhost`, a `*.localhost` name or an IP address →
@@ -433,7 +435,7 @@ const guard = composeGuards(firewall, policyGuard(journal));
 await runDurable({ runId, journal, model, tools, guard, prompt: '…' });
 ```
 
-**How description pinning works**: a tool's description+inputSchema hash (`descriptionHash`) is written to the journal via `claim()` THE FIRST TIME IT'S SEEN (key: `__mcp_pin__:<server>:<tool>`) — this becomes that tool's permanent, trusted pin. On every subsequent guard call (e.g. when `describeTools()` is called again in a new session and fed to `mcpFirewall`), the CURRENT hash is compared against the pin; if the server changed the description, `require-approval` is returned ("tool description changed — poisoning risk") — the tool does NOT RUN without human approval. Because the pin lives in the journal, it stays STABLE across resume/replay (same journal → same decision).
+**How description pinning works**: a tool's description+inputSchema hash (`descriptionHash`) is written to the store behind the journal (the `mcp_pins` table, one row per organization, server and tool; the full sha256 of the same serialization) THE FIRST TIME IT'S SEEN — this becomes that tool's permanent, trusted pin. On every subsequent guard call (e.g. when `describeTools()` is called again in a new session and fed to `mcpFirewall`), the CURRENT hash is compared against the pin; if the server changed the description, `require-approval` is returned ("tool description changed — poisoning risk") — the tool does NOT RUN without human approval. Because the pin lives in the journal, it stays STABLE across resume/replay (same journal → same decision).
 
 ## License
 

@@ -13,11 +13,21 @@ import { claimRunOwner, STAFF } from '../src/run-identity.js';
 /** The judge's slots and verdicts are the runs' records: the runs it judges for exist. */
 const bornRuns = async (j: InMemoryJournal) => { for (const id of ['r1', 'r2']) await claimRunOwner(j, id, STAFF); };
 import {
-  judgeGrayPair, validateJudgeConfig, parseJudgeVerdict, renderJudgePrompt, semJudgeKey,
+  judgeGrayPair, validateJudgeConfig, parseJudgeVerdict, renderJudgePrompt,
   JUDGE_PROMPT_VERSION, JUDGE_CANONICAL_MAX, JUDGE_MIN_RECALL, JUDGE_MAX_FP, JUDGE_CERT_MAX_AGE_MS,
 } from '../src/semantic-judge.js';
 import type { JudgeCert, SemanticJudgeConfig } from '../src/semantic-judge.js';
 import type { SemDupRecord, SemPlan } from '../src/semantic-dup.js';
+import { scopeOf } from '../src/store-scope.js';
+import { engineOf } from '../src/store/port.js';
+
+/** A table of the store, every row (the judge's slots are `judge_slots`, its verdicts `semantic_pairs` of kind 'judge'). */
+async function rowsIn(journal: object, table: string): Promise<Array<Record<string, unknown>>> {
+  const e: any = engineOf((await scopeOf(journal, 'semantic-judge')).store);
+  return e.family === 'sql' ? (await e.query(`SELECT * FROM ${e.dialect.table(table)}`, [])).rows : await e.coll(table).find({}).toArray();
+}
+const slotsOf = async (journal: object, runId: string) => (await rowsIn(journal, 'judge_slots')).filter((r) => r.run_id === runId);
+const verdictRows = async (journal: object) => (await rowsIn(journal, 'semantic_pairs')).filter((r) => r.kind === 'judge');
 
 const cert = (over: Partial<JudgeCert> = {}): JudgeCert => ({
   v: 1, fixtureSetId: 'fx-1', judgeModelId: 'test-judge', judgePromptVersion: JUDGE_PROMPT_VERSION,
@@ -179,8 +189,12 @@ describe('judge — the verdict cache (H7: symmetric and stamped)', () => {
     const b = await judgeGrayPair(journal, 'r1', 'tc2', planOf('a'), g, cfgOf(fn));
     expect(b).toMatchObject({ kind: 'verdict', verdict: 'same', cached: true });
     expect(fn).toHaveBeenCalledTimes(1);
-    // The reverse direction finds the same record (the question is symmetric)
-    expect(semJudgeKey('th', 'pay', 'h1', 'new')).toBe(semJudgeKey('th', 'pay', 'new', 'h1'));
+    // The reverse direction finds the same row (the question is symmetric: the store orders the two digests)
+    expect((await verdictRows(journal)).length, 'one verdict row for the pair').toBe(1);
+    const rev = await judgeGrayPair(journal, 'r1', 'tc3', planOf('b', 'h1'), { rec: rec('new', 'a'), score: 0.9 }, cfgOf(fn));
+    expect(rev, 'the reverse question is answered from the same row').toMatchObject({ kind: 'verdict', verdict: 'same', cached: true });
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect((await verdictRows(journal)).length, 'still one row').toBe(1);
   });
 
   it('a STALE STAMP is not served: swapping the model re-asks the question', async () => {
@@ -210,8 +224,7 @@ describe('judge — the budget (H10: journal slots that survive resume)', () => 
       await judgeGrayPair(journal, 'r1', `tc${i}`, planOf(`a${i}`, `n${i}`), { rec: rec(`h${i}`, `b${i}`), score: 0.9 }, cfg);
     }
     expect(fn).toHaveBeenCalledTimes(2); // the 3rd and 4th calls hit the budget
-    const keys = await journal.listKeys!('r1:proc:semjudge-slot-');
-    expect(keys).toHaveLength(2);
+    expect(await slotsOf(journal, 'r1')).toHaveLength(2);
   });
 
   it('a TIMEOUT burns a slot too — a crash loop cannot re-buy the budget', async () => {
@@ -239,7 +252,7 @@ describe('judge — the budget (H10: journal slots that survive resume)', () => 
       judgeGrayPair(journal, 'r1', 'tcB', planOf('a2', 'nB'), { rec: rec('hB', 'bB'), score: 0.9 }, cfg),
     ]);
     expect(fn).toHaveBeenCalledTimes(1);
-    expect((await journal.listKeys!('r1:proc:semjudge-slot-')).length).toBe(1);
+    expect((await slotsOf(journal, 'r1')).length).toBe(1);
     expect([a, b].filter((o) => o.kind === 'skipped' && o.cause === 'budget')).toHaveLength(1);
   });
 
@@ -258,7 +271,7 @@ describe('judge — the budget (H10: journal slots that survive resume)', () => 
     ]);
     const verdicts = [a, b].map((o) => (o.kind === 'verdict' ? o.verdict : `skip:${o.cause}`));
     expect(verdicts[0]).toBe(verdicts[1]); // both report the same answer
-    expect((await journal.listKeys!('xthr:th:semjudge-')).length).toBe(1); // one record, not overwritten
+    expect((await verdictRows(journal)).length).toBe(1); // one record, not overwritten
   });
 
   it('two workers hitting the SAME stale record still agree (replace is conditional, not blind)', async () => {
@@ -267,10 +280,10 @@ describe('judge — the budget (H10: journal slots that survive resume)', () => 
     await bornRuns(journal);
     const g = { rec: rec('h1', 'b'), score: 0.9 };
     // A verdict left behind by an older model — the state a swap produces.
-    await journal.put(semJudgeKey('th', 'pay', 'h1', 'new'), {
-      v: 1, verdict: 'same', judgeModelId: 'an-older-model', judgePromptVersion: JUDGE_PROMPT_VERSION,
-      rulesetVersion: '1', fixtureSetId: 'fx', score: 0.9, toolCallId: 'old', at: 1,
-    });
+    // (written by the judge itself under another model: the store's row carries that model's stamp)
+    const older = await judgeGrayPair(journal, 'r1', 'old', planOf('a'), g, cfgOf(async () => 'SAME', { judgeModelId: 'an-older-model', qualification: cert({ judgeModelId: 'an-older-model' }) }));
+    expect(older, 'setup: the older model\'s verdict is stored').toMatchObject({ kind: 'verdict', verdict: 'same', cached: false });
+    expect((await verdictRows(journal)).map((r) => r.judge_model), 'setup: the row carries the older stamp').toEqual(['an-older-model']);
     // The two workers disagree. A blind overwrite would let each return its own answer and leave
     // whichever landed last in the cache — the same shape the claim path exists to prevent.
     let n = 0;
@@ -281,9 +294,10 @@ describe('judge — the budget (H10: journal slots that survive resume)', () => 
     ]);
     const verdicts = [a, b].map((o) => (o.kind === 'verdict' ? o.verdict : `skip:${o.cause}`));
     expect(verdicts[0]).toBe(verdicts[1]);
-    const stored = await journal.get<any>(semJudgeKey('th', 'pay', 'h1', 'new'));
-    expect(stored.judgeModelId).toBe('test-judge'); // the stale stamp WAS replaced
-    expect(stored.verdict).toBe(verdicts[0]);       // and the survivor is what both reported
+    const [stored, ...more] = await verdictRows(journal);
+    expect(more, 'one row for the pair').toEqual([]);
+    expect(stored!.judge_model).toBe('test-judge'); // the stale stamp WAS replaced
+    expect(stored!.verdict).toBe(verdicts[0]);      // and the survivor is what both reported
   });
 
   it('the cache is checked BEFORE the budget: a replay spends no slot', async () => {
@@ -296,6 +310,6 @@ describe('judge — the budget (H10: journal slots that survive resume)', () => 
     await judgeGrayPair(journal, 'r1', 'tc1', planOf('a'), g, cfg);
     const again = await judgeGrayPair(journal, 'r1', 'tc1', planOf('a'), g, cfg);
     expect(again).toMatchObject({ cached: true });
-    expect((await journal.listKeys!('r1:proc:semjudge-slot-')).length).toBe(1); // no second slot taken
+    expect((await slotsOf(journal, 'r1')).length).toBe(1); // no second slot taken
   });
 });

@@ -20,8 +20,8 @@ import { routeInventory } from '../src/handler.js';
 
 type Handler = { routeTable: readonly { method: string; path: string }[] } & ((r: Request) => Promise<Response>);
 
-const api = (opts: object = {}) => createStudioApi({ reader: new InMemoryJournal(), ...opts } as never) as unknown as Handler;
-const app = (opts: object = {}) => createStudioApp({ reader: new InMemoryJournal(), ...opts } as never) as unknown as Handler;
+const api = (opts: object = {}) => createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), ...opts } as never) as unknown as Handler;
+const app = (opts: object = {}) => createStudioApp({ allowOpenAccess: true, reader: new InMemoryJournal(), ...opts } as never) as unknown as Handler;
 const sig = (h: Handler) => h.routeTable.map((r) => `${r.method} ${r.path}`);
 
 /**

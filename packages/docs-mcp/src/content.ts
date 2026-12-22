@@ -84,12 +84,9 @@ await gnl.run('starwars', { runId: 'demo-1', prompt: 'Who is Luke Skywalker?' })
     package: `@gnldev/durable`,
     install: `import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { PostgresStorage } from '@gnldev/durable/postgres';
-import { InMemoryStorage, toJournal, composite } from '@gnldev/durable';`,
-    apis: [`SqliteStorage — node:sqlite-based dev/single-file storage`, `PostgresStorage — pg-based production storage (connectionString or pool)`, `InMemoryStorage — test storage without persistence`, `composite({ default, overrides }) — different backend per port`, `toJournal(storage.runs) — bridges RunJournal to Journal & JournalReader`],
-    example: `const storage = composite({
-  default: new PostgresStorage({ connectionString: process.env.DATABASE_URL }),
-  overrides: { memory: new SqliteStorage('memory.db') },
-});`,
+import { InMemoryStorage, toJournal } from '@gnldev/durable';`,
+    apis: [`SqliteStorage — node:sqlite-based dev/single-file storage`, `PostgresStorage — pg-based production storage (connectionString or pool)`, `InMemoryStorage — test storage without persistence`, `toJournal(storage.runs) — bridges RunJournal to Journal & JournalReader`],
+    example: `const storage = new PostgresStorage({ connectionString: process.env.DATABASE_URL });`,
   },
   {
     slug: `rest-api-openapi`,
@@ -214,7 +211,7 @@ await runDurable({ runId, journal, model, tools, prompt });`,
     tier: `core`,
     package: `@gnldev/durable`,
     install: `import { getRunCost, toTraceSpans } from '@gnldev/durable';`,
-    apis: [`getRunCost(reader, runId) — computes per-run token/USD cost`, `toTraceSpans(reader, runId) — generates an OTel gen_ai-compatible span list`, `effectivePricingTable(journal) — journal __pricing__ (if present) > DEFAULT_PRICING`, `DEFAULT_PRICING — approximate model pricing table ($/1M tokens)`, `effectivePricingTable(journal) — the table a ceiling reads: the journal's __pricing__ document LAYERED over DEFAULT_PRICING`, `gnl pricing list|set|rm|test — edit that document from the CLI; \`test\` shows which entry a model id resolves to, because priceFor matches by longest prefix`, `Studio → Pricing — the same table in the UI, with a cost preview`],
+    apis: [`getRunCost(reader, runId, { pricing? }) — computes per-run token/USD cost; without \`pricing\` the reader must be one the store made (the store, a handle, toJournal(store), or a view of them)`, `toTraceSpans(reader, runId) — generates an OTel gen_ai-compatible span list`, `effectivePricingTable(journal) — the store's pricing document (if present) > DEFAULT_PRICING`, `DEFAULT_PRICING — approximate model pricing table ($/1M tokens)`, `effectivePricingTable(journal) — the table a ceiling reads: the store's pricing document LAYERED over DEFAULT_PRICING`, `gnl pricing list|set|rm|test — edit that document from the CLI; \`test\` shows which entry a model id resolves to, because priceFor matches by longest prefix`, `Studio → Pricing — the same table in the UI, with a cost preview`],
     example: `const cost = await getRunCost(reader, runId);
 // { runId, inputTokens, outputTokens, totalTokens, costUsd, byModel }`,
   },
@@ -228,12 +225,12 @@ await runDurable({ runId, journal, model, tools, prompt });`,
     install: `import { roleAuth, type Cred } from '@gnldev/auth';
 import { createRestApi } from '@gnldev/server';
 import { createStudioApp } from '@gnldev/studio';`,
-    apis: [`roleAuth({ admin?, viewer? }) — AuthProvider | undefined (opt-in)`, `AuthProvider — authenticate(c), authorize(principal, c, ctx)`, `Principal — { id?, roles, orgId?, permissions? }`, `makeGate — converts an AuthProvider into a Hono gate`, `Host rule — with no provider (or only a { read, write } pair) the REST API and Studio answer only localhost, *.localhost, IP addresses and the names you list: allowedHosts: ['mybox.test', '.ngrok-free.app'] (a leading dot or '*.': every name under it; true: every name) or GNL_ALLOWED_HOSTS=mybox.test,.ngrok-free.app; anything else is 403 host_not_allowed (DNS rebinding). A provider that binds an identity (roleAuth) answers any name`, `Cross-site writes — with no identity, a state-changing request a page on another site sent is 403 cross_site_refused; a standalone chat / AG-UI / MCP door without identify applies both checks too (allowedHosts on createChatRoute / createAguiRoute / createMcpServer)`],
-    example: `// In production, refuse to start rather than fall back to a token that is public knowledge.
+    apis: [`roleAuth({ admin?, viewer? }) — AuthProvider | undefined (undefined when no credential is given: a door built with it then refuses to start unless allowOpenAccess: true)`, `AuthProvider — authenticate(c), authorize(principal, c, ctx)`, `Principal — { id?, roles, orgId?, permissions? }`, `makeGate — converts an AuthProvider into a Hono gate`, `Closed by default — the REST API, Studio, chat, AG-UI and A2A refuse to be built with no provider (auth / identify) in every environment, NODE_ENV or not; allowOpenAccess: true is the one named choice to serve callers with no identity, and it warns at startup. With a provider, a request that carries no identity is answered 401 unless allowOpenAccess: true is also set (an MCP server hides its tools from such a caller instead; over stdio or in process it needs no identity, and serveMcp over any other transport refuses without identify or allowOpenAccess: true)`, `Host rule — with allowOpenAccess: true and no provider (or only a { read, write } pair) the REST API and Studio answer only localhost, *.localhost, IP addresses and the names you list: allowedHosts: ['mybox.test', '.ngrok-free.app'] (a leading dot or '*.': every name under it; true: every name) or GNL_ALLOWED_HOSTS=mybox.test,.ngrok-free.app; anything else is 403 host_not_allowed (DNS rebinding). A provider that binds an identity (roleAuth) answers any name`, `Cross-site writes — with no identity, a state-changing request a page on another site sent is 403 cross_site_refused; a standalone chat / AG-UI / A2A / MCP door opened with allowOpenAccess: true applies both checks to a visitor it serves with no identity (allowedHosts on createChatRoute / createAguiRoute / createMcpServer)`],
+    example: `// Refuse to start without a real token — in every environment — rather than fall back to one that is public knowledge.
 const required = (name: string) => {
   const v = process.env[name];
-  if (!v && process.env.NODE_ENV === 'production') throw new Error(name + ' is not set');
-  return v ?? 'dev-only';
+  if (!v) throw new Error(name + ' is not set');
+  return v;
 };
 const auth = roleAuth({
   admin: { token: required('GNL_ADMIN_TOKEN') },
@@ -276,11 +273,11 @@ const r2 = await resumeRun('fork1', { journal, model: forkModel(), tools: tools(
     slug: `guard-policy`,
     order: 13,
     title: `Data-driven guard/policy`,
-    oneLiner: `Allow/deny/suspend guard driven by __policy__ in the journal; no deploy needed.`,
+    oneLiner: `Allow/deny/suspend guard driven by the policy document in the store; no deploy needed.`,
     tier: `core`,
     package: `@gnldev/durable`,
     install: `import { policyGuard } from '@gnldev/durable';`,
-    apis: [`policyGuard(journal, { key?, fallback }) — builds a Guard from the __policy__ document`, `evaluatePolicy(doc, toolName, fallback) — pure evaluation function`, `POLICY_KEY — journal key ('__policy__')`, `PolicyRule — { tool, action: 'allow'|'deny'|'require-approval', reason? }`],
+    apis: [`policyGuard(journal, { key?, fallback }) — builds a Guard from the __policy__ document`, `evaluatePolicy(doc, toolName, fallback) — pure evaluation function`, `POLICY_KEY — record key ('__policy__')`, `PolicyRule — { tool, action: 'allow'|'deny'|'require-approval', reason? }`],
     example: `const guard = policyGuard(journal, { fallback: 'allow' });
 await runDurable({ runId, journal, model, tools, guard, prompt });
 
@@ -421,7 +418,7 @@ import { evalDataset } from '@gnldev/evals';`,
     install: `import { createGnl } from '@gnldev/durable';
 import { createRestApi } from '@gnldev/server';
 import { checkBudget, assertBudget, getOrgUsage, BudgetExceededError } from '@gnldev/durable';`,
-    apis: [`RestApiOptions.budgets — { default?, perOrg? } (journal __budget__ overrides this)`, `checkBudget / assertBudget — checks / throws on limit overage`, `getOrgUsage — returns the organization's total runs/tokens/costUsd (O(1))`, `recordRunUsage — adds to the __usage__ counter when a run completes (idempotent)`],
+    apis: [`RestApiOptions.budgets — { default?, perOrg? } (the store's budget settings, set from Studio, override this)`, `checkBudget / assertBudget — checks / throws on limit overage`, `getOrgUsage — returns the organization's total runs/tokens/costUsd (O(1))`],
     example: `app.mount('/api', createRestApi(config, {
   auth,
   org: {},

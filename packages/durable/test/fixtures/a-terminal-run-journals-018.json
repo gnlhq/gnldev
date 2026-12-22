@@ -1,0 +1,1507 @@
+{
+ "capturedOn": "main @ 7cfef901 (0.18.0)",
+ "states": {
+  "completed": {
+   "runId": "t4-completed",
+   "tables": {
+    "gnl_counters": [
+     {
+      "key": "__usage__",
+      "field": "costUsd",
+      "value": 0
+     },
+     {
+      "key": "__usage__",
+      "field": "runs",
+      "value": 1
+     },
+     {
+      "key": "__usage__",
+      "field": "tokens",
+      "value": 6
+     },
+     {
+      "key": "__metrics__:all#1",
+      "field": "costUsdMicros",
+      "value": 0
+     },
+     {
+      "key": "__metrics__:all#1",
+      "field": "durLt1s",
+      "value": 1
+     },
+     {
+      "key": "__metrics__:all#1",
+      "field": "durMs",
+      "value": 119
+     },
+     {
+      "key": "__metrics__:all#1",
+      "field": "modelSteps",
+      "value": 3
+     },
+     {
+      "key": "__metrics__:all#1",
+      "field": "runs",
+      "value": 1
+     },
+     {
+      "key": "__metrics__:all#1",
+      "field": "tokens",
+      "value": 6
+     },
+     {
+      "key": "__metrics__:all#1",
+      "field": "toolCalls",
+      "value": 2
+     },
+     {
+      "key": "__metrics__:d:2026-11-14#1",
+      "field": "costUsdMicros",
+      "value": 0
+     },
+     {
+      "key": "__metrics__:d:2026-11-14#1",
+      "field": "durLt1s",
+      "value": 1
+     },
+     {
+      "key": "__metrics__:d:2026-11-14#1",
+      "field": "durMs",
+      "value": 119
+     },
+     {
+      "key": "__metrics__:d:2026-11-14#1",
+      "field": "modelSteps",
+      "value": 3
+     },
+     {
+      "key": "__metrics__:d:2026-11-14#1",
+      "field": "runs",
+      "value": 1
+     },
+     {
+      "key": "__metrics__:d:2026-11-14#1",
+      "field": "tokens",
+      "value": 6
+     },
+     {
+      "key": "__metrics__:d:2026-11-14#1",
+      "field": "toolCalls",
+      "value": 2
+     }
+    ],
+    "gnl_meta": [
+     {
+      "k": "schema_version",
+      "v": "1"
+     }
+    ],
+    "gnl_run_journal": [
+     {
+      "key": "t4-completed:input",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794688466845,\"prompt\":\"pay for A-1\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"5bb22f6c1cc3ec84\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688466815,
+      "owner": null,
+      "ord": 2
+     },
+     {
+      "key": "t4-completed:model:0",
+      "run_id": "t4-completed",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-card.gnl-3psibcre-0-0\",\"toolName\":\"payCard\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688466888,
+      "owner": null,
+      "ord": 6
+     },
+     {
+      "key": "t4-completed:proc:__gnl_model_claim:0",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688466891,\"reqHash\":\"e7d088ffca3e6b6f\"}}",
+      "created_at": 1794688466885,
+      "owner": null,
+      "ord": 5
+     },
+     {
+      "key": "t4-completed:tool:call-card.gnl-3psibcre-0-0",
+      "run_id": "t4-completed",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"error\":\"Error: card network refused\",\"attempts\":1,\"sideEffect\":true,\"toolName\":\"payCard\",\"idempotencyKey\":\"t4-completed:call-card.gnl-3psibcre-0-0\",\"_v\":2}}",
+      "created_at": 1794688466909,
+      "owner": null,
+      "ord": 7
+     },
+     {
+      "key": "t4-completed:proc:dup-payCard-2668005b4cba7183",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-card.gnl-3psibcre-0-0\",\"firstRunId\":\"t4-completed\",\"at\":1794688466922,\"released\":true}}",
+      "created_at": 1794688466913,
+      "owner": null,
+      "ord": 8
+     },
+     {
+      "key": "t4-completed:model:1",
+      "run_id": "t4-completed",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-bank.gnl-3psibcre-1-0\",\"toolName\":\"payBank\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688466932,
+      "owner": null,
+      "ord": 10
+     },
+     {
+      "key": "t4-completed:proc:__gnl_model_claim:1",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688466934,\"reqHash\":\"57f8d476cd0e66f7\"}}",
+      "created_at": 1794688466930,
+      "owner": null,
+      "ord": 9
+     },
+     {
+      "key": "t4-completed:tool:call-bank.gnl-3psibcre-1-0",
+      "run_id": "t4-completed",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"output\":{\"paid\":\"bank\"},\"argsHash\":\"2668005b4cba7183\",\"toolName\":\"payBank\",\"idempotencyKey\":\"t4-completed:call-bank.gnl-3psibcre-1-0\",\"resolvedToolCallIds\":[\"call-bank.gnl-3psibcre-1-0\"],\"resolvedBy\":[{\"runId\":\"t4-completed\",\"toolCallId\":\"call-bank.gnl-3psibcre-1-0\"}],\"_v\":2}}",
+      "created_at": 1794688466943,
+      "owner": null,
+      "ord": 11
+     },
+     {
+      "key": "t4-completed:proc:dup-payBank-2668005b4cba7183",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-bank.gnl-3psibcre-1-0\",\"firstRunId\":\"t4-completed\",\"at\":1794688466954}}",
+      "created_at": 1794688466947,
+      "owner": null,
+      "ord": 12
+     },
+     {
+      "key": "t4-completed:model:2",
+      "run_id": "t4-completed",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"text\",\"text\":\"final; saw {\\\"payCard\\\":{\\\"type\\\":\\\"error-text\\\",\\\"value\\\":\\\"Error: card network refused\\\"},\\\"payBank\\\":{\\\"type\\\":\\\"json\\\",\\\"value\\\":{\\\"paid\\\":\\\"bank\\\"}}}\"}],\"finishReason\":{\"unified\":\"stop\",\"raw\":\"stop\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688466964,
+      "owner": null,
+      "ord": 15
+     },
+     {
+      "key": "t4-completed:proc:__gnl_model_claim:2",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688466966,\"reqHash\":\"f8bb4aa4803ef320\"}}",
+      "created_at": 1794688466962,
+      "owner": null,
+      "ord": 14
+     },
+     {
+      "key": "t4-completed:usage-counted",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":true}",
+      "created_at": 1794688466970,
+      "owner": null,
+      "ord": 16
+     },
+     {
+      "key": "__metrics__done:t4-completed",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794688466987}}",
+      "created_at": 1794688466988,
+      "owner": null,
+      "ord": 17
+     },
+     {
+      "key": "__metrics__run:t4-completed",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"runId\":\"t4-completed\",\"status\":\"completed\",\"costUsd\":0,\"totalTokens\":6,\"modelSteps\":3,\"toolCalls\":2,\"startTs\":1794688466845,\"durationMs\":119,\"finalizedAt\":1794688466986}}",
+      "created_at": 1794688466989,
+      "owner": null,
+      "ord": 18
+     },
+     {
+      "key": "t4-completed:outcome",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"completed\",\"at\":1794688466994,\"attempt\":1794688466830}}",
+      "created_at": 1794688466834,
+      "owner": null,
+      "ord": 3
+     }
+    ],
+    "gnl_runs": [
+     {
+      "run_id": "t4-completed",
+      "model_steps": 3,
+      "tool_calls": 2,
+      "suspended_count": 0,
+      "outcome": null,
+      "status": "completed",
+      "created_at": 1794688466822,
+      "updated_at": 1794688466996,
+      "thread_id": null,
+      "resource_id": ""
+     }
+    ]
+   }
+  },
+  "failed-consumed": {
+   "runId": "t4-failed-consumed",
+   "tables": {
+    "gnl_meta": [
+     {
+      "k": "schema_version",
+      "v": "1"
+     }
+    ],
+    "gnl_run_journal": [
+     {
+      "key": "t4-failed-consumed:input",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794688468853,\"prompt\":\"pay for A-1\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"5bb22f6c1cc3ec84\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688468834,
+      "owner": null,
+      "ord": 2
+     },
+     {
+      "key": "t4-failed-consumed:model:0",
+      "run_id": "t4-failed-consumed",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-card.gnl-3bzc35ij-0-0\",\"toolName\":\"payCard\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688468889,
+      "owner": null,
+      "ord": 6
+     },
+     {
+      "key": "t4-failed-consumed:proc:__gnl_model_claim:0",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688468891,\"reqHash\":\"e7d088ffca3e6b6f\"}}",
+      "created_at": 1794688468886,
+      "owner": null,
+      "ord": 5
+     },
+     {
+      "key": "t4-failed-consumed:tool:call-card.gnl-3bzc35ij-0-0",
+      "run_id": "t4-failed-consumed",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"error\":\"Error: card network refused\",\"attempts\":1,\"sideEffect\":true,\"toolName\":\"payCard\",\"idempotencyKey\":\"t4-failed-consumed:call-card.gnl-3bzc35ij-0-0\",\"_v\":2}}",
+      "created_at": 1794688468903,
+      "owner": null,
+      "ord": 7
+     },
+     {
+      "key": "t4-failed-consumed:proc:dup-payCard-2668005b4cba7183",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-card.gnl-3bzc35ij-0-0\",\"firstRunId\":\"t4-failed-consumed\",\"at\":1794688468912,\"released\":true}}",
+      "created_at": 1794688468907,
+      "owner": null,
+      "ord": 8
+     },
+     {
+      "key": "t4-failed-consumed:model:1",
+      "run_id": "t4-failed-consumed",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-bank.gnl-3bzc35ij-1-0\",\"toolName\":\"payBank\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688468918,
+      "owner": null,
+      "ord": 10
+     },
+     {
+      "key": "t4-failed-consumed:proc:__gnl_model_claim:1",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688468920,\"reqHash\":\"57f8d476cd0e66f7\"}}",
+      "created_at": 1794688468916,
+      "owner": null,
+      "ord": 9
+     },
+     {
+      "key": "t4-failed-consumed:tool:call-bank.gnl-3bzc35ij-1-0",
+      "run_id": "t4-failed-consumed",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"output\":{\"paid\":\"bank\"},\"argsHash\":\"2668005b4cba7183\",\"toolName\":\"payBank\",\"idempotencyKey\":\"t4-failed-consumed:call-bank.gnl-3bzc35ij-1-0\",\"resolvedToolCallIds\":[\"call-bank.gnl-3bzc35ij-1-0\"],\"resolvedBy\":[{\"runId\":\"t4-failed-consumed\",\"toolCallId\":\"call-bank.gnl-3bzc35ij-1-0\"}],\"_v\":2}}",
+      "created_at": 1794688468925,
+      "owner": null,
+      "ord": 11
+     },
+     {
+      "key": "t4-failed-consumed:proc:dup-payBank-2668005b4cba7183",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-bank.gnl-3bzc35ij-1-0\",\"firstRunId\":\"t4-failed-consumed\",\"at\":1794688468931}}",
+      "created_at": 1794688468927,
+      "owner": null,
+      "ord": 12
+     },
+     {
+      "key": "t4-failed-consumed:proc:__gnl_model_claim:2",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"running\",\"startedAt\":1794688468936,\"reqHash\":\"f8bb4aa4803ef320\"}}",
+      "created_at": 1794688468936,
+      "owner": null,
+      "ord": 14
+     },
+     {
+      "key": "t4-failed-consumed:outcome",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"at\":1794688474725,\"error\":\"@gnldev/durable: 'payCard' (t4-failed-consumed:tool:call-card.gnl-3bzc35ij-0-0) has side effects — not auto-retried after failed (allow explicitly with approvals['call-card.gnl-3bzc35ij-0-0']=true, mark idempotent: true, or provide a recover() hook)\",\"errorName\":\"SideEffectRetryBlockedError\",\"attempt\":1794688474670}}",
+      "created_at": 1794688468846,
+      "owner": null,
+      "ord": 3
+     }
+    ],
+    "gnl_runs": [
+     {
+      "run_id": "t4-failed-consumed",
+      "model_steps": 2,
+      "tool_calls": 2,
+      "suspended_count": 0,
+      "outcome": "failed",
+      "status": "failed",
+      "created_at": 1794688468840,
+      "updated_at": 1794688474726,
+      "thread_id": null,
+      "resource_id": ""
+     }
+    ]
+   }
+  },
+  "failed-open": {
+   "runId": "t4-failed-open",
+   "tables": {
+    "gnl_meta": [
+     {
+      "k": "schema_version",
+      "v": "1"
+     }
+    ],
+    "gnl_run_journal": [
+     {
+      "key": "t4-failed-open:input",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794688475720,\"prompt\":\"pay for A-1\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"5bb22f6c1cc3ec84\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688475706,
+      "owner": null,
+      "ord": 2
+     },
+     {
+      "key": "t4-failed-open:model:0",
+      "run_id": "t4-failed-open",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-card.gnl-5tb982k7-0-0\",\"toolName\":\"payCard\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688475749,
+      "owner": null,
+      "ord": 6
+     },
+     {
+      "key": "t4-failed-open:proc:__gnl_model_claim:0",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688475751,\"reqHash\":\"e7d088ffca3e6b6f\"}}",
+      "created_at": 1794688475747,
+      "owner": null,
+      "ord": 5
+     },
+     {
+      "key": "t4-failed-open:tool:call-card.gnl-5tb982k7-0-0",
+      "run_id": "t4-failed-open",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"error\":\"Error: card network refused\",\"attempts\":1,\"sideEffect\":true,\"toolName\":\"payCard\",\"idempotencyKey\":\"t4-failed-open:call-card.gnl-5tb982k7-0-0\",\"_v\":2}}",
+      "created_at": 1794688475761,
+      "owner": null,
+      "ord": 7
+     },
+     {
+      "key": "t4-failed-open:proc:dup-payCard-2668005b4cba7183",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-card.gnl-5tb982k7-0-0\",\"firstRunId\":\"t4-failed-open\",\"at\":1794688475768,\"released\":true}}",
+      "created_at": 1794688475764,
+      "owner": null,
+      "ord": 8
+     },
+     {
+      "key": "t4-failed-open:proc:__gnl_model_claim:1",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"startedAt\":1794688475774,\"reqHash\":\"57f8d476cd0e66f7\"}}",
+      "created_at": 1794688475773,
+      "owner": null,
+      "ord": 9
+     },
+     {
+      "key": "t4-failed-open:outcome",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"at\":1794688476588,\"error\":\"@gnldev/durable: 'payCard' (t4-failed-open:tool:call-card.gnl-5tb982k7-0-0) has side effects — not auto-retried after failed (allow explicitly with approvals['call-card.gnl-5tb982k7-0-0']=true, mark idempotent: true, or provide a recover() hook)\",\"errorName\":\"SideEffectRetryBlockedError\",\"attempt\":1794688476533}}",
+      "created_at": 1794688475715,
+      "owner": null,
+      "ord": 3
+     }
+    ],
+    "gnl_runs": [
+     {
+      "run_id": "t4-failed-open",
+      "model_steps": 1,
+      "tool_calls": 1,
+      "suspended_count": 0,
+      "outcome": "failed",
+      "status": "failed",
+      "created_at": 1794688475710,
+      "updated_at": 1794688476589,
+      "thread_id": null,
+      "resource_id": ""
+     }
+    ]
+   }
+  },
+  "canceled": {
+   "runId": "t4-canceled",
+   "tables": {
+    "gnl_meta": [
+     {
+      "k": "schema_version",
+      "v": "1"
+     }
+    ],
+    "gnl_run_journal": [
+     {
+      "key": "t4-canceled:input",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794688477597,\"prompt\":\"pay for A-1\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"5bb22f6c1cc3ec84\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688477582,
+      "owner": null,
+      "ord": 2
+     },
+     {
+      "key": "t4-canceled:model:0",
+      "run_id": "t4-canceled",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-card.gnl-1ywpz8ty-0-0\",\"toolName\":\"payCard\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688477626,
+      "owner": null,
+      "ord": 6
+     },
+     {
+      "key": "t4-canceled:proc:__gnl_model_claim:0",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688477628,\"reqHash\":\"e7d088ffca3e6b6f\"}}",
+      "created_at": 1794688477624,
+      "owner": null,
+      "ord": 5
+     },
+     {
+      "key": "t4-canceled:tool:call-card.gnl-1ywpz8ty-0-0",
+      "run_id": "t4-canceled",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"error\":\"Error: card network refused\",\"attempts\":1,\"sideEffect\":true,\"toolName\":\"payCard\",\"idempotencyKey\":\"t4-canceled:call-card.gnl-1ywpz8ty-0-0\",\"_v\":2}}",
+      "created_at": 1794688477639,
+      "owner": null,
+      "ord": 7
+     },
+     {
+      "key": "t4-canceled:proc:dup-payCard-2668005b4cba7183",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-card.gnl-1ywpz8ty-0-0\",\"firstRunId\":\"t4-canceled\",\"at\":1794688477647,\"released\":true}}",
+      "created_at": 1794688477642,
+      "owner": null,
+      "ord": 8
+     },
+     {
+      "key": "t4-canceled:model:1",
+      "run_id": "t4-canceled",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-bank.gnl-1ywpz8ty-1-0\",\"toolName\":\"payBank\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"},{\"type\":\"tool-call\",\"toolCallId\":\"call-ship.gnl-1ywpz8ty-1-1\",\"toolName\":\"ship\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688477652,
+      "owner": null,
+      "ord": 10
+     },
+     {
+      "key": "t4-canceled:proc:__gnl_model_claim:1",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688477654,\"reqHash\":\"57f8d476cd0e66f7\"}}",
+      "created_at": 1794688477651,
+      "owner": null,
+      "ord": 9
+     },
+     {
+      "key": "t4-canceled:tool:call-ship.gnl-1ywpz8ty-1-1",
+      "run_id": "t4-canceled",
+      "kind": "tool",
+      "suspended": true,
+      "value": "{\"json\":{\"status\":\"suspended\",\"output\":{\"__gnl_suspend\":{\"toolCallId\":\"call-ship.gnl-1ywpz8ty-1-1\",\"toolName\":\"ship\",\"args\":{\"order\":\"A-1\"},\"reason\":\"'ship' requires explicit confirmation before it runs.\",\"kind\":\"confirm\",\"needs\":\"confirm\"}},\"toolName\":\"ship\",\"idempotencyKey\":\"t4-canceled:call-ship.gnl-1ywpz8ty-1-1\",\"_v\":2}}",
+      "created_at": 1794688477658,
+      "owner": null,
+      "ord": 11
+     },
+     {
+      "key": "t4-canceled:tool:call-bank.gnl-1ywpz8ty-1-0",
+      "run_id": "t4-canceled",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"output\":{\"paid\":\"bank\"},\"argsHash\":\"2668005b4cba7183\",\"toolName\":\"payBank\",\"idempotencyKey\":\"t4-canceled:call-bank.gnl-1ywpz8ty-1-0\",\"resolvedToolCallIds\":[\"call-bank.gnl-1ywpz8ty-1-0\"],\"resolvedBy\":[{\"runId\":\"t4-canceled\",\"toolCallId\":\"call-bank.gnl-1ywpz8ty-1-0\"}],\"_v\":2}}",
+      "created_at": 1794688477660,
+      "owner": null,
+      "ord": 12
+     },
+     {
+      "key": "t4-canceled:proc:dup-payBank-2668005b4cba7183",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-bank.gnl-1ywpz8ty-1-0\",\"firstRunId\":\"t4-canceled\",\"at\":1794688477667}}",
+      "created_at": 1794688477663,
+      "owner": null,
+      "ord": 13
+     },
+     {
+      "key": "t4-canceled:proc:__gnl_canceled",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794688477675,\"reason\":\"captured\"}}",
+      "created_at": 1794688477675,
+      "owner": null,
+      "ord": 15
+     },
+     {
+      "key": "t4-canceled:outcome",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"canceled\",\"at\":1794688477677}}",
+      "created_at": 1794688477592,
+      "owner": null,
+      "ord": 3
+     }
+    ],
+    "gnl_runs": [
+     {
+      "run_id": "t4-canceled",
+      "model_steps": 2,
+      "tool_calls": 3,
+      "suspended_count": 1,
+      "outcome": "canceled",
+      "status": "canceled",
+      "created_at": 1794688477586,
+      "updated_at": 1794688477678,
+      "thread_id": null,
+      "resource_id": ""
+     }
+    ]
+   }
+  },
+  "job-completed": {
+   "runId": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+   "jobId": "31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+   "tables": {
+    "gnl_counters": [
+     {
+      "key": "__usage__",
+      "field": "costUsd",
+      "value": 0
+     },
+     {
+      "key": "__usage__",
+      "field": "runs",
+      "value": 1
+     },
+     {
+      "key": "__usage__",
+      "field": "tokens",
+      "value": 6
+     },
+     {
+      "key": "__metrics__:all#13",
+      "field": "costUsdMicros",
+      "value": 0
+     },
+     {
+      "key": "__metrics__:all#13",
+      "field": "durLt1s",
+      "value": 1
+     },
+     {
+      "key": "__metrics__:all#13",
+      "field": "durMs",
+      "value": 71
+     },
+     {
+      "key": "__metrics__:all#13",
+      "field": "modelSteps",
+      "value": 3
+     },
+     {
+      "key": "__metrics__:all#13",
+      "field": "runs",
+      "value": 1
+     },
+     {
+      "key": "__metrics__:all#13",
+      "field": "tokens",
+      "value": 6
+     },
+     {
+      "key": "__metrics__:all#13",
+      "field": "toolCalls",
+      "value": 2
+     },
+     {
+      "key": "__metrics__:d:2026-11-14#13",
+      "field": "costUsdMicros",
+      "value": 0
+     },
+     {
+      "key": "__metrics__:d:2026-11-14#13",
+      "field": "durLt1s",
+      "value": 1
+     },
+     {
+      "key": "__metrics__:d:2026-11-14#13",
+      "field": "durMs",
+      "value": 71
+     },
+     {
+      "key": "__metrics__:d:2026-11-14#13",
+      "field": "modelSteps",
+      "value": 3
+     },
+     {
+      "key": "__metrics__:d:2026-11-14#13",
+      "field": "runs",
+      "value": 1
+     },
+     {
+      "key": "__metrics__:d:2026-11-14#13",
+      "field": "tokens",
+      "value": 6
+     },
+     {
+      "key": "__metrics__:d:2026-11-14#13",
+      "field": "toolCalls",
+      "value": 2
+     }
+    ],
+    "gnl_meta": [
+     {
+      "k": "schema_version",
+      "v": "1"
+     }
+    ],
+    "gnl_run_journal": [
+     {
+      "key": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:input",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794688478645,\"prompt\":\"pay for A-1\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"5bb22f6c1cc3ec84\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688478628,
+      "owner": null,
+      "ord": 3
+     },
+     {
+      "key": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:model:0",
+      "run_id": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-card.gnl-3g90grvj-0-0\",\"toolName\":\"payCard\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688478675,
+      "owner": null,
+      "ord": 7
+     },
+     {
+      "key": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:proc:__gnl_model_claim:0",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688478676,\"reqHash\":\"e7d088ffca3e6b6f\"}}",
+      "created_at": 1794688478673,
+      "owner": null,
+      "ord": 6
+     },
+     {
+      "key": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:tool:call-card.gnl-3g90grvj-0-0",
+      "run_id": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"error\":\"Error: card network refused\",\"attempts\":1,\"sideEffect\":true,\"toolName\":\"payCard\",\"idempotencyKey\":\"job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:call-card.gnl-3g90grvj-0-0\",\"_v\":2}}",
+      "created_at": 1794688478685,
+      "owner": null,
+      "ord": 8
+     },
+     {
+      "key": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:proc:dup-payCard-2668005b4cba7183",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-card.gnl-3g90grvj-0-0\",\"firstRunId\":\"job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b\",\"at\":1794688478694,\"released\":true}}",
+      "created_at": 1794688478689,
+      "owner": null,
+      "ord": 9
+     },
+     {
+      "key": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:model:1",
+      "run_id": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-bank.gnl-3g90grvj-1-0\",\"toolName\":\"payBank\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688478699,
+      "owner": null,
+      "ord": 11
+     },
+     {
+      "key": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:proc:__gnl_model_claim:1",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688478700,\"reqHash\":\"57f8d476cd0e66f7\"}}",
+      "created_at": 1794688478698,
+      "owner": null,
+      "ord": 10
+     },
+     {
+      "key": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:tool:call-bank.gnl-3g90grvj-1-0",
+      "run_id": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"output\":{\"paid\":\"bank\"},\"argsHash\":\"2668005b4cba7183\",\"toolName\":\"payBank\",\"idempotencyKey\":\"job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:call-bank.gnl-3g90grvj-1-0\",\"resolvedToolCallIds\":[\"call-bank.gnl-3g90grvj-1-0\"],\"resolvedBy\":[{\"runId\":\"job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b\",\"toolCallId\":\"call-bank.gnl-3g90grvj-1-0\"}],\"_v\":2}}",
+      "created_at": 1794688478704,
+      "owner": null,
+      "ord": 12
+     },
+     {
+      "key": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:proc:dup-payBank-2668005b4cba7183",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-bank.gnl-3g90grvj-1-0\",\"firstRunId\":\"job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b\",\"at\":1794688478711}}",
+      "created_at": 1794688478707,
+      "owner": null,
+      "ord": 13
+     },
+     {
+      "key": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:model:2",
+      "run_id": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"text\",\"text\":\"final; saw {\\\"payCard\\\":{\\\"type\\\":\\\"error-text\\\",\\\"value\\\":\\\"Error: card network refused\\\"},\\\"payBank\\\":{\\\"type\\\":\\\"json\\\",\\\"value\\\":{\\\"paid\\\":\\\"bank\\\"}}}\"}],\"finishReason\":{\"unified\":\"stop\",\"raw\":\"stop\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688478716,
+      "owner": null,
+      "ord": 16
+     },
+     {
+      "key": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:proc:__gnl_model_claim:2",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688478717,\"reqHash\":\"f8bb4aa4803ef320\"}}",
+      "created_at": 1794688478715,
+      "owner": null,
+      "ord": 15
+     },
+     {
+      "key": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:usage-counted",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":true}",
+      "created_at": 1794688478720,
+      "owner": null,
+      "ord": 17
+     },
+     {
+      "key": "__metrics__done:job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794688478728}}",
+      "created_at": 1794688478729,
+      "owner": null,
+      "ord": 18
+     },
+     {
+      "key": "__metrics__run:job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"runId\":\"job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b\",\"status\":\"completed\",\"costUsd\":0,\"totalTokens\":6,\"modelSteps\":3,\"toolCalls\":2,\"startTs\":1794688478645,\"durationMs\":71,\"finalizedAt\":1794688478728}}",
+      "created_at": 1794688478729,
+      "owner": null,
+      "ord": 19
+     },
+     {
+      "key": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:outcome",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"completed\",\"at\":1794688478732,\"attempt\":1794688478640}}",
+      "created_at": 1794688478641,
+      "owner": null,
+      "ord": 4
+     },
+     {
+      "key": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b:lease:lock",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"owner\":\"w-zb90py\",\"expires\":0,\"token\":\"4162be75-df78-4046-bd58-44625f60d6c3\"}}",
+      "created_at": 1794688478613,
+      "owner": null,
+      "ord": 1
+     }
+    ],
+    "gnl_runs": [
+     {
+      "run_id": "job:31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+      "model_steps": 3,
+      "tool_calls": 2,
+      "suspended_count": 0,
+      "outcome": null,
+      "status": "completed",
+      "created_at": 1794688478631,
+      "updated_at": 1794688478733,
+      "thread_id": null,
+      "resource_id": ""
+     }
+    ],
+    "gnl_work_kv": [
+     {
+      "key": "__qworkers__",
+      "value": "{\"json\":{\"w-zb90py\":{\"at\":1794688478592,\"ttlMs\":30000,\"packageVersion\":3}}}"
+     },
+     {
+      "key": "qown:31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+      "value": "{\"json\":\"4162be75-df78-4046-bd58-44625f60d6c3\"}"
+     },
+     {
+      "key": "qtry:31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+      "value": "{\"json\":{\"attempts\":1,\"notBefore\":0}}"
+     },
+     {
+      "key": "qfail:31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+      "value": "{\"json\":{\"error\":\"after-run failure\",\"attempts\":1}}"
+     }
+    ],
+    "gnl_work_log": [
+     {
+      "ns": "qlane",
+      "id": "31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+      "payload": "{\"json\":{\"type\":\"pay\",\"payload\":{}}}",
+      "ts": 1794688478550,
+      "seq": 0,
+      "ord": 1
+     },
+     {
+      "ns": "qdepth",
+      "id": "31ff310f-5e36-40b5-82a3-aa17baa8dc6b",
+      "payload": "{\"json\":{\"type\":\"pay\"}}",
+      "ts": 1794688478555,
+      "seq": 0,
+      "ord": 2
+     }
+    ],
+    "gnl_work_ready_lane": [
+     {
+      "rset": "qready",
+      "ns": "qlane"
+     }
+    ]
+   }
+  },
+  "job-failed-consumed": {
+   "runId": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092",
+   "jobId": "d42a5b2a-7b0f-45dd-ae79-345b66aee092",
+   "tables": {
+    "gnl_meta": [
+     {
+      "k": "schema_version",
+      "v": "1"
+     }
+    ],
+    "gnl_run_journal": [
+     {
+      "key": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:input",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794688480080,\"prompt\":\"pay for A-1\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"5bb22f6c1cc3ec84\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688480062,
+      "owner": null,
+      "ord": 3
+     },
+     {
+      "key": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:model:0",
+      "run_id": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-card.gnl-xmiwv2tm-0-0\",\"toolName\":\"payCard\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688480109,
+      "owner": null,
+      "ord": 7
+     },
+     {
+      "key": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:proc:__gnl_model_claim:0",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688480111,\"reqHash\":\"e7d088ffca3e6b6f\"}}",
+      "created_at": 1794688480107,
+      "owner": null,
+      "ord": 6
+     },
+     {
+      "key": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:tool:call-card.gnl-xmiwv2tm-0-0",
+      "run_id": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"error\":\"Error: card network refused\",\"attempts\":1,\"sideEffect\":true,\"toolName\":\"payCard\",\"idempotencyKey\":\"job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:call-card.gnl-xmiwv2tm-0-0\",\"_v\":2}}",
+      "created_at": 1794688480120,
+      "owner": null,
+      "ord": 8
+     },
+     {
+      "key": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:proc:dup-payCard-2668005b4cba7183",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-card.gnl-xmiwv2tm-0-0\",\"firstRunId\":\"job:d42a5b2a-7b0f-45dd-ae79-345b66aee092\",\"at\":1794688480127,\"released\":true}}",
+      "created_at": 1794688480123,
+      "owner": null,
+      "ord": 9
+     },
+     {
+      "key": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:model:1",
+      "run_id": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-bank.gnl-xmiwv2tm-1-0\",\"toolName\":\"payBank\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688480133,
+      "owner": null,
+      "ord": 11
+     },
+     {
+      "key": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:proc:__gnl_model_claim:1",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688480134,\"reqHash\":\"57f8d476cd0e66f7\"}}",
+      "created_at": 1794688480132,
+      "owner": null,
+      "ord": 10
+     },
+     {
+      "key": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:tool:call-bank.gnl-xmiwv2tm-1-0",
+      "run_id": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"output\":{\"paid\":\"bank\"},\"argsHash\":\"2668005b4cba7183\",\"toolName\":\"payBank\",\"idempotencyKey\":\"job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:call-bank.gnl-xmiwv2tm-1-0\",\"resolvedToolCallIds\":[\"call-bank.gnl-xmiwv2tm-1-0\"],\"resolvedBy\":[{\"runId\":\"job:d42a5b2a-7b0f-45dd-ae79-345b66aee092\",\"toolCallId\":\"call-bank.gnl-xmiwv2tm-1-0\"}],\"_v\":2}}",
+      "created_at": 1794688480139,
+      "owner": null,
+      "ord": 12
+     },
+     {
+      "key": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:proc:dup-payBank-2668005b4cba7183",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-bank.gnl-xmiwv2tm-1-0\",\"firstRunId\":\"job:d42a5b2a-7b0f-45dd-ae79-345b66aee092\",\"at\":1794688480148}}",
+      "created_at": 1794688480141,
+      "owner": null,
+      "ord": 13
+     },
+     {
+      "key": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:proc:__gnl_model_claim:2",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"startedAt\":1794688480153,\"reqHash\":\"f8bb4aa4803ef320\"}}",
+      "created_at": 1794688480152,
+      "owner": null,
+      "ord": 15
+     },
+     {
+      "key": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:outcome",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"at\":1794688480199,\"error\":\"@gnldev/durable: 'payCard' (job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:tool:call-card.gnl-xmiwv2tm-0-0) has side effects — not auto-retried after failed (allow explicitly with approvals['call-card.gnl-xmiwv2tm-0-0']=true, mark idempotent: true, or provide a recover() hook)\",\"errorName\":\"SideEffectRetryBlockedError\",\"attempt\":1794688480189}}",
+      "created_at": 1794688480076,
+      "owner": null,
+      "ord": 4
+     },
+     {
+      "key": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:lease:lock",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"owner\":\"w-09enxd\",\"expires\":0,\"token\":\"05557d27-2f3f-4b72-9018-10de2d8fcc8f\"}}",
+      "created_at": 1794688480048,
+      "owner": null,
+      "ord": 1
+     }
+    ],
+    "gnl_runs": [
+     {
+      "run_id": "job:d42a5b2a-7b0f-45dd-ae79-345b66aee092",
+      "model_steps": 2,
+      "tool_calls": 2,
+      "suspended_count": 0,
+      "outcome": "failed",
+      "status": "failed",
+      "created_at": 1794688480067,
+      "updated_at": 1794688480200,
+      "thread_id": null,
+      "resource_id": ""
+     }
+    ],
+    "gnl_work_kv": [
+     {
+      "key": "__qworkers__",
+      "value": "{\"json\":{\"w-09enxd\":{\"at\":1794688480025,\"ttlMs\":30000,\"packageVersion\":3}}}"
+     },
+     {
+      "key": "qown:d42a5b2a-7b0f-45dd-ae79-345b66aee092",
+      "value": "{\"json\":\"05557d27-2f3f-4b72-9018-10de2d8fcc8f\"}"
+     },
+     {
+      "key": "qtry:d42a5b2a-7b0f-45dd-ae79-345b66aee092",
+      "value": "{\"json\":{\"attempts\":2,\"notBefore\":0}}"
+     },
+     {
+      "key": "qfail:d42a5b2a-7b0f-45dd-ae79-345b66aee092",
+      "value": "{\"json\":{\"error\":\"@gnldev/durable: 'payCard' (job:d42a5b2a-7b0f-45dd-ae79-345b66aee092:tool:call-card.gnl-xmiwv2tm-0-0) has side effects — not auto-retried after failed (allow explicitly with approvals['call-card.gnl-xmiwv2tm-0-0']=true, mark idempotent: true, or provide a recover() hook)\",\"attempts\":2}}"
+     }
+    ],
+    "gnl_work_log": [
+     {
+      "ns": "qlane",
+      "id": "d42a5b2a-7b0f-45dd-ae79-345b66aee092",
+      "payload": "{\"json\":{\"type\":\"pay\",\"payload\":{}}}",
+      "ts": 1794688479978,
+      "seq": 0,
+      "ord": 1
+     },
+     {
+      "ns": "qdepth",
+      "id": "d42a5b2a-7b0f-45dd-ae79-345b66aee092",
+      "payload": "{\"json\":{\"type\":\"pay\"}}",
+      "ts": 1794688479983,
+      "seq": 0,
+      "ord": 2
+     }
+    ],
+    "gnl_work_ready_lane": [
+     {
+      "rset": "qready",
+      "ns": "qlane"
+     }
+    ]
+   }
+  },
+  "job-failed-open": {
+   "runId": "job:16bdc8b3-7952-4aae-b495-569c04465a32",
+   "jobId": "16bdc8b3-7952-4aae-b495-569c04465a32",
+   "tables": {
+    "gnl_meta": [
+     {
+      "k": "schema_version",
+      "v": "1"
+     }
+    ],
+    "gnl_run_journal": [
+     {
+      "key": "job:16bdc8b3-7952-4aae-b495-569c04465a32:input",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794688481176,\"prompt\":\"pay for A-1\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"5bb22f6c1cc3ec84\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688481159,
+      "owner": null,
+      "ord": 3
+     },
+     {
+      "key": "job:16bdc8b3-7952-4aae-b495-569c04465a32:model:0",
+      "run_id": "job:16bdc8b3-7952-4aae-b495-569c04465a32",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-card.gnl-4a0w85ds-0-0\",\"toolName\":\"payCard\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688481205,
+      "owner": null,
+      "ord": 7
+     },
+     {
+      "key": "job:16bdc8b3-7952-4aae-b495-569c04465a32:proc:__gnl_model_claim:0",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688481207,\"reqHash\":\"e7d088ffca3e6b6f\"}}",
+      "created_at": 1794688481203,
+      "owner": null,
+      "ord": 6
+     },
+     {
+      "key": "job:16bdc8b3-7952-4aae-b495-569c04465a32:tool:call-card.gnl-4a0w85ds-0-0",
+      "run_id": "job:16bdc8b3-7952-4aae-b495-569c04465a32",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"error\":\"Error: card network refused\",\"attempts\":1,\"sideEffect\":true,\"toolName\":\"payCard\",\"idempotencyKey\":\"job:16bdc8b3-7952-4aae-b495-569c04465a32:call-card.gnl-4a0w85ds-0-0\",\"_v\":2}}",
+      "created_at": 1794688481215,
+      "owner": null,
+      "ord": 8
+     },
+     {
+      "key": "job:16bdc8b3-7952-4aae-b495-569c04465a32:proc:dup-payCard-2668005b4cba7183",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-card.gnl-4a0w85ds-0-0\",\"firstRunId\":\"job:16bdc8b3-7952-4aae-b495-569c04465a32\",\"at\":1794688481224,\"released\":true}}",
+      "created_at": 1794688481219,
+      "owner": null,
+      "ord": 9
+     },
+     {
+      "key": "job:16bdc8b3-7952-4aae-b495-569c04465a32:proc:__gnl_model_claim:1",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"startedAt\":1794688481229,\"reqHash\":\"57f8d476cd0e66f7\"}}",
+      "created_at": 1794688481228,
+      "owner": null,
+      "ord": 10
+     },
+     {
+      "key": "job:16bdc8b3-7952-4aae-b495-569c04465a32:outcome",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"at\":1794688481277,\"error\":\"@gnldev/durable: 'payCard' (job:16bdc8b3-7952-4aae-b495-569c04465a32:tool:call-card.gnl-4a0w85ds-0-0) has side effects — not auto-retried after failed (allow explicitly with approvals['call-card.gnl-4a0w85ds-0-0']=true, mark idempotent: true, or provide a recover() hook)\",\"errorName\":\"SideEffectRetryBlockedError\",\"attempt\":1794688481267}}",
+      "created_at": 1794688481172,
+      "owner": null,
+      "ord": 4
+     },
+     {
+      "key": "job:16bdc8b3-7952-4aae-b495-569c04465a32:lease:lock",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"owner\":\"w-kd1zbx\",\"expires\":0,\"token\":\"3f00e3a7-e455-4a1a-8319-98493e8c5d02\"}}",
+      "created_at": 1794688481145,
+      "owner": null,
+      "ord": 1
+     }
+    ],
+    "gnl_runs": [
+     {
+      "run_id": "job:16bdc8b3-7952-4aae-b495-569c04465a32",
+      "model_steps": 1,
+      "tool_calls": 1,
+      "suspended_count": 0,
+      "outcome": "failed",
+      "status": "failed",
+      "created_at": 1794688481162,
+      "updated_at": 1794688481278,
+      "thread_id": null,
+      "resource_id": ""
+     }
+    ],
+    "gnl_work_kv": [
+     {
+      "key": "__qworkers__",
+      "value": "{\"json\":{\"w-kd1zbx\":{\"at\":1794688481124,\"ttlMs\":30000,\"packageVersion\":3}}}"
+     },
+     {
+      "key": "qown:16bdc8b3-7952-4aae-b495-569c04465a32",
+      "value": "{\"json\":\"3f00e3a7-e455-4a1a-8319-98493e8c5d02\"}"
+     },
+     {
+      "key": "qtry:16bdc8b3-7952-4aae-b495-569c04465a32",
+      "value": "{\"json\":{\"attempts\":2,\"notBefore\":0}}"
+     },
+     {
+      "key": "qfail:16bdc8b3-7952-4aae-b495-569c04465a32",
+      "value": "{\"json\":{\"error\":\"@gnldev/durable: 'payCard' (job:16bdc8b3-7952-4aae-b495-569c04465a32:tool:call-card.gnl-4a0w85ds-0-0) has side effects — not auto-retried after failed (allow explicitly with approvals['call-card.gnl-4a0w85ds-0-0']=true, mark idempotent: true, or provide a recover() hook)\",\"attempts\":2}}"
+     }
+    ],
+    "gnl_work_log": [
+     {
+      "ns": "qlane",
+      "id": "16bdc8b3-7952-4aae-b495-569c04465a32",
+      "payload": "{\"json\":{\"type\":\"pay\",\"payload\":{}}}",
+      "ts": 1794688481083,
+      "seq": 0,
+      "ord": 1
+     },
+     {
+      "ns": "qdepth",
+      "id": "16bdc8b3-7952-4aae-b495-569c04465a32",
+      "payload": "{\"json\":{\"type\":\"pay\"}}",
+      "ts": 1794688481088,
+      "seq": 0,
+      "ord": 2
+     }
+    ],
+    "gnl_work_ready_lane": [
+     {
+      "rset": "qready",
+      "ns": "qlane"
+     }
+    ]
+   }
+  },
+  "job-canceled": {
+   "runId": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d",
+   "jobId": "c5629ad1-bb3d-4f63-9dae-e7570e56a39d",
+   "tables": {
+    "gnl_meta": [
+     {
+      "k": "schema_version",
+      "v": "1"
+     }
+    ],
+    "gnl_run_journal": [
+     {
+      "key": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:input",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794688482237,\"prompt\":\"pay for A-1\",\"messages\":null,\"system\":null,\"ownerKind\":\"unknown\",\"hash\":\"5bb22f6c1cc3ec84\",\"origin\":\"host\",\"_v\":2},\"meta\":{\"values\":{\"messages\":[\"undefined\"],\"system\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688482217,
+      "owner": null,
+      "ord": 3
+     },
+     {
+      "key": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:model:0",
+      "run_id": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-card.gnl-2ch3aabh-0-0\",\"toolName\":\"payCard\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688482272,
+      "owner": null,
+      "ord": 7
+     },
+     {
+      "key": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:proc:__gnl_model_claim:0",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688482274,\"reqHash\":\"e7d088ffca3e6b6f\"}}",
+      "created_at": 1794688482269,
+      "owner": null,
+      "ord": 6
+     },
+     {
+      "key": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:tool:call-card.gnl-2ch3aabh-0-0",
+      "run_id": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"failed\",\"error\":\"Error: card network refused\",\"attempts\":1,\"sideEffect\":true,\"toolName\":\"payCard\",\"idempotencyKey\":\"job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:call-card.gnl-2ch3aabh-0-0\",\"_v\":2}}",
+      "created_at": 1794688482287,
+      "owner": null,
+      "ord": 8
+     },
+     {
+      "key": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:proc:dup-payCard-2668005b4cba7183",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-card.gnl-2ch3aabh-0-0\",\"firstRunId\":\"job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d\",\"at\":1794688482297,\"released\":true}}",
+      "created_at": 1794688482291,
+      "owner": null,
+      "ord": 9
+     },
+     {
+      "key": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:model:1",
+      "run_id": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d",
+      "kind": "model",
+      "suspended": false,
+      "value": "{\"json\":{\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-bank.gnl-2ch3aabh-1-0\",\"toolName\":\"payBank\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"},{\"type\":\"tool-call\",\"toolCallId\":\"call-ship.gnl-2ch3aabh-1-1\",\"toolName\":\"ship\",\"input\":\"{\\\"order\\\":\\\"A-1\\\"}\"}],\"finishReason\":{\"unified\":\"tool-calls\",\"raw\":\"tool-calls\"},\"usage\":{\"inputTokens\":{\"total\":1,\"noCache\":1,\"cacheRead\":null,\"cacheWrite\":null},\"outputTokens\":{\"total\":1,\"text\":1,\"reasoning\":null}},\"warnings\":[],\"configuredModelId\":\"terminal-run\",\"_v\":2},\"meta\":{\"values\":{\"usage.inputTokens.cacheRead\":[\"undefined\"],\"usage.inputTokens.cacheWrite\":[\"undefined\"],\"usage.outputTokens.reasoning\":[\"undefined\"]},\"v\":1}}",
+      "created_at": 1794688482305,
+      "owner": null,
+      "ord": 11
+     },
+     {
+      "key": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:proc:__gnl_model_claim:1",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"startedAt\":1794688482308,\"reqHash\":\"57f8d476cd0e66f7\"}}",
+      "created_at": 1794688482303,
+      "owner": null,
+      "ord": 10
+     },
+     {
+      "key": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:tool:call-ship.gnl-2ch3aabh-1-1",
+      "run_id": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d",
+      "kind": "tool",
+      "suspended": true,
+      "value": "{\"json\":{\"status\":\"suspended\",\"output\":{\"__gnl_suspend\":{\"toolCallId\":\"call-ship.gnl-2ch3aabh-1-1\",\"toolName\":\"ship\",\"args\":{\"order\":\"A-1\"},\"reason\":\"'ship' requires explicit confirmation before it runs.\",\"kind\":\"confirm\",\"needs\":\"confirm\"}},\"toolName\":\"ship\",\"idempotencyKey\":\"job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:call-ship.gnl-2ch3aabh-1-1\",\"_v\":2}}",
+      "created_at": 1794688482312,
+      "owner": null,
+      "ord": 12
+     },
+     {
+      "key": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:tool:call-bank.gnl-2ch3aabh-1-0",
+      "run_id": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d",
+      "kind": "tool",
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"succeeded\",\"output\":{\"paid\":\"bank\"},\"argsHash\":\"2668005b4cba7183\",\"toolName\":\"payBank\",\"idempotencyKey\":\"job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:call-bank.gnl-2ch3aabh-1-0\",\"resolvedToolCallIds\":[\"call-bank.gnl-2ch3aabh-1-0\"],\"resolvedBy\":[{\"runId\":\"job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d\",\"toolCallId\":\"call-bank.gnl-2ch3aabh-1-0\"}],\"_v\":2}}",
+      "created_at": 1794688482313,
+      "owner": null,
+      "ord": 13
+     },
+     {
+      "key": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:proc:dup-payBank-2668005b4cba7183",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"firstToolCallId\":\"call-bank.gnl-2ch3aabh-1-0\",\"firstRunId\":\"job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d\",\"at\":1794688482321}}",
+      "created_at": 1794688482316,
+      "owner": null,
+      "ord": 14
+     },
+     {
+      "key": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:proc:__gnl_canceled",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"at\":1794688482326,\"reason\":\"captured\"}}",
+      "created_at": 1794688482326,
+      "owner": null,
+      "ord": 16
+     },
+     {
+      "key": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:outcome",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"status\":\"canceled\",\"at\":1794688482328}}",
+      "created_at": 1794688482231,
+      "owner": null,
+      "ord": 4
+     },
+     {
+      "key": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d:lease:lock",
+      "run_id": null,
+      "kind": null,
+      "suspended": false,
+      "value": "{\"json\":{\"owner\":\"w-7blpbi\",\"expires\":0,\"token\":\"3b9a847e-2d63-4b31-835c-71c5ed1de33b\"}}",
+      "created_at": 1794688482202,
+      "owner": null,
+      "ord": 1
+     }
+    ],
+    "gnl_runs": [
+     {
+      "run_id": "job:c5629ad1-bb3d-4f63-9dae-e7570e56a39d",
+      "model_steps": 2,
+      "tool_calls": 3,
+      "suspended_count": 1,
+      "outcome": "canceled",
+      "status": "canceled",
+      "created_at": 1794688482221,
+      "updated_at": 1794688482329,
+      "thread_id": null,
+      "resource_id": ""
+     }
+    ],
+    "gnl_work_kv": [
+     {
+      "key": "__qworkers__",
+      "value": "{\"json\":{\"w-7blpbi\":{\"at\":1794688482178,\"ttlMs\":30000,\"packageVersion\":3}}}"
+     },
+     {
+      "key": "qown:c5629ad1-bb3d-4f63-9dae-e7570e56a39d",
+      "value": "{\"json\":\"3b9a847e-2d63-4b31-835c-71c5ed1de33b\"}"
+     },
+     {
+      "key": "qtry:c5629ad1-bb3d-4f63-9dae-e7570e56a39d",
+      "value": "{\"json\":{\"attempts\":1,\"notBefore\":0}}"
+     },
+     {
+      "key": "qfail:c5629ad1-bb3d-4f63-9dae-e7570e56a39d",
+      "value": "{\"json\":{\"error\":\"after-run failure\",\"attempts\":1}}"
+     }
+    ],
+    "gnl_work_log": [
+     {
+      "ns": "qlane",
+      "id": "c5629ad1-bb3d-4f63-9dae-e7570e56a39d",
+      "payload": "{\"json\":{\"type\":\"pay\",\"payload\":{}}}",
+      "ts": 1794688482135,
+      "seq": 0,
+      "ord": 1
+     },
+     {
+      "ns": "qdepth",
+      "id": "c5629ad1-bb3d-4f63-9dae-e7570e56a39d",
+      "payload": "{\"json\":{\"type\":\"pay\"}}",
+      "ts": 1794688482140,
+      "seq": 0,
+      "ord": 2
+     }
+    ],
+    "gnl_work_ready_lane": [
+     {
+      "rset": "qready",
+      "ns": "qlane"
+     }
+    ]
+   }
+  }
+ }
+}

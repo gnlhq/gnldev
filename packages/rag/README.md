@@ -264,15 +264,50 @@ storages) applies the same write rule, before anything is written:
 - A namespace or id starting with `org:` is an organization's (`withOrgStorage` writes acme's
   documents under `org:acme`): an upsert, query or delete that names one throws
   `ReservedVectorNameError` unless it comes through that organization's view
-  (`withOrgStorage(storage, orgId).vectors`). Any other namespace (`acme`, `ORG:x`, `my-org:x`) is yours.
+  (`attachedVectorStore(withOrgStorage(storage, orgId), name)` for an attached store). Any other namespace (`acme`, `ORG:x`, `my-org:x`) is yours.
 - An upsert **updates** a document; it does not move it to another owner or label. Upserting an
   existing id with a different `owner`/`shared` (or namespace) fails with `VectorOwnerConflictError`,
   so one user cannot take over another's document or replace a shared one. The same id twice in one
   batch under two owners fails the same way, and nothing of the batch is written. To relabel, `delete`
   it first.
 
-`delete({ owner })` removes one person's documents; `eraseSubject(storage, userId)` in
-`@gnldev/durable` does it for the storage's vector store as part of erasing them. A `delete` with no condition (`{}`, `{ ids: [] }`,
+`delete({ owner })` removes one person's documents. A store of this package lives outside the storage, so attach
+it to the storage once at setup, and every erasure reaches it:
+
+```ts
+import { attachVectorStore, eraseSubject, purgeOrganization } from '@gnldev/durable';
+import { PostgresStorage } from '@gnldev/durable/postgres';
+import { QdrantVectorStore } from '@gnldev/rag';
+declare const url: string, userId: string;
+
+const storage = new PostgresStorage({ connectionString: process.env.DATABASE_URL });
+const vectors = new QdrantVectorStore({ url, collection: 'docs' });
+await attachVectorStore(storage, vectors, { name: 'qdrant' });  // in every process that erases
+
+await eraseSubject(storage, userId);        // her documents here go, by owner
+await purgeOrganization(storage, 'acme');   // the organization's `org:acme` namespace here goes
+```
+
+An organization writes and reads its documents through its view of the attached store, which keeps them in its
+`org:<id>` namespace under its own ids and shows it only its own:
+
+```ts
+import { attachedVectorStore, withOrgStorage } from '@gnldev/durable';
+import type { VectorItem } from '@gnldev/rag';
+declare const items: VectorItem[];
+
+const acmeDocs = attachedVectorStore(withOrgStorage(storage, 'acme'), 'qdrant');
+await acmeDocs.upsert(items);               // lands in `org:acme`; globex's view never sees it
+```
+
+The store records the attachment, so an erasure in a process that forgot to attach it fails with
+`VectorStoreErasureError` (`notAttached: true`) before deleting anything, instead of erasing the person everywhere
+but there. To give a store up on purpose, `await detachVectorStore(storage, 'qdrant')` removes the record.
+
+With `{ orgId }`, `eraseSubject` deletes the person's documents in that organization's namespace only. If the store
+cannot be reached during an erasure, the erasure fails with `VectorStoreErasureError` naming it (what went before
+stays erased, no receipt is written); call it again once the store answers and it finishes. Without the attachment,
+that person's documents here stay. A `delete` with no condition (`{}`, `{ ids: [] }`,
 `{ filter: {} }`) removes nothing.
 
 A `filter` value is a string, number, boolean or `null`, compared by `===`; `undefined` means the

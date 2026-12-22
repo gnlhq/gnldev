@@ -1,12 +1,24 @@
 // Where an agent's money went, read from what the provider billed: the opening each later step
 // re-sent (and how much of it was already read from cache), the same instructions re-sent run after
 // run, and the tool output carried past its use.
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { tool } from 'ai';
 import { z } from 'zod';
 import { runDurable, gnlTool, InMemoryJournal } from '@gnldev/durable';
 import { createMockModel } from '../../durable/test/mock.js';
 import { diagnoseAgent } from '../src/index.js';
+// The run's start is the store's clock (`runs.created_at`), which a test cannot fake: the passage of time between
+// runs is written to the rows, through the same durable copy (the built one) the engine and the diagnosis use.
+import { scopeOf } from '../../durable/dist/store-scope.js';
+import { engineOf } from '../../durable/dist/store/port.js';
+import type { SqlEngine } from '../../durable/dist/store/sql-dialect/dialect.js';
+
+async function startedAgo(journal: unknown, runId: string, ms: number): Promise<void> {
+  const s = await scopeOf(journal, 'startedAgo');
+  const e = engineOf(s.store) as SqlEngine;
+  const d = e.dialect;
+  await e.query(`UPDATE ${d.table('runs')} SET created_at = ${d.plusMs(d.storeNow, String(-ms))} WHERE org_id = $1 AND run_id = $2`, [s.at.orgId ?? '', runId]);
+}
 
 type Step = { input: number; cached?: number; call?: { toolName: string; args: unknown } };
 function scripted(steps: Step[]) {
@@ -91,19 +103,18 @@ describe('a diagnosis reads what the provider billed', () => {
 });
 
 describe('the same instructions, re-sent run after run', () => {
-  afterEach(() => { vi.useRealTimers(); });
   // ~1,500 tokens of instructions (6,000 characters), in a 2,000-token first step.
   const system = 'Rule. '.repeat(1000);
   async function runsAt(minutesApart: number[], opts: { cached?: number; system?: string } = {}) {
-    vi.useFakeTimers({ toFake: ['Date'] });
     const journal = new InMemoryJournal();
-    let t = Date.UTC(2026, 9, 25, 9);
-    for (const [i, gap] of [0, ...minutesApart].entries()) {
-      t += gap * 60_000;
-      vi.setSystemTime(t);
+    const starts = [0];
+    for (const gap of minutesApart) starts.push(starts[starts.length - 1]! + gap);
+    for (const [i] of starts.entries()) {
       await runDurable({ runId: `r${i}`, journal, system: opts.system ?? system, prompt: `question ${i}`, model: scripted([{ input: 2000, cached: i === 0 ? 0 : opts.cached ?? 0 }]), agentName: 'support' } as any);
     }
-    vi.useRealTimers();
+    // The first run is the oldest: run i started (last start - its start) minutes before the last one did.
+    const last = starts[starts.length - 1]!;
+    for (const [i, at] of starts.entries()) await startedAgo(journal, `r${i}`, (last - at) * 60_000 + 1000);
     return diagnoseAgent({ journal, agent: 'support', pricing });
   }
 
