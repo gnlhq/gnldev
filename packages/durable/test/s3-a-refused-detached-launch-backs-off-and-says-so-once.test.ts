@@ -51,7 +51,7 @@ async function store(kind: Kind): Promise<DueStore> {
 
 /** An executor on the store (default liveness helper of the repo's tests), its record seeded `released`; each `resume` is stamped. */
 function executor(own: DueStore, s: Storage, sweepMs: number | undefined) {
-  const launches: number[] = []; const modelCalls = { n: 0 };
+  const launches: number[] = []; const took: number[] = []; const modelCalls = { n: 0 };
   const model = createMockModel(async () => { modelCalls.n++; return finalTextResult('done'); });
   const lines: string[] = [];
   // The store's one-time notice that it generated its own key (a store opened with no GNL_HMAC_KEY says it once) is not
@@ -60,13 +60,16 @@ function executor(own: DueStore, s: Storage, sweepMs: number | undefined) {
   const runs = new DetachedRuns({
     journal: toJournal(s.runs), liveness: inMemoryLiveness(),
     resume: ((rec: any) => async (signal: AbortSignal) => {
-      launches.push(Date.now());
+      const at = Date.now();
+      launches.push(at);
       // A store object opened now: it reads the format the database records at this moment.
-      return runDurable({ journal: toJournal(own.open().runs), runId: rec.runId, model, prompt: 'go', caller: user('ayse'), abortSignal: signal } as never);
+      try {
+        return await runDurable({ journal: toJournal(own.open().runs), runId: rec.runId, model, prompt: 'go', caller: user('ayse'), abortSignal: signal } as never);
+      } finally { took.push(Date.now() - at); }
     }) as never,
     ...(sweepMs === undefined ? {} : { sweepMs }),
   });
-  return { runs, launches, lines, modelCalls };
+  return { runs, launches, took, lines, modelCalls };
 }
 
 describe('S-3 B-4 detached: defaults (sweepMs 1000), FAKE time, SQLite', () => {
@@ -106,14 +109,17 @@ describe.each(kindsAvailable())('S-3 B-4 detached: small sweep interval, REAL ti
     expect((await execRowOf(toJournal(s.runs), 'r1'))?.execStatus, 'setup: the record is there, released').toBe('released');
     const served = await formatOf(own); await setFormat(own, 0);
     const P = 10;
-    const { runs, launches, lines, modelCalls } = executor(own, s, P);
+    const { runs, launches, took, lines, modelCalls } = executor(own, s, P);
     try {
       await new Promise((r) => setTimeout(r, 2500));
       const gaps = gapsOf(launches);
       // Without backoff 2.5 s at 10 ms is about 250 launches; doubling to 320 ms: 6 growing (630 ms) + (2500-630)/320 ~ 6 at the cap + 2 = 14, allow 20 for jitter.
       expect(launches.length, `launches in 2.5 s with sweepMs ${P}`).toBeLessThanOrEqual(20);
       expect(Math.max(...gaps), 'the gaps grew well past the sweep interval').toBeGreaterThanOrEqual(8 * P);
-      expect(Math.max(...gaps), 'and stay at the cap of 32 x sweepMs (plus real-time slack)').toBeLessThanOrEqual(32 * P + 250);
+      // The sweep waits for the launch it made, so the next one comes after the longer of the cap and that launch: a
+      // launch that outlasts the cap (a loaded host's slow store open, 722 ms measured once) is not a backoff past it.
+      // The bound is the longer of the two, never their sum (measured: a launch held 616 ms gave the gap 619 ms).
+      gaps.forEach((g, i) => expect(g, `gap ${i} stays at the cap of 32 x sweepMs or the launch before it, whichever is longer (plus real-time slack); gaps ${gaps.join(',')}, launches took ${took.join(',')}`).toBeLessThanOrEqual(Math.max(32 * P, took[i] ?? 0) + 250));
       expect(lines.length, `ONE operator line, got ${JSON.stringify(lines.map((l) => l.slice(0, 80)))}`).toBe(1);
       expect(modelCalls.n).toBe(0);
       await setFormat(own, served);

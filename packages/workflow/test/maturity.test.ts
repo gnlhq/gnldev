@@ -1,6 +1,6 @@
 // Phase 13B — workflow maturity: foreach/loop (control flow, journaled) + sleep (scheduled) +
 // waitFor (evented) suspend/resume. (waitFor's `check` in real usage hooks into @gnldev/events.)
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { workflow, sleep, waitFor } from '../src/index.js';
 import { storeJournal } from './fixtures/store-journal.js';
 
@@ -39,16 +39,24 @@ describe('@gnldev/workflow maturity', () => {
   });
 
   it('sleep: suspends before time elapses → resumes completed once time elapses', async () => {
-    const journal = memJournal();
-    const until = Date.now() + 40;
-    const wf = workflow<{ ok: boolean }>().then(sleep('wait', until) as any);
+    // The clock is held: on real time, a loaded host spent the 40 ms before the first run reached the step,
+    // which then rightly did not wait — the test read that as a sleep that did not suspend.
+    const t0 = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'], now: t0 });
+    try {
+      const journal = memJournal();
+      const wf = workflow<{ ok: boolean }>().then(sleep('wait', t0 + 40) as any);
 
-    const r1 = await wf.runResumable({ ok: true }, { runId: 's1', journal });
-    expect(r1.status).toBe('suspended');
+      vi.setSystemTime(t0 + 39);
+      const r1 = await wf.runResumable({ ok: true }, { runId: 's1', journal });
+      expect(r1.status).toBe('suspended');
 
-    await new Promise((r) => setTimeout(r, 55));
-    const r2 = await wf.runResumable({ ok: true }, { runId: 's1', journal });
-    expect(r2.status).toBe('completed');
+      vi.setSystemTime(t0 + 40);
+      const r2 = await wf.runResumable({ ok: true }, { runId: 's1', journal });
+      expect(r2.status).toBe('completed');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('waitFor: suspends while no event, resumes completed once the event arrives (events synergy)', async () => {
