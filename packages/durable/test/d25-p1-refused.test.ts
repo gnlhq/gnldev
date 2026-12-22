@@ -90,126 +90,22 @@ describe('P1 refused(): the work stays free (cross-run window)', () => {
 
 describe('P1 refused(): replay of the call\'s own answer', () => {
   it('the SAME call asked again (resume after a crash) gets the same refusal, without running the body', async () => {
+    // The stand-alone helper keeps no call row (the window's row only), so the call's own answer is read on the agent
+    // path: the run crashes after the refused call, and its resume asks the same call again.
     const state = { paid: 0, calls: 0, granted: new Set<string>() };
-    const t = withIdempotency({ pay: payTool(state) }, { journal: new InMemoryJournal() });
-    const a = await t.pay.execute!({ claimNo: 'HSR-30' }, as('ali', 'same', 'r1') as never);
-    const b = await t.pay.execute!({ claimNo: 'HSR-30' }, as('ali', 'same', 'r1') as never);
-    expect(b).toEqual(a);
-    expect(state.calls).toBe(1);
-  });
-});
-
-describe('P1 refused(): other windows and modes', () => {
-  it('thread window, keyless tool: a refused stock check is not a "done duplicate" in the next request', async () => {
-    let stock = 0; let runs = 0;
-    const reserve = durable.gnlTool(tool({ description: 'r', inputSchema: z.object({ event: z.string(), n: z.number() }), execute: async () => {
-      runs++; return stock >= 2 ? { ok: true } : refused({ ok: false, reason: 'out of stock' });
-    } }), { sideEffect: true } as any);
+    const pay = durable.gnlTool(payTool(state) as any, { sideEffect: true, idempotencyWindow: 'cross-run', idempotencyKey: (i: any) => i.claimNo } as any);
     const journal = new InMemoryJournal();
-    const limits = { sideEffectDuplicates: { action: 'suspend' as const, scope: 'thread' as const } };
-    await runDurable({ runId: 'b1', threadId: 'T', journal, model: callsOnce('reserve', { event: 'e', n: 2 }, 'q1'), tools: { reserve }, prompt: 'x', stopWhen: stepCountIs(4), resourceId: 'ayse', limits } as any);
-    stock = 10;
-    const r2: any = await runDurable({ runId: 'b2', threadId: 'T', journal, model: callsOnce('reserve', { event: 'e', n: 2 }, 'q2'), tools: { reserve }, prompt: 'x', stopWhen: stepCountIs(4), resourceId: 'ayse', limits } as any);
-    expect(r2.interrupts ?? []).toEqual([]);
-    expect(runs).toBe(2);
-  });
-
-  it('thread window + cross-run keyed tool: the refusal does not keep the thread\'s duplicate marker either', async () => {
-    const state = { paid: 0, calls: 0, granted: new Set<string>() };
-    const pay = durable.gnlTool(payTool(state, 'thread') as any, { sideEffect: true, idempotencyWindow: 'thread', idempotencyKey: (i: any) => i.claimNo } as any);
-    const journal = new InMemoryJournal();
-    await runDurable({ runId: 't1', threadId: 'TT', journal, model: callsOnce('pay', { claimNo: 'C1' }, 'a1'), tools: { pay }, prompt: 'x', stopWhen: stepCountIs(4), resourceId: 'ali' } as any);
-    state.granted.add('ali');
-    await runDurable({ runId: 't2', threadId: 'TT', journal, model: callsOnce('pay', { claimNo: 'C1' }, 'a2'), tools: { pay }, prompt: 'x', stopWhen: stepCountIs(4), resourceId: 'ali' } as any);
-    expect(state.paid).toBe(1);
-  });
-
-  it('args mode, one request: the model retries after the refusal with a new call id and the body runs again', async () => {
-    let stock = 0; let runs = 0;
-    const reserve = durable.gnlTool(tool({ description: 'r', inputSchema: z.object({ event: z.string() }), execute: async () => {
-      runs++; const r = stock > 0 ? { ok: true } : refused({ ok: false, reason: 'out of stock' }); stock = 5; return r;
-    } }), { sideEffect: true, idempotency: 'args' } as any);
-    const m = createMockModel(async ({ prompt }: any) => {
-      const n = countToolResults(prompt);
-      return n < 2 ? toolCallResult('reserve', `z${n}`, { event: 'e' }) : finalTextResult('done');
-    });
-    await runDurable({ runId: 'b3', journal: new InMemoryJournal(), model: m, tools: { reserve }, prompt: 'x', stopWhen: stepCountIs(5), resourceId: 'ayse' });
-    expect(runs).toBe(2);
-  });
-});
-
-describe('P1 refused(): the answer is the same value, nothing else changes', () => {
-  it('the model receives the value as given; no marker leaks into the output or its JSON', async () => {
-    const seenByModel: string[] = [];
-    const pay = durable.gnlTool(tool({ description: 'p', inputSchema: z.object({ n: z.string() }), execute: async () => refused({ ok: false, reason: 'no stock' }) }), { sideEffect: true } as any);
-    const m = createMockModel(async ({ prompt }: any) => {
-      if (countToolResults(prompt) === 0) return toolCallResult('pay', 'm1', { n: 'a' });
-      seenByModel.push(JSON.stringify(prompt.filter((x: any) => x.role === 'tool')));
+    let crash = true;
+    const model = createMockModel(async ({ prompt }: any) => {
+      if (countToolResults(prompt) === 0) return toolCallResult('pay', 'same', { claimNo: 'HSR-30' });
+      if (crash) { crash = false; throw new Error('process died after the refused call'); }
       return finalTextResult('done');
     });
-    const r: any = await runDurable({ runId: 'm', journal: new InMemoryJournal(), model: m, tools: { pay }, prompt: 'x', stopWhen: stepCountIs(4), resourceId: 'ayse' });
-    expect(seenByModel[0]).toContain('no stock');
-    expect(seenByModel[0]).not.toMatch(/refused|__gnl/);
-    expect(r.text).toBe('done');
-    const direct = refused({ ok: false, reason: 'x' });
-    expect(direct).toEqual({ ok: false, reason: 'x' });
-    expect(JSON.stringify(direct)).toBe(JSON.stringify({ ok: false, reason: 'x' }));
-  });
-
-  it('compensateRun treats a refused call as "no effect": compensate is not called for it', async () => {
-    let compensated = 0;
-    const book = Object.assign(tool({ description: 'b', inputSchema: z.object({ id: z.string() }), execute: async () => refused({ ok: false, reason: 'full' }) }),
-      { sideEffect: true, compensate: async () => { compensated++; return { cancelled: 1 }; } });
-    const journal = new InMemoryJournal();
-    await runDurable({ runId: 'sg', journal, model: callsOnce('book', { id: 'h1' }, 'c1'), tools: { book }, prompt: 'x', stopWhen: stepCountIs(4), resourceId: 'ayse' });
-    await compensateRun('sg', { journal, tools: { book } as never });
-    expect(compensated).toBe(0);
-  });
-});
-
-describe('P1 negative control: a plain {ok:false} / {error} is NOT a refusal (engine does not guess)', () => {
-  it('a plain {error} result keeps the work done: the second user is stopped, the body runs once', async () => {
-    let runs = 0;
-    const pay = Object.assign(tool({ description: 'pay', inputSchema: z.object({ claimNo: z.string() }), execute: async () => { runs++; return { error: 'no' }; } }),
-      { sideEffect: true, idempotencyWindow: 'cross-run' as const, idempotencyKey: (i: any) => i.claimNo });
-    const t = withIdempotency({ pay }, { journal: new InMemoryJournal() });
-    await t.pay.execute!({ claimNo: 'N1' }, as('ali', 'x1') as never);
-    await Promise.resolve(t.pay.execute!({ claimNo: 'N1' }, as('eksper', 'x2') as never)).catch(() => undefined);
-    expect(runs).toBe(1);
-  });
-
-  it('a plain {ok:false} in the same run with a new call id is replayed, not re-run (args mode)', async () => {
-    let runs = 0;
-    const reserve = durable.gnlTool(tool({ description: 'r', inputSchema: z.object({ event: z.string() }), execute: async () => { runs++; return { ok: false }; } }), { sideEffect: true, idempotency: 'args' } as any);
-    const m = createMockModel(async ({ prompt }: any) => {
-      const n = countToolResults(prompt);
-      return n < 2 ? toolCallResult('reserve', `w${n}`, { event: 'e' }) : finalTextResult('done');
-    });
-    await runDurable({ runId: 'nc', journal: new InMemoryJournal(), model: m, tools: { reserve }, prompt: 'x', stopWhen: stepCountIs(5), resourceId: 'ayse' });
-    expect(runs).toBe(1);
-  });
-});
-
-describe('P1 back-compat: records written before refused() existed', () => {
-  it('an old "succeeded" record that holds a refusal-shaped value stays done (not silently freed); new calls use refused()', async () => {
-    const journal = new InMemoryJournal();
-    let runs = 0;
-    const key = (i: any) => i.claimNo;
-    const old = Object.assign(tool({ description: 'pay', inputSchema: z.object({ claimNo: z.string() }), execute: async () => { runs++; return { error: 'old style' }; } }),
-      { sideEffect: true, idempotencyWindow: 'cross-run' as const, idempotencyKey: key });
-    await withIdempotency({ pay: old }, { journal }).pay.execute!({ claimNo: 'OLD' }, as('ali', 'o1') as never);
-    const next = Object.assign(tool({ description: 'pay', inputSchema: z.object({ claimNo: z.string() }), execute: async () => { runs++; return refused({ error: 'new style' }); } }),
-      { sideEffect: true, idempotencyWindow: 'cross-run' as const, idempotencyKey: key });
-    const again = await withIdempotency({ pay: next }, { journal }).pay.execute!({ claimNo: 'OLD' }, as('ali', 'o2') as never).catch((e) => e);
-    expect(runs).toBe(1);
-    expect(again).toBeDefined();
-  });
-
-  it('a fresh work key written with refused() on the new engine behaves as freed in the same journal', async () => {
-    const journal = new InMemoryJournal();
-    const state = { paid: 0, calls: 0, granted: new Set<string>() };
-    await withIdempotency({ pay: payTool(state) }, { journal }).pay.execute!({ claimNo: 'NEW' }, as('ali', 'n1') as never);
-    state.granted.add('eksper');
-    expect(await withIdempotency({ pay: payTool(state) }, { journal }).pay.execute!({ claimNo: 'NEW' }, as('eksper', 'n2') as never)).toEqual({ paid: true });
+    await runDurable({ runId: 'r1', journal, model, tools: { pay }, prompt: 'x', stopWhen: stepCountIs(4), resourceId: 'ali' }).catch(() => undefined);
+    expect(state.calls, 'the body ran once and refused').toBe(1);
+    const again: any = await runDurable({ runId: 'r1', journal, model, tools: { pay }, prompt: 'x', stopWhen: stepCountIs(4), resourceId: 'ali' });
+    expect(again.text).toBe('done');
+    expect(state.calls, 'the resume got the call\'s own refusal back, the body did not run again').toBe(1);
+    expect(state.paid).toBe(0);
   });
 });

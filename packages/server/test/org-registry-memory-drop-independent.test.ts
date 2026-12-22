@@ -65,7 +65,7 @@ describe('two organizations naming the same thread', () => {
       memoryFactory: () => { const s = store(); perOrg.push(s); return s; },
       agents: { a: { model: mkModel() } },
     };
-    const api = createRestApi(config as never, { org: {} } as never);
+    const api = createRestApi(config as never, { allowOpenAccess: true, org: {} } as never);
     const madeAtBoot = perOrg.length; // the default (org-less) instance builds one at construction
 
     // The field the spread used to carry. Set after construction, which is the only way to reach the
@@ -92,7 +92,7 @@ describe('two organizations naming the same thread', () => {
         memoryFactory: (j: unknown) => { journals.push(j); return store(); },
         agents: { a: { model: mkModel() } },
       } as never,
-      { org: {} } as never,
+      { allowOpenAccess: true, org: {} } as never,
     );
 
     await run(api, 'acme', 'r1', 'hi');

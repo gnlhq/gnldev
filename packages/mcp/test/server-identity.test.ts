@@ -10,6 +10,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { InMemoryJournal, purgeResource, argsHash } from '@gnldev/durable';
 import { createMcpServer, serveMcp, type McpServerOptions } from '../src/server.js';
 import { usersByToken, subject } from './principals.js';
+import { dumpStoreTables } from '../../memory/test/store-rows.js';
 
 
 /** Warnings matching one phrase. Counting ALL console.warn calls was brittle: this server says several
@@ -129,9 +130,14 @@ describe('the run has an owner, so a deletion request can find it', () => {
     expect(runs.map((r: any) => ({ res: r.resourceId, wk: r.workKey })))
       .toEqual([{ res: 'acme-ltd', wk: 'order-1' }]);
 
+    const rowsBefore = await dumpStoreTables(journal);
+    expect(rowsBefore.length, 'the call left rows in the store, so "nothing left" below is not vacuous').toBeGreaterThan(0);
     const deleted = await purgeResource(journal, 'acme-ltd');
     expect(deleted, 'a deletion request that deletes nothing is the defect').toBeGreaterThan(0);
-    const left = (await journal.listKeys('')).filter((k: string) => !k.startsWith('__'));
+    // What stays is the store's own bookkeeping, never the call's data: the subject registry row (a purge removes data, not
+    // the person's registration — eraseSubject does), the counters, the tombstone (a digest) and the store's facts.
+    const bookkeeping = /^(gnl_meta|gnl_store_facts|gnl_subjects|gnl_org_usage|gnl_org_run_counts|gnl_run_tombstones)#/;
+    const left = (await dumpStoreTables(journal)).filter(([t]) => !bookkeeping.test(t));
     expect(left, 'nothing may survive a purge of the only caller').toEqual([]);
   });
 

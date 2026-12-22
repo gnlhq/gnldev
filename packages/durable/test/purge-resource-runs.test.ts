@@ -16,8 +16,17 @@
 import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { purgeResource } from '../src/retention.js';
+import { StorePortMissingError } from '../src/store/errors.js';
 import { runDurable } from '../src/run.js';
-import { createMockModel, finalTextResult } from './mock.js';
+import { frozenRequestOf } from '../src/run-identity.js';
+import { stepCountIs } from 'ai';
+import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
+import { threadStateOnStore } from './store-side-rows.js';
+import { seedPersonal, sysOf } from './store-suggestion-rows.js';
+
+// PL135: the run's frozen input (prompt + owner) is the store's `runs`/`run_details` rows, read as `frozenRequestOf`
+// (the `<id>:input` key is no longer written).
+const frozen = (j: InMemoryJournal, id: string) => frozenRequestOf(j, id);
 
 const go = (journal: InMemoryJournal, o: Record<string, unknown>) =>
   runDurable({ journal, model: createMockModel(async () => finalTextResult('ok')), prompt: 'gizli istem', ...o } as any);
@@ -25,15 +34,22 @@ const go = (journal: InMemoryJournal, o: Record<string, unknown>) =>
 describe('purgeResource koşumlara ulaşır', () => {
   it("kişinin koşumu, donmuş girdisi ve thread durumu silinir", async () => {
     const journal = new InMemoryJournal();
-    await go(journal, { runId: 'pr-1', resourceId: 'u-ayse', threadId: 't-ayse' });
-    await journal.put('xthr:t-ayse:dup-x', { at: 1 }); // thread kapsamlı dedup durumu
+    // Thread kapsamlı dedup durumu: bir tool çağrısı thread'in kapsamında yan satır (dup işaretçisi) bırakır.
+    const tools = { createRecord: { sideEffect: true, execute: async () => ({ ok: 1 }) } };
+    const model = createMockModel(async ({ prompt }: any) =>
+      countToolResults(prompt) === 0 ? toolCallResult('createRecord', 'c1', { sku: 'X' }) : finalTextResult('ok'));
+    await go(journal, { runId: 'pr-1', resourceId: 'u-ayse', threadId: 't-ayse', model, tools, stopWhen: stepCountIs(6),
+      limits: { sideEffectDuplicates: { action: 'suspend', scope: 'thread' } } });
 
-    expect(await journal.get('pr-1:input')).toBeDefined();
+    expect(await frozen(journal, 'pr-1')).toBeDefined();
+    expect((await threadStateOnStore(journal, 't-ayse')).rows, 'thread durumu hiç yazılmadı: silme testi boş kalır').toBeGreaterThan(0);
+    const own = async () => (await journal.readRun('pr-1')).length;
+    expect(await own(), 'koşumun kendi satırları yoktu: silme testi boş kalır').toBeGreaterThan(0);
     await purgeResource(journal, 'u-ayse');
 
-    expect(await journal.get('pr-1:input'), 'donmuş girdi (istem + sahip) kaldı').toBeUndefined();
-    expect(await journal.get('xthr:t-ayse:dup-x'), 'thread durumu kaldı').toBeUndefined();
-    expect((await journal.listKeys!('pr-1:')), 'koşumun kendi anahtarları kaldı').toEqual([]);
+    expect(await frozen(journal, 'pr-1'), 'donmuş girdi (istem + sahip) kaldı').toBeUndefined();
+    expect((await threadStateOnStore(journal, 't-ayse')).rows, 'thread durumu kaldı').toBe(0);
+    expect(await own(), 'koşumun kendi satırları kaldı').toBe(0);
   });
 
   it('BAŞKASININ koşumuna dokunmaz', async () => {
@@ -41,8 +57,8 @@ describe('purgeResource koşumlara ulaşır', () => {
     await go(journal, { runId: 'pr-2', resourceId: 'u-ayse', threadId: 't-a' });
     await go(journal, { runId: 'pr-3', resourceId: 'u-mehmet', threadId: 't-m' });
     await purgeResource(journal, 'u-ayse');
-    expect(await journal.get('pr-2:input')).toBeUndefined();
-    expect(await journal.get('pr-3:input'), 'komşunun koşumu silindi').toBeDefined();
+    expect(await frozen(journal, 'pr-2')).toBeUndefined();
+    expect(await frozen(journal, 'pr-3'), 'komşunun koşumu silindi').toBeDefined();
   });
 
   it('sahipsiz koşum bulunamaz — bu SINIR, kod bunu bilerek söylüyor', async () => {
@@ -52,17 +68,18 @@ describe('purgeResource koşumlara ulaşır', () => {
     const journal = new InMemoryJournal();
     await go(journal, { runId: 'pr-4' }); // sahipsiz
     await purgeResource(journal, 'u-ayse');
-    expect(await journal.get('pr-4:input')).toBeDefined();
+    expect(await frozen(journal, 'pr-4')).toBeDefined();
   });
 
-  it('listRunsPaged olmayan bir journalda eski davranışa DÜŞER, patlamaz', async () => {
-    // Silme talebinde throw etmek, yapılmayan bir işi hata gibi göstermek olurdu; sessizce daha
-    // fazlasını yaptığını raporlamak ise daha kötü.
+  it('mağazasız (sarmalanmış) bir journal REDDEDİLİR ve hiçbir şey silinmez — eski "üç önek" düşüşü kalktı', async () => {
+    // CHANGELOG: "`purgeResource` on a journal with no store port is refused (`StorePortMissingError`)". Silme talebini
+    // sessizce yarım yapmak (eski düşüş) yerine açıkça reddeder; kişinin store'daki satırları yerinde kalır.
     const base = new InMemoryJournal();
-    await base.put('xid:res:u-ayse:x', { at: 1 });
+    await seedPersonal(base, 's-1', 'u-ayse', 'approved');
+    const mine = async () => { const { sys, at } = await sysOf(base); return (await sys.listPersonRecords({ ...at, namespace: 'lesson' })).filter((r) => r.subjectId === 'u-ayse'); };
+    expect((await mine()).length, 'kişinin kaydı hiç yazılmadı: test boş kalır').toBeGreaterThan(0);
     const bare = new Proxy(base, { get: (t, k) => (k === 'listRunsPaged' ? undefined : (t as any)[k]) });
-    const n = await purgeResource(bare as any, 'u-ayse');
-    expect(n).toBeGreaterThan(0);
-    expect(await base.get('xid:res:u-ayse:x')).toBeUndefined();
+    await expect(purgeResource(bare as any, 'u-ayse')).rejects.toBeInstanceOf(StorePortMissingError);
+    expect((await mine()).length, 'reddedilen silme yine de sildi').toBeGreaterThan(0);
   });
 });

@@ -2,30 +2,34 @@
 // the target endpoint/API key — the host applies `opts.otelExport(runId)` with its own configured
 // target (@gnldev/otel exportRunToOtlp runs in-host with its own preset); the server only TRIGGERS it.
 // SAME pattern as cache-endpoints.test.ts: capability flag + permission (write) + audit + 501/no-op.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { InMemoryJournal } from '@gnldev/durable';
+import { seedRun } from '../../durable/test/store-seed.js';
 import { createStudioApi } from '../src/server.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the seeding helper and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const post = (app: any, path: string, body: unknown = {}, headers: Record<string, string> = {}) =>
   call(app, path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
 
 // A run these endpoints can SEE. They now refuse an id that is not present in Studio's reader
-// (the `${id}:input` marker every run()/stream() writes) — the same check cancel and fork already
+// (the run's admission on the store, as every run()/stream() writes it) — the same check cancel and fork already
 // had. Seeding it keeps these fixtures testing what they mean to test (forwarding + audit) with a
 // run that could actually exist; the previous empty journal described a call on a run nobody made.
 async function seeded(): Promise<InMemoryJournal> {
   const j = new InMemoryJournal();
-  for (const id of ['r1', 'run-1', 'r', 'abc', 'x']) await j.put(`${id}:input`, { prompt: 'seed' });
+  for (const id of ['r1', 'run-1', 'r', 'abc', 'x']) await seedRun(j, id);
   return j;
 }
 
 describe('capabilities.otelExport', () => {
   it('true only if the host gives opts.otelExport', async () => {
-    const withFn = createStudioApi({ reader: await seeded(), otelExport: async () => ({ ok: true, target: 'x' }) });
+    const withFn = createStudioApi({ allowOpenAccess: true, reader: await seeded(), otelExport: async () => ({ ok: true, target: 'x' }) });
     expect((await (await call(withFn, '/capabilities')).json()).otelExport).toBe(true);
 
-    const without = createStudioApi({ reader: await seeded() });
+    const without = createStudioApi({ allowOpenAccess: true, reader: await seeded() });
     expect((await (await call(without, '/capabilities')).json()).otelExport).toBe(false);
   });
 });
@@ -34,6 +38,7 @@ describe('POST /runs/:id/otel-export', () => {
   it('calls opts.otelExport(runId), returns the result as-is, run.otel-export lands in audit', async () => {
     const calls: string[] = [];
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: await seeded(),
       otelExport: async (runId) => {
         calls.push(runId);
@@ -56,6 +61,7 @@ describe('POST /runs/:id/otel-export', () => {
 
   it('if the host function returns ok:false (an error), it is still relayed as-is with 200 + lands in audit', async () => {
     const app = createStudioApi({
+      allowOpenAccess: true,
       reader: await seeded(),
       otelExport: async () => ({ ok: false, error: 'endpoint returned 500' }),
     });
@@ -80,7 +86,7 @@ describe('POST /runs/:id/otel-export', () => {
   });
 
   it('501 if opts.otelExport is not given (feature check comes AFTER the write permission check)', async () => {
-    const app = createStudioApi({ reader: await seeded() });
+    const app = createStudioApi({ allowOpenAccess: true, reader: await seeded() });
     const res = await post(app, '/runs/run-1/otel-export');
     expect(res.status).toBe(501);
   });

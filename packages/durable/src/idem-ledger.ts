@@ -9,12 +9,12 @@
 // the subject of the audit can delete is not one). Purge explicitly via
 // `journal.deletePrefix('idem:conflict:')` (org deployments: withOrg prefixes these keys like every
 // other, so an org purge sweeps them exactly).
-import { RUN_KEYED_FAMILIES, ownKeysOf } from './run-id-grammar.js';
 import { randomUUID } from 'node:crypto';
 import type { Journal } from './journal.js';
 import { assertJournalGuarantees } from './journal.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { READ_IDEM_LEDGER_NAMES } from './option-names.js';
+import { scopeOf } from './store-scope.js';
 
 export interface IdemConflictRecord {
   at: number;
@@ -43,7 +43,9 @@ export async function recordIdemConflict(journal: Journal, rec: Omit<IdemConflic
   // non-repudiation ledger); the uuid slice makes the key process-unique.
   const append = async () => {
     const at = journal.now ? await journal.now() : Date.now();
-    await journal.put(`${RUN_KEYED_FAMILIES['idem-conflict'].prefix(rec.runId)}${at}-${seq++}-${randomUUID().slice(0, 8)}`, { ...rec, at });
+    const s = await scopeOf(journal, 'recordIdemConflict');
+    // The ledger line is ONE first-wins insert into `ext_records` `idem:conflict`, key `<run>:<at>-<seq>-<uuid>`.
+    await s.store.owners.appendRecord({ ...s.at, namespace: 'idem:conflict', key: `${rec.runId}:${at}-${seq++}-${randomUUID().slice(0, 8)}`, value: { ...rec, at } });
   };
   if (mode === 'require') {
     await append();
@@ -70,15 +72,8 @@ export async function readIdemLedger(
 ): Promise<IdemConflictRecord[]> {
   refuseUnknownNames('readIdemLedger', opts, READ_IDEM_LEDGER_NAMES);
   assertJournalGuarantees(journal, 'readIdemLedger');
-  // One run's: its keys by owner (run-id-grammar.ts) — the prefix alone also lists a run whose id extends it.
-  const keys = opts.runId !== undefined
-    ? (await ownKeysOf(journal as { listKeys(p: string): Promise<string[]> }, 'idem-conflict', opts.runId)).own
-    : await journal.listKeys('idem:conflict:');
-  const out: IdemConflictRecord[] = [];
-  for (const k of keys) {
-    const rec = await journal.get<IdemConflictRecord>(k);
-    if (rec) out.push(rec);
-  }
-  out.sort((a, b) => b.at - a.at);
-  return out;
+  // One run's: the store lists the namespace by the run's key range and keeps the run's own entries (the prefix
+  // alone also lists a run whose id extends it).
+  const s = await scopeOf(journal, 'readIdemLedger');
+  return s.store.system.readIdemLedger<IdemConflictRecord>({ ...s.at, ...(opts.runId !== undefined ? { runId: opts.runId } : {}) });
 }

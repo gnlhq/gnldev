@@ -16,7 +16,7 @@ const SECRETS = /SUPERSECRETKEY123|abcdef1234567890|sk-abcd[e]fghijklmnop1234/;
 
 describe('U14 upstream 404 detail', () => {
   afterEach(() => { vi.unstubAllEnvs(); });
-  const mk = (storage = new InMemoryStorage()) => createRestApi({ storage, agents: { a: { model: failing } } } as never, { protectionsBanner: false }) as (r: Request) => Promise<Response>;
+  const mk = (storage = new InMemoryStorage()) => createRestApi({ storage, agents: { a: { model: failing } } } as never, { allowOpenAccess: true, protectionsBanner: false }) as (r: Request) => Promise<Response>;
   const post = (api: any, path: string, body: any) => api(new Request('http://localhost' + path, { method: 'POST', headers: { 'content-type': 'application/json', host: 'localhost' }, body: JSON.stringify(body) }));
 
   it('/run: 502 with the upstream status, the URL (no query) and a masked body excerpt', async () => {

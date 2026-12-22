@@ -36,7 +36,7 @@ function strictMemory(): StudioMemory {
   } as StudioMemory;
 }
 
-const app = () => createStudioApi({ reader: new InMemoryJournal(), memory: strictMemory() });
+const app = () => createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory: strictMemory() });
 
 describe('Studio GET /threads', () => {
   it('?resourceId= returns ONLY that resource’s threads', async () => {
@@ -62,7 +62,7 @@ describe('Studio GET /threads', () => {
     // `listAllThreads` is optional on the contract: a custom adapter may only be able to answer for
     // one resource at a time. The unfiltered route must degrade, not fail.
     const partial = { listThreads: () => [], getMessages: () => [] } as unknown as StudioMemory;
-    const res = await call(createStudioApi({ reader: new InMemoryJournal(), memory: partial }), '/threads');
+    const res = await call(createStudioApi({ allowOpenAccess: true, reader: new InMemoryJournal(), memory: partial }), '/threads');
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual([]);
   });

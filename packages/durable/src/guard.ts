@@ -40,12 +40,34 @@ export interface Interrupt {
   /** FAZ-6: set when the suspension came from the semantic dup gate — the approval writes the 'different work' tombstone from this. */
   semPair?: { priorHash: string };
   /**
+   * Set on a `confirm` question that was put while the same work (identical arguments, the same business identity,
+   * or similar work) had a standing in this conversation: `in-flight` (its attempt has not finished and may have run),
+   * `completed`, or `none`. An approval answers the question as it was asked — if the work completed after a question
+   * that did not say so, the call is asked again, with a new `toolCallId` (K-12).
+   */
+  twin?: 'none' | 'in-flight' | 'completed';
+  /**
    * Set when a sub-agent asked: which one (`agent`, when registered by name) and its run. Kept out of
    * `reason`, which a person reads: the question said "nested run 'agent:<id>:call-<uuid>'" to a nurse
    * approving a dose (measured, in a chat UI). `via` is the next hop when that sub-agent delegated too.
    */
   delegatedTo?: { runId: string; agent?: string; via?: Interrupt['delegatedTo'] };
+  /**
+   * Set when this is an OUTCOME question ("did this call's effect happen?"), not an approval — a direct call's
+   * (the queue's `ctx.run` hands one back this way) or a sub-agent's. No approval answers it, and it has no
+   * `needs`: a person does, in `gnl pending` (declareInDoubtDone / declareInDoubtNotDone). `key` is the call's
+   * record; once it is answered, re-running the run (or the parent) continues it.
+   */
+  outcome?: { key: string };
 }
+
+/**
+ * Whether an interrupt is an OUTCOME question ("did this call's effect happen?"), not an approval: it names its
+ * call's record (`outcome`) and asks no `needs`. The one reading every consumer makes (pendingWork, the doors, the
+ * chat adapter): no approval answers it, so nothing presents it as one or lists a run as awaiting an approval for it.
+ */
+export const isOutcomeQuestion = (i: Pick<Interrupt, 'outcome' | 'needs'> | undefined): boolean =>
+  typeof i?.outcome?.key === 'string' && i.needs === undefined;
 
 /**
  * A child's interrupt, addressed from the parent: `<delegation toolCallId>/<child toolCallId>`. Two children

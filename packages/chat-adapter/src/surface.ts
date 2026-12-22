@@ -10,6 +10,7 @@ import type { UIMessage } from 'ai';
 import { toUIMessageStreamResponse } from './ui-stream.js';
 import { chatBodyProblem } from './chat-body.js';
 import { refuseUnknownNames, optionNames } from '@gnldev/options';
+import { RUN_ID_NAMED_BY } from '@gnldev/durable';
 
 export interface ChatSurfaceOptions {
   /** Mount path under the REST API. Default `/agents/:name/chat`. */
@@ -43,6 +44,8 @@ export function chatSurface(opts: ChatSurfaceOptions = {}) {
         ...(body.approvals ? { approvals: body.approvals } : {}),
         ...(body.context ? { context: body.context } : {}),
         ...(body.runId ? { runId: body.runId } : turnKey ? { turnKey } : { runId: `chat-${crypto.randomUUID()}` }),
+        // The turn name is made of the message's id: a "same id, different input" warning names that (never the conversation).
+        ...(!body.runId && turnKey ? { [RUN_ID_NAMED_BY]: { idName: 'message id' } } : {}),
         // Only an application/operator may name a subject; a subject token's own id wins at the door.
         ...(body.resourceId !== undefined ? { resourceId: body.resourceId } : {}),
       };

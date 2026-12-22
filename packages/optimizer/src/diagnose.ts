@@ -17,10 +17,10 @@ import {
   modelRecordFacts,
   priceFor,
   reconstructState,
-  runKeys,
   usageAndCostFromModelValue,
   effectivePricingTable,
   type ModelPricing,
+  readRunInput,
 } from '@gnldev/durable';
 import { refuseUnknownNames } from '@gnldev/options';
 import { DIAGNOSE_NAMES } from './option-names.js';
@@ -40,7 +40,7 @@ export interface DiagnoseOptions {
    * most models; Gemini's is higher). A shorter opening is never counted as cacheable.
    */
   minCacheTokens?: number;
-  /** Prices. The journal's `__pricing__` over the defaults when omitted. */
+  /** Prices. The store's pricing document over the defaults when omitted (read through the journal's store port). */
   pricing?: Record<string, ModelPricing>;
 }
 
@@ -166,7 +166,7 @@ export async function diagnoseAgent(opts: DiagnoseOptions): Promise<AgentDiagnos
       }
     }
 
-    const input = await journal.get<{ prompt?: unknown; messages?: unknown; system?: unknown }>(runKeys.input(run.runId));
+    const input = await readRunInput(journal, run.runId);
     if (input?.system !== undefined && input.system !== '' && typeof run.createdAt === 'number') {
       starts.push({ at: run.createdAt, system: JSON.stringify(input.system), tokens: approxTokens(input.system), input: steps[0]!.flat.inputTokens, cached: steps[0]!.flat.cachedTokens, price });
     }

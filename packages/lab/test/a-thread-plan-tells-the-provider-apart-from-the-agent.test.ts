@@ -2,12 +2,17 @@
 // told apart from one the agent got wrong — by the outcome record's status and code, never its text — and
 // is never offered for diagnosis; each turn's input is measured in characters by source, its first model
 // step's input tokens as the provider counted them; a long thread is read a page at a time.
-import { describe, it, expect } from 'vitest';
-import { runDurable, runKeys } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { runDurable } from '@gnldev/durable';
 import { createMockModel } from '../../durable/test/mock.js';
 import { windowMemory, agentModel, recordThread, call, final, trap, recordingTools } from './thread-fixtures.js';
 import { threadPlan, diagnoseTurn } from '../src/index.js';
 import { classifyTurn } from '../src/thread-diagnose.js';
+
+// ONE copy of durable: the journal this file makes, the helper that admits on it and the code under test that reads it
+// must share one store link (a second copy refuses the first copy's journal by design), so `@gnldev/durable` is the
+// source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 const ships = () => agentModel(() => call('createOrder', { address: 'Izmir' }));
 const failing = (err: Error) => { const m = createMockModel(async () => { throw err; }); m.modelId = 'cheap'; return m; };
@@ -21,9 +26,11 @@ describe('a thread plan tells the provider apart from the agent', () => {
     const base = { journal, agentName: 'shop', memory, threadId: 't', tools: recordingTools() };
     await runDurable({ ...base, runId: 'r2', prompt: 'Again?', model: failing(rate) } as any).catch(() => undefined);
     await runDurable({ ...base, runId: 'r3', prompt: 'Again??', model: failing(reset) } as any).catch(() => undefined);
-    await runDurable({ ...base, runId: 'r4', prompt: 'And now?', model: ships() } as any);
-    // r4 answered and then broke (a tool that threw past its retries, a limit): its outcome says so
-    await journal.put(runKeys.outcome('r4'), { status: 'failed', at: Date.now(), error: 'the refund service refused', errorName: 'ToolExecutionError' });
+    // r4 answered and then broke (a tool that threw past its retries, a limit): the engine ends the run `failed` with that error
+    const breaks = Object.assign(new Error('the refund service refused'), { name: 'ToolExecutionError' });
+    const answersThenBreaks = createMockModel(async (o: any) => { if ((o.prompt as any[]).at(-1)?.role === 'tool') throw breaks; return call('createOrder', { address: 'Izmir' }); });
+    answersThenBreaks.modelId = 'cheap';
+    await runDurable({ ...base, runId: 'r4', prompt: 'And now?', model: answersThenBreaks } as any).catch(() => undefined);
     const plan = await threadPlan({ journal, threadId: 't', expect: { calls: [{ toolName: 'createOrder', args: { address: 'Ankara' } }] } });
     expect(plan.turns.map((t) => [t.turn, t.runId, t.class, t.diagnosable])).toEqual([
       [1, 'r1', 'completed', true], [2, 'r2', 'infrastructure', false], [3, 'r3', 'infrastructure', false], [4, 'r4', 'failed', true],

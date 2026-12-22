@@ -16,19 +16,27 @@
 //     That livelock hung the cross-process suite for half an hour before it was spotted.
 import { describe, it, expect } from 'vitest';
 import { durableTool } from '../src/durable-tool.js';
-import { InMemoryStorage, RunBusyError } from '../src/index.js';
+import { InMemoryStorage, RunBusyError, runKeys, pendingWork, declareInDoubtNotDone } from '../src/index.js';
+import { seedModelStep, seedRunningCall } from './store-seed.js';
 import type { DurableCtx } from '../src/journal.js';
 
 const KEY = 'call-1';
 
-/** A claim old enough to be stale: the signature of a worker that died mid-tool. */
-async function staleClaim(journal: any, runId: string) {
-  await journal.put(`${runId}:tool:${KEY}`, {
-    status: 'running',
-    startedAt: Date.now() - 120_000,
-    toolName: 'chargeCard',
-    attempts: 1,
-  });
+/**
+ * A claim old enough to be stale: the signature of a worker that died mid-tool. `answered`: a person
+ * already said its effect did not happen (declareInDoubtNotDone) — what lets a side-effecting call be
+ * taken over and run again; an approval does not.
+ */
+async function staleClaim(journal: any, runId: string, answered = false) {
+  // The run is one whose model step 0 is recorded (a real run is never at a tool call with no step before it); the call's
+  // claim is taken through the store and left unrenewed 120 s: a worker that died mid-tool.
+  const epoch = await seedModelStep(journal, runId, { content: [], finishReason: 'tool-calls' }, { end: 'open' });
+  await seedRunningCall(journal, runId, epoch, KEY, { toolName: 'chargeCard', claimTtlMs: 30_000, ageMs: 120_000 });
+  if (answered) {
+    const listed = (await pendingWork(journal)).inDoubt.find((c) => c.runId === runId && c.key === runKeys.tool(runId, KEY));
+    expect(listed, 'the stale call is listed in doubt').toBeDefined();
+    expect(await declareInDoubtNotDone(journal, listed!, { by: 'operator' })).toBe(true);
+  }
 }
 
 function countingTool() {
@@ -50,10 +58,10 @@ function countingTool() {
 }
 
 describe('two workers reaching the same stale claim', () => {
-  it('with an approval — the remedy the error message recommends — only one executes', async () => {
+  it('with a person\'s "it did not run" — the remedy the outcome question asks for — only one executes', async () => {
     const runId = 'stale-approved';
     const journal = new InMemoryStorage().runs;
-    await staleClaim(journal, runId);
+    await staleClaim(journal, runId, true);
 
     const { tool, executions, maxConcurrent } = countingTool();
     // Two independent contexts on one journal: two processes resuming the same run.
@@ -90,7 +98,7 @@ describe('two workers reaching the same stale claim', () => {
   it('a single worker still takes over cleanly — the CAS does not block the normal case', async () => {
     const runId = 'stale-single';
     const journal = new InMemoryStorage().runs;
-    await staleClaim(journal, runId);
+    await staleClaim(journal, runId, true);
 
     const { tool, executions } = countingTool();
     const ctx: DurableCtx = { journal, runId, approvals: { [KEY]: true } } as DurableCtx;

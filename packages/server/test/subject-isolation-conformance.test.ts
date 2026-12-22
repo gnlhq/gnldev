@@ -18,9 +18,12 @@
 // device as scripts/check-option-docs.mjs's baseline: it may only SHRINK. It is empty since the subject
 // view (@gnldev/durable `withSubjectJournal`/`withSubjectMemory`) and the ownerless-record refusal in
 // the write gates. A leak fails; so would an entry that stopped leaking.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { z } from 'zod';
 import { InMemoryJournal } from '@gnldev/durable';
+import { workflow, step, waitForResume } from '@gnldev/workflow';
+import { scopeOf } from '../../durable/src/store-scope.js';
+import { engineOf } from '../../durable/src/store/port.js';
 import { createRestApi, type StreamSurface } from '../src/index.js';
 
 (globalThis as any).AI_SDK_LOG_WARNINGS = false;
@@ -161,7 +164,8 @@ export async function seed(opts: { withOwnerLookup?: boolean; extend?: (api: any
           guard: async () => ({ action: 'require-approval' as const, reason: 'human' }),
         },
       },
-      workflows: { w: { build: () => [{ id: 's1' }], run: async (input: unknown) => ({ echo: input }) } },
+      // The real engine writes the workflow run's registry record: one step, then a wait for a person (a suspended run).
+      workflows: { w: workflow<any>().then(step('s1', async (input: unknown) => ({ echo: input }))).then(waitForResume<{ ok: boolean }>('approve')) },
     } as never,
     { auth: auth as never, protectionsBanner: false, surfaces: [echoSurface] } as never,
   );
@@ -181,9 +185,6 @@ export async function seed(opts: { withOwnerLookup?: boolean; extend?: (api: any
     opsSus: (await post('ops', '/agents/g/run', { runId: 'r-ops-sus', prompt: 'OPS-SECRET-suspended' })).runId,
     thread: 't-ayse', opsThread: 't-ops',
   };
-  // The workflow run REGISTRY is written by the step engine, not by a `run:` stub; seeded directly (as
-  // cross-org-conformance does) so `GET /workflows/runs` and its cancel have a record to differ about.
-  await journal.put(`wfrun:${ids.wf}`, { runId: ids.wf, workflowName: 'w', status: 'suspended', at: 1 });
   opts.extend?.(api);
   return { api, journal, threads, ids };
 }
@@ -225,11 +226,20 @@ async function send(f: Fixture, probe: Probe, who: Caller) {
   return { status: res.status, body: text };
 }
 
-/** Everything that belongs to Ayşe or to the operator: journal keys naming their ids, and their threads. */
+/** Everything that belongs to Ayşe or to the operator: the store's rows (every table) that name their ids, and their threads. */
 async function foreignState(f: Fixture) {
   const own = Object.values(f.ids);
   const out: Record<string, string> = {};
-  for (const k of (await f.journal.listKeys('')).sort()) if (own.some((id) => k.includes(id))) out[k] = JSON.stringify(await f.journal.get(k));
+  const s: any = await scopeOf(f.journal, 'test');
+  const e: any = engineOf(s.store);
+  const tables: string[] = (await e.query("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name", [])).rows.map((r: any) => String(r.name));
+  for (const t of tables) {
+    const rows: any[] = (await e.query(`SELECT * FROM "${t}"`, [])).rows;
+    rows.forEach((row, i) => {
+      const json = JSON.stringify(row, (_k, v) => (typeof v === 'bigint' ? String(v) : v instanceof Uint8Array ? Buffer.from(v).toString('latin1') : v));
+      if (own.some((id) => json.includes(id))) out[`${t}#${i}`] = json;
+    });
+  }
   for (const t of [f.ids.thread!, f.ids.opsThread!]) out[`thread:${t}`] = JSON.stringify(f.threads.get(t) ?? null);
   return out;
 }
@@ -252,6 +262,7 @@ export async function walk(opts: { withOwnerLookup?: boolean; extend?: (api: any
       for (const probe of probesFor(r.method, r.path, inv.ids)) {
         const f = await seed(opts); // fresh per probe: a cancel or approval must not poison the next
         const before = await foreignState(f);
+        expect(Object.keys(before).filter((k) => !k.startsWith('thread:')).length, 'the store holds none of their rows, so "unchanged" would prove nothing').toBeGreaterThan(0);
         const { status, body } = await send(f, probe, who);
         statuses.push(status);
         await new Promise((r) => setTimeout(r, 5)); // let fire-and-forget journal writes land before comparing
@@ -285,6 +296,9 @@ export function printGrid(title: string, grid: Record<string, Record<string, str
     + ['route'.padEnd(36) + cols.map((c) => c.padEnd(20)).join(''),
       ...Object.entries(grid).map(([k, row]) => k.padEnd(36) + cols.map((c) => (row[c] ?? '').padEnd(20)).join(''))].join('\n'));
 }
+
+// ONE copy of durable: the journal made here, the helpers that read it and the code under test share one store link.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
 
 describe('subject-isolation conformance over the whole route table', () => {
   it('every route has a verdict, and no verdict is stale or undecided', async () => {

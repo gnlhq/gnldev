@@ -2,6 +2,8 @@
 // (`options.gnl`, read with `identityOf`; `StepCtx.identity`; `caller: ctx.identity` for a child run),
 // sourced from the same value as the owner record, and `unknown` is closed. The old `options.resourceId`
 // is gone, and reading it THROWS — a type error alone did not stop a tool from reading it.
+import { argsHash } from '../src/hash.js';
+import { crossRunWindow, windowOnStore } from './store-window-rows.js';
 import { describe, it, expect } from 'vitest';
 import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
@@ -13,7 +15,7 @@ import { createGnl } from '../src/registry.js';
 import { withIdempotency } from '../src/idempotent-tools.js';
 import { createBatch } from '../src/batch.js';
 import { createAgentTool } from '../src/agent-tool.js';
-import { identityOf, userIdOf, toolContextFor, runIdentity, user, STAFF, type RunIdentity } from '../src/run-identity.js';
+import { identityOf, runOwnerOf, userIdOf, toolContextFor, runIdentity, user, STAFF, type RunIdentity } from '../src/run-identity.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 const embed = async () => [1, 0, 0];
@@ -35,6 +37,12 @@ function callsOnce(name: string, args: unknown, seen: { text: string }) {
     return finalTextResult('done');
   });
 }
+
+/** The user a run is owned by, as the store's run row says (the run's birth record). */
+const ownerIdOf = async (journal: object, runId: string): Promise<string | undefined> => {
+  const o = await runOwnerOf(journal as never, runId);
+  return o.state === 'owned' ? (o.owner as { id?: string }).id : o.state;
+};
 
 describe('workflow steps (R1, R2)', () => {
   it('R1 a step forwards ctx.identity to a tool: the user\'s shelf; a step that forgets is closed', async () => {
@@ -72,7 +80,7 @@ describe('workflow steps (R1, R2)', () => {
     await createGnl({ journal, workflows: { w: wf } } as never).runWorkflow!('w', {}, { runId: 'wf-2', resourceId: 'ayse' } as never);
     expect(seen.text).toContain('AYSE invoice');
     expect(seen.text).not.toContain('MEHMET invoice');
-    expect((await journal.get<{ resourceId?: string }>('wf-2:agent:input'))?.resourceId).toBe('ayse');
+    expect(await ownerIdOf(journal, 'wf-2:agent'), 'the agent run was not born owned by the user').toBe('ayse');
   });
 
   it('R2 sibling: the child run records its parent (the step\'s run) and cannot be taken by another user', async () => {
@@ -105,8 +113,10 @@ describe('withIdempotency (R3)', () => {
     await expect(tools.address.execute!({ orderId: 'o1' }, as('mallory') as never)).rejects.toMatchObject({ name: 'IdempotencyOwnerMismatchError' });
     expect(runs.n).toBe(1);
     expect(sawAs).toEqual(['ayse']);
-    const ownerKey = (await journal.listKeys('xrun:')).find((k) => k.startsWith('xrun:owner'))!;
-    expect((await journal.get<{ resourceId?: string }>(ownerKey))?.resourceId).toBe('ayse');
+    // The cross-run owner (once the `xrun:owner-` companion record) is the window row's owner columns.
+    const row = await windowOnStore(journal, crossRunWindow('address', argsHash({ orderId: 'o1' })));
+    expect(row, 'the window row carries the owner').toBeTruthy();
+    expect(row!.subjectId).toBe('ayse');
   });
 
   it('sibling: a call with no engine context is unknown — it reuses nothing a user made', async () => {
@@ -154,8 +164,7 @@ describe('tools calling tools, batch, sub-agents (R4)', () => {
     const plan = await b.preflight('b1', [{ id: 'x' }]);
     await b.run('b1', [{ id: 'x' }], { planToken: plan.token });
     expect(got).toEqual(['ayse']);
-    const itemRun = (await journal.listKeys('batch:b1:')).find((k) => k.endsWith(':input'))!;
-    expect((await journal.get<{ resourceId?: string }>(itemRun))?.resourceId).toBe('ayse');
+    expect(await ownerIdOf(journal, 'batch:b1:x'), 'the item run was not born owned by the batch caller').toBe('ayse');
   });
 
   it('R4 sibling: an agent-as-tool child acts for the parent\'s caller', async () => {
@@ -165,8 +174,9 @@ describe('tools calling tools, batch, sub-agents (R4)', () => {
     const helper = createAgentTool({ journal, model: callsOnce('probe', {}, { text: '' }), tools: { probe } } as never);
     await runDurable({ runId: 'parent', journal, model: callsOnce('helper', { task: 'go' }, { text: '' }), tools: { helper }, prompt: 'x', stopWhen: stepCountIs(4), resourceId: 'ayse' });
     expect(childSaw).toMatchObject({ kind: 'user', id: 'ayse' });
-    const childInput = (await journal.listKeys('')).find((k) => k !== 'parent:input' && k.endsWith(':input'))!;
-    expect((await journal.get<{ resourceId?: string }>(childInput))?.resourceId).toBe('ayse');
+    const child = (await journal.listRuns()).find((r) => r.runId !== 'parent')!;
+    expect(child, 'the child run was never admitted').toBeTruthy();
+    expect(await ownerIdOf(journal, child.runId), 'the child run was not born owned by the parent\'s caller').toBe('ayse');
   });
 
   it('R4 sibling: a network sub-agent\'s tool sees the network\'s caller', async () => {
@@ -187,9 +197,11 @@ describe('tools calling tools, batch, sub-agents (R4)', () => {
 describe('the old channel is closed LOUDLY', () => {
   it('a tool reading options.resourceId throws, inside a run', async () => {
     let caught: unknown;
+    // `sideEffect: false`: the concern is the closed channel, not a side effect — an undeclared tool that
+    // throws is an unknown outcome (R12) and would stop the run on the outcome question instead.
     const legacy = tool({ description: 'l', inputSchema: z.object({}), execute: async (_a, o) => {
       try { return (o as { resourceId?: string }).resourceId ?? 'nobody'; } catch (e) { caught = e; throw e; }
-    } });
+    }, sideEffect: false } as any);
     await runDurable({ runId: 'legacy', journal: new InMemoryJournal(), model: callsOnce('legacy', {}, { text: '' }), tools: { legacy }, prompt: 'x', stopWhen: stepCountIs(4), resourceId: 'ayse' });
     expect(caught).toBeInstanceOf(TypeError);
     expect(String((caught as Error).message)).toMatch(/identityOf\(options\)/);

@@ -139,7 +139,7 @@ describe('@gnldev/chat-adapter createChatRoute', () => {
         };
       },
     };
-    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: countingMock, maxSteps: 4 } } });
+    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: countingMock, maxSteps: 4 } } }, { allowOpenAccess: true });
     const post = (msgId: string, text: string) =>
       app.request('/agents/chat/chat', {
         method: 'POST',
@@ -185,7 +185,7 @@ describe('@gnldev/chat-adapter createChatRoute', () => {
         };
       },
     };
-    const app = createChatRoute({ journal, memory, agents: { chat: { model: countingMock, maxSteps: 4 } } });
+    const app = createChatRoute({ journal, memory, agents: { chat: { model: countingMock, maxSteps: 4 } } }, { allowOpenAccess: true });
     const post = (msgs: any[]) =>
       app.request('/agents/chat/chat', {
         method: 'POST',
@@ -212,7 +212,7 @@ describe('@gnldev/chat-adapter createChatRoute', () => {
   });
 
   it('POST /agents/:name/chat → UI message stream reconstructs the answer text', async () => {
-    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } });
+    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } }, { allowOpenAccess: true });
     const res = await app.request('/agents/chat/chat', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -226,7 +226,7 @@ describe('@gnldev/chat-adapter createChatRoute', () => {
   });
 
   it('reasoning chunks are present when the mock model streams reasoning (d25 P5/15: with stream.reasoning on; off by default)', async () => {
-    const app = createChatRoute({ journal: new InMemoryJournal(), stream: { reasoning: true }, agents: { think: { model: reasoningMock(), maxSteps: 4 } } });
+    const app = createChatRoute({ journal: new InMemoryJournal(), stream: { reasoning: true }, agents: { think: { model: reasoningMock(), maxSteps: 4 } } }, { allowOpenAccess: true });
     const res = await app.request('/agents/think/chat', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -253,7 +253,7 @@ describe('@gnldev/chat-adapter createChatRoute', () => {
     };
     const guard = ({ toolName, args }: any) =>
       toolName === 'chargeCard' && args.amount > 1000 ? { action: 'require-approval' as const } : { action: 'allow' as const };
-    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { pay: { model: agentMock(), tools, guard, maxSteps: 6 } } });
+    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { pay: { model: agentMock(), tools, guard, maxSteps: 6 } } }, { allowOpenAccess: true });
 
     const res = await app.request('/agents/pay/chat', {
       method: 'POST',
@@ -294,7 +294,7 @@ describe('@gnldev/chat-adapter createChatRoute', () => {
 // response), and engine conflicts are TYPED instead of collapsing to a flat 400.
 describe('createChatRoute typed errors + runId echo', () => {
   it('echoes the derived runId as X-Gnl-Run-Id on a success response', async () => {
-    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } });
+    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } }, { allowOpenAccess: true });
     const res = await app.request('/agents/chat/chat', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -306,7 +306,7 @@ describe('createChatRoute typed errors + runId echo', () => {
 
   it('reusing a runId under a DIFFERENT thread → typed 409 run_thread_mismatch (was a flat 400)', async () => {
     const journal = new InMemoryJournal();
-    const app = createChatRoute({ journal, agents: { chat: { model: textMock(), maxSteps: 4 } } });
+    const app = createChatRoute({ journal, agents: { chat: { model: textMock(), maxSteps: 4 } } }, { allowOpenAccess: true });
     const post = (convId: string) =>
       app.request('/agents/chat/chat', {
         method: 'POST',
@@ -331,7 +331,7 @@ describe('createChatRoute typed errors + runId echo', () => {
 // contract must not be breached on exactly this malformed-request path.
 describe('createChatRoute malformed messages', () => {
   it('malformed `messages` → typed-route 400 with X-Gnl-Run-Id, not a bare 500', async () => {
-    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } });
+    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } }, { allowOpenAccess: true });
     const res = await app.request('/agents/chat/chat', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -376,7 +376,7 @@ describe('FAZ-2: concurrent turns + approval round-trip', () => {
     // a double-click, two tabs — follows the same run instead of executing it again or being refused.
     let streams = 0;
     const counted: any = { ...slowMock(40), doStream: async (o: any) => { streams++; return slowMock(40).doStream(o); } };
-    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: counted, maxSteps: 4 } } });
+    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: counted, maxSteps: 4 } } }, { allowOpenAccess: true });
     const post = () =>
       app.request('/agents/chat/chat', {
         method: 'POST',
@@ -393,7 +393,7 @@ describe('FAZ-2: concurrent turns + approval round-trip', () => {
   });
 
   it('Idempotency-Key header is an alias AFTER body.runId', async () => {
-    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } });
+    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } }, { allowOpenAccess: true });
     const post = (body: any, headers: Record<string, string> = {}) =>
       app.request('/agents/chat/chat', {
         method: 'POST',
@@ -421,7 +421,7 @@ describe('FAZ-2: concurrent turns + approval round-trip', () => {
     };
     const guard = ({ toolName, args }: any) =>
       toolName === 'chargeCard' && args.amount > 1000 ? { action: 'require-approval' as const } : { action: 'allow' as const };
-    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { pay: { model: agentMock(), tools, guard, maxSteps: 6 } } });
+    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { pay: { model: agentMock(), tools, guard, maxSteps: 6 } } }, { allowOpenAccess: true });
 
     const messages = [userMessage('charge')];
     const first = await app.request('/agents/pay/chat', {
@@ -459,7 +459,7 @@ describe('FAZ-2: concurrent turns + approval round-trip', () => {
 
 describe('FAZ-2: replay parity + conversion determinism (panel test assignments)', () => {
   it('a second stream with the SAME runId replays the SAME chunk sequence (modulo the volatile messageId)', async () => {
-    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } });
+    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } }, { allowOpenAccess: true });
     const post = () =>
       app.request('/agents/chat/chat', {
         method: 'POST',
@@ -521,7 +521,7 @@ describe('FAZ-2 audit fixes: a turn that is left, refused, or stored minimally',
         };
       },
     };
-    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: abortableMock, maxSteps: 4 } } });
+    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: abortableMock, maxSteps: 4 } } }, { allowOpenAccess: true });
     const body = JSON.stringify({ id: 'ab1', messages: [{ id: 'm1', role: 'user', parts: [{ type: 'text', text: 'go' }] }] });
 
     const controller = new AbortController();
@@ -554,7 +554,7 @@ describe('FAZ-2 audit fixes: a turn that is left, refused, or stored minimally',
 
   it('a setup-throw after acquire (thread mismatch) releases the lock — the CORRECT retry is not blocked', async () => {
     const journal = new InMemoryJournal();
-    const app = createChatRoute({ journal, agents: { chat: { model: textMock(), maxSteps: 4 } } });
+    const app = createChatRoute({ journal, agents: { chat: { model: textMock(), maxSteps: 4 } } }, { allowOpenAccess: true });
     const post = (convId: string) =>
       app.request('/agents/chat/chat', {
         method: 'POST',
@@ -573,23 +573,25 @@ describe('FAZ-2 audit fixes: a turn that is left, refused, or stored minimally',
     await right.text();
   });
 
-  it('a capability-less (get/put only) journal is refused when the route is made, naming what it lacks', () => {
+  it('a hand-made (get/put only) journal is refused when the route is made, naming the store port it lacks', () => {
     const m = new Map<string, unknown>();
     const plainJournal: any = {
       async get(k: string) { return m.has(k) ? structuredClone(m.get(k)) : undefined; },
       async put(k: string, v: unknown) { m.set(k, structuredClone(v)); },
     };
     // A turn is a run, and a run's promises rest on the store's guarantees: a store without them is
-    // refused before any request, never run on a weaker path (ADR-0009).
-    expect(() => createChatRoute({ journal: plainJournal, liveness: inMemoryLiveness(), agents: { chat: { model: textMock(), maxSteps: 4 } } } as never))
-      .toThrow(/without `putIfAbsent`, `putIfMatch`, `applyBatch`, `incrBy`, `getCounters`, `listKeys`, `deletePrefix`, `now`/);
+    // refused before any request, never run on a weaker path (ADR-0009). A key-value journal no longer plugs in
+    // at all (CHANGELOG: a journal the store did not make is refused where it enters), so the refusal names the
+    // port it lacks and the way out (a bundled store) instead of listing member names.
+    expect(() => createChatRoute({ journal: plainJournal, liveness: inMemoryLiveness(), agents: { chat: { model: textMock(), maxSteps: 4 } } } as never, { allowOpenAccess: true }))
+      .toThrow(/a key-value journal no longer plugs in: pass a bundled store.*was handed an object the store did not make/s);
   });
 });
 
 // FAZ-7 — the engine's replay-signal header contract.
 describe('FAZ-7 X-Gnl-Idempotency-Status', () => {
   it("the first call is 'new', a repeat of the same runId is 'replay'", async () => {
-    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } });
+    const app = createChatRoute({ journal: new InMemoryJournal(), agents: { chat: { model: textMock(), maxSteps: 4 } } }, { allowOpenAccess: true });
     const post = () =>
       app.request('/agents/chat/chat', {
         method: 'POST',

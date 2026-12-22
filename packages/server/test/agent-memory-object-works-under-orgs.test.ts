@@ -55,7 +55,7 @@ describe('memory: new AgentMemory({ storage }) without organizations (regression
     {
       name: 'REST /run, no auth, no org',
       build: (config) => {
-        const api = createRestApi(config as never, { protectionsBanner: false } as never) as unknown as (r: Request) => Promise<Response>;
+        const api = createRestApi(config as never, { allowOpenAccess: true, protectionsBanner: false } as never) as unknown as (r: Request) => Promise<Response>;
         let n = 0;
         return async (threadId, text) => {
           const res = await api(new Request('http://x/agents/a/run', {

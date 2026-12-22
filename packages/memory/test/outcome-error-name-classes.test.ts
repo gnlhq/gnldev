@@ -2,7 +2,7 @@
 // tell apart (provider / network / storage / processor / limit / host code). Run for real, mock model.
 import { it, expect, vi, beforeAll } from 'vitest';
 import { APICallError, RetryError } from 'ai';
-import { InMemoryStorage, BasicMemory, runDurable, toJournal, runKeys } from '@gnldev/durable';
+import { InMemoryStorage, BasicMemory, runDurable, toJournal, readRunOutcome } from '@gnldev/durable';
 import { moderationProcessor, tokenLimiter, promptInjectionDetector } from '../../processors/dist/index.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); (globalThis as any).AI_SDK_LOG_WARNINGS = false; });
@@ -29,14 +29,21 @@ it('errorName per failure class', async () => {
   const rows: any[] = [];
   for (const [i, [kind, label, c]] of cases.entries()) {
     const storage = new InMemoryStorage();
-    let J: any = toJournal(storage.runs);
+    const J: any = toJournal(storage.runs);
     if (c.journalFail) {
-      let n = 0; const base = J;
-      J = new Proxy(base, { get(t, p) { if (p === 'put') return async (k: string, v: unknown) => { if (k.endsWith(':input') && n++ === 0) throw new Error('connection terminated unexpectedly'); return t.put(k, v); }; const v = Reflect.get(t, p); return typeof v === 'function' ? v.bind(t) : v; } });
+      // The store write that freezes the run's input fails once (the `:input` journal put this case used to fail).
+      const { scopeOf } = await import('../../durable/dist/store-scope.js');
+      const st: any = (await scopeOf(J, 'test')).store;
+      // A run with a thread freezes its input in the write-ahead; one without, in `freezeInput`. The first of them fails.
+      let n = 0;
+      for (const op of ['writeAhead', 'freezeInput'] as const) {
+        const real = st.messages[op].bind(st.messages);
+        st.messages[op] = async (i: unknown) => { if (n++ === 0) throw new Error('connection terminated unexpectedly'); return real(i); };
+      }
     }
     const runId = `e${i}`;
     await runDurable({ runId, journal: J, memory: new BasicMemory(toJournal(storage.runs)), threadId: `t${i}`, model: c.model, prompt: c.prompt ?? 'hello', ...(c.processors ? { processors: c.processors } : {}), ...(c.limits ? { limits: c.limits } : {}) } as any).catch(() => undefined);
-    const out: any = await toJournal(storage.runs).get(runKeys.outcome(runId));
+    const out: any = await readRunOutcome(toJournal(storage.runs), runId);
     rows.push({ kind, label, status: out?.status, errorName: [out?.errorName ?? '-', out?.errorCode, out?.errorStatus].filter((x) => x !== undefined).join('/'), name: out?.errorName ?? '-', error: String(out?.error ?? '').slice(0, 60) });
   }
   // eslint-disable-next-line no-console

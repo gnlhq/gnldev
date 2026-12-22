@@ -2,14 +2,19 @@
 // rounds do NOT run again on resume (exactly-once); only the remaining rounds run.
 import { describe, it, expect } from 'vitest';
 import { workflow } from '../src/workflow.js';
+import { InMemoryStorage, toJournal } from '../../durable/src/index.js';
+import { scopeOf } from '../../durable/src/store-scope.js';
 
+// The journal is the store's own: a run's rounds live in the store's workflow rows, not in a key map.
 function memJournal() {
-  const m = new Map<string, unknown>();
-  return {
-    m,
-    async get<T = unknown>(k: string): Promise<T | undefined> { return m.get(k) as T | undefined; },
-    async put(k: string, v: unknown): Promise<void> { m.set(k, v); },
+  const storage = new InMemoryStorage();
+  const journal = toJournal(storage);
+  /** Whether the store holds the step row `<runId>:wf:<id>` (the row's step key is `wf:<id>`). */
+  const has = async (runId: string, id: string) => {
+    const s = await scopeOf(journal, 'dowhile-dountil test');
+    return (await s.store.workflow.readStep({ ...s.at, runId, stepKey: `wf:${id}` } as never)) !== undefined;
   };
+  return Object.assign(journal, { has });
 }
 
 describe('workflow dowhile/dountil', () => {
@@ -57,7 +62,7 @@ describe('workflow dowhile/dountil', () => {
     // The combinator's own default id now carries its POSITION (`dowhile#0` = first step), so a round
     // key is `<combinator>#<iter>`. Before, every `.dowhile` in a workflow was called `dowhile` and a
     // second one silently replayed the first — see test/combinator-ids.test.ts.
-    expect(journal.m.has('dw-2:wf:dowhile#0#0')).toBe(true);
-    expect(journal.m.has('dw-2:wf:dowhile#0#2')).toBe(true);
+    expect(await journal.has('dw-2', 'dowhile#0#0')).toBe(true);
+    expect(await journal.has('dw-2', 'dowhile#0#2')).toBe(true);
   });
 });

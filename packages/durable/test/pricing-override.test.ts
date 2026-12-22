@@ -19,9 +19,11 @@ import { describe, it, expect } from 'vitest';
 import { InMemoryJournal } from '../src/journal.js';
 import { withOrg } from '../src/organization.js';
 import { getRunCost } from '../src/cost.js';
-import { PRICING_KEY, effectivePricingTable } from '../src/pricing.js';
+import { effectivePricingTable, writePricing, type PricingDoc } from '../src/pricing.js';
+import { StorePortMissingError } from '../src/store/errors.js';
 import { runDurable } from '../src/run.js';
 import { RunLimitExceededError } from '../src/limits.js';
+import { seedModelStep } from './store-seed.js';
 import { createMockModel, finalTextResult } from './mock.js';
 
 /** A model id that is deliberately NOT in DEFAULT_PRICING — the case the document exists for. */
@@ -34,12 +36,21 @@ const step = (modelId: string, tokens = 1_000_000) => ({
   response: { modelId },
 });
 
-describe('the journal\'s __pricing__ document', () => {
+/** A model whose every step reports `tokens` in and out under `modelId` — the engine writes the step (and its spend) itself. */
+const modelOf = (modelId: string, tokens: number) => createMockModel(async () => ({
+  ...finalTextResult('ok'),
+  usage: { inputTokens: tokens, outputTokens: tokens, totalTokens: tokens * 2 },
+  response: { modelId },
+}) as never);
+
+/** Writes the pricing document of the journal's scope, the way Studio and `gnl pricing` do. */
+const price = (j: unknown, doc: unknown) => writePricing(j, doc as PricingDoc);
+
+describe('the store\'s pricing document (today\'s __pricing__)', () => {
   it('prices a model the shipped table has never heard of', async () => {
     const j = new InMemoryJournal();
-    await j.put(PRICING_KEY, { models: { [NEW_MODEL]: { inputPer1M: 10, outputPer1M: 30 } } });
-    await j.put('r1:input', { prompt: 'x' });
-    await j.put('r1:model:0', step(NEW_MODEL));
+    await price(j, { models: { [NEW_MODEL]: { inputPer1M: 10, outputPer1M: 30 } } });
+    await seedModelStep(j, 'r1', step(NEW_MODEL), { step: 0 });
 
     const cost = await getRunCost(j, 'r1');
     // 1M in @ $10 + 1M out @ $30
@@ -49,7 +60,7 @@ describe('the journal\'s __pricing__ document', () => {
 
   it('makes maxCostUsd fire for that model — the half that actually matters', async () => {
     const j = new InMemoryJournal();
-    await j.put(PRICING_KEY, { models: { [NEW_MODEL]: { inputPer1M: 100_000, outputPer1M: 200_000 } } });
+    await price(j, { models: { [NEW_MODEL]: { inputPer1M: 100_000, outputPer1M: 200_000 } } });
 
     const model = createMockModel(async () => ({
       ...finalTextResult('ok'),
@@ -79,9 +90,8 @@ describe('the journal\'s __pricing__ document', () => {
 
   it('an explicit `pricing` option still wins over the document', async () => {
     const j = new InMemoryJournal();
-    await j.put(PRICING_KEY, { models: { [NEW_MODEL]: { inputPer1M: 10, outputPer1M: 30 } } });
-    await j.put('r4:input', { prompt: 'x' });
-    await j.put('r4:model:0', step(NEW_MODEL));
+    await price(j, { models: { [NEW_MODEL]: { inputPer1M: 10, outputPer1M: 30 } } });
+    await seedModelStep(j, 'r4', step(NEW_MODEL), { step: 0 });
 
     const cost = await getRunCost(j, 'r4', { pricing: { [NEW_MODEL]: { inputPer1M: 1, outputPer1M: 1 } } });
     expect(cost.costUsd).toBe(2);
@@ -93,10 +103,9 @@ describe('the journal\'s __pricing__ document', () => {
     // would not have been an error but a ceiling that quietly stopped capping gpt-4o — the exact
     // failure the document exists to fix, caused by using it.
     const j = new InMemoryJournal();
-    await j.put(PRICING_KEY, { models: { [NEW_MODEL]: { inputPer1M: 10, outputPer1M: 30 } } });
-    await j.put('r5:input', { prompt: 'x' });
-    await j.put('r5:model:0', step('gpt-4o'));
-    await j.put('r5:model:1', step(NEW_MODEL));
+    await price(j, { models: { [NEW_MODEL]: { inputPer1M: 10, outputPer1M: 30 } } });
+    await seedModelStep(j, 'r5', step('gpt-4o'), { step: 0 });
+    await seedModelStep(j, 'r5', step(NEW_MODEL), { step: 1 });
 
     const cost = await getRunCost(j, 'r5');
     expect(cost.byModel['gpt-4o'].costUsd, 'gpt-4o lost its price because another model was added').toBe(12.5);
@@ -106,9 +115,8 @@ describe('the journal\'s __pricing__ document', () => {
   it('replace: true still gives the whole table to the caller', async () => {
     // The escape hatch for someone who really wants only their own prices — opt-in, not the default.
     const j = new InMemoryJournal();
-    await j.put(PRICING_KEY, { replace: true, models: { [NEW_MODEL]: { inputPer1M: 10, outputPer1M: 30 } } });
-    await j.put('r7:input', { prompt: 'x' });
-    await j.put('r7:model:0', step('gpt-4o'));
+    await price(j, { replace: true, models: { [NEW_MODEL]: { inputPer1M: 10, outputPer1M: 30 } } });
+    await seedModelStep(j, 'r7', step('gpt-4o'), { step: 0 });
 
     const cost = await getRunCost(j, 'r7');
     expect(cost.costUsd).toBe(0);
@@ -116,8 +124,7 @@ describe('the journal\'s __pricing__ document', () => {
 
   it('no document, no behaviour change: the shipped table still applies', async () => {
     const j = new InMemoryJournal();
-    await j.put('r6:input', { prompt: 'x' });
-    await j.put('r6:model:0', step('gpt-4o'));
+    await seedModelStep(j, 'r6', step('gpt-4o'), { step: 0 });
     const cost = await getRunCost(j, 'r6');
     expect(cost.costUsd).toBe(12.5); // 1M in @ $2.50 + 1M out @ $10
   });
@@ -129,7 +136,7 @@ describe('the journal\'s __pricing__ document', () => {
     // "the ceiling now sees your prices" was true single-org and false in exactly the deployments that
     // have organizations.
     const base = new InMemoryJournal();
-    await base.put(PRICING_KEY, { models: { [NEW_MODEL]: { inputPer1M: 10, outputPer1M: 30 } } });
+    await price(base, { models: { [NEW_MODEL]: { inputPer1M: 10, outputPer1M: 30 } } });
     const acme = withOrg(base, 'acme');
 
     const table = await effectivePricingTable(acme as never);
@@ -138,20 +145,24 @@ describe('the journal\'s __pricing__ document', () => {
 
   it('an organization\'s OWN document wins over the global one', async () => {
     const base = new InMemoryJournal();
-    await base.put(PRICING_KEY, { models: { [NEW_MODEL]: { inputPer1M: 10, outputPer1M: 30 } } });
+    await price(base, { models: { [NEW_MODEL]: { inputPer1M: 10, outputPer1M: 30 } } });
     const acme = withOrg(base, 'acme');
-    await acme.put(PRICING_KEY, { models: { [NEW_MODEL]: { inputPer1M: 999, outputPer1M: 1 } } });
+    await price(acme, { models: { [NEW_MODEL]: { inputPer1M: 999, outputPer1M: 1 } } });
 
     expect((await effectivePricingTable(acme as never))[NEW_MODEL].inputPer1M).toBe(999);
     // ...and it does not leak upward into everyone else's prices.
     expect((await effectivePricingTable(base))[NEW_MODEL].inputPer1M).toBe(10);
   });
 
-  it('survives the wrapper spread, like the org marker does', async () => {
+  it('a wrapper spread of a view is refused by name, never priced from the shipped table', async () => {
+    // The document is read through the store's port, which a spread copy does not carry (the store refuses
+    // wrappers by design). The refusal is the answer: falling back to the shipped table would price the
+    // model at $0 and leave a ceiling silently uncapped. The view itself reaches the root's document (above).
     const base = new InMemoryJournal();
-    await base.put(PRICING_KEY, { models: { [NEW_MODEL]: { inputPer1M: 7, outputPer1M: 7 } } });
+    await price(base, { models: { [NEW_MODEL]: { inputPer1M: 7, outputPer1M: 7 } } });
     const wrapped = { ...withOrg(base, 'acme') };
-    expect((await effectivePricingTable(wrapped as never))[NEW_MODEL].inputPer1M).toBe(7);
+    await expect(effectivePricingTable(wrapped as never)).rejects.toBeInstanceOf(StorePortMissingError);
+    expect((await effectivePricingTable(withOrg(base, 'acme') as never))[NEW_MODEL].inputPer1M).toBe(7);
   });
 
   it('the CEILING fires under an organization scope, not just the cost report', async () => {
@@ -159,7 +170,7 @@ describe('the journal\'s __pricing__ document', () => {
     // Fixing the reader without checking the ceiling would have left the half that matters broken, and
     // the symptom is silence — a ceiling that never fires looks exactly like a run under budget.
     const base = new InMemoryJournal();
-    await base.put(PRICING_KEY, { models: { [NEW_MODEL]: { inputPer1M: 100_000, outputPer1M: 200_000 } } });
+    await price(base, { models: { [NEW_MODEL]: { inputPer1M: 100_000, outputPer1M: 200_000 } } });
 
     const model = () => createMockModel(async () => ({
       ...finalTextResult('ok'),
@@ -190,18 +201,15 @@ describe('the journal\'s __pricing__ document', () => {
     // with the model simply absent from the table failed loudly. Writing a broken price bought more
     // silence than writing no price at all — the one outcome a spend ceiling must never have.
     const j = new InMemoryJournal();
-    await j.put(PRICING_KEY, { models: { [NEW_MODEL]: { inputPer1M: 'free' as never, outputPer1M: 1 } } });
-    await j.put('bad-1:input', { prompt: 'x' });
-    await j.put('bad-1:model:0', step(NEW_MODEL, 5_000_000));
+    await price(j, { models: { [NEW_MODEL]: { inputPer1M: 'free' as never, outputPer1M: 1 } } });
+    // The engine writes the 10M-token step; strict mode must stop the run at the ceiling it cannot price.
+    await expect(
+      runDurable({ runId: 'bad-1', journal: j, model: modelOf(NEW_MODEL, 5_000_000), prompt: 'x', limits: { maxCostUsd: 0.01, strict: true } } as never),
+      'a 10M-token step passed a $0.01 ceiling in strict mode',
+    ).rejects.toThrow(/maxCostUsd/);
 
     const cost = await getRunCost(j, 'bad-1');
     expect(Number.isNaN(cost.costUsd), 'the broken row poisoned every cost downstream').toBe(false);
-
-    const { enforceStepLimits } = await import('../src/limits.js');
-    await expect(
-      enforceStepLimits(j as never, 'bad-1', { maxCostUsd: 0.01, strict: true } as never, {}),
-      'a 10M-token step passed a $0.01 ceiling in strict mode',
-    ).rejects.toThrow(/maxCostUsd/);
   });
 
   it('a broken EXACT row does not silently fall back to a shorter prefix\'s price', async () => {
@@ -209,15 +217,14 @@ describe('the journal\'s __pricing__ document', () => {
     // replace a missing number with a WRONG one, which is harder to notice than an absence — and the
     // user's intent was to price this exact model, not to opt into whatever prefix happens to match.
     const j = new InMemoryJournal();
-    await j.put(PRICING_KEY, {
+    await price(j, {
       replace: true,
       models: {
         'acme': { inputPer1M: 1, outputPer1M: 1 },
         'acme/model-x': { inputPer1M: null as never, outputPer1M: 2 },
       },
     });
-    await j.put('bad-2:input', { prompt: 'x' });
-    await j.put('bad-2:model:0', step('acme/model-x', 1_000_000));
+    await seedModelStep(j, 'bad-2', step('acme/model-x', 1_000_000), { step: 0 });
 
     const cost = await getRunCost(j, 'bad-2');
     expect(cost.costUsd, 'the broken exact row was quietly charged at the \'acme\' prefix rate').toBe(0);
@@ -227,19 +234,16 @@ describe('the journal\'s __pricing__ document', () => {
     // The guard must reject non-numbers, not falsy numbers. A free tier priced at 0 is ordinary, and
     // rejecting it would report a genuinely free model as unpriced and make strict mode throw on it.
     const j = new InMemoryJournal();
-    await j.put(PRICING_KEY, { models: { [NEW_MODEL]: { inputPer1M: 0, outputPer1M: 0 } } });
-    await j.put('zero-1:input', { prompt: 'x' });
-    await j.put('zero-1:model:0', step(NEW_MODEL, 1_000_000));
+    await price(j, { models: { [NEW_MODEL]: { inputPer1M: 0, outputPer1M: 0 } } });
+    // The load-bearing half: $0 and "no price" both report costUsd 0, so the only thing that tells them
+    // apart is whether strict mode treats the model as unpriced. It must not (the engine writes the step).
+    await expect(
+      runDurable({ runId: 'zero-1', journal: j, model: modelOf(NEW_MODEL, 1_000_000), prompt: 'x', limits: { maxCostUsd: 0.01, strict: true } } as never),
+      'a model priced at $0 was rejected as having no price',
+    ).resolves.toBeDefined();
 
     const cost = await getRunCost(j, 'zero-1');
     expect(cost.costUsd).toBe(0);
-    // The load-bearing half: $0 and "no price" both report costUsd 0, so the only thing that tells them
-    // apart is whether strict mode treats the model as unpriced. It must not.
-    const { enforceStepLimits } = await import('../src/limits.js');
-    await expect(
-      enforceStepLimits(j as never, 'zero-1', { maxCostUsd: 0.01, strict: true } as never, {}),
-      'a model priced at $0 was rejected as having no price',
-    ).resolves.toBeUndefined();
   });
 
   it('the TOOL path seeds the counters with the same table the ceiling uses', async () => {
@@ -251,9 +255,9 @@ describe('the journal\'s __pricing__ document', () => {
     // set stayed empty. Measured: a step the document prices at $300 left a $0.01 ceiling unenforced.
     const { checkToolGate, enforceStepLimits } = await import('../src/limits.js');
     const j = new InMemoryJournal();
-    await j.put(PRICING_KEY, { models: { [NEW_MODEL]: { inputPer1M: 100_000, outputPer1M: 200_000 } } });
-    await j.put('seed-1:input', { prompt: 'x' });
-    await j.put('seed-1:model:0', step(NEW_MODEL, 1000));
+    await price(j, { models: { [NEW_MODEL]: { inputPer1M: 100_000, outputPer1M: 200_000 } } });
+    // The engine writes the step (no ceiling on this run: it ends), its spend priced by the document.
+    await runDurable({ runId: 'seed-1', journal: j, model: modelOf(NEW_MODEL, 1000), prompt: 'x' } as never);
 
     // The tool gate runs FIRST and seeds. This is the ordering the bug needed.
     await checkToolGate(j as never, 'seed-1', 'someTool', 'hash1', { maxToolCalls: 10 } as never);

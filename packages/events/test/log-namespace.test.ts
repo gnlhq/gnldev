@@ -22,42 +22,19 @@
 // a property of the store that it cannot observe. This file pins that, against a store that joins
 // ns and id the way that adapter did.
 import { describe, it, expect } from 'vitest';
-import type { WorkStore, ListQuery, Page, LogRecord } from '@gnldev/durable';
+import { InMemoryStorage, type WorkStore } from '@gnldev/durable';
 import { emit, createConsumer } from '../src/index.js';
 
-/**
- * A WorkStore that derives its storage key by joining `ns` and `id` with `:` and answers `list` with
- * a prefix match — the Redis adapter's layout, distilled to nine lines and with no Redis in it.
- *
- * It is here on purpose, and it is NOT a bug being pinned: it is the stand-in for any store that
- * addresses a record by a concatenated key (a Redis/Valkey/DynamoDB/S3-prefix implementation a user
- * writes against the public `WorkStore` port). The tests that use it assert a property of THIS
- * package — that events' own namespaces are self-disambiguating — which stays true no matter what
- * the adapter underneath does.
- */
+// B13 (PL135): the hand-made store that joined ns and id into one key is a real in-memory store now; the facts below
+// (topic isolation, no silently dropped emit, the escape staying injective, an events topic never colliding with the
+// queue's `qjob` log) are asserted on the store the engine really runs on.
 function prefixJoinWork(): WorkStore {
-  const log = new Map<string, LogRecord<any>>();
-  const kv = new Map<string, unknown>();
-  return {
-    async append(ns, payload, id) {
-      const eid = id ?? `${ns}-${log.size}`;
-      const key = `${ns}:${eid}`;
-      if (!log.has(key)) log.set(key, { id: eid, payload, ts: Date.now() } as LogRecord<any>);
-      return eid;
-    },
-    async list<T = unknown>(ns: string, _q?: ListQuery): Promise<Page<LogRecord<T>>> {
-      const items = [...log.entries()].filter(([k]) => k.startsWith(`${ns}:`)).map(([, v]) => v as LogRecord<T>);
-      return { items, nextCursor: undefined };
-    },
-    async get<T = unknown>(key: string) { return kv.get(key) as T | undefined; },
-    async put(key, value) { kv.set(key, value); },
-    async ackOnce(key) { if (kv.has(key)) return false; kv.set(key, true); return true; },
-  };
+  return new InMemoryStorage().work!;
 }
 
 // ── The package ─────────────────────────────────────────────────────────────────────────
 const CASES: Array<[string, () => WorkStore]> = [
-  ['a store that joins ns and id into one key', prefixJoinWork],
+  ['the in-memory store', prefixJoinWork],
 ];
 
 describe.each(CASES)('@gnldev/events — the event log namespace on %s', (_name, makeWork) => {

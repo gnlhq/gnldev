@@ -91,7 +91,7 @@ export function errorOf(e: ErrorData | undefined): Error {
 
 const plain = (v: unknown): any => (v === undefined ? undefined : JSON.parse(JSON.stringify(v, (_k, x) => (x instanceof Error ? errorData(x) : x instanceof Uint8Array ? undefined : x)) ?? 'null'));
 
-/** The kinds of a stream's events (the executor adds `status` and `step-retry`). Deltas are the coalescable ones. */
+/** The kinds of a stream's events (the executor adds `status`, `step-retry` and `tool-attempt`). Deltas are the coalescable ones. */
 export const DELTA_KINDS = new Set(['text', 'reasoning', 'tool-input-delta']);
 
 /** A stream part as an event (`kind`, `data`), or undefined for a part the log does not keep. */
@@ -122,7 +122,7 @@ export function encodePart(part: any): { kind: string; data: Record<string, unkn
 
 const NO_RESPONSE = { id: '', timestamp: new Date(0), modelId: '' };
 
-/** An event as the stream part a door's encoder reads, or undefined for an executor event (status, step-retry). */
+/** An event as the stream part a door's encoder reads, or undefined for an executor event (status, step-retry, tool-attempt). */
 export function decodeEvent(kind: string, data: any): any {
   switch (kind) {
     case 'start': return { type: 'start' };

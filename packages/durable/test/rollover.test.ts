@@ -3,9 +3,12 @@
 // that the old journal is left untouched, idempotency (marker + seed claims), and carry application.
 import { describe, it, expect } from 'vitest';
 import { stepCountIs } from 'ai';
-import { InMemoryJournal, runKeys } from '../src/journal.js';
+import { InMemoryJournal } from '../src/journal.js';
+import { runOwnerOf } from '../src/run-identity.js';
 import { runDurable } from '../src/run.js';
-import { rolloverRun, rolloverKey } from '../src/rollover.js';
+import { rolloverRun } from '../src/rollover.js';
+import { scopeOf } from '../src/store-scope.js';
+import { rowOf } from './store/admission/fixture.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
 /** Runs a short epoch with 1 tool call: work tool → final text. */
@@ -48,17 +51,22 @@ describe('rolloverRun', () => {
   it('idempotent: second call returns the SAME target, does NOT OVERWRITE the seed; even a different newRunId request honors the marker', async () => {
     const journal = new InMemoryJournal();
     await runEpoch(journal, 'assistant', 'done');
+    // the seed is the new run's row on the store (its input record rebuilt from the columns)
+    const seedOf = async (id: string) => { const o = await runOwnerOf(journal as never, id); return o.state === 'owned' ? o.record : undefined; };
 
     const r1 = await rolloverRun(journal, 'assistant');
-    const seedBefore = await journal.get(runKeys.input(r1.newRunId));
+    const seedBefore = await seedOf(r1.newRunId);
+    expect(seedBefore).toBeDefined();
 
     const r2 = await rolloverRun(journal, 'assistant'); // repeat
     const r3 = await rolloverRun(journal, 'assistant', { newRunId: 'other-target' }); // different target request
     expect(r2.newRunId).toBe(r1.newRunId);
     expect(r3.newRunId).toBe(r1.newRunId); // marker won: the same old run CANNOT be handed off to two targets
-    expect(await journal.get(runKeys.input(r1.newRunId))).toEqual(seedBefore); // seed was not overwritten
-    expect(await journal.get(runKeys.input('other-target'))).toBeUndefined(); // second target was never seeded
-    expect(await journal.get(rolloverKey('assistant'))).toMatchObject({ to: r1.newRunId });
+    expect(await seedOf(r1.newRunId)).toEqual(seedBefore); // seed was not overwritten
+    expect((await runOwnerOf(journal as never, 'other-target')).state).toBe('missing'); // second target was never seeded
+    // The marker is the source's row on the store (`rolled_over_to`), written once.
+    const s = await scopeOf(journal, 'rollover.test');
+    expect(await rowOf(s.store, 'runs', { org_id: s.at.orgId ?? '', run_id: 'assistant' }, { rolled_over_to: 'text' })).toEqual({ rolled_over_to: r1.newRunId });
   });
 
   it('carry: messages to be carried can be summarized (frozen exactly once)', async () => {

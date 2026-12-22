@@ -14,6 +14,7 @@ import { runDurable, resumeRun } from '../src/run.js';
 import { mintCallId } from '../src/call-identity.js';
 import { durableTool } from '../src/durable-tool.js';
 import { markRunTainted } from '../src/taint.js';
+import { claimRunOwner, UNKNOWN } from '../src/run-identity.js';
 import { taintGuardian } from '../src/guard.js';
 import type { GuardCall, GuardDecision } from '../src/guard.js';
 import type { RunTaint } from '../src/taint.js';
@@ -128,6 +129,8 @@ describe('taintGuardian (taint × sensitive-tool gate) — e2e', () => {
 describe('GuardCall.tainted (taint-aware guard plumbing) — unit', () => {
   it('a tainted run populates call.tainted with the journaled taint record', async () => {
     const journal = new InMemoryJournal();
+    // The taint is the store's record of a run it holds (`run_taints`): the run is born first, as its first record would.
+    await claimRunOwner(journal, 'u1', UNKNOWN);
     await markRunTainted(journal, 'u1', { toolCallId: 'src-1', toolName: 'fetchPage', source: 'tool' });
     let seen: GuardCall | undefined;
     const dt = durableTool(

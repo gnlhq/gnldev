@@ -8,7 +8,7 @@ import { readRunMemoryLayout, memoryRowsOf, cutWorkingMemory } from './memory-la
 import type { Journal, JournalEntry, JournalReader } from './journal.js';
 import { runDurable } from './run.js';
 import { minted, derivedRunIdBase, rerunRunId } from './run-id-grammar.js';
-import { runOwnerOf } from './run-identity.js';
+import { runOwnerOf, frozenRequestOf } from './run-identity.js';
 import { recordedInputProblem, type InputOrigin } from './request-body.js';
 import type { DurableResult, RunDurableArgs } from './run.js';
 import { argsHash, stableStringify } from './hash.js';
@@ -317,7 +317,7 @@ async function pickReplayRunId(journal: Journal, runId: string): Promise<string>
   for (let i = 0; i < 10_000; i++) {
     const seq = replaySeq++;
     const cand = base === undefined ? rerunRunId(runId, 'replay', seq) : `${base}#replay-${seq}`;
-    if ((await journal.get(runKeys.input(cand))) === undefined) return cand;
+    if ((await frozenRequestOf(journal, cand)) === undefined) return cand;
   }
   throw new Error(`@gnldev/durable: replayRun could not find a free replay slot for '${runId}'.`);
 }
@@ -331,7 +331,10 @@ async function pickReplayRunId(journal: Journal, runId: string): Promise<string>
 export async function replayRun(cfg: ReplayRunConfig): Promise<ReplayRunResult> {
   refuseUnknownNames('replayRun', cfg, REPLAY_RUN_NAMES);
   const { journal, runId, newRunId, model, tools, system, guard, approvals, stopWhen, replay, stripMemoryContext, trustRecordedInput } = cfg;
-  const input = await journal.get<{ prompt?: unknown; messages?: unknown; system?: unknown; origin?: InputOrigin }>(runKeys.input(runId));
+  // The source's frozen input, as the store holds it (`run_details.input`, with who supplied it).
+  const frozen = await frozenRequestOf(journal, runId);
+  const input: { prompt?: unknown; messages?: unknown; system?: unknown; origin?: InputOrigin } | undefined = frozen?.hasInput && frozen.input
+    ? { ...frozen.input, ...(frozen.origin !== undefined ? { origin: frozen.origin as InputOrigin } : {}) } : undefined;
   if (!input) {
     throw new Error(`@gnldev/durable: no recorded input for runId "${runId}" — cannot replay.`);
   }

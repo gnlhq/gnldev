@@ -13,6 +13,9 @@
 import { refuseUnknownNames } from '@gnldev/options';
 import { POLL_LOOP_NAMES } from './option-names.js';
 import { isDraining, within, settledExceptOwn, outsideHeld } from './process-liveness.js';
+import type { PollLoop } from './contract/polling.js';
+export type { PollLoop } from './contract/polling.js';
+
 
 /** The ticks running now in this process, across every loop — what a drain waits for (drain.ts). */
 const ticking = new Set<Promise<void>>();
@@ -32,11 +35,6 @@ export interface PollLoopOptions {
   backoff?: boolean;
   /** Backoff cap (only meaningful while backoff !== false). Default pollMs*32. */
   maxPollMs?: number;
-}
-
-export interface PollLoop {
-  start(): void;
-  stop(): void;
 }
 
 /**

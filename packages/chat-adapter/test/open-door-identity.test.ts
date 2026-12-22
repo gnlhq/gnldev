@@ -31,7 +31,7 @@ const msg = (tid: string, id: string, text: string) => JSON.stringify({ id: tid,
 const send = (app: any, headers: Record<string, string>, body: string) => app.fetch(new Request('http://localhost/agents/a/chat', { method: 'POST', headers, body }));
 function setup(opts: Record<string, unknown> = {}) {
   const prompts: string[] = [];
-  const app = createChatRoute({ journal: new InMemoryJournal(), memoryFactory: (j: any) => new BasicMemory(j), agents: { a: { model: echoModel(prompts) } } } as any, opts as any);
+  const app = createChatRoute({ journal: new InMemoryJournal(), memoryFactory: (j: any) => new BasicMemory(j), agents: { a: { model: echoModel(prompts) } } } as any, { allowOpenAccess: true, ...opts } as any);
   return { app, prompts };
 }
 /** The usual identify: a verified token names a user, a request with none is anonymous. */
@@ -138,17 +138,19 @@ describe('production', () => {
     process.env.NODE_ENV = 'production';
     try { fn(); } finally { process.env.NODE_ENV = prev; }
   };
-  it('the refusal to start names a real identify and the REST mount — not `identify: () => undefined`', () => {
+  it('the refusal to start names both ways out and the REST mount — not `identify: () => undefined`', () => {
     withEnv(() => {
       let message = '';
-      try { createChatRoute({ journal: new InMemoryJournal(), agents: {} } as any); } catch (e) { message = (e as Error).message; }
-      expect(message).toContain('identify: (req) => principal');
+      try { createChatRoute({ journal: new InMemoryJournal(), agents: {} } as any, {}); } catch (e) { message = (e as Error).message; }
+      expect(message).toContain('`identify`');
+      expect(message).toContain('allowOpenAccess: true');
+      expect(message).toContain('createRestApi(config, { auth, surfaces: [chatSurface()] })');
       expect(message).not.toContain('() => undefined');
     });
   });
   it('an identify that answers undefined for an anonymous visitor starts, and its anonymous requests still get the host rule', async () => {
     let app: any;
-    withEnv(() => { app = createChatRoute({ journal: new InMemoryJournal(), memoryFactory: (j: any) => new BasicMemory(j), agents: { a: { model: echoModel([]) } } } as any, { identify: tokenOrAnonymous }); });
+    withEnv(() => { app = createChatRoute({ journal: new InMemoryJournal(), memoryFactory: (j: any) => new BasicMemory(j), agents: { a: { model: echoModel([]) } } } as any, { allowOpenAccess: true, identify: tokenOrAnonymous }); });
     const r = await send(app, { host: 'chat.example.com', ...json }, msg('P1', 'm', 'hi'));
     expect(r.status).toBe(403);
     expect((await r.json()).code).toBe('host_not_allowed');

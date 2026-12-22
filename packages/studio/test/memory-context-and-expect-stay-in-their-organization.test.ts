@@ -1,9 +1,17 @@
 // Studio's memory-context route and the capsule's `expect`: another organization's run reads as absent,
 // a malformed record is reported rather than thrown, and an expectation's text never reaches the audit log.
-import { describe, it, expect } from 'vitest';
-import { InMemoryJournal } from '@gnldev/durable';
+import { describe, it, expect, vi } from 'vitest';
+import { InMemoryJournal, withOrg, completeRunOnStore, STAFF } from '@gnldev/durable';
+import { admitIn } from '../../durable/src/run-identity.js';
+import { scopeOf } from '../../durable/src/store-scope.js';
 import { createStudioApi, type StudioLab } from '../src/server.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the journal this file makes, the helper that seeds it and the code under test that reads it
+// must share one store link (a second copy refuses the first copy's journal by design), so `@gnldev/durable` is the
+// source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
 
 const authProvider = {
   authenticate: (req: Request) => {
@@ -25,12 +33,24 @@ const lab: StudioLab = {
   capsule: async (_j, req) => ({ runId: req.runId, paths: [] }),
 } as any;
 
+/**
+ * Acme's run with its input frozen WITH the memory layout, as the engine freezes them: the store's `run_details`
+ * (the input and `memory_layout`, today's `:memctx` whole), not the `<run>:input` / `<run>:memctx` journal keys.
+ */
+async function freezeMemoryRun(journal: InMemoryJournal, org: string, runId: string, input: object, memoryLayout?: object): Promise<void> {
+  const scoped = withOrg(journal, org);
+  const { attemptEpoch } = await admitIn(scoped, { runId, caller: STAFF, kind: 'agent', newRun: true } as never);
+  const s = await scopeOf(scoped, 'freezeMemoryRun');
+  const frozen = await s.store.messages.freezeInput({ ...s.at, runId, attemptEpoch, freeze: { input, ...(memoryLayout ? { memoryLayout } : {}) } } as never);
+  expect(frozen).toBe('frozen');
+  await completeRunOnStore(scoped, runId, attemptEpoch);
+}
+
 async function seeded() {
   const j = new InMemoryJournal();
-  await j.put('org:acme:r-acme:input', { prompt: 'hi', agent: 'support', at: 1, messages: [{ role: 'user', content: 'hi' }], turn: { count: 1, token: 'T' } });
-  await j.put('org:acme:r-acme:outcome', { status: 'completed', at: 3 });
-  await j.put('org:acme:r-acme:memctx', { v: 1, threadId: 't', recalled: [{ threadId: 't', seq: 0, role: 'user', preview: 'ACME SECRET' }], recentCount: 0, incomingCount: 1, echoTrimmed: 0, layout: { v: 1, n: 1, status: 'exact', incoming: [0, 1], token: 'T' } });
-  await j.put('org:globex:r-g:input', { prompt: 'x', at: 1 });
+  await freezeMemoryRun(j, 'acme', 'r-acme', { prompt: 'hi', messages: [{ role: 'user', content: 'hi' }] },
+    { v: 1, threadId: 't', recalled: [{ threadId: 't', seq: 0, role: 'user', preview: 'ACME SECRET' }], recentCount: 0, incomingCount: 1, echoTrimmed: 0, layout: { v: 1, n: 1, status: 'exact', incoming: [0, 1], token: 'T' } });
+  await freezeMemoryRun(j, 'globex', 'r-g', { prompt: 'x' });
   return j;
 }
 

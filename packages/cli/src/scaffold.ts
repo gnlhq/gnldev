@@ -15,6 +15,7 @@
 // RETIRED_TEMPLATES. The two files that were genuinely its own (the tool-calling mock model and the
 // idempotency e2e) moved to `templates/_idempotency`, which is not a template at all: it is the
 // idempotency recipe's other half, copied in only when that feature is chosen.
+import { randomBytes } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -145,7 +146,7 @@ export function addHost(dir: string, hostId: string, mode: HostMode = 'own'): vo
     // `@types/node` for every host: the server entry reads process.env and imports node: builtins,
     // neither of which the base template ever did.
     pkg.devDependencies = { ...pkg.devDependencies, '@types/node': '^22.0.0', ...(mode === 'own' ? host.devDeps ?? {} : {}) };
-    if (mode === 'own') pkg.scripts = { ...pkg.scripts, start: 'tsx src/server.ts' };
+    if (mode === 'own') pkg.scripts = { ...pkg.scripts, start: 'tsx --env-file-if-exists=.env src/server.ts' };
   });
   const readme = join(dir, 'README.md');
   if (existsSync(readme)) writeFileSync(readme, readFileSync(readme, 'utf8').trimEnd() + '\n' + hostReadme(host, mode));
@@ -438,7 +439,7 @@ export function generateConfig(recipes: Recipe[], answers: InitAnswers = DEFAULT
     '  // one that declared nothing.',
     '  //   assistant — a human is on screen, so a repeat can be turned into a question',
     '  //   headless  — nobody is there to ask, so a repeated payment is refused outright (typed → DLQ)',
-    '  //   critical  — the above, plus a run lock, input fingerprinting and tombstones',
+    '  //   critical  — the above, plus a run lock, and input fingerprinting',
     `  preset: '${answers.preset}',`,
     '',
     ...(endUsers
@@ -577,6 +578,23 @@ function scaffoldFeatures(dir: string, name: string, features: string[], forceE2
 }
 
 /**
+ * The project's development credential: a random `GNL_ADMIN_TOKEN` in its local `.env` (git-ignored by the
+ * template's `.gitignore`). `gnl dev` and the generated `src/app.ts` read it, so a fresh project starts CLOSED
+ * and asks for identity — no `allowOpenAccess: true` is written anywhere. Never overwrites a value the
+ * project already has. 32 characters of `[A-Za-z0-9_-]`, different for every project, so there is no
+ * published value to look up. Returns true when it wrote one.
+ */
+export function ensureDevToken(dir: string): boolean {
+  const file = join(dir, '.env');
+  const existing = existsSync(file) ? readFileSync(file, 'utf8') : '';
+  if (/^GNL_ADMIN_TOKEN=./m.test(existing)) return false;
+  const line = `GNL_ADMIN_TOKEN=${randomBytes(24).toString('base64url')}`;
+  const head = '# Local development credential, generated for this project. `.env` is git-ignored: keep it out of commits.\n# `gnl dev` asks for it as `Authorization: Bearer <token>`. Deploy with your own value of GNL_ADMIN_TOKEN.\n';
+  writeFileSync(file, existing ? `${existing.replace(/\n*$/, '\n')}${line}\n` : `${head}${line}\n`);
+  return true;
+}
+
+/**
  * Scaffold a new project.
  * `features` given  → compose templates/minimal + those recipes + a generated gnl.config.ts.
  * a retired name    → the same compose path, with the feature set that name used to mean.
@@ -596,6 +614,7 @@ export function scaffold(targetDir: string, opts: ScaffoldOptions = {}): Scaffol
     // answered 404 for the same project.
     const withChat = opts.host && !features.includes('chat') ? [...features, 'chat'] : [...features];
     const res = scaffoldFeatures(dir, name, withChat, !!opts.e2e, answers);
+    ensureDevToken(dir);
     if (opts.host) addHost(dir, opts.host, opts.hostMode);
     return { ...res, files: listFiles(dir).sort(), ...(aliasedFrom ? { aliasedFrom } : {}) };
   };

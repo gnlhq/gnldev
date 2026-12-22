@@ -14,53 +14,20 @@
 // were already made position-unique (combinator-ids.test.ts); user step ids now get refused at build
 // time with the one-line way through in the message.
 import { describe, it, expect } from 'vitest';
-import { workflow, step, retry, asStep, suspendWorkflow, forkWorkflowRun, isVoidStepRecord, type JournalLike } from '../src/index.js';
+import { workflow, step, retry, asStep, suspendWorkflow, forkWorkflowRun, isVoidStepRecord } from '../src/index.js';
+import { legacy018 } from '../../durable/test/legacy-018.js';
+import { served018 } from '../../durable/test/store/upgrade/fixture.js';
+import { storeJournal, sqliteJournal, stepRowOf } from './fixtures/store-journal.js';
 
-/** CAS journal whose `get` of a key holding `undefined` returns `undefined` — as every real backend does. */
-function casJournal() {
-  const m = new Map<string, unknown>();
-  const j: JournalLike & { map: Map<string, unknown> } = {
-    map: m,
-    async get<T>(k: string) {
-      return m.has(k) ? (structuredClone(m.get(k)) as T) : undefined;
-    },
-    async put(k: string, v: unknown) {
-      m.set(k, structuredClone(v));
-    },
-    async putIfAbsent(k: string, v: unknown) {
-      if (m.has(k)) return false;
-      m.set(k, structuredClone(v));
-      return true;
-    },
-    async putIfMatch(k: string, expected: unknown, v: unknown) {
-      if (!m.has(k)) return false;
-      if (JSON.stringify(m.get(k)) !== JSON.stringify(expected)) return false;
-      m.set(k, structuredClone(v));
-      return true;
-    },
-    async listKeys(p: string) {
-      return [...m.keys()].filter((k) => k.startsWith(p)).sort();
-    },
-  };
-  return j;
-}
+const casJournal = storeJournal;
 
-/** A journal without CAS or listKeys — the minimal JournalLike (get/put only). */
-function plainJournal(): JournalLike {
-  const m = new Map<string, unknown>();
-  return {
-    get: async <T>(k: string) => m.get(k) as T | undefined,
-    put: async (k: string, v: unknown) => { m.set(k, v); },
-  };
-}
-
-const journals: Array<[string, () => JournalLike]> = [
-  ['cas journal', casJournal],
-  ['get/put-only journal', plainJournal],
+const journals: Array<[string, () => object]> = [
+  ['in-memory store', storeJournal],
+  ['sqlite store', sqliteJournal],
 ];
 
 /** Runs `wf` once with `after` crashing, then resumes; returns how often `count` ran. */
-async function crashThenResume(build: (after: ReturnType<typeof step>) => { run: (i: number, c: any) => Promise<unknown> }, mk: () => JournalLike, runId: string) {
+async function crashThenResume(build: (after: ReturnType<typeof step>) => { run: (i: number, c: any) => Promise<unknown> }, mk: () => object, runId: string) {
   let crash = true;
   const after = step('after', async () => { if (crash) throw new Error('crash'); return 'ok'; });
   const wf = build(after);
@@ -187,43 +154,57 @@ describe('readers of a void record', () => {
   it('isVoidStepRecord recognises the stored record and nothing else', async () => {
     const journal = casJournal();
     await workflow<number>().then(step('notify', async () => undefined)).run(1, { runId: 'v', journal });
-    expect(isVoidStepRecord(await journal.get('v:wf:notify'))).toBe(true);
+    expect(isVoidStepRecord((await stepRowOf(journal, 'v', 'notify'))?.output?.value)).toBe(true);
     for (const other of [undefined, null, 0, '', {}, { __gnlVoid: false }, { __gnlVoid: true, extra: 1 }]) {
       expect(isVoidStepRecord(other)).toBe(false);
     }
   });
 });
 
+/** A 0.18 store with run `runId` begun by the real 0.18 workflow package, then `records` written as 0.9.0 wrote them, then upgraded. */
+async function served090(runId: string, stepId: string, records: Record<string, unknown>) {
+  return served018(async (j) => {
+    const old = await (await legacy018()).load('workflow');
+    await old.workflow().then(old.step(stepId, async () => 'then')).run(1, { runId, journal: j });
+    for (const [key, value] of Object.entries(records)) await j.put(`${runId}:wf:${key}`, value);
+  });
+}
+
 describe('journals written by 0.9.0 (a void output stored as a raw `undefined`)', () => {
   it('a plain step recorded the old way still reads as "no record" and re-runs once (0.9.0 behaviour, not worse)', async () => {
-    const journal = casJournal();
-    journal.map.set('old:wf:sendEmail', undefined); // what 0.9.0 wrote for a void step
-    let sends = 0;
-    const wf = workflow<number>().then(step('sendEmail', async () => { sends++; })).then(step('after', async () => 'ok'));
-    expect(await wf.run(1, { runId: 'old', journal })).toBe('ok');
-    expect(sends).toBe(1);
+    const w = await served090('old', 'sendEmail', { sendEmail: undefined }); // what 0.9.0 wrote for a void step
+    try {
+      let sends = 0;
+      const wf = workflow<number>().then(step('sendEmail', async () => { sends++; })).then(step('after', async () => 'ok'));
+      expect(await wf.run(1, { runId: 'old', journal: w.journal })).toBe('ok');
+      expect(sends).toBe(1);
+    } finally { await w.close(); }
   });
 
   it('a sideEffect void step recorded the old way (claim + raw undefined) replays instead of blocking', async () => {
-    const journal = casJournal();
-    journal.map.set('old2:wf:sendEmail:_claim', { startedAt: Date.now() }); // 0.9.0: a finished attempt's claim
-    journal.map.set('old2:wf:sendEmail', undefined); // 0.9.0: the void output
-    let sends = 0;
-    let recovers = 0;
-    const wf = workflow<number>()
-      .then(step('sendEmail', async () => { sends++; }, { sideEffect: true, recover: async () => { recovers++; return { done: false }; } }))
-      .then(step('after', async () => 'ok'));
-    expect(await wf.run(1, { runId: 'old2', journal })).toBe('ok');
-    expect({ sends, recovers }).toEqual({ sends: 0, recovers: 0 });
+    const w = await served090('old2', 'sendEmail', {
+      'sendEmail:_claim': { startedAt: Date.now() }, // 0.9.0: a finished attempt's claim
+      sendEmail: undefined, // 0.9.0: the void output
+    });
+    try {
+      let sends = 0;
+      let recovers = 0;
+      const wf = workflow<number>()
+        .then(step('sendEmail', async () => { sends++; }, { sideEffect: true, recover: async () => { recovers++; return { done: false }; } }))
+        .then(step('after', async () => 'ok'));
+      expect(await wf.run(1, { runId: 'old2', journal: w.journal })).toBe('ok');
+      expect({ sends, recovers }).toEqual({ sends: 0, recovers: 0 });
+    } finally { await w.close(); }
   });
 
   it('a non-undefined output written by 0.9.0 replays byte-for-byte (the record shape did not change)', async () => {
-    const journal = casJournal();
-    journal.map.set('old3:wf:charge', { charged: 10 });
-    let runs = 0;
-    const wf = workflow<number>().then(step('charge', async () => { runs++; return { charged: 99 }; }));
-    expect(await wf.run(1, { runId: 'old3', journal })).toEqual({ charged: 10 });
-    expect(runs).toBe(0);
+    const w = await served090('old3', 'charge', { charge: { charged: 10 } });
+    try {
+      let runs = 0;
+      const wf = workflow<number>().then(step('charge', async () => { runs++; return { charged: 99 }; }));
+      expect(await wf.run(1, { runId: 'old3', journal: w.journal })).toEqual({ charged: 10 });
+      expect(runs).toBe(0);
+    } finally { await w.close(); }
   });
 });
 

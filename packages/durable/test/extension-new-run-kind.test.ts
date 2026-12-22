@@ -2,7 +2,9 @@
 // a tool) and a NEW root-polled log, written ONLY with public API — no framework file touched.
 import { describe, it, expect } from 'vitest';
 import { InMemoryVectorStore, indexDocuments, createRagTool } from '../../rag/src/index.js';
-import { InMemoryStorage, createGnl, toJournal, eraseSubject, ownedName, ownerOfName, user, UNKNOWN, runIdentity, toolContextFor, type WorkStore, type Caller } from '../src/index.js';
+// The scheduler package is loaded from `@gnldev/durable` (dist), so the framework is imported from the same module graph:
+// a store-made journal of another graph has another port resolver (PL135 B').
+import { InMemoryStorage, createGnl, toJournal, eraseSubject, ownedName, ownerOfName, user, UNKNOWN, runIdentity, toolContextFor, runOwnerOf, type WorkStore, type Caller } from '@gnldev/durable';
 import { scheduleWorkflow, pollScheduler, listTriggers, triggerEraser } from '../../scheduler/src/index.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
 
@@ -22,7 +24,9 @@ describe('extension: cron-agent + a new root-polled log', () => {
     const gnl = createGnl({ storage, agents: { digest: { model, tools: { kb: createRagTool({ store, embed, topK: 10 }) } } } } as never);
     // The cron-agent: the scheduler's runner contract, mapped onto an agent run. User code, 6 lines.
     // The scheduler hands the trigger's recorded owner as `caller`; the runner passes it straight on.
+    let firedRunId: string | undefined;
     const cronAgent = { runWorkflow: async (name: string, _input: unknown, o?: { runId?: string; caller?: Caller }) => {
+      firedRunId = o!.runId!;
       const r = await gnl.run(name, { runId: o!.runId!, prompt: 'daily digest', ...(o?.caller ? { caller: o.caller } : {}) });
       return { runId: r.runId ?? o!.runId! };
     } };
@@ -31,11 +35,14 @@ describe('extension: cron-agent + a new root-polled log', () => {
     await pollScheduler(journal, cronAgent as never, now + 5000);
     expect(seen).toContain('AYSE invoice');
     expect(seen).not.toContain('MEHMET invoice');
-    const runId = (await journal.listKeys('sched:')).find((k) => k.endsWith(':input'))!.slice(0, -':input'.length);
-    expect((await journal.get<{ resourceId?: string }>(`${runId}:input`))?.resourceId).toBe('ayse');
+    // The run's birth is the store's `runs` row (it was `<runId>:input`): the fire's run, and who owns it.
+    const runId = firedRunId!;
+    expect(runId.startsWith('sched:')).toBe(true);
+    const born = await runOwnerOf(journal as never, runId);
+    expect(born.state === 'owned' && born.owner.kind === 'user' && born.owner.id).toBe('ayse');
     await eraseSubject(storage, 'ayse', { erasers: [triggerEraser(journal)] });
     expect(await listTriggers(journal)).toEqual([]);
-    expect(await journal.get(`${runId}:input`)).toBeUndefined();
+    expect((await runOwnerOf(journal as never, runId)).state).toBe('missing');
   });
 
   it('a new root-polled log: owner in the name → identity for the consumer and erasure for free', async () => {

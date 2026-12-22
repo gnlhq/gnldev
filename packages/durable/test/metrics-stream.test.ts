@@ -10,8 +10,7 @@ import { InMemoryJournal } from '../src/journal.js';
 import { streamDurable } from '../src/run.js';
 import { toJournal } from '../src/storage.js';
 import { InMemoryStorage } from '../src/in-memory-storage.js';
-import { metricsRunKey } from '../src/metrics.js';
-import type { MetricsRunRow } from '../src/metrics.js';
+import { readMetricsSummary } from '../src/metrics.js';
 
 const usage = { inputTokens: 10, outputTokens: 5, totalTokens: 15 };
 const mk = (a: any[]) => new ReadableStream({ start(c) { for (const p of a) c.enqueue(p); c.close(); } });
@@ -44,12 +43,19 @@ function slowStreamAgent(): any {
 }
 const tools = { ara: tool({ description: 'd', inputSchema: z.object({ q: z.string() }), execute: async () => ({ ok: 1 }) }) };
 
-async function waitRow(journal: any, runId: string): Promise<MetricsRunRow> {
+/**
+ * The run's ending counts as the store keeps them (`readMetricsSummary` reads the store's daily stats, the `all`
+ * bucket): one run in this journal, so the bucket IS the run's row. Waited for, because the ending is written when the
+ * stream settles.
+ */
+async function waitRow(journal: any, _runId: string): Promise<{ modelSteps: number; toolCalls: number; durationMs: number; totalTokens: number }> {
   const t0 = Date.now();
   for (;;) {
-    const row = await journal.get(metricsRunKey(runId));
-    if (row) return row as MetricsRunRow;
-    if (Date.now() - t0 > 2000) throw new Error('metrics row never appeared');
+    const all = (await readMetricsSummary(journal, { days: 0 })).all;
+    if (all && (all.runs ?? 0) >= 1) {
+      return { modelSteps: all.modelSteps ?? 0, toolCalls: all.toolCalls ?? 0, durationMs: all.durMs ?? 0, totalTokens: all.tokens ?? 0 };
+    }
+    if (Date.now() - t0 > 2000) throw new Error(`the run's counts never appeared (${JSON.stringify(all)})`);
     await new Promise((r) => setTimeout(r, 20));
   }
 }

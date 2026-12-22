@@ -25,8 +25,17 @@ describe('the right handle, or a sentence that names it', () => {
     const st: any = new InMemoryStorage();
     expect(() => (createWorker as any)(st.work, {})).toThrow(/createWorker needs the whole storage.*work port \(storage\.work\)/s);
   });
-  it('emit(storage.runs) → refused the same way', async () => {
+  // B13: events live on the store's own tables, and the store layer takes the store or ANY handle of it (link.ts), so
+  // `storage.runs` is a handle of the store and is no longer a wrong part. What stays refused, with a sentence naming
+  // `emit` and what to pass, is an object the store did not make (a copy, a wrapper, a hand-made journal).
+  it('emit(a hand-made object) → refused, naming emit and what to pass', async () => {
     const st: any = new InMemoryStorage();
-    await expect((emit as any)(st.runs, 'topic', {})).rejects.toThrow(/emit: .*run journal \(storage\.runs\)/s);
+    const copy = { ...st.runs };
+    await expect((emit as any)(copy, 'topic', {})).rejects.toThrow(/emit was handed an object the store did not make.*Pass the store, one of its handles/s);
+    await expect((emit as any)({ append: async () => 1 }, 'topic', {})).rejects.toThrow(/emit was handed an object the store did not make/);
+  });
+  it('emit(storage.runs) → a handle of the store, taken', async () => {
+    const st: any = new InMemoryStorage();
+    await expect((emit as any)(st.runs, 'topic', {})).resolves.toEqual(expect.any(String));
   });
 });

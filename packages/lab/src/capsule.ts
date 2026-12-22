@@ -19,7 +19,7 @@
 // What memory put into the run is read from the run's own layout (@gnldev/durable memoryRowsOf), never
 // from its counts: a run without a layout cannot have its memory left out, and says so.
 import type { LanguageModel, ModelMessage, ToolSet } from 'ai';
-import { argsHash, runKeys, readRunMemoryLayout, memoryRowsOf, cutWorkingMemory, type MemoryRows, type ModelPricing } from '@gnldev/durable';
+import { argsHash, readRunInput, readRunMemoryLayout, memoryRowsOf, cutWorkingMemory, type MemoryRows, type ModelPricing } from '@gnldev/durable';
 import { refuseUnknownNames } from '@gnldev/options';
 import {
   replayCounterfactual, maskConversation, runTrials, wilson, newcombe, readerOf,
@@ -153,7 +153,7 @@ const undiagnosable = (runId: string, why: string) =>
  * Which rows of the run's input memory put there, by the run's own layout. Refused (RangeError, with the
  * reason) when the layout does not prove it — never derived from the counts.
  */
-export async function memoryOfRun(journal: { get: <T>(key: string) => Promise<T | undefined> }, runId: string): Promise<CapsuleMemory> {
+export async function memoryOfRun(journal: object, runId: string): Promise<CapsuleMemory> {
   const rows = memoryRowsOf(await readRunMemoryLayout(journal as never, runId));
   if (!rows.known) throw undiagnosable(runId, rows.detail);
   return rows;
@@ -163,7 +163,7 @@ export async function memoryOfRun(journal: { get: <T>(key: string) => Promise<T 
  * How many of the run's input messages memory put there — rows of the layout's memory spans, without
  * the rows an input processor added among them or whose part cannot be told. Refused like memoryOfRun.
  */
-export async function memoryInjected(journal: { get: <T>(key: string) => Promise<T | undefined> }, runId: string, inputLength: number): Promise<number> {
+export async function memoryInjected(journal: object, runId: string, inputLength: number): Promise<number> {
   const rows = await memoryOfRun(journal, runId);
   if (rows.positions.some((i) => i >= inputLength)) throw undiagnosable(runId, `its layout names rows past the ${inputLength} input messages`);
   return rows.positions.length;
@@ -195,7 +195,7 @@ export async function runCapsule(opts: CapsuleOptions): Promise<CapsuleResult> {
   let prepareStep: ReturnType<typeof maskConversation> | undefined;
   const notes: string[] = [];
   const j = readerOf(opts.journal);
-  const input = await j.get<{ messages?: unknown; system?: unknown }>(runKeys.input(opts.runId));
+  const input = await readRunInput(j, opts.runId);
   const messages = Array.isArray(input?.messages) ? (input!.messages as ModelMessage[]) : [];
   const recordedSystem = typeof input?.system === 'string' ? input.system : '';
   // Memory's rows and working memory: needed to leave memory out, and to put an edited prompt together

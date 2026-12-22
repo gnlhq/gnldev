@@ -17,9 +17,26 @@
 // Rebuilds are counted through `memoryFactory`, which `createGnl` calls exactly once per instance;
 // `orgScopeOf` names the organization the rebuilt instance was scoped to.
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { InMemoryJournal, orgScopeOf } from '@gnldev/durable';
+import { InMemoryJournal, BasicMemory, orgScopeOf } from '@gnldev/durable';
+import { scopeOf } from '../../durable/src/store-scope.js';
+import { engineOf } from '../../durable/src/store/port.js';
 import { createRestApi } from '../src/index.js';
 import { call } from './call.js';
+
+// ONE copy of durable: the journal this file makes, the store reads it asks and the code under test that writes it must share
+// one store link, so `@gnldev/durable` is the source copy for the whole module graph of this file.
+vi.mock('@gnldev/durable', async () => await import('../../durable/src/index.js'));
+
+/**
+ * Every run row the store holds, as `<org>/<runId>` (the root scope is the empty organization): where a run LANDED, read
+ * from the store's own table below any scoped view.
+ */
+async function runRows(journal: object): Promise<string[]> {
+  const s = await scopeOf(journal, 'org-lru-test');
+  const e: any = engineOf(s.store);
+  const rows: Array<{ org_id: string; run_id: string }> = (await e.query(`SELECT org_id, run_id FROM ${e.dialect.table('runs')}`, [])).rows;
+  return rows.map((r) => `${r.org_id}/${r.run_id}`).sort();
+}
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 
@@ -42,15 +59,9 @@ function mkHangingStreamModel(captured: { signal?: AbortSignal }): any {
   };
 }
 
-/** A conversation store built over whatever journal it is handed. */
+/** A conversation store built over whatever journal it is handed: the store's own rows of that journal's scope. */
 function journalBackedMemory(j: any) {
-  const key = (id: string) => `mem:${id}`;
-  return {
-    getMessages: async (id: string) => ((await j.get(key(id))) as unknown[]) ?? [],
-    append: async (id: string, msgs: unknown[]) => {
-      await j.put(key(id), [...(((await j.get(key(id))) as unknown[]) ?? []), ...msgs]);
-    },
-  };
+  return new BasicMemory(j);
 }
 
 /** Records one entry per instance built, naming the organization it was scoped to. */
@@ -68,7 +79,7 @@ function mkApi(t: ReturnType<typeof tracker>, maxInstances: number | undefined, 
   const journal = new InMemoryJournal();
   const api = createRestApi(
     { journal, memoryFactory: t.factory, agents: { a: { model } } } as never,
-    { org: maxInstances === undefined ? {} : { maxInstances } } as never,
+    { allowOpenAccess: true, org: maxInstances === undefined ? {} : { maxInstances } } as never,
   );
   return { api, journal };
 }
@@ -126,9 +137,9 @@ describe('an organization evicted from the registry cache', () => {
     await churn(api, 2);
     await runFor(api, 'acme', 'r2');
 
-    const keys = await journal.listKeys('');
-    expect(keys.some((k) => k.startsWith('org:acme:r2:')), 'the rebuilt instance did not write under its own org prefix').toBe(true);
-    expect(keys.filter((k) => k.includes('org:acme:org:')), 'the rebuilt instance double-scoped its journal').toEqual([]);
+    const rows = await runRows(journal);
+    expect(rows.includes('acme/r2'), 'the rebuilt instance did not write under its own organization').toBe(true);
+    expect(rows.filter((r) => r.includes('org:acme') || r.startsWith('/')), 'the rebuilt instance double-scoped its journal or wrote at the root').toEqual([]);
   });
 
   it('does not disturb the org-less default instance', async () => {
@@ -227,7 +238,7 @@ describe('state that does NOT live in the journal', () => {
     const res = await pending;
     expect(res.status).toBe(200);
     expect((await res.json()).text, 'the in-flight run did not survive its instance being evicted').toBe('late');
-    expect((await journal.listKeys('')).some((k) => k.startsWith('org:acme:slow-1:')),
+    expect((await runRows(journal)).includes('acme/slow-1'),
       'the in-flight run journaled outside its organization after eviction').toBe(true);
   });
 });
@@ -376,7 +387,7 @@ describe('conversation memory across an eviction', () => {
     const journal = new InMemoryJournal();
     const api = createRestApi(
       { journal, memoryFactory: processLocal, agents: { a: { model: capturingModel(seen) } } } as never,
-      { org: { maxInstances: 1 } } as never,
+      { allowOpenAccess: true, org: { maxInstances: 1 } } as never,
     );
 
     await runFor(api, 'acme', 'm1', { threadId: 'thread-x', prompt: 'FIRST-TURN' });

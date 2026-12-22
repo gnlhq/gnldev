@@ -75,10 +75,12 @@ async function openFixture(name: string, steps: number[]) {
   copyFileSync(join(FX, name), join(dir, 'j.db'));
   const { SqliteStorage } = await import('@gnldev/durable/sqlite') as any;
   const storage = new SqliteStorage(join(dir, 'j.db'));
+  // A 0.17.1 file: its upgrade is due, as for any store an earlier release created (the store's own upgrade, as the k3 child runs it).
+  await storage.upgrade();
   const paid: number[] = [];
   const api = createRestApi({ storage, preset: 'assistant', memoryFactory: (st: any) => new AgentMemory({ storage: st }), agents: { a: { model: script(steps), system: 'assistant', tools: {
     pay: { description: 'pay', inputSchema: z.object({ amount: z.number() }), sideEffect: true, confirm: true, execute: async (a: any) => { paid.push(a.amount); return { charged: a.amount }; } },
-  } } } } as any, { surfaces: [chatSurface()], protectionsBanner: false } as any);
+  } } } } as any, { allowOpenAccess: true, surfaces: [chatSurface()], protectionsBanner: false } as any);
   const send = async (approvals?: Record<string, boolean>) => {
     const res = await api(new Request('http://x/agents/a/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ workKey: 'wk-c1', resourceId: 'u1', threadId: 'th-1', messages: [{ role: 'user', content: 'pay' }], ...(approvals ? { approvals } : {}) }) }));
     const raw = await res.text();

@@ -61,9 +61,9 @@ const chat = useChat({
 ## Chat route (standalone)
 
 For a host that authenticates the request itself (a session cookie — [with `SameSite`](#who-is-calling-identify) —
-or a verified token) and tells the route who is calling through `identify`. In production it refuses to start without `identify`. Your
-`identify` may answer `undefined` for a visitor with no session: that visitor is served as anonymous,
-with the checks below.
+or a verified token) and tells the route who is calling through `identify`. Without `identify` it refuses to start, in every environment, unless you pass `allowOpenAccess: true`. A visitor with no
+session — `identify` answered `undefined` — is answered 401; to serve such visitors (a public widget), pass
+`allowOpenAccess: true` next to `identify`: they are then served as anonymous, with the checks below, and the route warns once at startup.
 
 ```ts
 import { createChatRoute } from '@gnldev/chat-adapter';
@@ -96,7 +96,7 @@ route can name the user; see [the idempotency contract](#the-idempotency-contrac
 
 A request carries an identity when `identify` resolved a caller for it. One that did not — the route has
 no `identify`, or `identify` answered nothing for it (an anonymous visitor; `identify: () => undefined`
-for everyone) — has no identity to check, so it is refused what a REST API with no auth refuses — the
+for everyone) — has no identity to check. The route serves it only with `allowOpenAccess: true`, and then it is refused what a REST API with no auth refuses — the
 same two checks, from the same `@gnldev/auth` functions (`doorGate`):
 
 - a request addressed by a name other than `localhost`, a `*.localhost` name or an IP address → 403

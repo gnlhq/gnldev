@@ -150,7 +150,7 @@ export function proposeParts(input: { system?: unknown; messages?: unknown }, ca
 }
 
 /** Where a run's input came from: its layout read, and what the lab can say with it. @internal — its arguments are a reader and a run's record, not an options bag. */
-export async function sourcesOf(j: { get: <T>(key: string) => Promise<T | undefined> }, runId: string, input: { threadId?: unknown }): Promise<{ sources: PartSources; layout: LabLayout }> {
+export async function sourcesOf(j: object, runId: string, input: { threadId?: unknown }): Promise<{ sources: PartSources; layout: LabLayout }> {
   const reading = await readRunMemoryLayout(j as never, runId);
   // A run frozen with no thread had no memory: nothing in its input came from memory.
   if (reading.status === 'absent' && reading.reason === 'no-record' && input.threadId === undefined) return { sources: { memory: false }, layout: { status: 'none' } };

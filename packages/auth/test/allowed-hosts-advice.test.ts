@@ -9,7 +9,7 @@
 import { describe, it, expect } from 'vitest';
 import { makeGate, isHostAllowed, parseAllowedHosts } from '../src/index.js';
 
-const build = (entry: string) => () => makeGate(undefined, { allowedHosts: [entry] });
+const build = (entry: string) => () => makeGate(undefined, { allowOpenAccess: true, allowedHosts: [entry] });
 const problem = (entry: string): string => { try { build(entry)(); return ''; } catch (e) { return (e as Error).message; } };
 
 describe('allowedHosts entries', () => {

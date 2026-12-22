@@ -69,7 +69,7 @@ function mkApi(charges: { n: number }) {
         },
       },
     },
-  } as never);
+  } as never, { allowOpenAccess: true });
 }
 
 async function readSSE(res: Response): Promise<Array<{ event: string; data: any }>> {
@@ -134,7 +134,7 @@ describe('SSE: iç içe askıda çocuğun kimliği yüzeye çıkar', () => {
           tools: { paraGonder: { sideEffect: true, confirm: true as const, execute: async () => { charges.n++; return { ok: true }; } } },
         },
       },
-    } as never);
+    } as never, { allowOpenAccess: true });
     const events = await readSSE(await call(api, '/agents/pay/stream', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ runId: 'nss-2', prompt: 'öde' }),

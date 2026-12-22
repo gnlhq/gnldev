@@ -13,7 +13,9 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { stepCountIs, tool } from 'ai';
 import { z } from 'zod';
-import { streamDurable, InMemoryJournal, runKeys } from '../src/index.js';
+import { streamDurable, InMemoryJournal } from '../src/index.js';
+import { scopeOf } from '../src/store-scope.js';
+import { readStepRecord } from './store-seed.js';
 
 const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 
@@ -118,7 +120,7 @@ async function crashAfterTool(runId: string, journal: InMemoryJournal, tools: an
   const pump = (async () => { try { for (;;) { const { done } = await reader.read(); if (done) break; } } catch { /* abandoned */ } })();
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {
-    const rec = await journal.get<any>(runKeys.model(runId, 0));
+    const rec: any = await readStepRecord(journal, runId, 0);
     if (rec?.partial === true) break;
     await new Promise((r) => setTimeout(r, 20));
   }
@@ -135,7 +137,7 @@ describe('replaying a partial (write-ahead) model step', () => {
     const runId = 'pr-1';
 
     await crashAfterTool(runId, journal, { chargeCard });
-    const step0 = await journal.get<any>(runKeys.model(runId, 0));
+    const step0: any = await readStepRecord(journal, runId, 0);
     expect(step0?.partial, 'the crash must leave a write-ahead (partial) record').toBe(true);
 
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -169,7 +171,7 @@ describe('replaying a partial (write-ahead) model step', () => {
       stopWhen: stepCountIs(4),
     } as any);
     await drain(first);
-    expect((await journal.get<any>(runKeys.model(runId, 0)))?.partial, 'a flushed step carries no partial flag').toBeUndefined();
+    expect((await readStepRecord(journal, runId, 0))?.partial, 'a flushed step carries no partial flag').toBeUndefined();
 
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const second = await streamDurable({
@@ -184,32 +186,22 @@ describe('replaying a partial (write-ahead) model step', () => {
 });
 
 describe('a write-ahead checkpoint the journal refuses', () => {
-  /** Rejects exactly the mid-stream write-ahead write (the model key carrying `partial: true`) by
-   *  whichever write it arrives through — the step's answer is written by compare-and-set; the final
-   *  flush write and everything else go through, as a transient journal fault would. */
+  /** Rejects exactly the mid-stream write-ahead write (the step's partial copy, which the engine writes on the store);
+   *  the step's answer and everything else go through, as a transient fault would. */
   class RejectsWriteAhead extends InMemoryJournal {
     rejected = 0;
-    private refuses(key: string, value: unknown): boolean {
-      if (!(key.includes(':model:') && (value as { partial?: boolean })?.partial === true)) return false;
-      this.rejected++;
-      return true;
-    }
-    override async put(key: string, value: unknown): Promise<void> {
-      if (this.refuses(key, value)) throw new Error('journal write rejected (simulated outage)');
-      return super.put(key, value);
-    }
-    override async putIfAbsent(key: string, value: unknown): Promise<boolean> {
-      if (this.refuses(key, value)) throw new Error('journal write rejected (simulated outage)');
-      return super.putIfAbsent(key, value);
-    }
-    override async putIfMatch(key: string, expected: unknown, value: unknown): Promise<boolean> {
-      if (this.refuses(key, value)) throw new Error('journal write rejected (simulated outage)');
-      return super.putIfMatch(key, expected, value);
+    async refuseWriteAhead(): Promise<void> {
+      const s = await scopeOf(this, 'partial-replay-visibility');
+      s.store.steps.recordPartialCopy = async () => {
+        this.rejected++;
+        throw new Error('store write rejected (simulated outage)');
+      };
     }
   }
 
   it('warns once per stream, does not break the stream, and the tool still runs', async () => {
     const journal = new RejectsWriteAhead();
+    await journal.refuseWriteAhead();
     const { chargeCard, charges } = chargeTool();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
@@ -225,7 +217,7 @@ describe('a write-ahead checkpoint the journal refuses', () => {
     expect(journal.rejected, 'both tool-call chunks must have attempted the write-ahead').toBe(2);
     expect(charges(), 'the tools still ran — the failed checkpoint is non-fatal').toBe(2);
     expect(text, 'the stream still completed').toContain('settled');
-    expect(await journal.get(runKeys.model('pr-3', 0)), 'flush still journaled the complete step').toBeDefined();
+    expect(await readStepRecord(journal, 'pr-3', 0), 'flush still journaled the complete step').toBeDefined();
 
     const lines = warn.mock.calls.map((c) => String(c[0]));
     const failureLines = lines.filter((l) => l.includes('write-ahead checkpoint FAILED'));

@@ -6,12 +6,15 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest';
 import { tool } from 'ai';
 import { z } from 'zod';
-import { InMemoryStorage, runKeys, claimRunOwner, user, compensateRun, streamDurable, installProcessLiveness, type Journal, type ProcessLiveness } from '../../src/index.js';
+import { InMemoryStorage, runKeys, compensateRun, streamDurable, installProcessLiveness, processLiveness, type Journal, type ProcessLiveness } from '../../src/index.js';
 import { SqliteStorage } from '../../src/sqlite-storage.js';
 import { PostgresStorage } from '../../src/postgres-storage.js';
-import { Attempt, compareAndSet } from '../../src/attempt.js';
-import { stampFormat } from '../../src/format.js';
-import { minted, withMintOf } from '../../src/run-id-grammar.js';
+import { scopeOf } from '../../src/store-scope.js';
+import { seedRun } from '../store-seed.js';
+import { argsHash } from '../../src/hash.js';
+import { requestWindow, threadWindow, windowOnStore } from '../store-window-rows.js';
+import { wcall } from '../store/tool-calls/window-fixture.js';
+import { ageClaim } from '../store/tool-calls/fixture.js';
 import { taskOutcome } from '../../src/deferred.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
@@ -23,7 +26,9 @@ const PG_URL = process.env.GNL_PG_URL;
 const STORES: Array<[string, () => Promise<any>]> = [['in-memory', async () => new InMemoryStorage()], ['sqlite', async () => new SqliteStorage(':memory:')]];
 if (PG_URL) {
   STORES.push(['postgres (real)', async () => {
-    const s = new PostgresStorage({ connectionString: PG_URL });
+    // A real database has a liveness of its own, which the installed stand-in never replaces: the store's liveness IS the test's installed one.
+    const liveness = { get id() { return processLiveness()?.id ?? 'none'; }, isAlive: async (x: string) => (await processLiveness()?.isAlive(x)) ?? false, confirm: async () => true, close: async () => {} } as any;
+    const s = new PostgresStorage({ connectionString: PG_URL, liveness });
     ends.push(() => s.close());
     await s.init?.();
     return s;
@@ -37,11 +42,27 @@ async function until(what: string, ok: () => Promise<boolean> | boolean, ms = 8_
   while (!(await ok())) { if (Date.now() > end) throw new Error(`timed out: ${what}`); await sleep(15); }
 }
 
-/** A late attempt of run `runId` (process `proc`) that finished its body after it lost the call `key`. */
-function lateAttempt(journal: Journal, runId: string, key: string, proc: string, attempts: number, at: number) {
-  const stamp = stampFormat({ status: 'running', startedAt: at, attempts, claimTtlMs: TTL, idempotencyKey: `${runId}:call-1`, proc }) as any;
-  const write = (rec: any, expected: unknown) => compareAndSet(journal, key, expected, stampFormat({ ...rec, idempotencyKey: `${runId}:call-1` }));
-  return new Attempt(journal, key, undefined, stamp, performance.now(), 'charge', write, { runId });
+/**
+ * A call `call-1` of `runId` on the store: attempt A took its claim and went quiet, attempt B took it over and holds it live
+ * (A's claim aged past its renewal). `a` and `b` are their holders; `end` is how the store reads and ends the call.
+ */
+async function twoAttempts(journal: Journal, runId: string, toolName: string, birth: { mint?: boolean } = {}) {
+  const s = await scopeOf(journal, 'twoAttempts');
+  const epoch = await seedRun(journal, runId, birth); // a task is begun by the engine: its mint mark
+  const call = { callId: `c-${runId}-call-1`, toolCallId: 'call-1', toolName, callAddress: `${runId}:tool:call-1`, argsHash: '0000000000000007', sideEffect: true, idempotencyKey: `${runId}:call-1` };
+  const take = async (n: number, over?: { state: string; claimEpoch: number }) => {
+    const taken: any = await s.store.toolCalls.takeClaim({ ...s.at, runId, attemptEpoch: epoch, call, claimTtlMs: TTL, holdId: `h-${call.callId}-${n}`, ...(over ? { over } : {}) } as never);
+    if (taken.outcome !== 'taken') throw new Error(`the claim was not taken: ${JSON.stringify(taken)}`);
+    return taken.holder;
+  };
+  const a = await take(1);
+  await ageClaim(s.store, '', call.callId, 2 * TTL);
+  const seen: any = await s.store.toolCalls.readCall({ ...s.at, callId: call.callId } as never);
+  const b = await take(2, { state: seen.state, claimEpoch: seen.claimEpoch });
+  const end = (holder: unknown, ending: unknown) => s.store.toolCalls.endCall({ ...s.at, runId, holder, ending } as never) as Promise<any>;
+  const row = () => s.store.toolCalls.readCall({ ...s.at, callId: call.callId } as never) as Promise<any>;
+  const lateReports = () => s.store.toolCalls.readLateReports({ ...s.at, callId: call.callId } as never) as Promise<any[]>;
+  return { a, b, end, row, lateReports };
 }
 
 function liveOnly(id: string): ProcessLiveness {
@@ -51,50 +72,43 @@ function liveOnly(id: string): ProcessLiveness {
 async function setUp(make: () => any, runId = `r-${unique()}`) {
   const storage = await make();
   const journal = storage.runs as Journal & Record<string, any>;
-  await claimRunOwner(journal as any, runId, user('alice'), withMintOf({}, minted({ runId: runId }))); // the engine begins a task: its mark
-  const key = runKeys.tool(runId, 'call-1');
-  const at = journal.now ? await journal.now() : Date.now();
-  return { storage, journal, runId, key, at };
+  return { storage, journal, runId };
 }
 
 const charge = (compensated: unknown[]) => ({ sideEffect: true, compensate: async (_i: unknown, out: unknown) => { compensated.push(out); return 'refunded'; } }) as any;
 
 describe.each(STORES)('the one reader of a call (%s)', (_n, make) => {
   it('compensateRun undoes a call whose effect a late report proves — with the reported result, not "uncertain"', async () => {
-    const { journal, runId, key, at } = await setUp(make);
+    const { journal, runId } = await setUp(make);
     // Attempt 2 held the call live when attempt 1 reported late; attempt 2 then failed without a result.
-    await journal.put(key, stampFormat({ status: 'running', startedAt: at, attempts: 2, claimTtlMs: TTL, idempotencyKey: `${runId}:call-1`, proc: 'live-B' }));
-    installProcessLiveness(liveOnly('live-B'));
-    expect(await lateAttempt(journal, runId, key, 'A', 1, at).succeed({ status: 'succeeded', output: 'charged ch_1', toolName: 'charge' } as any)).toBe(false);
-    installProcessLiveness(undefined);
-    await journal.put(key, stampFormat({ status: 'failed', error: 'timeout', attempts: 2, sideEffect: true, toolName: 'charge', idempotencyKey: `${runId}:call-1` }));
+    const call = await twoAttempts(journal, runId, 'charge');
+    expect(await call.end(call.a, { state: 'succeeded', result: 'charged ch_1' })).toMatchObject({ outcome: 'late' });
+    expect(await call.end(call.b, { state: 'failed', error: 'timeout', sideEffect: true })).toMatchObject({ outcome: 'written' });
     const compensated: unknown[] = [];
     const report = await compensateRun(runId, { journal: journal as any, tools: { charge: charge(compensated) } });
     expect({ compensated, entries: report.entries.map((e) => e.status) }).toEqual({ compensated: ['charged ch_1'], entries: ['compensated'] });
   });
 
   it('a late success never replaces a person\'s "denied" — it is kept beside it, and the unwind undoes the effect', async () => {
-    const { journal, runId, key, at } = await setUp(make);
-    await journal.put(key, stampFormat({ status: 'denied', output: { denied: true, reason: 'not now' }, toolName: 'charge', idempotencyKey: `${runId}:call-1` }));
-    const wrote = await lateAttempt(journal, runId, key, 'A', 1, at).succeed({ status: 'succeeded', output: 'charged ch_1', toolName: 'charge' } as any);
-    const record = await journal.get<any>(key);
-    const late = await journal.get<any>(runKeys.lateOf(key));
+    const { journal, runId } = await setUp(make);
+    const call = await twoAttempts(journal, runId, 'charge');
+    expect(await call.end(call.b, { state: 'denied', result: { denied: true, reason: 'not now' } })).toMatchObject({ outcome: 'written' });
+    const wrote = (await call.end(call.a, { state: 'succeeded', result: 'charged ch_1' })).outcome !== 'late';
+    const record = await call.row();
+    const late = await call.lateReports();
     const compensated: unknown[] = [];
     await compensateRun(runId, { journal: journal as any, tools: { charge: charge(compensated) } });
-    expect({ wrote, status: record.status, kept: late?.late?.[0]?.output, compensated })
+    expect({ wrote, status: record.state, kept: late[0]?.result, compensated })
       .toEqual({ wrote: false, status: 'denied', kept: 'charged ch_1', compensated: ['charged ch_1'] });
   });
 
   it("a background task whose call failed beside a late report ended with the effect's result, not as failed", async () => {
     const parent = `p-${unique()}`;
     const task = `task:${parent}:call-1`;
-    const { journal, key, at } = await setUp(make, task);
-    expect(key).toBe(runKeys.tool(task, 'call-1'));
-    await journal.put(key, stampFormat({ status: 'running', startedAt: at, attempts: 2, claimTtlMs: TTL, idempotencyKey: `${task}:call-1`, proc: 'live-B' }));
-    installProcessLiveness(liveOnly('live-B'));
-    await lateAttempt(journal, task, key, 'A', 1, at).succeed({ status: 'succeeded', output: 'report on tides', toolName: 'research' } as any);
-    installProcessLiveness(undefined);
-    await journal.put(key, stampFormat({ status: 'failed', error: 'already exists downstream', attempts: 2, sideEffect: true, toolName: 'research', idempotencyKey: `${task}:call-1` }));
+    const { journal } = await setUp(make);
+    const call = await twoAttempts(journal, task, 'research', { mint: true });
+    await call.end(call.a, { state: 'succeeded', result: 'report on tides' });
+    await call.end(call.b, { state: 'failed', error: 'already exists downstream', sideEffect: true });
     expect(await taskOutcome(journal, task, 'call-1')).toEqual({ state: 'completed', output: 'report on tides' });
   });
 
@@ -119,24 +133,28 @@ describe.each(STORES)('the one reader of a call (%s)', (_n, make) => {
     }), { sideEffect: true, maxRetries: 3, claimTtlMs: TTL, idempotency: 'args', idempotencyWindow: window });
     const run1 = consume(streamDurable({ journal, runId: r1, threadId: thread, model: echoModel('call-1'), tools: { effect }, prompt: 'do it', resourceId: 'alice' } as any));
     await until('A is in the body', () => entered);
-    const prefix = window === 'thread' ? `xthr:${thread}:args-effect-` : `xreq:${r1}:args-effect-`;
-    const key = ((await journal.listKeys(prefix)) as string[])[0]!;
-    const claimed = await journal.get<any>(key);
-    expect(claimed).toMatchObject({ status: 'running' });
-    // A loses the call: attempt B (a live process) takes it over.
+    const key = window === 'thread' ? threadWindow(thread, 'effect', argsHash({ order: 'o-1' })) : requestWindow(r1, 'effect', argsHash({ order: 'o-1' }));
+    const claimed = await windowOnStore(journal, key);
+    expect(claimed).toMatchObject({ state: 'running' });
+    // A loses the call: attempt B (a live process) takes the window's row over, as a second attempt's take does.
     alive.add('B');
-    await journal.put(key, { ...claimed, attempts: 2, proc: 'B', startedAt: journal.now ? await journal.now() : Date.now() });
+    const sc = await scopeOf(journal, 'window cell');
+    const owner = { kind: 'system' as const, subjectId: null, orgId: null };
+    const rB = `rB-${unique()}`;
+    const callB = wcall(rB, await seedRun(journal, rB), 'b1', { toolName: 'effect', argsHash: key.digest as never, sideEffect: true });
+    const taken: any = await sc.store.toolCalls.takeWindow({ ...sc.at, call: callB, key, owner, holdId: 'h-B', processId: 'B', claimTtlMs: TTL, over: { rev: claimed!.rev, takeover: true, attempts: claimed!.attempts ?? 1 } } as never);
+    expect(taken.outcome).toBe('taken');
     // A's body finishes: its success is kept beside the WINDOW's record (B holds the call live).
     release();
     await run1;
-    expect({ effects, kept: (await journal.get<any>(runKeys.lateOf(key)))?.late?.length }).toEqual({ effects: 1, kept: 1 });
+    expect({ effects, kept: (await sc.store.toolCalls.readWindowLateReports({ ...sc.at, key } as never)).length }).toEqual({ effects: 1, kept: 1 });
     // B fails without a result (its body found the effect already there downstream).
     alive.delete('B');
-    await journal.put(key, { ...claimed, status: 'failed', error: 'already exists downstream', attempts: 2, sideEffect: true, toolName: 'effect', startedAt: undefined, proc: undefined });
+    expect((await sc.store.toolCalls.endWindow({ ...sc.at, call: callB, key, owner, stamp: taken.stamp, ending: { state: 'failed', error: 'already exists downstream', attempts: 2, sideEffect: true } } as never) as any).outcome).toBe('written');
     // Another call on the same window: another run on the thread, or another call of run 1's request.
     const r2 = window === 'thread' ? `r2-${unique()}` : r1;
     const text = await consume(streamDurable({ journal, runId: r2, threadId: thread, model: echoModel(window === 'thread' ? 'call-1' : 'call-2'), tools: { effect }, prompt: 'do it', resourceId: 'alice' } as any));
-    expect({ effects, sawTheEffect: text.includes('done o-1 by A'), record: (await journal.get<any>(key))?.status })
+    expect({ effects, sawTheEffect: text.includes('done o-1 by A'), record: (await windowOnStore(journal, key))?.state })
       .toEqual({ effects: 1, sawTheEffect: true, record: 'succeeded' });
   });
 });

@@ -10,7 +10,7 @@
 // `error.toString()` threw and the whole run threw a TypeError — where 0.9.0 completed.
 import { describe, it, expect } from 'vitest';
 import vm from 'node:vm';
-import { InMemoryJournal, BasicMemory, runDurable } from '@gnldev/durable';
+import { InMemoryStorage, BasicMemory, toJournal, runDurable } from '@gnldev/durable';
 import { toolCallingModel } from '@gnldev/durable/mock';
 import { piiRedactor } from '../src/pii.js';
 
@@ -29,20 +29,22 @@ describe('piiRedactor redactToolResults + a tool that throws a DOMException', ()
     ['plain Error (control)', () => new Error(`request for ${EMAIL} timed out`)],
   ] as const) {
     it(`${label}: the run completes; journal, thread and next prompt are masked`, async () => {
-      const journal = new InMemoryJournal();
+      // The run's records and the thread's messages live on the store: read as the store hands them out.
+      const journal: any = toJournal(new InMemoryStorage().runs);
       const memory = new BasicMemory(journal);
       const { model, prompts } = capturing(toolCallingModel({ toolName: 'fetchUser', input: { id: 'u1' }, doneText: 'done' }));
       const r: any = await runDurable({
         runId: 'd1', journal, memory, threadId: 't1', prompt: 'look up u1', model,
-        tools: { fetchUser: { execute: async () => { throw mk(); } } },
+        tools: { fetchUser: { sideEffect: false, execute: async () => { throw mk(); } } },
         processors: [piiRedactor({ redactToolResults: true })],
       } as any);
       expect(r.text).toBe('done');
-      const dump: string[] = [];
-      for (const k of (journal as any).keys()) dump.push(k + '=' + JSON.stringify(await journal.get(k)));
-      expect(dump.join('\n')).not.toContain(EMAIL);
-      expect(dump.join('\n')).toContain('[REDACTED_EMAIL]');
-      expect(JSON.stringify(await memory.getMessages('t1'))).not.toContain(EMAIL);
+      const dump = JSON.stringify(await journal.readRun('d1'));
+      expect(dump).not.toContain(EMAIL);
+      expect(dump).toContain('[REDACTED_EMAIL]');
+      const thread = JSON.stringify(await memory.getMessages('t1'));
+      expect(thread).toContain('look up u1'); // the thread's messages are in what was searched
+      expect(thread).not.toContain(EMAIL);
       expect(prompts.length).toBe(2);
       expect(JSON.stringify(prompts[1])).not.toContain(EMAIL);
       expect(JSON.stringify(prompts[1])).toContain('[REDACTED_EMAIL]');

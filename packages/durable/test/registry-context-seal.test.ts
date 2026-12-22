@@ -13,6 +13,14 @@ import {
 } from '../src/registry.js';
 import type { Memory } from '../src/memory.js';
 import { createMockModel, finalTextResult } from './mock.js';
+import { scopeOf } from '../src/store-scope.js';
+import { rowOf } from './store/admission/fixture.js';
+
+// The run's thread as the store keeps it (`runs.thread_id`; 0.18: `threadId` of the `<runId>:input` record).
+const runThreadOf = async (journal: object, runId: string) => {
+  const s = await scopeOf(journal, 'test');
+  return (await rowOf(s.store, 'runs', { org_id: s.at.orgId ?? '', run_id: runId }, { thread_id: 'text' }))?.thread_id ?? undefined;
+};
 
 describe('sealRequestContext', () => {
   it('overwrites client-supplied reserved keys with the server value', () => {
@@ -79,8 +87,7 @@ describe('registry: server-sealed identity precedence (P1.7)', () => {
       threadId: 'body-thread', // less-trusted, client-suppliable field
       context: sealRequestContext({}, { threadId: 'server-thread' }),
     });
-    const input = await journal.get<{ threadId?: string }>('precedence-thread:input');
-    expect(input?.threadId).toBe('server-thread'); // NOT 'body-thread'
+    expect(await runThreadOf(journal, 'precedence-thread')).toBe('server-thread'); // NOT 'body-thread'
   });
 
   it('without a sealed threadId, opts.threadId is used as before (no regression)', async () => {
@@ -90,8 +97,7 @@ describe('registry: server-sealed identity precedence (P1.7)', () => {
       agents: { a: { model: createMockModel(async () => finalTextResult('ok')) } },
     });
     await gnl.run('a', { runId: 'no-seal-thread', prompt: 'x', threadId: 'body-thread' });
-    const input = await journal.get<{ threadId?: string }>('no-seal-thread:input');
-    expect(input?.threadId).toBe('body-thread');
+    expect(await runThreadOf(journal, 'no-seal-thread')).toBe('body-thread');
   });
 
   it('sealed resourceId wins over opts.resourceId (visible via the Memory call it drives)', async () => {

@@ -38,6 +38,12 @@ with `pnpm test:legacy`.
 | `test/from-0.16.0/` | R1 to R8: opening changes no record; the completed run reads and runs nothing again; `pendingWork` names the calls in doubt; the crash ladder (`recover()`, then a person) runs no tool blindly; the approval waits and runs once; no record is lost; a process that merely starts takes the dead one's runs over by itself. |
 | `generate/load-0.16.0.mjs` | Installs the published 0.16.0 (`@gnldev/durable`, `@gnldev/queue`, `pg`) outside the workspace: `GNL_016_ROOT` for the queue's deploy window, which runs 0.16.0's worker and producer beside this version's. |
 | `generate/0.16.0.mjs` | Writes the 0.16.0 fixtures by running the queue's own 0.16.0 writer (`packages/queue/test/fixtures/k5-q016-writer.mjs`) with the fixed clock. Read by `packages/queue/test/k5-queue-upgrade.test.ts` (the `queue/lanes` and `queue/lanes-cleanup` steps), which runs in the root `pnpm test`. |
+| `fixtures/0.18.0/r3-*.db`, `postgres-r3-*.sql`, `mysql-r3-world.sql`, `mongo-r3-world.ejson` | Stores as 0.18.0 left them, for the `run-tombstones` step (0.18's plain-id tombstones `<id>:swept`): `r3-world` (all four backends) — swept ids with family words inside, neighbour ids, the engine's `wf:` / `net:` children, organizations named like record families, neighbours born after the sweep; on SQLite and Postgres also `r3-half` (0.18's own sweep SIGKILLed at the write after which a run is half-swept), `r3-sched` (a trigger next to neighbour schedules), `r3-cost` (the rows the cost test replicates). |
+| `fixtures/0.18.0/notes-r3-*.json` | What 0.18.0 answered for every id with its own gate (`tombstonePolicy: 'reject'`), the fires its scheduler ran, the kill point. Tests read these. |
+| `generate/0.18.0-r3.mjs`, `generate/run-0.18.0-r3.mjs`, `generate/k7a-r3.mjs`, `generate/k7a-r3-stores.mjs` | Write those with the published 0.18.0 (each action a child process with the fixed clock); `k7a-r3.mjs` holds the world, the agent and the scheduler scripts both sides run; `k7a-r3-stores.mjs` loads a fixture into a fresh store. |
+| `fixtures/0.18.0/r4-shapes.db`, `postgres-r4-shapes.sql`, `notes-r4-*.json`, `generate/0.18.0-r4.mjs` | K-7a R4: a store as 0.18.0 left it with every shape a key ending in `:swept` can hold (`{ at }`, `{ at, workKeyHash, workScope }`, and a per-run metrics row with NO `at`); the notes hold each value. The second `run-tombstones` upgrade must convert nothing and change nothing. |
+| `test/from-0.18.0/` | K-7a R3 (and R4: the mark is written last — SIGKILL at every write, then the store refuses and a plain upgrade finishes; the second upgrade of every 0.18 tombstone shape changes nothing): after `gnl upgrade` every id answers as 0.18 did (RunSweptError where 0.18 had a tombstone); the step deletes nothing, also when SIGKILLed at any write; its cost is one pass and one write per tombstone; a trigger next to neighbour schedules fires what 0.18 fires, never twice. |
+| `test/mixed-0.18.0/`, `generate/load-0.18.0.mjs` | A 0.18.0 process (`run-0.18.0-r3.mjs`, from `GNL_018_ROOT`) on a store the current code upgraded still refuses what it refused before. `load-0.18.0.mjs` installs the published `@gnldev/durable` and `@gnldev/scheduler` 0.18.0 outside the workspace (the workspace's own version is 0.18.0: an alias would link the current source). |
 
 ## Run
 
@@ -55,6 +61,10 @@ GNL_090_ROOT=/tmp/gnl-090 pnpm test:legacy
 # + the queue's deploy window: 0.16.0's worker and producer beside this version's (the test lives in the queue package)
 node packages/upgrade-tests/generate/load-0.16.0.mjs /tmp/gnl-016   # ~6 s
 GNL_016_ROOT=/tmp/gnl-016 GNL_INTEGRATION=1 GNL_PG_URL=… pnpm exec vitest run packages/queue/test/k5-queue-upgrade.test.ts packages/queue/test/upgrade-due-notes.test.ts   # ~1 min
+
+# + the 0.18.0 store opened again by a 0.18.0 process (test/mixed-0.18.0); MySQL / MongoDB fixtures with GNL_MYSQL_URL / GNL_MONGO_URL
+node packages/upgrade-tests/generate/load-0.18.0.mjs /tmp/gnl-018   # ~12 s
+GNL_018_ROOT=/tmp/gnl-018 pnpm test:legacy
 ```
 
 The 0.9.0 code comes from outside the workspace on purpose. The repository sets
@@ -120,6 +130,22 @@ own clock (`now()`), and the dump's row order is the heap's. The Sqlite file is.
 The clock, `Math.random` and `randomUUID` are fixed, and reset before each fixture
 (`generate/deterministic.mjs`), so a regeneration writes the same bytes: the SQLite files and the
 Postgres dump compare equal under `--check`, from a 0.9.0 checkout and from the npm packages alike.
+
+For 0.18.0 (K-7a R3; `GNL_018_ROOT`: an install from `load-0.18.0.mjs`, without it the generator installs the published packages):
+
+```sh
+node generate/0.18.0-r3.mjs                                   # fixtures/0.18.0/r3-*.db, notes-r3-sqlite.json
+GNL_PG_URL=… GNL_PG_DUMP='docker exec -i <container> pg_dump' node generate/0.18.0-r3.mjs --backend postgres
+GNL_MYSQL_URL=… GNL_MYSQL_DUMP='docker exec -i <container> mysqldump' node generate/0.18.0-r3.mjs --backend mysql
+GNL_MONGO_URL='mongodb://…/?authSource=admin&directConnection=true' node generate/0.18.0-r3.mjs --backend mongo
+node generate/0.18.0-r4.mjs                                   # fixtures/0.18.0/r4-shapes.db (+ --backend postgres), notes-r4-*.json
+```
+
+There is no `--check`: 0.18.0's own sweep is not deterministic with neighbour ids on Postgres (measured: two writes of the same world
+differed in which neighbours kept a tombstone), so the committed fixture and its notes are the record of one run, and the tests
+compare against the notes, never against a second run. The Postgres dump keeps `SET check_function_bodies = false` (a 0.18 SQL
+function names a table created later in the dump).
+
 
 ## A failing test here
 

@@ -103,10 +103,17 @@ describe('cross-run idempotency key under organization scope', () => {
     // spread is about the wrapper OBJECT, reaching a record is about DATA. Only the second is asserted
     // now, and against what the store actually holds rather than against the wrapper.
     expect(orgScopeOf({ ...scoped }), 'a wrapper built by spreading lost its org').toBe('acme');
-    await scoped.put('k', { note: 'hello' });
-    const raw = await base.get('org:acme:k');
-    expect(JSON.stringify(raw), 'the marker reached a stored record').not.toContain('acme');
-    expect(Object.getOwnPropertySymbols(raw as object)).toEqual([]);
+    // The key-value port is gone: what the store holds for the run is read through the run's entries.
+    const { tools } = keyCapturingTool();
+    await runDurable({ runId: 'bill', journal: scoped, model: model(), tools, prompt: 'charge ORD-1' } as never);
+    const entries = await scoped.readRun!('bill');
+    expect(entries.length, 'the run left records to inspect').toBeGreaterThan(0);
+    for (const e of entries) {
+      // The org legitimately appears in the provider key a record keeps (that is the point of this file); the MARKER
+      // (the scope symbol, its registry name) is what must never be stored.
+      expect(JSON.stringify(e.value), 'the marker reached a stored record').not.toContain('orgScope');
+      expect(Object.getOwnPropertySymbols(e.value as object)).toEqual([]);
+    }
   });
 });
 

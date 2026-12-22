@@ -21,9 +21,10 @@ import {
 } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
-import { Attempt, compareAndSet } from '../src/attempt.js';
-import { stampFormat } from '../src/format.js';
-import { execKey } from '../src/exec-record.js';
+import { scopeOf } from '../src/store-scope.js';
+import { argsHash } from '../src/hash.js';
+import { callIdOf } from '../src/call-row.js';
+import { execRowOf } from './fixtures/exec-store.js';
 import { textOf } from './detached/models.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
@@ -120,21 +121,48 @@ function effectTool(p: ReturnType<typeof provider>, kind: 'recover' | 'idempoten
   });
 }
 
-/** The call at its ceiling: attempt 3, held by 'C' (gone), started its body and never reported. */
-async function callAtCeiling(journal: Journal, runId: string) {
-  await claimRunOwner(journal as any, runId, user('alice'));
-  const key = runKeys.tool(runId, callId(runId));
-  const at = journal.now ? await journal.now() : Date.now();
-  const stampC = stampFormat({ status: 'running', startedAt: at, attempts: MAX, claimTtlMs: TTL, idempotencyKey: `${runId}:${callId(runId)}`, proc: 'C' });
-  await journal.put(key, stampC);
-  return { key, stampC, at };
+/** The call's row id on the store (what the engine names the row). */
+const storeCallId = (runId: string) => callIdOf(runId, callId(runId));
+
+/** The call's facts as the engine's claim states them (the call `effect` of order o-1). */
+const callFacts = (runId: string) => ({
+  callId: storeCallId(runId), toolCallId: callId(runId), toolName: 'effect', callAddress: runKeys.tool(runId, callId(runId)),
+  argsHash: argsHash({ order: 'o-1' }), sideEffect: true, idempotencyKey: `${runId}:${callId(runId)}`,
+});
+
+/** One attempt's claim on the call, taken through the store by process `proc` (over the row as it stands, when there is one). */
+async function takeAttempt(journal: Journal, runId: string, proc: string) {
+  const sc = await scopeOf(journal, 'attempt');
+  const attemptEpoch = (await sc.store.endings.readCompletion({ ...sc.at, runId } as never))!.attemptEpoch;
+  const seen = await sc.store.toolCalls.readCall({ ...sc.at, callId: storeCallId(runId) } as never);
+  const taken = await sc.store.toolCalls.takeClaim({
+    ...sc.at, runId, attemptEpoch, call: callFacts(runId), claimTtlMs: TTL, holdId: `h-${proc}-${seen ? seen.attempt : 0}`, processId: proc,
+    ...(seen ? { over: { state: seen.state, claimEpoch: seen.claimEpoch } } : {}),
+  } as never);
+  if (taken.outcome !== 'taken') throw new Error(`the attempt of '${proc}' was not taken: ${JSON.stringify(taken)}`);
+  return taken.holder;
 }
 
-/** A late attempt (held by `proc`) that finished its body: what Attempt.succeed writes for it. */
-function lateAttempt(journal: Journal, runId: string, key: string, proc: string, attempts: number, at: number) {
-  const stamp = stampFormat({ status: 'running', startedAt: at, attempts, claimTtlMs: TTL, idempotencyKey: `${runId}:${callId(runId)}`, proc }) as any;
-  const write = (rec: any, expected: unknown) => compareAndSet(journal, key, expected, stampFormat({ ...rec, idempotencyKey: `${runId}:${callId(runId)}` }));
-  return new Attempt(journal, key, undefined, stamp, performance.now(), 'effect', write, { runId });
+/** The call at its ceiling: attempt 3, held by 'C' (gone), started its body and never reported. Each attempt's holder is returned for its late report. */
+async function callAtCeiling(journal: Journal, runId: string) {
+  await claimRunOwner(journal as any, runId, user('alice'));
+  const holderA = await takeAttempt(journal, runId, 'A');
+  const holderB = await takeAttempt(journal, runId, 'B');
+  const holderC = await takeAttempt(journal, runId, 'C');
+  return { key: runKeys.tool(runId, callId(runId)), holders: { A: holderA, B: holderB, C: holderC } };
+}
+
+/** A late attempt's report: what the store does with a success written by a holder that lost the call (true: it became the call's record). */
+async function lateSuccess(journal: Journal, runId: string, holder: { callId: string; claimEpoch: number; holdId: string; attempt: number }, output: string, live: (row: { processId: string | null }) => boolean = () => false) {
+  const sc = await scopeOf(journal, 'late');
+  const ended = await sc.store.toolCalls.endCall({ ...sc.at, runId, holder, ending: { state: 'succeeded', result: output }, isLive: live as never } as never);
+  return ended.outcome === 'written' || ended.outcome === 'written-over';
+}
+
+/** A call's late reports as the store keeps them. */
+async function lateReports(journal: Journal, runId: string) {
+  const sc = await scopeOf(journal, 'late-reports');
+  return sc.store.toolCalls.readLateReports({ ...sc.at, callId: storeCallId(runId) } as never);
 }
 
 async function startRun(storage: Storage, runId: string, tool: unknown, d: ProcessLiveness, outcomeAskMs = 40) {
@@ -157,26 +185,26 @@ describe.each(STORES)('a call at its retry ceiling whose attempts never reported
     const storage = await make();
     const runId = `r-out-${unique()}`;
     const d = processD();
-    const { key, at } = await callAtCeiling(storage.runs as unknown as Journal, runId);
+    const { key, holders } = await callAtCeiling(storage.runs as unknown as Journal, runId);
     const p = provider();
     // The tool is not asked again in this test (a long first wait): only the late report moves the run.
     const { journal, runs, state } = await startRun(storage, runId, effectTool(p, 'recover'), d, 60_000);
 
     await until('the run parks on the call', async () => (await state()).last?.state === 'waiting-outcome');
-    await until('its execution record is parked on the call', async () => (await journal.get<any>(execKey(undefined, runId)))?.status === 'parked');
-    const parked = await journal.get<any>(execKey(undefined, runId));
-    expect(parked, 'parked on the call, visible').toMatchObject({ status: 'parked', awaits: { key } });
+    await until('its execution record is parked on the call', async () => (await execRowOf(journal, runId))?.execStatus === 'parked');
+    const parked = await execRowOf(journal, runId);
+    expect(parked, 'parked on the call, visible').toMatchObject({ execStatus: 'parked', awaitsKey: key });
     expect((await runs.pending()).map((x) => x.reason).join(), 'pending names it').toMatch(/outcome/);
 
     // A — the first attempt, frozen and cut off, wakes up: its body lands the effect and it reports.
     p.landed = true;
-    expect(await lateAttempt(journal, runId, key, 'A', 1, at).succeed({ status: 'succeeded', output: 'done o-1', toolName: 'effect' } as any), 'the late report is recorded over the gone claim').toBe(true);
+    expect(await lateSuccess(journal, runId, holders.A, 'done o-1'), 'the late report is recorded over the gone claim').toBe(true);
 
     await until('the run continues and completes', async () => (await state()).last?.state === 'completed');
     const end = await state();
     expect(end.text, 'the model saw what happened').toContain('done o-1');
     expect(p.executions, 'never started again').toBe(0);
-    await until('nothing left parked', async () => (await journal.get(execKey(undefined, runId))) === undefined);
+    await until('nothing left parked', async () => (await execRowOf(journal, runId)) === undefined);
   });
 
   it('nothing reports, but recover() answers "done" later: the run is continued to ask again and completes', async () => {
@@ -197,12 +225,12 @@ describe.each(STORES)('a call at its retry ceiling whose attempts never reported
     const storage = await make();
     const runId = `r-out-${unique()}`;
     const d = processD();
-    const { key, at } = await callAtCeiling(storage.runs as unknown as Journal, runId);
+    const { holders } = await callAtCeiling(storage.runs as unknown as Journal, runId);
     const p = provider();
     const { journal, state } = await startRun(storage, runId, effectTool(p, 'idempotent'), d);
     await until('the run parks on the call', async () => (await state()).last?.state === 'waiting-outcome');
     // C, the last attempt, reports after all.
-    expect(await lateAttempt(journal, runId, key, 'C', MAX, at).succeed({ status: 'succeeded', output: 'done o-1 by C', toolName: 'effect' } as any)).toBe(true);
+    expect(await lateSuccess(journal, runId, holders.C, 'done o-1 by C')).toBe(true);
     await until('completes', async () => (await state()).last?.state === 'completed');
     expect((await state()).text).toContain('done o-1 by C');
     expect(p.executions).toBe(0);
@@ -212,15 +240,15 @@ describe.each(STORES)('a call at its retry ceiling whose attempts never reported
     const storage = await make();
     const runId = `r-out-${unique()}`;
     const d = processD();
-    const { key, at } = await callAtCeiling(storage.runs as unknown as Journal, runId);
+    const { holders } = await callAtCeiling(storage.runs as unknown as Journal, runId);
     const p = provider();
     const { journal, state } = await startRun(storage, runId, effectTool(p, 'recover'), d);
     await until('the run parks', async () => (await state()).last?.state === 'waiting-outcome');
-    expect(await lateAttempt(journal, runId, key, 'A', 1, at).succeed({ status: 'succeeded', output: 'by A', toolName: 'effect' } as any)).toBe(true);
-    expect(await lateAttempt(journal, runId, key, 'B', 2, at).succeed({ status: 'succeeded', output: 'by B', toolName: 'effect' } as any)).toBe(false);
+    expect(await lateSuccess(journal, runId, holders.A, 'by A')).toBe(true);
+    expect(await lateSuccess(journal, runId, holders.B, 'by B')).toBe(false);
     await until('completes', async () => (await state()).last?.state === 'completed');
     expect((await state()).text).toContain('by A');
-    expect(await journal.get<any>(runKeys.proc(runId, `late-${callId(runId)}`))).toMatchObject({ late: [{ attempt: 2, output: 'by B', sameAsSettled: false }] });
+    expect(await lateReports(journal, runId)).toMatchObject([{ attempt: 2, result: 'by B', sameAsSettled: false }]);
   });
 
   it('a live claim is never written over by a late report — it is kept as evidence; when that attempt is gone too, the call settles from it (not run again, not given up)', async () => {
@@ -229,16 +257,15 @@ describe.each(STORES)('a call at its retry ceiling whose attempts never reported
     const runId = `r-out-${unique()}`;
     const d = processD();
     await claimRunOwner(journal as any, runId, user('alice'));
-    const key = runKeys.tool(runId, callId(runId));
-    const at = journal.now ? await journal.now() : Date.now();
-    // Attempt 2 is held by a live process (this one); attempt 1 (A) finishes late.
-    const live = stampFormat({ status: 'running', startedAt: at, attempts: 2, claimTtlMs: TTL, idempotencyKey: `${runId}:${callId(runId)}`, proc: d.id });
-    await journal.put(key, live);
-    expect(await lateAttempt(journal, runId, key, 'A', 1, at).succeed({ status: 'succeeded', output: 'by A', toolName: 'effect' } as any)).toBe(false);
-    expect(await journal.get<any>(key), 'the live claim stands').toMatchObject({ status: 'running', proc: d.id });
-    expect(await journal.get<any>(runKeys.proc(runId, `late-${callId(runId)}`)), 'the late success is kept').toMatchObject({ late: [{ attempt: 1, output: 'by A' }] });
-    // Attempt 2's process dies before it reports (below the ceiling: the ladder would run the call again).
-    await journal.put(key, { ...(live as any), proc: 'gone' });
+    // Attempt 2 is held by a process judged live when A reports ('B'); attempt 1 (A) finishes late.
+    const holderA = await takeAttempt(journal, runId, 'A');
+    await takeAttempt(journal, runId, 'B');
+    expect(await lateSuccess(journal, runId, holderA, 'by A', (row) => row.processId === 'B')).toBe(false);
+    const sc = await scopeOf(journal, 'read');
+    expect(await sc.store.toolCalls.readCall({ ...sc.at, callId: storeCallId(runId) } as never), 'the live claim stands').toMatchObject({ state: 'running', processId: 'B' });
+    expect(await lateReports(journal, runId), 'the late success is kept').toMatchObject([{ attempt: 1, result: 'by A' }]);
+    // Attempt 2's process dies before it reports (below the ceiling: the ladder would run the call again): the liveness
+    // of the executor ('D') answers for no session of 'B'.
     const p = provider();
     const { state } = await startRun(storage, runId, effectTool(p, 'recover'), d);
     await until('completes from the kept report', async () => (await state()).last?.state === 'completed');
@@ -261,19 +288,23 @@ describe.each(STORES)('a call at its retry ceiling whose attempts never reported
     const storage = await make();
     const runId = `r-out-${unique()}`;
     const d = processD();
-    const { key, at } = await callAtCeiling(storage.runs as unknown as Journal, runId);
+    const { holders } = await callAtCeiling(storage.runs as unknown as Journal, runId);
     const p = provider();
     const { journal, state } = await startRun(storage, runId, effectTool(p, 'recover'), d);
     await until('the run parks', async () => (await state()).last?.state === 'waiting-outcome');
-    await journal.put(runKeys.proc(runId, `late-${callId(runId)}`), { late: [{ attempt: 9, output: 'x' }] });
+    // A late report kept as evidence beside the call (its writer lost the call to a claim judged live at that moment).
+    expect(await lateSuccess(journal, runId, holders.A, 'x', (row) => row.processId === 'C')).toBe(false);
+    expect(await lateReports(journal, runId), 'setup: the evidence is there').toHaveLength(1);
     await eraseSubject(storage, 'alice');
-    expect(await journal.get(execKey(undefined, runId)), 'execution record').toBeUndefined();
-    expect(await journal.get(key), 'the call').toBeUndefined();
-    expect(await journal.get(runKeys.proc(runId, `late-${callId(runId)}`)), 'the evidence').toBeUndefined();
-    expect(await lateAttempt(journal, runId, key, 'A', 1, at).succeed({ status: 'succeeded', output: 'by A', toolName: 'effect' } as any), 'nothing written into an erased run').toBe(false);
+    const sc = await scopeOf(journal, 'erased');
+    const callRow = () => sc.store.toolCalls.readCall({ ...sc.at, callId: storeCallId(runId) } as never);
+    expect(await execRowOf(journal, runId), 'execution record').toBeUndefined();
+    expect(await callRow(), 'the call').toBeUndefined();
+    expect(await lateReports(journal, runId), 'the evidence').toEqual([]);
+    expect(await lateSuccess(journal, runId, holders.A, 'by A'), 'nothing written into an erased run').toBe(false);
     await sleep(200);
-    expect(await journal.get(key)).toBeUndefined();
-    expect(await journal.get(execKey(undefined, runId))).toBeUndefined();
+    expect(await callRow()).toBeUndefined();
+    expect(await execRowOf(journal, runId)).toBeUndefined();
   });
 
   it('gnl pending lists the call in doubt (blocking), and an operator\'s "done" continues the run', async () => {
@@ -289,9 +320,12 @@ describe.each(STORES)('a call at its retry ceiling whose attempts never reported
     expect(call, 'in doubt').toBeDefined();
     expect(work.blocking).toBe(true);
     const { declareInDoubtDone } = await import('../src/pending-work.js');
-    expect(await declareInDoubtDone(journal, call!, { by: 'ops', output: 'checked by hand' })).toBe(true);
+    expect(await declareInDoubtDone(journal, call!, { by: 'ops', note: 'seen in the ledger', output: 'checked by hand' })).toBe(true);
     await until('completes', async () => (await state()).last?.state === 'completed');
     expect((await state()).text).toContain('checked by hand');
+    // Who declared it, when and why stay on the call, with a custom output too (the audit trail).
+    const entry = (await (journal as unknown as { readRun(id: string): Promise<{ key: string; value: any }[]> }).readRun(runId)).find((e) => e.key.endsWith(`:tool:${call!.toolCallId}`));
+    expect(entry?.value.declaredBy).toEqual({ by: 'ops', at: expect.any(Number), note: 'seen in the ledger' });
     expect(p.executions).toBe(0);
   });
 });
