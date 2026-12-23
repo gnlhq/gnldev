@@ -13,6 +13,10 @@
 //
 // The sibling: the same order, but Y ends plainly failed (nobody is asked), so its record is removed and X,
 // which waited for Y's check, finds nothing to yield to and runs: one payment lands, no question.
+// Y's check ends with its commit, BEFORE its body; X, still waiting, then reads again. Were that read made while Y is
+// in its body, X would meet a committed record whose outcome is open and be asked, as it should. The sibling is about
+// the record being REMOVED, so X's reads after its race check are held until Y's record is gone: without that hold
+// the case was a race between X's poll and Y's body (red on a loaded CI runner, 23 Dec 2026: one body, X asked).
 //
 // Stores: in-memory and a SQLite file always; Postgres when GNL_PG_URL names a server (as A4 does).
 // PROPOSED SURFACE: none beyond today's API.
@@ -74,7 +78,8 @@ async function forced(kind: Kind, ySettles: 'succeeds' | 'fails') {
   const yCheckEnded = latch(); // Y reached its settle: its race scan is over
   const xWritten = latch();
   const xRaceListed = latch();
-  let xWrittenFlag = false;
+  const yRemoved = latch();
+  let xWrittenFlag = false; let xRaceListedFlag = false;
   void xWritten.p.then(() => { xWrittenFlag = true; });
   let yHash: string | undefined; let xHash: string | undefined; let yAt: any;
 
@@ -98,9 +103,11 @@ async function forced(kind: Kind, ySettles: 'succeeds' | 'fails') {
   };
   const list = tc.listSemRows.bind(tc);
   tc.listSemRows = async (i: any) => {
+    // A read after X's race check, in the sibling: made once Y's record is gone (see the header).
+    if (ySettles === 'fails' && xRaceListedFlag) await yRemoved.p;
     const afterXWrote = xWrittenFlag;
     const r = await list(i);
-    if (afterXWrote) xRaceListed.open();
+    if (afterXWrote) { xRaceListedFlag = true; xRaceListed.open(); }
     return r;
   };
   const isY = (hash: string) => hash === yHash;
@@ -111,7 +118,10 @@ async function forced(kind: Kind, ySettles: 'succeeds' | 'fails') {
   };
   const remove = tc.removeSemProvisional.bind(tc);
   tc.removeSemProvisional = async (i: any) => {
-    if (ySettles === 'fails' && isY(i.argsHash)) { yCheckEnded.open(); await xRaceListed.p; }
+    if (ySettles === 'fails' && isY(i.argsHash)) {
+      yCheckEnded.open(); await xRaceListed.p;
+      try { return await remove(i); } finally { yRemoved.open(); }
+    }
     return remove(i);
   };
 
