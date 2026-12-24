@@ -170,11 +170,10 @@ describe('C9: a thread\'s turn for a background continuation is the store\'s', (
       const me = { runId: 'cont:parent:c1', parentRunId: 'parent', waiting: 'task:parent:c1', baseline: { lineage: ['parent'] } };
       for (const state of ['deleting', 'building'] as const) {
         await setThreadState(s.store, o, 'th', state);
-        const t0 = Date.now();
-        const err = await takeThreadTurn(a, 'th', me, executing, { pollMs: 5_000 }).then(() => undefined, (e: unknown) => e);
+        // Refused at its first round: a second one would come after an hour, far past this test's own limit.
+        const err = await takeThreadTurn(a, 'th', me, executing, { pollMs: 3_600_000 }).then(() => undefined, (e: unknown) => e);
         expect(err, state).toBeInstanceOf(ThreadNotLiveError);
         expect((err as ThreadNotLiveError).state).toBe(state);
-        expect(Date.now() - t0, `${state}: refused at its first round, not polled`).toBeLessThan(5_000);
         expect(await rowOf(s.store, 'threads', { org_id: o, thread_id: 'th' }, TURN)).toMatchObject({ turn_run_id: null, turn_at: null });
       }
       expect(asked, 'nothing judged on a thread that is not live').toBe(0);

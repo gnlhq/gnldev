@@ -3,8 +3,10 @@
 // mixed (B128.4): the levels alternate, `{ a: … }` on even levels and `[…]` on odd ones, as in finding 3 of `k7b-dogrulama-13.md`.
 // direct: `argsHash(v)` (the digest every door, tool key and cache goes through); with K-7b's out-parameter too (`argsHash(v, {})`),
 // so both forms must complete. critical / workKey: a fresh workflow start with `v` as its input (in-memory store; the digest does
-// not depend on the store). WARM=1 first runs the same call 3000 times (direct) or 200 starts (doors) on a 50-level input, so the
-// JIT has optimised the walk — the warm ceiling differs from the cold one. Prints `OK` or `ERR <name>: <message>`, exits 0.
+// not depend on the store). WARM=1 first runs the same call 12000 times (direct) or 200 starts (doors) on a 50-level input, so the
+// JIT has optimised the walk — the warm ceiling differs from the cold one. 3000 direct calls were not enough: the object walk was
+// still between two tiers, and 4177 levels completed or not by how busy the machine was (3 of 10 on one CPU). From 6000 on it always
+// completes, and the ceiling is the same (4180 does not complete), so the pinned depth is as strict as before. Prints `OK` or `ERR <name>: <message>`, exits 0.
 import { workflow, step } from '@gnldev/workflow';
 import { argsHash } from '../../src/hash.js';
 import { InMemoryStorage, toJournal } from '../../src/index.js';
@@ -23,7 +25,7 @@ if (PLACE === 'direct') {
   call = (v) => gnl.runWorkflow('wf', v as never, (PLACE === 'workKey' ? { workKey: `d-${n++}`, workScope: 'org', context: { __gnl_orgId: 'o' } } : { runId: `d-${n++}` }) as never);
 }
 try {
-  if (WARM === '1') { const small = nest(50); for (let i = 0; i < (PLACE === 'direct' ? 3000 : 200); i++) await call(small); }
+  if (WARM === '1') { const small = nest(50); for (let i = 0; i < (PLACE === 'direct' ? 12_000 : 200); i++) await call(small); }
   await call(nest(Number(DEPTH)));
   say('OK');
 } catch (e) { say(`ERR ${(e as Error)?.name}: ${(e as Error)?.message?.slice(0, 120)}`); }

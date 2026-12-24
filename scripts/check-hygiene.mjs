@@ -60,7 +60,12 @@
 //    files that write decided records write them by compare-and-set (`answerStep`, `frozenGet`,
 //    `claim`); a `put` there is a finding unless it is listed below with why it decides nothing.
 //
-// The shape all seven share: the failure is INVISIBLE rather than loud, so the only defence is a
+// 8) A test that passes or fails by how fast the machine is. `expect(Date.now() - t0).toBeLessThan(500)` is green on an
+//    idle laptop and red on a loaded CI runner with nothing wrong in the product; before 0.19 eight of the last eleven reds
+//    were tests that leaned on the clock. Count the work, wait for the event, or hold the other side until the test lets it go.
+//    Some bounds ARE the promise (a timeout must cut): those stay, with `// wall-clock bound: <why>` on the line or right above.
+//
+// The shape all eight share: the failure is INVISIBLE rather than loud, so the only defence is a
 // check that goes looking. That is what this file is.
 import { readFileSync, readdirSync, existsSync, statSync } from 'node:fs';
 import { join, dirname, relative } from 'node:path';
@@ -108,6 +113,58 @@ for (const file of walk(root)) {
     }
   }
   if (hits.length) dirty.push({ file: relative(root, file), hits });
+}
+
+// ── 8. tests that time the machine ────────────────────────────────────────────────────────────────
+const timedTests = [];
+let timeBounds = 0;
+/** The text of the parenthesis that opens at `open`, without its two ends; undefined when it never closes. */
+function insideParens(text, open) {
+  let depth = 0;
+  let quote = '';
+  for (let i = open; i < text.length; i++) {
+    const c = text[i];
+    if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+    if (c === "'" || c === '"' || c === '`') quote = c;
+    else if (c === '(') depth++;
+    else if (c === ')' && --depth === 0) return { inner: text.slice(open + 1, i), end: i + 1 };
+  }
+  return undefined;
+}
+/** A call's first argument: what is asserted, without the message beside it. */
+function firstArgument(inner) {
+  let depth = 0;
+  for (let i = 0; i < inner.length; i++) {
+    if ('([{'.includes(inner[i])) depth++;
+    else if (')]}'.includes(inner[i])) depth--;
+    else if (inner[i] === ',' && depth === 0) return inner.slice(0, i);
+  }
+  return inner;
+}
+// "now minus an earlier reading". `Date.now() - 5500` (a number) is a time in the past, not a duration.
+const ELAPSED = /\b(?:Date|performance)\.now\(\)[)\s]*-\s*(?!\d)/;
+const ELAPSED_NAME = /(\w+)\s*[:=]\s*(?:[^;,\n=]*?)\b(?:Date|performance)\.now\(\)[)\s]*-\s*(?!\d)/g;
+const WHY = /\/\/.*\bwall-clock bound: \S.{9,}/;
+for (const file of walk(root)) {
+  if (!/[\\/]test[\\/].*\.[cm]?tsx?$|\.test\.[cm]?tsx?$/.test(file)) continue;
+  const text = readFileSync(file, 'utf8');
+  if (!/\.toBeLessThan/.test(text) || !/\b(?:Date|performance)\.now\(\)/.test(text)) continue;
+  const names = new Set([...text.matchAll(ELAPSED_NAME)].map((m) => m[1]));
+  const lines = text.split('\n');
+  for (const m of text.matchAll(/\bexpect\(/g)) {
+    const row = text.slice(0, m.index).split('\n').length - 1;
+    if (/^\s*(?:\/\/|\*)/.test(lines[row])) continue; // quoted in a comment
+    const call = insideParens(text, m.index + 'expect'.length);
+    if (!call || !/^\s*\.toBeLessThan(?:OrEqual)?\(/.test(text.slice(call.end, call.end + 60))) continue;
+    const asserted = firstArgument(call.inner);
+    // `Math.abs(stored - Date.now())` asks whether a stored time is about now, not how long something took.
+    if (/Math\.abs\(/.test(asserted)) continue;
+    if (!ELAPSED.test(asserted) && !(asserted.match(/\w+/g) ?? []).some((w) => names.has(w))) continue;
+    timeBounds++;
+    let above = row - 1;
+    while (above >= 0 && /^\s*\/\//.test(lines[above]) && !WHY.test(lines[above])) above--;
+    if (!WHY.test(lines[row]) && !(above >= 0 && WHY.test(lines[above]))) timedTests.push(`${relative(root, file)}:${row + 1} — ${lines[row].trim().slice(0, 110)}`);
+  }
 }
 
 // ── 2. packages whose tests never run ─────────────────────────────────────────────────────────────
@@ -335,6 +392,14 @@ if (untested.length) {
   console.error('  `vitest run` collects it), or, if there is nothing to assert, list it in EXAMPLE_NO_TEST with why.\n');
 }
 
+if (timedTests.length) {
+  failed = true;
+  console.error('\n✗ a test that passes or fails by how fast the machine is — green here, red on a loaded runner:\n');
+  for (const line of timedTests) console.error(`    ${line}`);
+  console.error('\n  Fix: count the work, wait for the event, or keep the other side held until the test releases it. When the');
+  console.error('  time IS the promise (a timeout must cut), say so on the line above: // wall-clock bound: <why>\n');
+}
+
 if (dirty.length) {
   failed = true;
   console.error('\n✗ control bytes in text sources — grep treats these files as binary and returns');
@@ -363,6 +428,7 @@ console.log('✓ every package with test files has a `test` script (none is sile
 console.log(`✓ no door package (${DOORS.join(', ')}) needs another door, @gnldev/server or @gnldev/studio`);
 console.log(`✓ no package that serves requests (${REQUEST_DOORS.join(', ')}) makes a composer's mark`);
 console.log(`✓ ${toProbe.length} dist modules the manifests call side-effect free import with no top-level effect`);
+console.log(`✓ ${timeBounds} upper bounds on elapsed time in tests, each with its reason`);
 console.log(`✓ ${Object.keys(DECIDED_WRITERS).length} files that write decided records write them by compare-and-set only`);
 
 /**
