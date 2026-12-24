@@ -79,6 +79,7 @@ describe('a draining process and its queue worker', () => {
       expect(await until(() => entered)).toBe(true);
       const t0 = Date.now();
       expect(await drainProcess!({ deadlineMs: 150 })).toEqual({ drained: false });
+      // wall-clock bound: `deadlineMs: 150` must end the drain while the job is still held.
       expect(Date.now() - t0).toBeLessThan(2_000);
     } finally {
       release();
