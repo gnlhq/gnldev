@@ -7,21 +7,65 @@
 # than swapping the image of `postgres`, so the durable suite keeps running on the server it always has.
 # `mysql` and `mariadb` are the servers MysqlStorage supports; `mongo` the replica set MongoStorage runs on
 # (scripts/check-real-backends.mjs initiates it) and `mongo-standalone` the server it must refuse.
+# `postgres-utf8` and `pgbouncer-utf8` are CI's second Postgres leg; the gate starts one leg's pair at a time.
+#
+# The images are CI's (test/real-backend-servers-match-ci.test.ts goes red when they part). Every port is
+# published on 127.0.0.1 only: these servers have a known password, and Docker's published ports pass a
+# host firewall. The memory limits keep a run from starving whatever else the machine does.
 services:
+  # The byte-ordered leg. pg_stat_statements is preloaded for the parked-run cost test, as CI does it.
   postgres:
     image: postgres:15-alpine
+    command: ['postgres', '-c', 'shared_preload_libraries=pg_stat_statements']
     environment:
       POSTGRES_PASSWORD: gnl
       POSTGRES_DB: gnl
+      POSTGRES_INITDB_ARGS: '--locale=C'
+    mem_limit: 1g
     ports:
-      - '55432:5432'
+      - '127.0.0.1:55432:5432'
+  # The linguistic leg: prefix ranges that hold under byte ordering can fail here (ci.yml, `integration`).
+  postgres-utf8:
+    image: postgres:16
+    command: ['postgres', '-c', 'shared_preload_libraries=pg_stat_statements']
+    environment:
+      POSTGRES_PASSWORD: gnl
+      POSTGRES_DB: gnl
+      POSTGRES_INITDB_ARGS: '--locale=en_US.utf8 --encoding=UTF8'
+    mem_limit: 1g
+    ports:
+      - '127.0.0.1:55434:5432'
+  # PgBouncer in transaction mode in front of each leg's Postgres (GNL_PG_TXPOOL_URL), as in CI.
+  pgbouncer:
+    image: edoburu/pgbouncer@sha256:9c78945868a6a142c7fc40ccd843bbe5a606df163c7ffce4de70e0d628d696a2
+    environment: &pgbouncer
+      DB_HOST: postgres
+      DB_PORT: '5432'
+      DB_USER: postgres
+      DB_PASSWORD: gnl
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+      LISTEN_PORT: '6432'
+      MAX_CLIENT_CONN: '200'
+    mem_limit: 128m
+    ports:
+      - '127.0.0.1:55435:6432'
+  pgbouncer-utf8:
+    image: edoburu/pgbouncer@sha256:9c78945868a6a142c7fc40ccd843bbe5a606df163c7ffce4de70e0d628d696a2
+    environment:
+      <<: *pgbouncer
+      DB_HOST: postgres-utf8
+    mem_limit: 128m
+    ports:
+      - '127.0.0.1:55436:6432'
   pgvector:
     image: pgvector/pgvector:pg16
     environment:
       POSTGRES_PASSWORD: gnl
       POSTGRES_DB: gnl
+    mem_limit: 512m
     ports:
-      - '55433:5432'
+      - '127.0.0.1:55433:5432'
   # MysqlStorage (`@gnldev/durable/mysql`) on both servers it supports (GNL_MYSQL_URL, GNL_MARIADB_URL),
   # with the short TCP keepalives a deployment needs (packages/durable/README.md, MySQL and MariaDB).
   mysql:
@@ -29,8 +73,9 @@ services:
     environment:
       MYSQL_ROOT_PASSWORD: gnl
       MYSQL_DATABASE: gnl
+    mem_limit: 1536m
     ports:
-      - '55306:3306'
+      - '127.0.0.1:55306:3306'
     sysctls:
       net.ipv4.tcp_keepalive_time: 10
       net.ipv4.tcp_keepalive_intvl: 5
@@ -40,8 +85,9 @@ services:
     environment:
       MARIADB_ROOT_PASSWORD: gnl
       MARIADB_DATABASE: gnl
+    mem_limit: 1g
     ports:
-      - '55307:3306'
+      - '127.0.0.1:55307:3306'
     sysctls:
       net.ipv4.tcp_keepalive_time: 10
       net.ipv4.tcp_keepalive_intvl: 5
@@ -57,8 +103,9 @@ services:
       MONGO_INITDB_ROOT_PASSWORD: gnl
       GLIBC_TUNABLES: glibc.pthread.rseq=1
     entrypoint: ['sh', '-c', 'openssl rand -base64 756 > /tmp/keyfile && chmod 400 /tmp/keyfile && chown mongodb /tmp/keyfile && exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /tmp/keyfile --bind_ip_all']
+    mem_limit: 1536m
     ports:
-      - '55317:27017'
+      - '127.0.0.1:55317:27017'
     ulimits:
       nofile: 64000
     sysctls:
@@ -69,5 +116,6 @@ services:
     image: mongo:8.0
     environment:
       GLIBC_TUNABLES: glibc.pthread.rseq=1
+    mem_limit: 512m
     ports:
-      - '55318:27017'
+      - '127.0.0.1:55318:27017'
