@@ -14,6 +14,7 @@
 // (PL63a); the delivered mark alone writes no feed row (PL55c), THE CLEAR and the takeover do (they change the holder
 // and `exec_status`).
 import type { SqlEngine, SqlTx } from '../sql-dialect/dialect.js';
+import { later } from '../sql-dialect/dialect.js';
 import { displayMillis } from '../time.js';
 import { FinalEventTakenError, appendRunEventIn } from '../sql-helpers.js';
 import { recordRunChangeIn } from '../admission/sql.js';
@@ -62,7 +63,7 @@ export function sqlEndings(engine: SqlEngine, keys: KeyRing): EndingsImpl {
       if (!wrote) return { outcome: 'yielded' };
       // THE RUN'S OUTPUT (I:27): the run's own child row, after the run's row and before the package's claims.
       if (p.output) {
-        await q.query(`UPDATE ${t('run_details')} SET output = $1 WHERE org_id = $2 AND run_id = $3${p.output.processed ? '' : ' AND output IS NOT NULL'}`, [p.output.text, orgId, p.runId]);
+        await later(q, q.query(`UPDATE ${t('run_details')} SET output = $1 WHERE org_id = $2 AND run_id = $3${p.output.processed ? '' : ' AND output IS NOT NULL'}`, [p.output.text, orgId, p.runId]), { rows: p.output.processed ? 1 : 'any' });
       }
       const ending = await finalEndingIn(q, keys, orgId, p.runId, p.sides);
       const tail = await endingTailIn(q, orgId, p.runId, 'completed', run.status);

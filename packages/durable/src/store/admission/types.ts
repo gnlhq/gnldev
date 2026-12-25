@@ -142,7 +142,12 @@ export interface HostHoldRow {
 export type ThreadAccess = 'own' | 'sub_agent' | 'continuation';
 
 /** "admit a run" (§8). */
+/** The process that executes a run from its birth: a detached start's record, written with the insert of its `runs` row,
+ * or by its admission on a row that names no executor. */
+export interface Executor { readonly processId: string; readonly holdId: string; /** The run's last event before this execution. */ readonly eventsFromSeq: number }
+
 export interface AdmitRunInput extends Scoped {
+  readonly executor?: Executor;
   readonly runId: string;
   /** Who calls (the door's caller). A new run acts for it; an existing run for its recorded owner. */
   readonly caller: Caller;
@@ -191,6 +196,7 @@ export interface Admitted {
 
 /** "a primitive's first write under an id nobody began" (§8; `birthIfMissing`). */
 export interface BirthInput extends Scoped {
+  readonly executor?: Executor;
   readonly runId: string;
   /** The ctx's identity (no identity: `unknown`). */
   readonly caller: Caller;
