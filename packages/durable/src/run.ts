@@ -1113,6 +1113,11 @@ export async function resolveApprovals(
     requestHash?: string;
     /** Filled with the run's call rows as this resolution last read them (handed to `loadReplayCalls`: one read per start). */
     runCallsOut?: RunCallsSeen;
+    /**
+     * The entry's admission INSERTED the run's row. Nothing is recorded for it yet: an answer, a kept "no" and a call are
+     * written only under that row (the store refuses each with `no-run` before it exists).
+     */
+    born?: boolean;
   },
 ): Promise<Record<string, boolean> | undefined> {
   const who = opts?.answerer ?? answererOfCaller(opts?.caller);
@@ -1121,6 +1126,7 @@ export async function resolveApprovals(
   // run is about to make is predictable — is not an answer: it is ignored, written nowhere, and so cannot
   // release the question when it is finally asked. A NO is kept: it only ever prevents the effect, and
   // the call it was meant for stops when it comes.
+  if (opts?.born && !(approvals && Object.keys(approvals).length > 0)) return approvals;
   const s = await scopeOf(journal, 'resolveApprovals');
   let recorded: Map<string, Recorded> | undefined;
   const answersNow = async () => (recorded ??= await recordedAnswers(journal, s, runId, 0, opts?.runCallsOut));
@@ -3479,17 +3485,23 @@ async function runDurableHeld(args: RunDurableArgs): Promise<DurableResult> {
   return out;
 }
 
+/** A read started now and awaited below: its failure is the await's to throw, never an unhandled rejection before it. */
+function settledLater<T>(p: Promise<T>): Promise<T> { p.catch(() => undefined); return p; }
+
 async function runDurableGuarded(args: RunDurableArgs, admission: Admission, erasure: ErasureBaseline): Promise<DurableResult> {
   // A COMPENSATED (unwound) run refuses to run/resume — replaying memoized successes
   // on top of an already-reverted world would silently "complete" a transaction that was undone.
-  await assertNotCompensated(args.journal, args.runId);
+  // Asked together with the two gates below; its refusal is said first.
+  const compensated = settledLater(assertNotCompensated(args.journal, args.runId));
   // P2-cancel: same terminal-refusal contract as compensation — a durably-canceled run never
   // (re)starts or resumes (the per-step mid-flight gate lives in durable-model.ts). Nor does a run
   // that was deleted under a live worker (erasure-fence.ts). Its OWN tombstone is the admission's to read (admitAgentEntry
   // → the store's admission, in its transaction, before any write), so the start reads it once; a caller's `lock` is
   // taken (written) before that admission, so with one the entry reads it here too.
   const lock = (args as any).lock;
-  await Promise.all([assertNotCanceled(args.journal, args.runId), assertNotErased(args.journal, args.runId, erasure, { ownAtAdmission: !lock })]);
+  const gates = settledLater(Promise.all([assertNotCanceled(args.journal, args.runId), assertNotErased(args.journal, args.runId, erasure, { ownAtAdmission: !lock })]));
+  await compensated;
+  await gates;
   if (lock) {
     const handle = await acquireRunLock(args.journal, args.runId, lock.owner, lock.ttlMs);
     if (!handle) {
@@ -3881,7 +3893,7 @@ async function admitAgentEntry(journal: Journal, runId: string, args: RunDurable
   // wrote nothing for it. A run that does not exist is born to this caller, as before.
   if (askOnly && entry.owner.state === 'owned') {
     if (sameIdWarning) await sameIdWarning();
-    return { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy: frozenInput?.startedBy ?? startedBy, attemptEpoch: 0 };
+    return { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy: frozenInput?.startedBy ?? startedBy, attemptEpoch: 0, born: false };
   }
   let admitted: Admitted;
   try {
@@ -3903,7 +3915,7 @@ async function admitAgentEntry(journal: Journal, runId: string, args: RunDurable
   }
   // Admitted: only now is a "same id, different content" warning said (B71).
   if (sameIdWarning) await sameIdWarning();
-  return { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy: frozenInput?.startedBy ?? startedBy, attemptEpoch: admitted.attemptEpoch, priorOutcome: admitted.priorOutcome };
+  return { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy: frozenInput?.startedBy ?? startedBy, attemptEpoch: admitted.attemptEpoch, priorOutcome: admitted.priorOutcome, born: admitted.outcome === 'born' };
 }
 
 /**
@@ -3937,7 +3949,7 @@ async function runDurableInner(args: RunDurableArgs, admission: Admission, erasu
   // ONE read of `:input`, shared by the ownership check, the adoption and persistInput below (see
   // applyInputProcessors). Read + asserted BEFORE runStarted/resolveApprovals — see
   // assertThreadOwnership's own doc for why the order matters (K2/K3 hardening).
-  const { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy, attemptEpoch, priorOutcome: admittedOver } = await admitAgentEntry(journal, runId, args, rest);
+  const { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy, attemptEpoch, priorOutcome: admittedOver, born } = await admitAgentEntry(journal, runId, args, rest);
   await inheritDelegatorTaint(journal, runId, identity);
   // WHAT THE RUN IS HELD TO is what its record says (recorded-protections.ts); a recorded limit that cannot be read refuses
   // the entry here, before it is admitted and before anything is written to the run.
@@ -3972,14 +3984,15 @@ async function runDurableInner(args: RunDurableArgs, admission: Admission, erasu
   const resolvedApprovals = await resolveApprovals(journal, runId, approvals, {
     ...(actor ? { actor } : {}),
     answerer: who, ...(approvers ? { approvers } : {}),
-    ...(startedBy !== undefined ? { startedBy } : {}), grantsOut: approvalGrants, requestHash: rawInputHash, runCallsOut: runCalls,
+    ...(startedBy !== undefined ? { startedBy } : {}), grantsOut: approvalGrants, requestHash: rawInputHash, runCallsOut: runCalls, born,
     // Askıdaki (ve bayat/çökmüş) kayıt terminal DEĞİLDİR, yani fikir değiştirmeye açıktır; taze bir
     // 'running' ise kararın UYGULANDIĞI andır. Tek yardımcı, iki koşum yolu — bkz. hasRunProbe.
     hasRun: hasRunProbe(journal, runId, timeouts?.claimTtlMs),
   });
   // C2: on resume, fetch model/tool entries in a single query → hot replay reads take 1 round-trip instead of N.
   // The run's settled call rows come with it, in one read (call-row.ts loadReplayCalls).
-  const replayCache = await loadReplayCache(journal, runId, { maxBytes: replayCacheMaxBytes });
+  // A run BORN by this entry has none (each is written under the run's row): not asked.
+  const replayCache = born ? undefined : await loadReplayCache(journal, runId, { maxBytes: replayCacheMaxBytes });
   // On the first run there are no entries → undefined (no cache). Consume-once: see ctxGet.
   // Admitted (and so born) above: the primitives do not ask again (run-identity.ts `engineBorn`).
   const ctx: DurableCtx = engineBorn({ journal, runId, threadId, identity, channel, guard, approvals: resolvedApprovals, approvalGrants, answerer: who, replay, limits, toolPolicy, blockedAsSentinel: true, questionText, toolTimeoutMs: timeouts?.toolMs, claimTtlMs: timeouts?.claimTtlMs, toolResultProcessors: processors, replayCache, replayCalls: await loadReplayCalls(journal, runId, replayCache, runCalls.rows), replayLog: [], attemptLog: [], erasure, ...(priorOutcome?.status === 'completed' ? { replaysCompletedRun: true } : {}), ...(priorOutcome?.status === 'failed' ? { replaysFailedRun: true } : {}), ...(priorOutcome?.status === 'running' ? { replaysUnendedRun: true } : {}) });
@@ -4414,12 +4427,14 @@ async function driveRun(stream: AsyncIterable<unknown>): Promise<void> {
 async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promise<StreamTextResult<any, any, any>> {
   args = await normalizeEntryArgs(args);
   // Same refusal as runDurable — a compensated run never streams either.
-  await assertNotCompensated(args.journal, args.runId);
+  const compensated = settledLater(assertNotCompensated(args.journal, args.runId)); // asked with the gates below, said first
   // P2-cancel: same terminal-refusal contract as compensation — a durably-canceled run never
   // (re)starts or resumes (the per-step mid-flight gate lives in durable-model.ts). Nor does a deleted
   // one (erasure-fence.ts); `erasure` is what this attempt compares against until its last write.
   const erasure = await erasureBaseline(args.journal, parentOf(args));
-  await Promise.all([assertNotCanceled(args.journal, args.runId), assertNotErased(args.journal, args.runId, erasure)]);
+  const gates = settledLater(Promise.all([assertNotCanceled(args.journal, args.runId), assertNotErased(args.journal, args.runId, erasure)]));
+  await compensated;
+  await gates;
   // Same reason as runDurableInner: the declared name leaves `rest` before `rest` becomes both the
   // frozen input and the `streamText` option bag.
   const { journal, runId, guard, approvals, answerer, approvers, memory, threadId, resourceId: _declaredResourceId, caller: declaredCaller, channel, agentName, workKey, workScope, replay, lock, processors, schemaCompat, limits: _givenLimits, exclusiveModelStep: _givenExclusive, replayCacheMaxBytes, toolPolicy: _givenToolPolicy, timeouts, strictInput, conflictLedger, tombstonePolicy, actor, auditOnReject, replayDisclosure: _givenDisclosure, questionText, model, tools, stopWhen: _givenStopWhen, onBlocked, origin, trustRecordedInput, ...rest } =
@@ -4480,7 +4495,7 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   async function afterAcquire(): Promise<StreamTextResult<any, any, any>> {
   // ONE read of `:input`, shared with persistInput below — parity with runDurableInner. Read + asserted
   // BEFORE runStarted/resolveApprovals — see assertThreadOwnership's own doc (K2/K3 hardening).
-  const { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy, attemptEpoch, priorOutcome: admittedOver } = await admitAgentEntry(journal, runId, args, rest);
+  const { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy, attemptEpoch, priorOutcome: admittedOver, born } = await admitAgentEntry(journal, runId, args, rest);
   await inheritDelegatorTaint(journal, runId, identity);
   // What the run is held to is what its record says (see runDurableInner): read before the run is admitted.
   const { limits, toolPolicy, exclusiveModelStep, replayDisclosure, stopWhen, held } = await resolveProtections(journal, runId, args as Record<string | symbol, any>);
@@ -4507,14 +4522,15 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   const resolvedApprovals = await resolveApprovals(journal, runId, approvals, {
     ...(actor ? { actor } : {}),
     answerer: who, ...(approvers ? { approvers } : {}),
-    ...(startedBy !== undefined ? { startedBy } : {}), grantsOut: approvalGrants, requestHash: rawInputHash, runCallsOut: runCalls,
+    ...(startedBy !== undefined ? { startedBy } : {}), grantsOut: approvalGrants, requestHash: rawInputHash, runCallsOut: runCalls, born,
     // SAME probe as runDurableInner's, from the same helper — the mind-change rule cannot mean one
     // thing on the generate path and another on the path chat/agui actually use (bkz. hasRunProbe).
     hasRun: hasRunProbe(journal, runId, timeouts?.claimTtlMs),
   });
   // C2: on resume, load the replay snapshot (same as runDurableInner).
   // The run's settled call rows come with it, in one read (call-row.ts loadReplayCalls).
-  const replayCache = await loadReplayCache(journal, runId, { maxBytes: replayCacheMaxBytes });
+  // A run BORN by this entry has none (each is written under the run's row): not asked.
+  const replayCache = born ? undefined : await loadReplayCache(journal, runId, { maxBytes: replayCacheMaxBytes });
   // Admitted (and so born) above: the primitives do not ask again (run-identity.ts `engineBorn`).
   const ctx: DurableCtx = engineBorn({ journal, runId, threadId, identity, channel, guard, approvals: resolvedApprovals, approvalGrants, answerer: who, replay, limits, toolPolicy, blockedAsSentinel: true, questionText, toolTimeoutMs: timeouts?.toolMs, claimTtlMs: timeouts?.claimTtlMs, toolResultProcessors: processors, replayCache, replayCalls: await loadReplayCalls(journal, runId, replayCache, runCalls.rows), replayLog: [], attemptLog: [], erasure, ...(priorOutcome?.status === 'completed' ? { replaysCompletedRun: true } : {}), ...(priorOutcome?.status === 'running' ? { replaysUnendedRun: true } : {}) });
   const toolAttempts = attemptFeed(ctx);
