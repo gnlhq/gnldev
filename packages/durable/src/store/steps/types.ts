@@ -283,6 +283,7 @@ export interface StepsOps {
   /** The claim's outcome over this attempt's own claim only (today `settleModelClaim`). */
   settleModelStep(i: StepHolderInput & { readonly state: 'succeeded' | 'failed' }): Promise<'written' | 'lost' | 'no-run'>;
   recordPartialCopy(i: PartialCopyInput): Promise<PartialCopyAnswer>;
+  /** The step's one answer. Won: it also settles (`succeeded`) this attempt's own claim, where that claim still stands. */
   answerModelStep(i: AnswerStepInput): Promise<AnswerStepAnswer>;
   adoptStepEvent(i: AdoptEventInput): Promise<AdoptEventAnswer>;
   chargePartialEstimate(i: ChargeEstimateInput): Promise<ChargeEstimateAnswer>;

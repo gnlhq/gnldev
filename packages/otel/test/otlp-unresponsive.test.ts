@@ -67,6 +67,7 @@ describe('exportRunToOtlp against an endpoint that never answers', () => {
       // It fails as a timeout, not as some unrelated error that happens to end the wait.
       expect(outcome).toBeInstanceOf(Error);
       expect((outcome as Error).name).toBe('TimeoutError');
+      // wall-clock bound: the 200 ms timeout must cut an endpoint that never answers.
       expect(Date.now() - started).toBeLessThan(3_000);
     } finally {
       await black.close();
@@ -98,6 +99,7 @@ describe('exportRunToOtlp against an endpoint that never answers', () => {
       expect(outcome).not.toBe('HUNG');
       expect((outcome as Error).name).toBe('TimeoutError');
       expect(elapsed, 'the second attempt was aborted by the first attempt\'s signal').toBeGreaterThanOrEqual(400);
+      // wall-clock bound: two attempts of 200 ms each are cut, not left to hang.
       expect(elapsed).toBeLessThan(5_000);
     } finally {
       await black.close();
