@@ -16,6 +16,7 @@
 // slice: the caller's lock row; THE EXECUTOR'S RECORD OUTLIVES THE ENDING attaches there).
 import { FinalEventTakenError, appendRunEventIn, firstWinsInsert, lockedRead } from '../sql-helpers.js';
 import type { Row, SqlDialect, SqlEngine, SqlTx } from '../sql-dialect/dialect.js';
+import { later } from '../sql-dialect/dialect.js';
 import { STORE_NOW, displayMillis, type ExactTime } from '../time.js';
 import { moveRunCountIn, recordRunChangeIn, takeHoldIn } from '../admission/sql.js';
 import { DELEGATED, deriveStatus } from '../admission/rules.js';
@@ -152,7 +153,7 @@ export async function writeOutcomeIn(
 export async function endingLevel1In(tx: SqlTx, orgId: string, runId: string, lockToken?: string): Promise<void> {
   tx.locks.note('run_holds', [orgId, runId, 'lock', ''], 'exclusive');
   const byToken = lockToken === undefined ? '' : ' AND token = $3';
-  await tx.query(`DELETE FROM ${tx.dialect.table('run_holds')} WHERE org_id = $1 AND run_id = $2 AND kind = 'lock' AND holder_slot = ''${byToken}`, lockToken === undefined ? [orgId, runId] : [orgId, runId, lockToken]);
+  await later(tx, tx.query(`DELETE FROM ${tx.dialect.table('run_holds')} WHERE org_id = $1 AND run_id = $2 AND kind = 'lock' AND holder_slot = ''${byToken}`, lockToken === undefined ? [orgId, runId] : [orgId, runId, lockToken]), { rows: 'any' }); // a run taken without a lock has none
 }
 
 // ── the counters ──────────────────────────────────────────────────────────────────────────────────
@@ -166,7 +167,7 @@ async function addToRunIn(tx: SqlTx, orgId: string, runId: string, s: { input: n
   ];
   const params: unknown[] = [orgId, runId, d.bindInt(s.input), d.bindInt(s.output), d.bindInt(s.total), d.bindMoney(s.cost)];
   if (extra.nextOrd !== undefined) params.push(d.bindInt(extra.nextOrd));
-  await tx.query(`UPDATE ${d.table('runs')} SET ${sets.join(', ')} WHERE org_id = $1 AND run_id = $2`, params);
+  await later(tx, tx.query(`UPDATE ${d.table('runs')} SET ${sets.join(', ')} WHERE org_id = $1 AND run_id = $2`, params), { rows: 1 });
 }
 
 /** The request's totals moved by a spend (every run of the request, the root included, §4.4). */
@@ -174,7 +175,8 @@ async function addToRequestIn(tx: SqlTx, orgId: string, root: string, total: num
   if (total === 0 && cost === '0.000000000') return;
   const d = tx.dialect;
   tx.locks.note('request_totals', [orgId, root], 'exclusive');
-  await tx.query(`UPDATE ${d.table('request_totals')} SET total_tokens = total_tokens + $1, cost_usd = cost_usd + ${d.moneyBind('$2')} WHERE org_id = $3 AND request_root_id = $4`, [d.bindInt(total), d.bindMoney(cost), orgId, root]);
+  // None when the request's root run was deleted under a run of it: its totals went with it.
+  await later(tx, tx.query(`UPDATE ${d.table('request_totals')} SET total_tokens = total_tokens + $1, cost_usd = cost_usd + ${d.moneyBind('$2')} WHERE org_id = $3 AND request_root_id = $4`, [d.bindInt(total), d.bindMoney(cost), orgId, root]), { rows: 'any' });
 }
 
 const ZERO = { input: 0, output: 0, total: 0, cost: '0.000000000' as Money };
@@ -312,8 +314,10 @@ export function sqlSteps(engine: SqlEngine, _keys: KeyRing): StepsImpl {
       const overOwnCopy = row.record !== undefined && row.partial && row.answeredHoldId === p.holdId;
       if (row.record === undefined || overOwnCopy) {
         const ord = row.ord ?? run.nextOrd + 1;
+        // The answer SETTLES this attempt's own claim with it (the row is locked): a claim taken over is the taker's.
+        const settles = row.holdId === p.holdId && row.state === 'running' ? `, state = 'succeeded'` : '';
         const u = await q.query(
-          `UPDATE ${t('steps')} SET payload = $4, partial = ${d.boolParam('$5')}, answered_hold_id = $6, seq = $7, ord = $8 WHERE ${WHERE_STEP} AND (payload IS NULL OR (partial = ${d.boolParam('$9')} AND answered_hold_id = $6))`,
+          `UPDATE ${t('steps')} SET payload = $4, partial = ${d.boolParam('$5')}, answered_hold_id = $6, seq = $7, ord = $8${settles} WHERE ${WHERE_STEP} AND (payload IS NULL OR (partial = ${d.boolParam('$9')} AND answered_hold_id = $6))`,
           [orgId, p.runId, modelStepKey(p.step), payloadText(p.record), d.bindBool(false), p.holdId, d.bindInt(p.step), d.bindInt(ord), d.bindBool(true)],
         );
         if (u.rowCount === 1) {
