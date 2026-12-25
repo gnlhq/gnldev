@@ -136,6 +136,12 @@ export async function endedCallIn(tx: SqlTx, keys: KeyRing, orgId: string, i: En
   return { outcome: i.verdict.ran ? 'ran' : 'not-run' };
 }
 
+/** The run's outcome questions whose decision is recorded and not applied yet (`appliedOutcomesIn` applies them). */
+export async function decidedOutcomesIn(tx: SqlTx, orgId: string, runId: string): Promise<Row[]> {
+  const d = tx.dialect;
+  return (await tx.query(`SELECT call_id, call_address_hash, question_no, answer_decision, answered_by, ${d.jsonRead('answer')} FROM ${d.table('questions')} WHERE org_id = $1 AND run_id = $2 AND ${d.id('kind')} = 'outcome' AND status = 'answered' ORDER BY call_id`, [orgId, runId])).rows;
+}
+
 /**
  * THE ENDING PACKAGE, level 2: AN OUTCOME DECISION ALREADY RECORDED (ruling Y7, B5), after the run's row lock and the
  * voids, before the recount. An outcome question in `answered` whose call-mode call is `suspended` is applied as the
@@ -144,14 +150,13 @@ export async function endedCallIn(tx: SqlTx, keys: KeyRing, orgId: string, i: En
  * call's side rows given back); its question `closed`. A call whose body still runs (its holder renewed within its
  * TTL) is left to its body, and its question goes back `answered → pending` with its decision cleared (NR9, PF11).
  */
-export async function appliedOutcomesIn(tx: SqlTx, keys: KeyRing, orgId: string, runId: string, sides: Readonly<Record<string, readonly SideKey[]>>): Promise<{ applied: string[]; reasked: string[] }> {
+export async function appliedOutcomesIn(tx: SqlTx, keys: KeyRing, orgId: string, runId: string, sides: Readonly<Record<string, readonly SideKey[]>>, decided: readonly Row[]): Promise<{ applied: string[]; reasked: string[] }> {
   const d = tx.dialect;
   const t = (s: string) => d.table(s);
-  const qs = await tx.query(`SELECT call_id, call_address_hash, question_no, answer_decision, answered_by, ${d.jsonRead('answer')} FROM ${t('questions')} WHERE org_id = $1 AND run_id = $2 AND ${d.id('kind')} = 'outcome' AND status = 'answered' ORDER BY call_id`, [orgId, runId]);
   const out = { applied: [] as string[], reasked: [] as string[] };
-  if (!qs.rows.length) return out;
+  if (!decided.length) return out;
   const run = (await outcomeRunIn(tx, orgId, runId, true))!;
-  for (const x of qs.rows) {
+  for (const x of decided) {
     const toolCallId = d.readText(x.call_id)!;
     const c = await tx.query(`SELECT call_id FROM ${t('tool_calls')} WHERE org_id = $1 AND run_id = $2 AND tool_call_id = $3`, [orgId, runId, toolCallId]);
     const callId = c.rows[0] ? d.readText(c.rows[0].call_id)! : undefined;
