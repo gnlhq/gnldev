@@ -114,12 +114,10 @@ describe.each(STORES)('an answer meeting its run\'s execution in the same proces
     // A reader that follows the run, up to its first pause, attached to the execution the sweep began.
     const seen: any[] = [];
     const follower = (async () => { for await (const ev of w.runs.follow({ runId: w.runId, untilPause: true })) seen.push(ev); })();
-    const t0 = Date.now();
     const started = await w.runs.start({ runId: w.runId, launch: w.approve([w.idOf('ship')]), resumeIntent: true });
-    // `start` returned while the sweep's execution is still held at the gate: it never waited for it.
+    // `start` returned while the sweep's execution is still held at the gate: it never waited for it (it would hang here).
     expect(started.state, 'attached to the execution that is running').toBe('attached');
     expect(w.log.started, 'nothing else started yet: the answer is queued behind the held execution').toEqual([]);
-    expect(Date.now() - t0, 'it returned promptly').toBeLessThan(5_000);
     w.gate();
     await swept; await follower;
     await vi.waitFor(async () => { if ((await readRunOutcome(w.journal, w.runId))?.status !== 'completed') throw new Error('not completed'); }, { timeout: 15_000 });

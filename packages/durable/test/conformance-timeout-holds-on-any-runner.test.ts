@@ -49,6 +49,7 @@ it('a runner that ignores a third argument to `it` (node:test, mocha) still has 
     new Promise<string>((r) => setTimeout(() => r('still running after 5 s'), 5_000)),
   ]);
   expect(outcome).toMatch(/^failed: .*200 ms/);
+  // wall-clock bound: the 200 ms `timeout` must cut a scenario that hangs.
   expect(Date.now() - t0).toBeLessThan(2_000);
 }, 10_000);
 
