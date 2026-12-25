@@ -108,6 +108,7 @@ describe.skipIf(!PG_URL)('a live process whose liveness session is cut', () => {
     expect(await charge(tool, B.runs, runId)).toEqual({ chargeId: 'ch_2' });
     const took = performance.now() - t0;
     expect(took, 'taken over only after the grace').toBeGreaterThanOrEqual(grace - 50);
+    // wall-clock bound: the takeover comes when the grace ends, not at some longer lease.
     expect(took, 'and not much later').toBeLessThan(grace + 3_000);
   }, 60_000);
 });
