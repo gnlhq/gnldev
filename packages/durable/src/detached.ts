@@ -302,6 +302,18 @@ const EXEC_PARK_WAIT = 'exec-park';
 /** How long a start with no row yet holds its run id (a `lease` hold) while its launch's admission bears the row. */
 const START_GUARD_MS = 60_000;
 
+/** The wait for a run's row another transaction holds (`skipped`): 5 ms doubling to 100 ms a call, RunBusyError past ENDING_SETTLE_MS. */
+function waitForLockedRow(runId: string, retry: string): () => Promise<void> {
+  let until: number | undefined;
+  let wait = 5;
+  return async () => {
+    until ??= Date.now() + ENDING_SETTLE_MS;
+    if (Date.now() >= until) throw new RunBusyError(`@gnldev/durable: run '${runId}' is held by another transaction and was not given free in time — retry ${retry} shortly`);
+    await new Promise((r) => setTimeout(r, wait));
+    wait = Math.min(wait * 2, 100);
+  };
+}
+
 /** How often (at most) an executor reads its run's erasure fence before an append. */
 const FENCE_EVERY_MS = 250;
 
@@ -480,14 +492,7 @@ export class DetachedRuns {
     // the start waits for it (5 ms doubling to 100 ms, as `recordMoves`) and reads it again. Before, eight such rounds
     // passed in milliseconds and the start fell through to the log read from 0: an answer read the earlier question
     // again and was dropped. Past ENDING_SETTLE_MS the request is refused as busy (retried, never dropped).
-    let lockedUntil: number | undefined;
-    let lockedWait = 5;
-    const rowFree = async (): Promise<void> => {
-      lockedUntil ??= Date.now() + ENDING_SETTLE_MS;
-      if (Date.now() >= lockedUntil) throw new RunBusyError(`@gnldev/durable: run '${req.runId}' is held by another transaction and was not given free in time — retry ${req.resumeIntent ? 'the answer' : 'the call'} shortly`);
-      await new Promise((r) => setTimeout(r, lockedWait));
-      lockedWait = Math.min(lockedWait * 2, 100);
-    };
+    const rowFree = waitForLockedRow(req.runId, req.resumeIntent ? 'the answer' : 'the call');
     for (let round = 0; round < 8; round++) {
       const row = await readExec(runJournal, req.runId);
       if (row === undefined || row.execStatus === null) {
@@ -1007,10 +1012,20 @@ export class DetachedRuns {
       if (opts.guard !== undefined) {
         // THE START'S RECORD, now that the launch's admission has born the row: written on it, or this execution
         // stops (another start recorded itself first) before its stream is read.
-        const row = await readExec(journal, rec.runId);
-        const t = row && row.execStatus === null
-          ? await s.store.steps.takeOver({ ...s.at, runId: rec.runId, seenEpoch: row.attemptEpoch, from: { none: true }, holder: { processId: this.liveness.id, holdId: rec.hold! } })
-          : undefined;
+        // A row locked this moment (`skipped`) is not another start's: the launched run's own step write may hold it. Taken
+        // for lost, the run was left `running` with nobody executing it and its readers were told an empty end.
+        const rowFree = waitForLockedRow(rec.runId, 'the call');
+        const record = async () => {
+          for (;;) {
+            const row = await readExec(journal, rec.runId);
+            const t = row && row.execStatus === null
+              ? await s.store.steps.takeOver({ ...s.at, runId: rec.runId, seenEpoch: row.attemptEpoch, from: { none: true }, holder: { processId: this.liveness.id, holdId: rec.hold! } })
+              : undefined;
+            if (t?.outcome !== 'skipped') return { row, t };
+            try { await rowFree(); } catch (e) { grant.revoke('lease-lost', `run '${rec.runId}' could not be recorded as executing here`); throw e; }
+          }
+        };
+        const { row, t } = await record();
         await unguard();
         if (t?.outcome !== 'taken') {
           if (row !== undefined) { grant.revoke('lease-lost', `run '${rec.runId}' is executed by another process`); settled(); ended(Promise.resolve()); return; }

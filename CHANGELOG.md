@@ -9,6 +9,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+**On Postgres a message waits for the database about half as often.** Measured with one client, the statements a plain
+answer waits for one after another went from 94 to 45, and from 150 to 86 with one tool call. With the database 22.6 ms
+away a plain answer went from 2187 ms to 1098 ms, and one with a tool call from 3445 ms to 2063 ms (medians, the model's
+own time excluded). A statement whose answer the next one does not need is sent without waiting for it, and every answer
+is read before the transaction commits: a statement that failed, or changed another number of rows than it states, rolls
+the whole transaction back. A message alone holds one pooled connection at a
+time, where it held up to two; sixty at once on a pool of ten took 946 ms instead of 1240 ms. The counts are the same through PgBouncer in transaction mode, where the process liveness
+still needs a direct URL. MySQL, MariaDB, MongoDB and SQLite do not send ahead; no timing was measured there.
+
+**A run started through `DetachedRuns` is no longer left without an executor.** A start with no `admit` records itself on
+the run's row after its launch wrote that row. On Postgres, MySQL and MariaDB, when another transaction held the row at that
+moment (the run's own first step could), the start took the run for another process's: the run stayed `running` with
+nobody executing it, and its reader got an empty end. The start now waits for the row, and past 5 s the call is refused
+with `RunBusyError`.
+
 ---
 
 ## [0.19.0] — 2026-12-22

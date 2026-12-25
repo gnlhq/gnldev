@@ -95,3 +95,45 @@ describe('an answer meeting a locked run row', () => {
     expect(w.body.n, 'the retried yes ran the body once').toBe(1);
   }, 30_000);
 });
+
+// A start with no `admit` writes its record only after its launch has born the row, while the launched run's own first step
+// may hold that row. A `skipped` there was read as "another start was first": the run stayed `running` with no executor.
+describe('a new run whose row is locked when its start is recorded', () => {
+  const fresh = async (skip: () => boolean) => {
+    const storage = new SqliteStorage(':memory:');
+    const journal: any = storage.runs;
+    const runId = 'r-locked-birth';
+    const answers: any = { ...model, doStream: async () => model.doStream({ prompt: [{ role: 'tool' }] }) };
+    const launch = (signal: AbortSignal) => streamDurable({ journal, runId, model: answers, prompt: 'p', caller: STAFF, abortSignal: signal } as any);
+    const runs = new DetachedRuns({ journal, liveness: inMemoryLiveness('one'), sweepMs: 0, coalesceMs: 5, resume: () => launch });
+    cleanup.push(async () => { await runs.close(); await storage.close(); });
+    const store = (await scopeOf(journal, 'locked-row-test')).store;
+    const real = store.steps.takeOver.bind(store.steps);
+    const met = { skipped: 0 };
+    vi.spyOn(store.steps, 'takeOver').mockImplementation(async (q: any) => {
+      if ((q.from as any)?.none && skip()) { met.skipped++; return { outcome: 'skipped' } as any; }
+      return real(q);
+    });
+    return { runs, journal, runId, met, start: () => runs.start({ runId, launch }) };
+  };
+
+  it('transient lock: the start waits for it, the run is executed here and its reader gets the whole answer', async () => {
+    let n = 0;
+    const w = await fresh(() => n++ < 3);
+    expect((await w.start()).state).toBe('started');
+    expect(w.met.skipped, 'the lock was met').toBe(3);
+    const evs: any[] = [];
+    for await (const ev of w.runs.follow({ runId: w.runId })) evs.push(ev);
+    expect(evs.filter((e) => e.kind === 'text').map((e) => e.data.text).join('')).toBe('done');
+    expect(evs.at(-1)).toMatchObject({ kind: 'status', data: { state: 'completed' } });
+  }, 30_000);
+
+  it('a lock that does not go away: the caller is told RunBusyError, never `started`; the same start afterwards completes', async () => {
+    let locked = true;
+    const w = await fresh(() => locked);
+    await expect(w.start()).rejects.toBeInstanceOf(RunBusyError);
+    locked = false;
+    await w.start();
+    await vi.waitFor(async () => { if ((await readRunOutcome(w.journal, w.runId))?.status !== 'completed') throw new Error('not completed'); }, { timeout: 15_000 });
+  }, 30_000);
+});
