@@ -26,6 +26,7 @@ describe('COST — building is linear in the step count', () => {
     for (const s of steps) wf = wf.then(s);
     const ms = performance.now() - t0;
     expect(wf.build()).toHaveLength(3000);
+    // wall-clock bound: the cost class of building 3000 steps; the quadratic build took minutes.
     expect(ms).toBeLessThan(1000);
   });
 

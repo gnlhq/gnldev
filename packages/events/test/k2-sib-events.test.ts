@@ -22,13 +22,9 @@ describe('K2 siblings: event consumer hold', () => {
         signal?.addEventListener('abort', () => { clearTimeout(t); reasons.push(String(signal.reason?.message ?? signal.reason)); rej(signal.reason); }, { once: true });
       });
     }, { name: 'A', maxAttempts: 5, retryDelayMs: 0, leaseMs: 60, maxHoldMs: 150 });
-    const t0 = Date.now();
     await c.poll();
-    const ms = Date.now() - t0;
-    console.log('[K2-E1]', JSON.stringify({ ms, reasons }));
-    expect(reasons).toHaveLength(1);
+    expect(reasons, 'told while it was still working: its own 2 s end clears nothing here').toHaveLength(1);
     expect(reasons[0]).toMatch(/hold|time/i);
-    expect(ms).toBeLessThan(1_500);
   });
 
   it('E2 the hold taken from under the handler: its signal aborts with a lease reason', async () => {

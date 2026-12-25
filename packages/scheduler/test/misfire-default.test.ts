@@ -52,13 +52,13 @@ function fresh() {
 }
 
 /** A trigger as 0.16 wrote it: `misfire: 'skip'` on the definition whether the caller gave one or not, state stamped for it. */
-async function world(ids: string[], opts: { start?: number; stateless?: boolean; kept?: Record<string, unknown> } = {}) {
+async function world(ids: string[], opts: { start?: number; every?: number; stateless?: boolean; kept?: Record<string, unknown> } = {}) {
   const old = await legacy018();
   const sched = await old.load('scheduler');
   const start = opts.start ?? Date.now() - 5500;
   const path = await write018(async (j) => {
     for (const id of ids) {
-      await sched.scheduleWorkflow(j, { id, name: 'wf', every: 1000 }, start);
+      await sched.scheduleWorkflow(j, { id, name: 'wf', every: opts.every ?? 1000 }, start);
       expect(await j.get(`sched:state:${id}`), 'the 0.18 world holds the state').toBeDefined();
       const def = { ...(await j.get<Record<string, unknown>>(`sched:def:${id}`))!, misfire: 'skip' };
       const state = { ...(await j.get<Record<string, unknown>>(`sched:state:${id}`))!, of: old.durable.argsHash(def) };
@@ -140,26 +140,17 @@ describe('a trigger 0.16 stored as "skip"', () => {
   });
 
   it('after the upgrade the poller does not fail it: it fires like the default (the latest missed occurrence), for its own slot', async () => {
-    const w = await upgraded(['a']);
+    // The poller reads the store's clock, so the test cannot name the poll's time. Hourly, started 5.5 hours ago: five
+    // occurrences are due and the next is half an hour away, so no slot comes due while the test runs, however slow it is.
+    const hour = 3_600_000;
+    const w = await upgraded(['a'], { every: hour, start: Date.now() - 5.5 * hour });
     const { slots, runner } = recorder();
-    const from = Date.now();
     await drain(w.j, runner);
-    const to = Date.now();
-    // Under load the drain can run past a slot boundary and fire the next occurrence, which came due while it was
-    // draining. The missed occurrences are the slots already due at `from`: exactly one of them fires (the latest).
-    const missed = slots.filter((s) => s <= from);
-    expect(missed).toHaveLength(1);
-    const slot = missed[0]!;
-    expect(slots[0], 'the missed occurrence fires first').toBe(slot);
-    for (const s of slots) expect((s - w.start) % 1000, 'a slot of its own calendar').toBe(0);
-    expect(slots[slots.length - 1]!).toBeLessThanOrEqual(to);
-    expect(slot + 1000, 'the latest occurrence that was due, not an older one').toBeGreaterThan(from);
-    // Any slot after the missed one is a later calendar occurrence, fired once and in order.
-    slots.slice(1).forEach((s, i) => expect(s).toBe(slot + 1000 * (i + 1)));
+    expect(slots, 'one fire, for the latest missed occurrence, on its own slot').toEqual([w.start + 5 * hour]);
     const [info] = await listTriggers(w.j);
     expect(info!.status).toBe('pending');
     expect(info!.misfire).toBe('latest');
-    expect(info!.nextRunAt).toBe(slots[slots.length - 1]! + 1000);
+    expect(info!.nextRunAt).toBe(w.start + 6 * hour);
   });
 });
 
