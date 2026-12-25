@@ -293,9 +293,9 @@ for (const [name, make] of BACKENDS) {
       expect(children).toHaveLength(3);
       // Store units (0.18 counted a `gnl_runs` row's writes by trigger: 15 per child, 2 + 2 + 2 * 3 + 3 on the parent). MEASURED on
       // this tree, the store's write statements naming each run (its `runs`, `run_details`, `run_changes`, `run_events`, `steps`
-      // and tool-call rows): each child alike, and the parent's own.
+      // and tool-call rows): each child alike, and the parent's own. A hold is one insert (its life written with it).
       const counted = { children: children.map((c) => storeWrites.of(c)), parent: storeWrites.of('fan') };
-      expect(counted, `store writes by statement: ${JSON.stringify(storeWrites.detail)}`).toEqual({ children: [37, 37, 37], parent: 59 });
+      expect(counted, `store writes by statement: ${JSON.stringify(storeWrites.detail)}`).toEqual({ children: [36, 36, 36], parent: 58 });
     });
 
     it('E3: concurrent answers of one model step count it once — the step\'s row is the lock', async () => {
