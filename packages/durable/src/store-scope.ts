@@ -49,6 +49,12 @@ export async function sameStoreScope(a: unknown, b: unknown, where: string): Pro
   return org(writeOrg(pa.restriction)) === org(writeOrg(pb.restriction)) && hasPerson(pa.restriction) === hasPerson(pb.restriction);
 }
 
+/** The organization a scope writes in: a bound port's own (its `at` names none), `''` for the root. */
+export function orgOfScope(s: StoreScope): string {
+  const w = writeOrg(portOfGiven(s.at.via, 'orgOfScope').restriction);
+  return w.kind === 'bound' ? w.orgId : '';
+}
+
 const memoryReady = new WeakMap<Store, Promise<unknown>>();
 /**
  * `scopeOf` for a call into the conversation tables (`messages`, `message_batches`, …): the store's `memory` package is
