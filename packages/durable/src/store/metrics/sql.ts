@@ -6,6 +6,7 @@
 // the run's row `FOR UPDATE`: the run's `counted_*` marks moved up to its counters, then `org_usage`, then the
 // `daily_stats` rows in ascending `(agent, day, shard)`. `org_run_counts` and `run_changes` follow, the ending's own.
 import type { SqlDialect, SqlEngine, SqlTx } from '../sql-dialect/dialect.js';
+import { later } from '../sql-dialect/dialect.js';
 import { displayMillis } from '../time.js';
 import { payloadOf, nanoToMoney, type Money } from '../values.js';
 import type { KeyRing } from '../keys.js';
@@ -27,7 +28,7 @@ function addUpsert(d: SqlDialect, table: string, key: readonly string[], cols: r
 const STATS_COLS = [...STATS_INT_COLS, 'cost_usd'] as const;
 
 /** The run's row as its ending reads it (already `FOR UPDATE`: a plain read of the locked row), with its `input_at`. */
-async function countRowIn(tx: SqlTx, orgId: string, runId: string): Promise<CountRow | undefined> {
+export async function countRowIn(tx: SqlTx, orgId: string, runId: string): Promise<CountRow | undefined> {
   const d = tx.dialect;
   const r = await tx.query(
     `SELECT r.${d.id('kind')} AS ${d.id('kind')}, r.entity_name, ${d.exactTimeRead('r.ended_at')} AS ended_at, ${d.exactTimeRead('x.input_at')} AS input_at, r.input_tokens, r.output_tokens, r.total_tokens, r.cost_usd, r.model_steps, r.tool_calls, `
@@ -56,26 +57,26 @@ async function countRowIn(tx: SqlTx, orgId: string, runId: string): Promise<Coun
  * differences (`runs + 1` only while `counted_once` was false); (3) the `daily_stats` rows of `endingCount`, each one
  * upsert, in ascending `(agent, day, shard)`. Returns what it wrote (the tests read it).
  */
-export async function countEndingIn(tx: SqlTx, orgId: string, runId: string, outcome: CountedOutcome, spentAtMs?: number): Promise<EndingCount | undefined> {
+export async function countEndingIn(tx: SqlTx, orgId: string, runId: string, outcome: CountedOutcome, spentAtMs?: number, read?: CountRow): Promise<EndingCount | undefined> {
   const d = tx.dialect;
-  const row = await countRowIn(tx, orgId, runId);
+  const row = read ?? await countRowIn(tx, orgId, runId);
   if (!row) return undefined;
   const c = endingCount(row, outcome, metricShard(runId), spentAtMs);
-  await tx.query(
+  await later(tx, tx.query(
     `UPDATE ${d.table('runs')} SET counted_input_tokens = input_tokens, counted_output_tokens = output_tokens, counted_total_tokens = total_tokens, counted_cost_usd = cost_usd, `
     + `counted_model_steps = model_steps, counted_tool_calls = tool_calls, counted_once = ${d.boolParam('$3')}, counted_outcome = $4, counted_day = $5, counted_agent = $6 WHERE org_id = $1 AND run_id = $2`,
     [orgId, runId, d.bindBool(true), c.marks.countedOutcome, c.marks.countedDay, c.marks.countedAgent],
-  );
+  ), { rows: 1 });
   const u = c.usage;
   if (u.runs !== 0 || u.input !== 0 || u.output !== 0 || u.total !== 0 || u.cost !== '0.000000000') {
     tx.locks.note('org_usage', [orgId], 'exclusive');
-    await tx.query(addUpsert(d, 'org_usage', ['org_id'], ['runs', 'input_tokens', 'output_tokens', 'total_tokens', 'cost_usd'], ['cost_usd']),
-      [orgId, d.bindInt(u.runs), d.bindInt(u.input), d.bindInt(u.output), d.bindInt(u.total), d.bindMoney(u.cost)]);
+    await later(tx, tx.query(addUpsert(d, 'org_usage', ['org_id'], ['runs', 'input_tokens', 'output_tokens', 'total_tokens', 'cost_usd'], ['cost_usd']),
+      [orgId, d.bindInt(u.runs), d.bindInt(u.input), d.bindInt(u.output), d.bindInt(u.total), d.bindMoney(u.cost)]), { rows: 'any' }); // an upsert: MySQL counts an updated row as 2
   }
   const sql = addUpsert(d, 'daily_stats', ['org_id', 'agent', 'day', 'shard'], STATS_COLS, ['cost_usd']);
   for (const s of c.stats) {
     tx.locks.note('daily_stats', [orgId, s.agent, s.day, s.shard], 'exclusive');
-    await tx.query(sql, [orgId, s.agent, s.day, d.bindInt(s.shard), ...STATS_INT_COLS.map((k) => d.bindInt(s.delta[k])), d.bindMoney(nanoToMoney(s.delta.cost_nano))]);
+    await later(tx, tx.query(sql, [orgId, s.agent, s.day, d.bindInt(s.shard), ...STATS_INT_COLS.map((k) => d.bindInt(s.delta[k])), d.bindMoney(nanoToMoney(s.delta.cost_nano))]), { rows: 'any' });
   }
   return c;
 }
