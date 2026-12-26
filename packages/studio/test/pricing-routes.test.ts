@@ -196,9 +196,16 @@ describe('the pricing.update audit record', () => {
     call(app as never, '/pricing', {
       method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
     });
-  // The audit trail is the store's audit table: read it there, oldest first (the store answers newest first).
+  // The audit trail is the store's audit table. Two records written in one millisecond have NO fixed order in it (the store orders by
+  // time, then by a random id), so a record is never found by its place: it is found by what it holds, below.
   const details = async (journal: InMemoryJournal) =>
-    (await readAuditPage(journal, { limit: 100, action: 'pricing.update' })).items.map((r) => r.detail as any).reverse();
+    (await readAuditPage(journal, { limit: 100, action: 'pricing.update' })).items.map((r) => r.detail as any);
+  /** The one record that holds what the test means; the test fails (not picks another) when none, or more than one, does. */
+  const theRecord = async (journal: InMemoryJournal, what: string, holds: (d: any) => boolean) => {
+    const found = (await details(journal)).filter(holds);
+    expect(found, `exactly one record ${what}`).toHaveLength(1);
+    return found[0]!;
+  };
 
   it('records the value a price moved FROM and TO', async () => {
     const journal = new InMemoryJournal();
@@ -207,7 +214,8 @@ describe('the pricing.update audit record', () => {
     await put(app, { models: { 'gpt-4o': { inputPer1M: 2.5, outputPer1M: 10 } } });
     await put(app, { models: { 'gpt-4o': { inputPer1M: 0.0001, outputPer1M: 0.0001 } } });
 
-    const [first, second] = await details(journal);
+    const first = await theRecord(journal, 'of the first write (the price came from nothing)', (d) => d.changes.some((c: any) => c.model === 'gpt-4o' && c.from === null));
+    const second = await theRecord(journal, 'of the second write (the price moved from a value)', (d) => d.changes.some((c: any) => c.model === 'gpt-4o' && c.from !== null));
     expect(first.changes, 'a first write recorded no value').toEqual([
       { model: 'gpt-4o', from: null, to: { inputPer1M: 2.5, outputPer1M: 10 } },
     ]);
@@ -224,7 +232,8 @@ describe('the pricing.update audit record', () => {
     await put(app, { models: { 'gpt-4o': { inputPer1M: 2.5, outputPer1M: 10 } } });
     await put(app, { replace: true, models: { 'other/m': { inputPer1M: 1, outputPer1M: 1 } } });
 
-    const last = (await details(journal)).at(-1)!;
+    // The record of the `replace` write is the one that says so; a record that did not hold the removal fails here, not a lucky other one.
+    const last = await theRecord(journal, 'of the replace write', (d) => d.replace === true);
     expect(last.changes).toContainEqual({ model: 'gpt-4o', from: { inputPer1M: 2.5, outputPer1M: 10 }, to: null });
   });
 
@@ -238,7 +247,8 @@ describe('the pricing.update audit record', () => {
     await put(app, { models });
     await put(app, { models: { ...models, 'x/y': { inputPer1M: 2, outputPer1M: 1 } } });
 
-    const last = (await details(journal)).at(-1)!;
+    // The second write is the record in which x/y moved from a value; the first write's record (x/y from nothing) is another.
+    const last = await theRecord(journal, 'of the second write (x/y moved from a value)', (d) => d.changes.some((c: any) => c.model === 'x/y' && c.from !== null));
     expect(last.changes.map((c: { model: string }) => c.model), 'an unchanged model was logged as a change').toEqual(['x/y']);
   });
 
@@ -252,7 +262,7 @@ describe('the pricing.update audit record', () => {
     for (let i = 0; i < 60; i++) many[`m${i}`] = { inputPer1M: i, outputPer1M: i };
 
     await put(app, { models: many });
-    const last = (await details(journal)).at(-1)!;
+    const last = await theRecord(journal, 'of the one write', () => true);
     expect(last.changed, 'the true size was lost').toBe(60);
     expect(last.changes).toHaveLength(50);
     expect(last.changesTruncated).toBe(true);
