@@ -297,6 +297,7 @@ describe.skipIf(!PG_BASE)('a run parked on an outcome question costs nothing whi
     const idleMs = Date.now() - t;
     console.info(`SIGTERM to exit: idle process ${idleMs} ms, process holding ${drainRigParked} parked runs ${parkedDrainMs} ms (signalled while the executor was asking about one: ${askedWhileSignalled})`);
     expect(drainRigParked, 'setup: parked runs in the drain rig').toBe(N);
+    // wall-clock bound: compared with an idle process on the same machine; a drain that waits on parked runs lasts to its deadline.
     expect(parkedDrainMs, `the process holding ${N} parked runs took ${parkedDrainMs} ms to drain, the idle one ${idleMs} ms: the drain waits on runs that only wait for a person`).toBeLessThanOrEqual(idleMs + DRAIN_EXTRA_MS);
   }, 120_000);
 });

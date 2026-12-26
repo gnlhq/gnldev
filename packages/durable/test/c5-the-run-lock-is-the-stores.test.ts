@@ -233,8 +233,7 @@ describe('C5: a run\'s lock is the store\'s', () => {
       const t0 = Date.now();
       let taken = null as Awaited<ReturnType<typeof acquireRunLock>>;
       while (!taken && Date.now() - t0 < 90_000) { taken = await acquireRunLock(a, 'crash', 'parent', 60_000); if (!taken) await pause(250); }
-      expect(taken).not.toBeNull();
-      expect(Date.now() - t0).toBeLessThan(600_000); // long before the dead holder's life would have ended
+      expect(taken, "taken within the loop's 90 s: long before the dead holder's 600 s life would have ended").not.toBeNull();
       expect(await runLockRow(a, 'crash')).toMatchObject({ owner: 'parent', token: taken!.token });
       await taken!.release();
     }, leg.memory ? 'an in-memory database cannot be shared with another process' : false, 180_000);

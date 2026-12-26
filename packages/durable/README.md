@@ -1562,6 +1562,10 @@ const gnl = createGnl({ storage, agents });
   key longer than its column (3072 bytes for a journal key) is refused, never cut.
 - **Sessions run at READ COMMITTED** with strict SQL mode, set by the store on each connection it
   opens — also on a pool you pass in (`new MysqlStorage({ pool })`, a `mysql2/promise` pool).
+- **Several statements in one text:** the store opens its own pool with `multipleStatements`, so a message waits
+  for the server less often. Values are given to the driver separately and it escapes each one; the option does widen
+  what a SQL injection could do on such a connection. `?multipleStatements=false` in the connection string turns it
+  off; a pool you pass in is used this way only when you gave it the option.
 - **One clock:** `now()` is the server's `NOW(6)`.
 - **Process liveness** (`storage.processLiveness()`, or `mysqlLiveness({ connectionString })`): a
   named lock (`GET_LOCK`) held by one dedicated session. Lock names are server-wide, so each carries

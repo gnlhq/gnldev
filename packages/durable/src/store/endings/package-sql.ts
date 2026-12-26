@@ -10,6 +10,8 @@
 // ENDING'S COUNTS (metrics/sql.ts `countEndingIn`: the marks, `org_usage`, `daily_stats` in ascending order), the
 // run's status count (`org_run_counts`), and the feed's `run_changes` LAST.
 import type { Row, SqlTx } from '../sql-dialect/dialect.js';
+import { later } from '../sql-dialect/dialect.js';
+import { launchingHold } from '../launching.js';
 import { moveRunCountIn, recordRunChangeIn } from '../admission/sql.js';
 import { deriveStatus } from '../admission/rules.js';
 import type { RunStatus } from '../admission/types.js';
@@ -18,8 +20,8 @@ import { notRunSidesIn } from '../tool-calls/side-sql.js';
 import { inDoubt } from '../tool-calls/side-rules.js';
 import type { SideKey } from '../tool-calls/side-types.js';
 import type { KeyRing } from '../keys.js';
-import { countEndingIn } from '../metrics/sql.js';
-import { appliedOutcomesIn } from './outcome-sql.js';
+import { countEndingIn, countRowIn } from '../metrics/sql.js';
+import { appliedOutcomesIn, decidedOutcomesIn } from './outcome-sql.js';
 import type { CountedOutcome, EndingCount } from '../metrics/rules.js';
 import { outcomeErrorValue } from '../steps/rules.js';
 import { payloadText, payloadTextOrNull } from '../values.js';
@@ -59,20 +61,22 @@ interface VoidCall { callId: string; toolCallId: string; state: string; claimEpo
 export async function finalEndingIn(tx: SqlTx, keys: KeyRing, orgId: string, runId: string, sides: SidesByCall = {}): Promise<FinalEndingReport> {
   const d = tx.dialect;
   const t = (s: string) => d.table(s);
-  // (1) The approval-kind questions.
+  // THE THREE READS, sent together under the run's lock: none reads what a write below changes in its rows.
   tx.locks.note('questions', [orgId, runId], 'exclusive');
-  const q = await tx.query(`SELECT call_id FROM ${t('questions')} WHERE org_id = $1 AND run_id = $2 AND ${d.id('kind')} <> 'outcome' AND status IN ('pending', 'answered')`, [orgId, runId]);
+  const asked = tx.query(`SELECT call_id FROM ${t('questions')} WHERE org_id = $1 AND run_id = $2 AND ${d.id('kind')} <> 'outcome' AND status IN ('pending', 'answered')`, [orgId, runId]);
+  const open = tx.query(
+    `SELECT call_id, tool_call_id, state, claim_epoch, seat_state, request_root_id, side_effect, did_not_run, ${d.id('attempt')} FROM ${t('tool_calls')} `
+    + `WHERE org_id = $1 AND run_id = $2 AND source_scope_kind IS NULL AND (state = 'given_back' OR (state = 'running' AND holder_hold_id IS NULL) OR state = 'suspended') ORDER BY call_id`,
+    [orgId, runId],
+  );
+  const [q, c, decided] = await Promise.all([asked, open, decidedOutcomesIn(tx, orgId, runId)]);
+  // (1) The approval-kind questions.
   const voided = new Set(q.rows.map((x) => d.readText(x.call_id)!));
   const vq = voided.size === 0 ? 0 : (await tx.query(
     `UPDATE ${t('questions')} SET status = 'void', listed = ${d.boolParam('$3')} WHERE org_id = $1 AND run_id = $2 AND ${d.id('kind')} <> 'outcome' AND status IN ('pending', 'answered')`, [orgId, runId, d.bindBool(false)],
   )).rowCount;
   // (2) The calls it cancels: read under the row lock, each moved by the row as read.
   tx.locks.note('tool_calls', [orgId, runId], 'exclusive');
-  const c = await tx.query(
-    `SELECT call_id, tool_call_id, state, claim_epoch, seat_state, request_root_id, side_effect, did_not_run, ${d.id('attempt')} FROM ${t('tool_calls')} `
-    + `WHERE org_id = $1 AND run_id = $2 AND source_scope_kind IS NULL AND (state = 'given_back' OR (state = 'running' AND holder_hold_id IS NULL) OR state = 'suspended') ORDER BY call_id`,
-    [orgId, runId],
-  );
   const of = (x: Row): VoidCall => ({
     callId: d.readText(x.call_id)!, toolCallId: d.readText(x.tool_call_id)!, state: d.readText(x.state)!, claimEpoch: d.readInt(x.claim_epoch)!, seatState: d.readText(x.seat_state)!,
     root: d.readText(x.request_root_id)!, sideEffect: d.readBool(x.side_effect)!, didNotRun: d.readBool(x.did_not_run), attempt: d.readInt(x.attempt),
@@ -91,7 +95,7 @@ export async function finalEndingIn(tx: SqlTx, keys: KeyRing, orgId: string, run
     if (x.seatState === 'held') seatsBack.set(x.root, (seatsBack.get(x.root) ?? 0) + 1);
   }
   // (2') AN OUTCOME DECISION ALREADY RECORDED (Y7, B5): applied as an ended run's answer applies it, before the recount.
-  const applied = await appliedOutcomesIn(tx, keys, orgId, runId, sides);
+  const applied = await appliedOutcomesIn(tx, keys, orgId, runId, sides, decided);
   // (3) THE CLAIM RULE over the canceled calls' side rows (A4's not-run helper: the call will not run again).
   const released: string[] = [];
   for (const x of canceled) {
@@ -111,19 +115,21 @@ export async function finalEndingIn(tx: SqlTx, keys: KeyRing, orgId: string, run
   }
   // (5) The waits.
   tx.locks.note('run_waits', [orgId, runId], 'exclusive');
-  const w = await tx.query(`UPDATE ${t('run_waits')} SET state = 'canceled' WHERE org_id = $1 AND run_id = $2 AND state = 'waiting'`, [orgId, runId]);
+  const report = { canceledWaits: 0, suspended: 0 };
+  await later(tx, tx.query(`UPDATE ${t('run_waits')} SET state = 'canceled' WHERE org_id = $1 AND run_id = $2 AND state = 'waiting'`, [orgId, runId]), (w) => { report.canceledWaits = w.rowCount; });
   // (6) The run's row: the parked marks of a run no executor holds; the recount (a count by the run's key prefix, OM6),
   // its waiting children's part kept (admission/sql.ts `carryWaitIn`).
-  await tx.query(
+  await later(tx, tx.query(
     `UPDATE ${t('runs')} SET exec_status = CASE WHEN exec_status IN ('parked', 'released') THEN NULL ELSE exec_status END, awaits_next_at = NULL, `
     + `suspended_count = waiting_children + (SELECT COUNT(*) FROM ${t('tool_calls')} WHERE org_id = $1 AND run_id = $2 AND state = 'suspended'), last_activity_at = ${d.storeNow} WHERE org_id = $1 AND run_id = $2`,
     [orgId, runId],
-  );
-  const back = await tx.query(`SELECT suspended_count FROM ${t('runs')} WHERE org_id = $1 AND run_id = $2`, [orgId, runId]);
-  return {
-    voidedQuestions: vq, canceledCalls: canceled.map((x) => x.callId), releasedClaims: released, canceledWaits: w.rowCount, suspended: d.readInt(back.rows[0]!.suspended_count)!,
+  ), { rows: 1 });
+  // `suspended` and `canceledWaits` are the report's alone: filled in before the commit, no statement waits for them.
+  await later(tx, tx.query(`SELECT suspended_count FROM ${t('runs')} WHERE org_id = $1 AND run_id = $2`, [orgId, runId]), (r) => { report.suspended = d.readInt(r.rows[0]!.suspended_count)!; });
+  return Object.assign(report, {
+    voidedQuestions: vq, canceledCalls: canceled.map((x) => x.callId), releasedClaims: released,
     appliedOutcomes: applied.applied, reaskedOutcomes: applied.reasked,
-  };
+  });
 }
 
 /**
@@ -135,19 +141,24 @@ export async function finalEndingIn(tx: SqlTx, keys: KeyRing, orgId: string, run
  */
 export async function endingTailIn(tx: SqlTx, orgId: string, runId: string, outcome: CountedOutcome, from: RunStatus): Promise<{ owed: boolean; count: EndingCount | undefined }> {
   const d = tx.dialect;
+  // An ending recorded inside the start's own launch is not the execution's end (launching.ts).
+  const executing = `exec_status = 'running' AND (holder_hold_id IS NULL OR holder_hold_id <> $3)`;
   // MySQL assigns left to right: the columns that test `exec_status` are set before it.
-  await tx.query(
-    `UPDATE ${d.table('runs')} SET completion_owed_at = CASE WHEN exec_status = 'running' THEN ${d.storeNow} ELSE completion_owed_at END, `
-    + `exec_at = CASE WHEN exec_status = 'running' THEN ${d.storeNow} ELSE exec_at END, awaits_next_at = NULL, `
-    + `exec_status = CASE WHEN exec_status = 'running' THEN 'ending' ELSE exec_status END WHERE org_id = $1 AND run_id = $2`,
-    [orgId, runId],
-  );
-  const r = await tx.query(`SELECT exec_status, outcome, suspended_count, admitted_at FROM ${d.table('runs')} WHERE org_id = $1 AND run_id = $2`, [orgId, runId]);
+  await later(tx, tx.query(
+    `UPDATE ${d.table('runs')} SET completion_owed_at = CASE WHEN ${executing} THEN ${d.storeNow} ELSE completion_owed_at END, `
+    + `exec_at = CASE WHEN ${executing} THEN ${d.storeNow} ELSE exec_at END, awaits_next_at = NULL, `
+    + `exec_status = CASE WHEN ${executing} THEN 'ending' ELSE exec_status END WHERE org_id = $1 AND run_id = $2`,
+    [orgId, runId, launchingHold()],
+  ), { rows: 1 });
+  const [r, counted] = await Promise.all([
+    tx.query(`SELECT exec_status, outcome, suspended_count, admitted_at FROM ${d.table('runs')} WHERE org_id = $1 AND run_id = $2`, [orgId, runId]),
+    countRowIn(tx, orgId, runId),
+  ]);
   const x = r.rows[0]!;
   const to = deriveStatus(d.readText(x.outcome), d.readInt(x.suspended_count)!, x.admitted_at !== null && x.admitted_at !== undefined);
   // `listed` per LD8 (the run's own child rows, before the counter rows).
   if (from === 'suspended' && to !== 'suspended') await relistIn(tx, orgId, runId, false);
-  const count = await countEndingIn(tx, orgId, runId, outcome);
+  const count = await countEndingIn(tx, orgId, runId, outcome, undefined, counted);
   await moveRunCountIn(tx, orgId, runId, from, to);
   await recordRunChangeIn(tx, orgId, runId);
   return { owed: d.readText(x.exec_status) === 'ending', count };

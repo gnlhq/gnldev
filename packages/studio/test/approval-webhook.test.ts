@@ -109,6 +109,7 @@ describe('approval webhook notification', () => {
       expect((res as Response).status).toBe(200);
       // The inbox is still correct, not merely fast: abandoning the alert must not drop the items.
       expect((await (res as Response).json()).items).toHaveLength(1);
+      // wall-clock bound: the 150 ms webhook timeout must cut, and only the clock sees code that blocks the sentinel's loop.
       expect(Date.now() - started).toBeLessThan(3_000);
     } finally {
       await new Promise<void>((r) => black.close(() => r()));

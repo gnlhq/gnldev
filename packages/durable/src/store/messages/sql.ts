@@ -8,6 +8,7 @@
 // (§8b (b)): never `MAX(seq) + 1`, never reused.
 import { firstWinsInsert, lockedRead } from '../sql-helpers.js';
 import type { SqlEngine, SqlTx } from '../sql-dialect/dialect.js';
+import { later } from '../sql-dialect/dialect.js';
 import { STORE_NOW, displayMillis } from '../time.js';
 import { payloadOf, payloadOrAbsent, payloadText, payloadTextOrNull } from '../values.js';
 import { StoreValueError } from '../errors.js';
@@ -49,8 +50,11 @@ export async function appendHalfIn(tx: SqlTx, orgId: string, threadId: string, r
     seq_from: d.bindInt(n), seq_to: d.bindInt(n + k - 1), created_at: STORE_NOW,
   } });
   if (won === 'existed') {
-    const r = await tx.query(`SELECT seq_from, seq_to FROM ${d.table('message_batches')} WHERE org_id = $1 AND thread_id = $2 AND ${d.id('kind')} = 'turn' AND batch_key = $3`, [orgId, threadId, half.batchKey]);
-    return { stored: false, seqFrom: d.readInt(r.rows[0]!.seq_from)!, seqTo: d.readInt(r.rows[0]!.seq_to)! };
+    // Where it was stored is for the transaction's answer, not for its next statement: filled in before the commit.
+    const was = { stored: false, seqFrom: 0, seqTo: 0 };
+    await later(tx, tx.query(`SELECT seq_from, seq_to FROM ${d.table('message_batches')} WHERE org_id = $1 AND thread_id = $2 AND ${d.id('kind')} = 'turn' AND batch_key = $3`, [orgId, threadId, half.batchKey]),
+      (r) => { was.seqFrom = d.readInt(r.rows[0]!.seq_from)!; was.seqTo = d.readInt(r.rows[0]!.seq_to)!; });
+    return was;
   }
   await insertMessagesIn(tx, orgId, threadId, runId, half.messages, n);
   return { stored: true, seqFrom: n, seqTo: n + k - 1 };
@@ -62,10 +66,10 @@ export async function insertMessagesIn(tx: SqlTx, orgId: string, threadId: strin
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]!;
     tx.locks.note('messages', [orgId, threadId, n + i], 'exclusive');
-    await tx.query(
+    await later(tx, tx.query(
       `INSERT INTO ${d.table('messages')} (org_id, thread_id, seq, run_id, ${d.id('role')}, content, ${d.id('text')}, embedding, metadata, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, ${d.storeNow})`,
       [orgId, threadId, d.bindInt(n + i), runId, m.role, payloadText(m.content ?? null), m.text ?? null, jsonText(m.embedding), payloadTextOrNull(m.metadata ?? undefined)],
-    );
+    ), { rows: 1 });
   }
 }
 
@@ -83,9 +87,9 @@ export async function advanceThreadIn(tx: SqlTx, orgId: string, threadId: string
     params.push(JSON.stringify(next.hashes)); extra += `, taint_prov = $${params.length}`;
     params.push(d.bindBool(next.overflow)); extra += `, taint_prov_overflow = ${d.boolParam(`$${params.length}`)}`;
   }
-  const u = await tx.query(`UPDATE ${d.table('threads')} SET next_seq = $3, last_activity_at = ${d.storeNow}${extra} WHERE org_id = $1 AND thread_id = $2 AND state = 'live'`, params);
   // Under the lock of the thread's read this cannot match 0 rows; if it does, the whole transaction rolls back (C3).
-  if (u.rowCount !== 1) throw new TypeError('@gnldev/durable: the thread row changed under its lock');
+  await later(tx, tx.query(`UPDATE ${d.table('threads')} SET next_seq = $3, last_activity_at = ${d.storeNow}${extra} WHERE org_id = $1 AND thread_id = $2 AND state = 'live'`, params),
+    (u) => { if (u.rowCount !== 1) throw new TypeError('@gnldev/durable: the thread row changed under its lock'); });
 }
 
 /**

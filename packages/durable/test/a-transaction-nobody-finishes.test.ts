@@ -100,6 +100,7 @@ describe.skipIf(!URL_)('a transaction nobody is left to finish — mongo', () =>
       await killedInsideATransaction(url(), key);
       const t0 = Date.now();
       await memo(s, key, 'b2', { n: 2 });
+      // wall-clock bound: the dead holder is found out; waiting for the server to end its transaction takes a minute.
       expect(Date.now() - t0).toBeLessThan(15_000);
       expect(await memo(s, key, 'b2', 'not computed: the memo of this basis is stored')).toEqual({ n: 2 });
     }, 90_000);
