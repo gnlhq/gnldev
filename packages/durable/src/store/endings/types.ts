@@ -94,14 +94,23 @@ export interface ParkEndingInput extends Scoped { readonly runId: string; readon
 /** An owed ending, as the pass reads it by `(org_id, completion_owed_at)`. */
 export interface OwedEnding { readonly orgId: string; readonly runId: string; readonly attemptEpoch: number; readonly holderProcessId: string | null; readonly owedAtMs: number }
 
-/** THE PASS THAT TAKES AN ENDING OVER: a row in `ending` whose holder is not alive (the caller's liveness judged it). */
+/**
+ * THE PASS THAT TAKES AN ENDING OVER: a row in `ending` whose holder is not alive (the caller's liveness judged it). An
+ * ending whose run runs again (a caller retried the failed run before that ending was closed) is none:
+ *   - its holder is gone: `reopened`, an execution whose holder is gone, which a takeover continues. The row cannot tell a
+ *     retry by that execution itself, which died with it, from another caller's: continued rather than lost;
+ *   - it was given back by an execution that was over: `cleared`. The run is another caller's, who goes on with it.
+ */
 export interface TakeOverEndingInput extends Scoped {
   readonly runId: string;
   readonly seenEpoch: number;
   readonly from: { readonly deadProcessId: string } | { readonly noHolder: true };
   readonly holder: { readonly processId: string; readonly holdId: string };
 }
-export type TakeOverEndingAnswer = { readonly outcome: 'taken'; readonly attemptEpoch: number } | { readonly outcome: 'skipped' | 'lost' };
+export type TakeOverEndingAnswer =
+  /** `ended`: how the run ended, as its row says in the same transaction. */
+  | { readonly outcome: 'taken'; readonly attemptEpoch: number; readonly ended: 'completed' | 'failed' | 'canceled' }
+  | { readonly outcome: 'reopened' | 'cleared' | 'skipped' | 'lost' };
 
 /** The endings domain (`store.endings`). */
 export interface EndingsOps {

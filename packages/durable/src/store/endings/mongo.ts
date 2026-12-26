@@ -5,6 +5,7 @@ import { readMongoTime, readMongoWhole, mongoLong, literal, type MongoEngine, ty
 import { displayMillis } from '../time.js';
 import { FinalEventTakenError, appendRunEventInMongo } from '../sql-helpers.js';
 import { recordRunChangeInMongo } from '../admission/mongo.js';
+import { endedAs } from '../admission/rules.js';
 import { endingLevel1InMongo, stepRunIn, writeOutcomeInMongo } from '../steps/mongo.js';
 import { advanceThreadInMongo, appendHalfInMongo, lockLiveThreadInMongo } from '../messages/mongo.js';
 import type { KeyRing } from '../keys.js';
@@ -16,6 +17,11 @@ import type { CompleteRunAnswer, OwedEnding, TakeOverEndingAnswer } from './type
 type Doc = Record<string, any>;
 const lng = (n: number | bigint) => mongoLong('value', n);
 const ses = (tx: MongoTx) => ({ session: tx.session });
+/** The executor's record back to "none". */
+const CLEARED = {
+  holder_process_id: null, holder_hold_id: null, completion_owed_at: null, parked_reason: null, awaits_call_id: null, awaits_asks: null, events_from_seq: null, exec_last_holder: null,
+  awaits_person: false, awaits_woken: false, exec_status: null,
+};
 class Rollback<T> { constructor(readonly answer: T) {} }
 const ms = (v: unknown): number | null => { const t = readMongoTime(v); return t ? displayMillis(t) : null; };
 
@@ -72,10 +78,7 @@ export function mongoEndings(engine: MongoEngine, keys: KeyRing): EndingsImpl {
     finish: (orgId, runId, holdId, delivered, final) => tx('endings.finishEnding', async (q) => {
       if (!(await stepRunIn(q, orgId, runId, 'exclusive'))) return 'no-run' as const;
       if (delivered) await q.coll('runs').updateOne({ org_id: orgId, run_id: runId }, [{ $set: { completion_delivered_at: '$$NOW' } }], ses(q));
-      const u = await q.coll('runs').updateOne({ $and: [{ org_id: orgId }, { run_id: runId }, { exec_status: 'ending' }, { holder_hold_id: holdId }] }, { $set: {
-        holder_process_id: null, holder_hold_id: null, completion_owed_at: null, parked_reason: null, awaits_call_id: null, awaits_asks: null, events_from_seq: null, exec_last_holder: null,
-        awaits_person: false, awaits_woken: false, exec_status: null,
-      } }, ses(q));
+      const u = await q.coll('runs').updateOne({ $and: [{ org_id: orgId }, { run_id: runId }, { exec_status: 'ending' }, { holder_hold_id: holdId }] }, { $set: CLEARED }, ses(q));
       if (u.matchedCount !== 1) return 'not-holder' as const;
       // THE FINAL EVENT, in the clear's transaction: a follower that reads the record gone finds it (FinalEventInput).
       if (final && (await appendRunEventInMongo(q, orgId, runId, final.seq, final.payload)) !== 'inserted') throw new FinalEventTakenError(runId, final.seq);
@@ -112,14 +115,23 @@ export function mongoEndings(engine: MongoEngine, keys: KeyRing): EndingsImpl {
 
     takeOver: (orgId, p: TakeOverEndingPlan) => tx('endings.takeOverEnding', async (q): Promise<TakeOverEndingAnswer> => {
       q.locks.note('runs', [orgId, p.runId], 'exclusive');
-      if (!(await q.coll('runs').findOne({ org_id: orgId, run_id: p.runId }, ses(q)))) return { outcome: 'lost' };
-      const which = p.dead === null ? [{ holder_hold_id: null }, { holder_process_id: null }] : [{ holder_process_id: p.dead }];
-      const u = await q.coll('runs').updateOne({ $and: [{ org_id: orgId }, { run_id: p.runId }, { attempt_epoch: lng(p.seenEpoch) }, { exec_status: 'ending' }, ...which] }, [{ $set: {
+      const x = (await q.coll('runs').findOne({ org_id: orgId, run_id: p.runId }, { ...ses(q), projection: { outcome: 1 } })) as Doc | null;
+      if (!x) return { outcome: 'lost' };
+      const ended = endedAs(x.outcome ?? null);
+      const seen = { $and: [{ org_id: orgId }, { run_id: p.runId }, { attempt_epoch: lng(p.seenEpoch) }, { exec_status: 'ending' }, ...(p.dead === null ? [{ holder_hold_id: null }, { holder_process_id: null }] : [{ holder_process_id: p.dead }])] };
+      if (!ended) {
+        // IT RUNS AGAIN (sql.ts): no ending is owed; `running` under its gone holder, or cleared where it was given back.
+        const back = await q.coll('runs').updateOne(seen, { $set: p.dead !== null ? { exec_status: 'running', completion_owed_at: null } : CLEARED }, ses(q));
+        if (back.matchedCount !== 1) return { outcome: 'lost' };
+        await recordRunChangeInMongo(q, orgId, p.runId);
+        return { outcome: p.dead !== null ? 'reopened' : 'cleared' };
+      }
+      const u = await q.coll('runs').updateOne(seen, [{ $set: {
         holder_process_id: literal(p.holder.processId), holder_hold_id: literal(p.holder.holdId), attempt_epoch: { $add: ['$attempt_epoch', lng(1)] }, exec_at: '$$NOW',
       } }], ses(q));
       if (u.matchedCount !== 1) return { outcome: 'lost' };
       await recordRunChangeInMongo(q, orgId, p.runId);
-      return { outcome: 'taken', attemptEpoch: p.seenEpoch + 1 };
+      return { outcome: 'taken', attemptEpoch: p.seenEpoch + 1, ended };
     }),
   };
 }

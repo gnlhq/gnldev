@@ -9,6 +9,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+**A run that was still working could be announced as `completed`.** A run started through `DetachedRuns` failed, its own launch
+ran it again, and the process died (or gave the run back) during that second attempt. Another process then closed the first attempt's ending and,
+finding no failure recorded any more, told the end hook, the completion notice and the readers `completed`; nothing
+continued the run. The takeover of an ending now reads how the run ended in its own transaction. A run that has not ended is
+continued, as after any other death of its process; where the earlier attempt's process had finished with it, the run is
+left to the caller who runs it now. Also, a detached stream that finished without its run's ending recorded was stored as
+`failed` and told as `completed`; it is told as `failed` now, with the code `run_ending_not_recorded`.
+
 ---
 
 ## [0.19.0] — 2026-12-22
