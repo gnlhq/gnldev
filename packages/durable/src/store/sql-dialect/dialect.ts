@@ -66,7 +66,46 @@ export interface SqlTx {
   readonly locks: LockRecorder;
   /** 1 for the first attempt of this transaction. */
   readonly attempt: number;
+  /** On Postgres and MySQL a failure is the transaction's even when the body catches it (on MySQL it is what the transaction then throws). */
   query: SqlQuery;
+  /**
+   * Given by an engine that need not wait for one statement to send the next (Postgres; MySQL and MariaDB when a text may
+   * hold several): takes `answer`, which nothing waits for, of the statement `sent`. The engine reads every one of them
+   * before the transaction is over, and any that failed fails the transaction. False: `sent` is not one statement but a
+   * helper's work (it may make another later), and is awaited, so the order stays the one written. Absent: each statement
+   * is awaited. Called through `later`, never on its own.
+   */
+  defer?(answer: Promise<unknown>, sent: Promise<unknown>): boolean;
+  /**
+   * A statement whose DUPLICATE KEY the body handles, and then goes on (MySQL and MariaDB, where a failed statement does not end the
+   * transaction). Any other failure is the transaction's. Elsewhere it is `query`. Never absent: through `query` a handled
+   * duplicate would still fail the transaction, so whatever wraps a transaction must hand this on too.
+   */
+  mayFail: SqlQuery;
+}
+
+/**
+ * What a statement sent with `later` must have done. A statement that matches no row is not an error to a server, and its
+ * answer is not the caller's to see, so every one says it: `rows: n`, exactly n (anything else rolls the transaction back);
+ * `rows: 'any'`, a count that decides nothing; or a function that reads the answer, and refuses it by throwing.
+ */
+export type Expected<T> = ([T] extends [QueryResult] ? { readonly rows: number | 'any' } : never) | ((answer: T) => void);
+
+/** For an answer that decides nothing (`Expected`, of a helper that answers something else than rows). */
+export const whicheverItWas = (): void => undefined;
+
+/**
+ * A statement whose answer the next one does not need: sent now, in its place in the transaction's order (so the locks are
+ * taken in the order written), its answer read before the commit and held to `expected`. `sent` is made in the call itself
+ * and awaited nowhere else: on MySQL a statement handed over leaves only with a later one, or at the commit.
+ */
+export async function later<T>(tx: SqlTx, sent: Promise<T>, expected: Expected<T>): Promise<void> {
+  const done = sent.then((answer) => {
+    if (typeof expected === 'function') return expected(answer);
+    const got = (answer as unknown as QueryResult).rowCount;
+    if (expected.rows !== 'any' && got !== expected.rows) throw new TypeError(`@gnldev/durable: a statement changed ${got} rows where ${expected.rows} were expected: the transaction is rolled back`);
+  });
+  if (!tx.defer?.(done, sent)) await done;
 }
 
 /** A SQL store's connection: transactions, one-statement reads, the schema session, close. */
