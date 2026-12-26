@@ -42,6 +42,7 @@ describe.each(STORES)('%s — a call has a deadline', (name, make) => {
     expect(out).toMatch(new RegExp(`^@gnldev/rag: ${name} GET \\S+ timed out after 300 ms$`));
     expect(out).not.toContain('secret-key-777777');
     expect(ms).toBeGreaterThanOrEqual(290);
+    // wall-clock bound: the call's own deadline (300 and 400 ms) must cut it.
     expect(ms).toBeLessThan(2000);
   });
 
@@ -53,6 +54,7 @@ describe.each(STORES)('%s — a call has a deadline', (name, make) => {
     });
     const { out, ms } = await timed(make(url, { timeoutMs: 400 }).query([1, 0], 1));
     expect(out).toMatch(/timed out after 400 ms$/);
+    // wall-clock bound: the call's own deadline (300 and 400 ms) must cut it.
     expect(ms).toBeLessThan(2000);
   });
 

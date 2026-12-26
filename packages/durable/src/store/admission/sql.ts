@@ -18,7 +18,8 @@ import { CompensatedRunError } from '../../compensation.js';
 import type { KeyRing } from '../keys.js';
 import { firstWinsInsert, lockedRead } from '../sql-helpers.js';
 import type { Row, SqlDialect, SqlEngine, SqlTx } from '../sql-dialect/dialect.js';
-import { STORE_NOW, displayMillis } from '../time.js';
+import { later, whicheverItWas } from '../sql-dialect/dialect.js';
+import { STORE_NOW, StoreNowPlus, displayMillis } from '../time.js';
 import { payloadOrAbsent, nanoToMoney } from '../values.js';
 import { readOwnerMarksIn, tombstoneCheckIn } from '../owners/sql.js';
 import { runDigestsOf } from '../owners/rules.js';
@@ -27,8 +28,9 @@ import { relistIn } from '../tool-calls/sql.js';
 import {
   DELEGATED, LIMIT_COLUMNS, deriveStatus, ownerColumns, ownerOfRow, runShard, startedByOfId, threadOwnerDecision, tombstoneAnswer,
 } from './rules.js';
+import { executingHere } from '../executing.js';
 import type { AdmissionImpl, AdmitPlan, HoldKey, ListPlan, OwnerRow } from './ops.js';
-import type { Admitted, Birth, FrozenRequest, HoldTake, HoldTakeover, LimitsWrite, RunLimitColumns, RunListItem, RunListPage, RunStatus, TurnAnswer } from './types.js';
+import type { Admitted, Birth, Executor, FrozenRequest, HoldTake, HoldTakeover, LimitsWrite, RunLimitColumns, RunListItem, RunListPage, RunStatus, TurnAnswer } from './types.js';
 
 type Q = Pick<SqlTx, 'dialect' | 'query'>;
 
@@ -43,7 +45,7 @@ export async function recordRunChangeIn(tx: SqlTx, orgId: string, runId: string)
   const d = tx.dialect;
   tx.locks.note('run_changes', [orgId, runId], 'exclusive');
   const tail = isMysql(d) ? `ON DUPLICATE KEY UPDATE changed_at = ${d.storeNow}` : 'ON CONFLICT (org_id, run_id) DO UPDATE SET changed_at = excluded.changed_at';
-  await tx.query(`INSERT INTO ${d.table('run_changes')} (org_id, run_id, changed_at) VALUES ($1, $2, ${d.storeNow}) ${tail}`, [orgId, runId]);
+  await later(tx, tx.query(`INSERT INTO ${d.table('run_changes')} (org_id, run_id, changed_at) VALUES ($1, $2, ${d.storeNow}) ${tail}`, [orgId, runId]), { rows: 'any' });
 }
 
 /** Where a run hangs: its kind of start and the run it was made for (read from its row when not given). */
@@ -63,7 +65,7 @@ export async function moveRunCountIn(tx: SqlTx, orgId: string, runId: string, fr
   for (const [status, delta] of moves) {
     tx.locks.note('org_run_counts', [orgId, status, shard], 'exclusive');
     const tail = isMysql(d) ? `ON DUPLICATE KEY UPDATE ${d.id('count')} = ${d.id('count')} + $4` : `ON CONFLICT (org_id, status, shard) DO UPDATE SET ${d.id('count')} = ${d.table('org_run_counts')}.${d.id('count')} + excluded.${d.id('count')}`;
-    await tx.query(`INSERT INTO ${d.table('org_run_counts')} (org_id, status, shard, ${d.id('count')}) VALUES ($1, $2, $3, $4) ${tail}`, [orgId, status, d.bindInt(shard), d.bindInt(delta)]);
+    await later(tx, tx.query(`INSERT INTO ${d.table('org_run_counts')} (org_id, status, shard, ${d.id('count')}) VALUES ($1, $2, $3, $4) ${tail}`, [orgId, status, d.bindInt(shard), d.bindInt(delta)]), { rows: 'any' });
   }
 }
 
@@ -113,6 +115,17 @@ async function carryWaitIn(tx: SqlTx, orgId: string, runId: string, was: boolean
 
 const slotOf = (h: HoldKey) => (h.kind === 'host' ? h.processId! : '');
 
+/** A free hold's row, with its life from the store's clock: one insert, first wins. */
+function insertHoldIn(tx: SqlTx, orgId: string, h: HoldKey, take: HoldTake): Promise<'inserted' | 'existed'> {
+  return firstWinsInsert(tx, {
+    table: 'run_holds', key: { org_id: orgId, run_id: h.runId, kind: h.kind, holder_slot: slotOf(h) },
+    values: {
+      owner: take.owner, process_id: take.processId ?? null, hold_id: h.kind !== 'host' && take.processId !== undefined ? take.holdId ?? null : null,
+      token: take.token, expires_at: new StoreNowPlus(take.ttlMs), acquired_at: STORE_NOW,
+    },
+  });
+}
+
 /**
  * "a hold's id and start time" (§8): the insert of a `run_holds` row, or the takeover of an expired one
  * (`WHERE token = :seen AND expires_at < STORE_NOW()`), writes `acquired_at = STORE_NOW()` and `hold_id` (NULL for a
@@ -138,11 +151,7 @@ export async function takeHoldIn(tx: SqlTx, orgId: string, h: HoldKey, take: Hol
     );
     return u.rowCount === 1 ? 'taken-over' : 'held';
   }
-  const won = await firstWinsInsert(tx, { table: 'run_holds', key, values: { owner: take.owner, process_id: take.processId ?? null, hold_id: holdId, token: take.token, expires_at: STORE_NOW, acquired_at: STORE_NOW } });
-  if (won === 'inserted') {
-    await tx.query(`UPDATE ${t} SET expires_at = ${expires} WHERE ${where}`, k);
-    return 'taken';
-  }
+  if ((await insertHoldIn(tx, orgId, h, take)) === 'inserted') return 'taken';
   if (takeover === 'never') return 'held';
   const cur = await lockedRead(tx, { table: 'run_holds', key, mode: 'exclusive', columns: ['token'] });
   if (!cur) return 'held';
@@ -161,17 +170,22 @@ async function releaseLockIn(tx: SqlTx, orgId: string, runId: string, token: str
 
 // ── the rows ─────────────────────────────────────────────────────────────────────────────────────
 
-const RUN_COLS = ['admitted_at', 'owner_kind', 'subject_id', 'kind', 'outcome', 'status', 'canceled_at', 'attempt_epoch', 'thread_id'];
+const RUN_COLS = ['admitted_at', 'owner_kind', 'subject_id', 'kind', 'outcome', 'status', 'canceled_at', 'attempt_epoch', 'thread_id', 'exec_status', 'holder_hold_id'];
 
-interface RunRow { admitted: boolean; ownerKind: string; subjectId: string | null; kind: string | null; outcome: string | null; status: RunStatus; canceled: boolean; epoch: number }
+interface RunRow { admitted: boolean; ownerKind: string; subjectId: string | null; kind: string | null; outcome: string | null; status: RunStatus; canceled: boolean; epoch: number; execStatus: string | null; holdId: string | null }
 const runRowOf = (d: SqlDialect, r: Row): RunRow => ({
   admitted: r.admitted_at !== null && r.admitted_at !== undefined, ownerKind: d.readText(r.owner_kind)!, subjectId: d.readText(r.subject_id),
   kind: d.readText(r.kind), outcome: d.readText(r.outcome), status: d.readText(r.status) as RunStatus, canceled: r.canceled_at !== null && r.canceled_at !== undefined,
-  epoch: d.readInt(r.attempt_epoch)!,
+  epoch: d.readInt(r.attempt_epoch)!, execStatus: d.readText(r.exec_status), holdId: d.readText(r.holder_hold_id),
 });
 
+/** The executor's record back to "none" (`no`: the place of a bound false), in an UPDATE's SET; `exec_status` last, MySQL assigning left to right. */
+export const noExecutor = (d: SqlDialect, no: string): string =>
+  'holder_process_id = NULL, holder_hold_id = NULL, completion_owed_at = NULL, parked_reason = NULL, awaits_call_id = NULL, awaits_asks = NULL, '
+  + `events_from_seq = NULL, exec_last_holder = NULL, awaits_person = ${d.boolParam(no)}, awaits_woken = ${d.boolParam(no)}, exec_status = NULL`;
+
 /** A new `runs` row's values: the NOT NULL columns at their start, the identity and owner given (a fork's and a rollover's birth record add their own columns over it). */
-export function newRunValues(tx: SqlTx, v: { kind: RunKind | null; startedBy: string; entityName: string | null; parentRunId: string | null; parentCallId: string | null; requestRootId: string; familyRootId: string; caller: Caller; threadId: string | null; outcome: string | null; admitted: boolean; epoch: number }): Record<string, unknown> {
+export function newRunValues(tx: SqlTx, v: { kind: RunKind | null; startedBy: string; entityName: string | null; parentRunId: string | null; parentCallId: string | null; requestRootId: string; familyRootId: string; caller: Caller; threadId: string | null; outcome: string | null; admitted: boolean; epoch: number; executor?: Executor }): Record<string, unknown> {
   const d = tx.dialect;
   const zero = d.bindInt(0);
   const money0 = d.bindMoney(nanoToMoney(0n));
@@ -186,6 +200,7 @@ export function newRunValues(tx: SqlTx, v: { kind: RunKind | null; startedBy: st
     loop_repeats: zero, loop_reflected: false, user_append_state: 'none', produced_append_state: 'none',
     counted_input_tokens: zero, counted_output_tokens: zero, counted_total_tokens: zero, counted_model_steps: zero, counted_tool_calls: zero, counted_cost_usd: money0,
     counted_once: false, suspend_seq: zero, next_ord: zero, created_at: STORE_NOW, last_activity_at: STORE_NOW, held_by_owner: false, owner_recorded: true,
+    ...(v.executor ? { holder_process_id: v.executor.processId, holder_hold_id: v.executor.holdId, exec_status: 'running', exec_at: STORE_NOW, events_from_seq: d.bindInt(v.executor.eventsFromSeq) } : {}),
   };
 }
 
@@ -219,9 +234,10 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
 
   /** The run_details upsert that fills only the columns still NULL; its insert sets `created_at`. */
   async function upsertDetails(tx: SqlTx, orgId: string, runId: string, cols: Record<string, unknown>): Promise<void> {
-    const won = await firstWinsInsert(tx, { table: 'run_details', key: { org_id: orgId, run_id: runId }, values: { ...cols, created_at: STORE_NOW } });
     const names = Object.keys(cols);
-    if (won === 'inserted' || !names.length) return;
+    const insert = firstWinsInsert(tx, { table: 'run_details', key: { org_id: orgId, run_id: runId }, values: { ...cols, created_at: STORE_NOW } });
+    if (!names.length) return later(tx, insert, whicheverItWas); // nothing to fill: whether the row was there decides nothing
+    if ((await insert) === 'inserted') return;
     const params: unknown[] = [];
     const sets = names.map((c) => { if (cols[c] === STORE_NOW) return `${d.id(c)} = COALESCE(${d.id(c)}, ${d.storeNow})`; params.push(cols[c] === undefined ? null : typeof cols[c] === 'boolean' ? d.bindBool(cols[c] as boolean) : typeof cols[c] === 'bigint' ? d.bindInt(cols[c] as bigint) : cols[c]); return `${d.id(c)} = COALESCE(${d.id(c)}, $${params.length})`; });
     await tx.query(`UPDATE ${t('run_details')} SET ${sets.join(', ')} WHERE org_id = $${params.length + 1} AND run_id = $${params.length + 2}`, [...params, orgId, runId]);
@@ -310,9 +326,13 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
         // (4) the run's row, then THE TOMBSTONE CHECK (a plain read) on what it found.
         const runKey = { org_id: orgId, run_id: p.runId };
         for (;;) {
-          const r = await lockedRead(tx, { table: 'runs', key: runKey, mode: 'exclusive', columns: RUN_COLS });
+          // Sent together, run in this order: the tombstones are read once the row's lock is held.
+          const [r, tombs] = await Promise.all([
+            lockedRead(tx, { table: 'runs', key: runKey, mode: 'exclusive', columns: RUN_COLS }),
+            tombstoneCheckIn(tx, keys, orgId, p.runId, marks.organization?.adoptedRoot ?? false),
+          ]);
           const row = r ? runRowOf(d, r) : undefined;
-          const tomb = tombstoneAnswer(p.runId, await tombstoneCheckIn(tx, keys, orgId, p.runId, marks.organization?.adoptedRoot ?? false), row !== undefined, p.again);
+          const tomb = tombstoneAnswer(p.runId, tombs, row !== undefined, p.again);
           if (!row) {
             if (tomb.deleteOwn) {
               const digests = runDigestsOf(keys, orgId, p.runId);
@@ -322,7 +342,7 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
             const won = await firstWinsInsert(tx, { table: 'runs', key: runKey, values: newRunValues(tx, {
               kind: p.kind, startedBy: p.startedBy, entityName: p.entityName, parentRunId: p.parentRunId, parentCallId: p.parentCallId,
               requestRootId: p.requestRootId ?? p.runId, familyRootId: p.familyRootId ?? p.runId, caller: p.caller, threadId: p.threadId,
-              outcome: p.writesOutcome ? 'running' : null, admitted: true, epoch: 1,
+              outcome: p.writesOutcome ? 'running' : null, admitted: true, epoch: 1, executor: p.executor,
             }) });
             if (won === 'existed') continue; // another admission won: entered as the run it made
             let acting = p.caller;
@@ -338,7 +358,7 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
             await fingerprintIn(tx, orgId, p);
             if ((p.requestRootId ?? p.runId) === p.runId) {
               const zero = d.bindInt(0);
-              await firstWinsInsert(tx, { table: 'request_totals', key: { org_id: orgId, request_root_id: p.runId }, values: { total_tokens: zero, cost_usd: d.bindMoney(nanoToMoney(0n)), succeeded_tool_calls: zero, seats: zero, slot_version: zero } });
+              await later(tx, firstWinsInsert(tx, { table: 'request_totals', key: { org_id: orgId, request_root_id: p.runId }, values: { total_tokens: zero, cost_usd: d.bindMoney(nanoToMoney(0n)), succeeded_tool_calls: zero, seats: zero, slot_version: zero } }), whicheverItWas);
             }
             const status = await statusIn(tx, orgId, p.runId);
             await moveRunCountIn(tx, orgId, p.runId, undefined, status);
@@ -376,6 +396,29 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
               extra += ', parent_run_id = $7, parent_call_id = $8, request_root_id = $9, family_root_id = $10';
             }
           }
+          // A FAILED RUN RUNS AGAIN while its ending is still owed (executing.ts): nothing is owed any more. Its holder's own attempt
+          // keeps the record, `running` again; another caller's drops it, or a sweep would close, or continue, a run that caller works on.
+          const own = p.writesOutcome && !row.canceled && row.outcome === 'failed' ? executingHere(row.holdId) : undefined;
+          if (own) own.ranAgain = true;
+          const owed = p.writesOutcome && row.execStatus === 'ending' && !row.canceled && row.outcome === 'failed';
+          if (owed && own) extra += `, completion_owed_at = NULL, exec_status = 'running'`;
+          else if (owed) {
+            params.push(d.bindBool(false));
+            const no = `$${params.length}`;
+            if (p.executor) {
+              // A detached start that enters it: its own record takes the place of the one that is dropped.
+              params.push(p.executor.processId, p.executor.holdId, d.bindInt(p.executor.eventsFromSeq));
+              const n = params.length;
+              extra += `, holder_process_id = $${n - 2}, holder_hold_id = $${n - 1}, completion_owed_at = NULL, parked_reason = NULL, awaits_call_id = NULL, awaits_asks = NULL, `
+                + `events_from_seq = $${n}, exec_last_holder = NULL, awaits_person = ${d.boolParam(no)}, awaits_woken = ${d.boolParam(no)}, exec_at = ${d.storeNow}, exec_status = 'running'`;
+            } else extra += `, ${noExecutor(d, no)}`;
+          } else if (p.executor) {
+            // A detached start entering a row another caller bore: its executor's record where the row has none. `exec_status`
+            // last: MySQL assigns left to right, and every CASE tests it.
+            const free = (col: string, v: unknown) => { params.push(v); return `, ${col} = CASE WHEN exec_status IS NULL THEN $${params.length} ELSE ${col} END`; };
+            extra += free('holder_process_id', p.executor.processId) + free('holder_hold_id', p.executor.holdId) + free('events_from_seq', d.bindInt(p.executor.eventsFromSeq))
+              + `, exec_at = CASE WHEN exec_status IS NULL THEN ${d.storeNow} ELSE exec_at END, exec_status = COALESCE(exec_status, 'running')`;
+          }
           tx.locks.note('runs', [orgId, p.runId], 'exclusive');
           const u = await tx.query(`UPDATE ${t('runs')} SET attempt_epoch = attempt_epoch + 1, last_activity_at = ${d.storeNow}${outcomeSet}${extra} WHERE org_id = $1 AND run_id = $2 AND attempt_epoch = $3`, params);
           if (u.rowCount !== 1) throw new TypeError('@gnldev/durable: the run row changed under its lock');
@@ -386,7 +429,7 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
             const r2 = await tx.query(`SELECT request_root_id FROM ${t('runs')} WHERE org_id = $1 AND run_id = $2`, [orgId, p.runId]);
             if (d.readText(r2.rows[0]!.request_root_id) === p.runId) {
               const zero = d.bindInt(0);
-              await firstWinsInsert(tx, { table: 'request_totals', key: { org_id: orgId, request_root_id: p.runId }, values: { total_tokens: zero, cost_usd: d.bindMoney(nanoToMoney(0n)), succeeded_tool_calls: zero, seats: zero, slot_version: zero } });
+              await later(tx, firstWinsInsert(tx, { table: 'request_totals', key: { org_id: orgId, request_root_id: p.runId }, values: { total_tokens: zero, cost_usd: d.bindMoney(nanoToMoney(0n)), succeeded_tool_calls: zero, seats: zero, slot_version: zero } }), whicheverItWas);
             }
           }
           const status = await statusIn(tx, orgId, p.runId);
@@ -397,7 +440,7 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
       }, { label: 'admitRun' });
     },
 
-    async birth(orgId, runId, caller, gate): Promise<Birth> {
+    async birth(orgId, runId, caller, gate, executor): Promise<Birth> {
       // (1) A plain read: present → nothing is written.
       const seen = await engine.query(`SELECT 1 AS found FROM ${t('runs')} WHERE org_id = $1 AND run_id = $2`, [orgId, runId]);
       if (seen.rows.length) return { outcome: 'existed' };
@@ -410,7 +453,7 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
         tombstoneAnswer(runId, await tombstoneCheckIn(tx, keys, orgId, runId, marks.organization?.adoptedRoot ?? false), false, false);
         const won = await firstWinsInsert(tx, { table: 'runs', key: { org_id: orgId, run_id: runId }, values: newRunValues(tx, {
           kind: null, startedBy: startedByOfId(runId), entityName: null, parentRunId: null, parentCallId: null, requestRootId: runId, familyRootId: runId,
-          caller, threadId: null, outcome: null, admitted: false, epoch: 0,
+          caller, threadId: null, outcome: null, admitted: false, epoch: 0, executor,
         }) });
         if (won === 'existed') {
           const r = await tx.query(`SELECT owner_kind, subject_id FROM ${t('runs')} WHERE org_id = $1 AND run_id = $2`, [orgId, runId]);
@@ -424,19 +467,27 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
       }, { label: 'birthIfMissing' });
     },
 
-    takeHold: (orgId, h, take, takeover) => engine.transaction((tx) => takeHoldIn(tx, orgId, h, take, takeover), { label: 'takeHold' }),
+    async takeHold(orgId, h, take, takeover) {
+      // A free hold is one insert, on its own where the dialect's first-wins insert is one statement; a row in the way
+      // is judged in a transaction.
+      if (d.firstWins === 'on-conflict' && typeof takeover !== 'object') {
+        if ((await engine.transaction((tx) => insertHoldIn(tx, orgId, h, take), { label: 'takeHold', single: true })) === 'inserted') return 'taken';
+        if (takeover === 'never') return 'held';
+      }
+      return engine.transaction((tx) => takeHoldIn(tx, orgId, h, take, takeover), { label: 'takeHold' });
+    },
     async releaseHold(orgId, h, token) {
       const u: any = await engine.transaction((tx) => {
         tx.locks.note('run_holds', [orgId, h.runId, h.kind, slotOf(h)], 'exclusive');
         return tx.query(`DELETE FROM ${t('run_holds')} WHERE org_id = $1 AND run_id = $2 AND kind = $3 AND holder_slot = $4 AND token = $5`, [orgId, h.runId, h.kind, slotOf(h), token]);
-      }, { label: 'releaseHold' });
+      }, { label: 'releaseHold', single: true });
       return u.rowCount === 1;
     },
     async renewHold(orgId, h, token, ttlMs) {
       const u: any = await engine.transaction((tx) => {
         tx.locks.note('run_holds', [orgId, h.runId, h.kind, slotOf(h)], 'exclusive');
         return tx.query(`UPDATE ${t('run_holds')} SET expires_at = ${d.plusMs(d.storeNow, String(ttlMs))} WHERE org_id = $1 AND run_id = $2 AND kind = $3 AND holder_slot = $4 AND token = $5`, [orgId, h.runId, h.kind, slotOf(h), token]);
-      }, { label: 'renewHold' });
+      }, { label: 'renewHold', single: true });
       return u.rowCount === 1;
     },
     async readHold(orgId, h) {

@@ -41,21 +41,20 @@ describe('SQLite: a reader does not wait for another process\'s write transactio
     cleanup.push(() => s.close?.());
     await s.work.append('q', { v: 1 }, 'a1');
     await s.work.append('q', { v: 2 }, 'a2');
-    // A second connection — another process in production — holds the write lock for 1.5 s.
+    // A second connection — another process in production — holds the write lock until this test tells it to let go.
     const holder = spawn(process.execPath, ['-e', `
       const { DatabaseSync } = require('node:sqlite');
       const db = new DatabaseSync(${JSON.stringify(file)});
       db.exec('PRAGMA busy_timeout = 5000'); db.exec('BEGIN IMMEDIATE');
       process.stdout.write('locked\\n');
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
-      db.exec('COMMIT'); db.close();`]);
+      process.stdin.once('data', () => { db.exec('COMMIT'); db.close(); process.exit(0); });`]);
+    cleanup.push(() => { holder.kill('SIGKILL'); });
     await new Promise<void>((r) => holder.stdout.on('data', (d) => { if (String(d).includes('locked')) r(); }));
-    const t0 = Date.now();
-    const page = await s.work.list('q');
-    const ms = Date.now() - t0;
-    expect(ms).toBeLessThan(500);
+    const page = await s.work.list('q'); // the lock is held throughout: a list that waited for it would throw "database is locked"
     expect(page.items.map((r) => r.id), 'both committed records, numbered in append order').toEqual(['a1', 'a2']);
-    await new Promise((r) => holder.on('exit', r));
+    const ended = new Promise((r) => holder.on('exit', r));
+    holder.stdin.write('release\n');
+    expect(await ended, 'the holder still held its transaction and committed it now').toBe(0);
   }, 20_000);
 });
 

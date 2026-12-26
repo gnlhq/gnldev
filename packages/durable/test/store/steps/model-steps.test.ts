@@ -28,7 +28,19 @@ eachLeg('steps: a model step, claim and answer', (leg, it) => {
     expect(await totals(s)).toMatchObject({ total_tokens: 25 });
     expect(await s.steps.readModelStep({ orgId: O, runId: 'r1', step: 0 })).toMatchObject({ record: answerRecord('hi'), partial: false, ord: 1, eventSeq: 1, answeredHoldId: 'h1' });
     expect(await countRows(s, 'run_events', { org_id: O })).toBe(1);
-    expect(await s.steps.settleModelStep({ orgId: O, runId: 'r1', step: 0, holdId: 'h1', state: 'succeeded' })).toBe('written');
+    // The answer settled its own claim in its transaction: no 'running' claim is left over an answered step, and nothing to settle.
+    expect(await s.steps.readModelStep({ orgId: O, runId: 'r1', step: 0 })).toMatchObject({ state: 'succeeded', holdId: 'h1' });
+    expect(await s.steps.settleModelStep({ orgId: O, runId: 'r1', step: 0, holdId: 'h1', state: 'failed' })).toBe('lost');
+    expect(await s.steps.readModelStep({ orgId: O, runId: 'r1', step: 0 })).toMatchObject({ state: 'succeeded' });
+  }));
+
+  it('an answer from a holder that was taken over leaves the taker\'s claim as it stands', () => withFreshStore(leg, async (s) => {
+    const e = await admitRun(s, O, 'r1');
+    await s.steps.claimModelStep({ orgId: O, runId: 'r1', step: 0, attemptEpoch: e, holdId: 'h1' });
+    expect(await s.steps.claimModelStep({ orgId: O, runId: 'r1', step: 0, attemptEpoch: e, holdId: 'h2' })).toMatchObject({ outcome: 'taken' });
+    expect(await s.steps.answerModelStep({ orgId: O, runId: 'r1', step: 0, holdId: 'h1', attemptEpoch: e, claimNo: 1, record: answerRecord('hi') })).toMatchObject({ outcome: 'won' });
+    expect(await s.steps.readModelStep({ orgId: O, runId: 'r1', step: 0 })).toMatchObject({ state: 'running', holdId: 'h2', answeredHoldId: 'h1' });
+    expect(await s.steps.settleModelStep({ orgId: O, runId: 'r1', step: 0, holdId: 'h2', state: 'succeeded' })).toBe('written');
   }));
 
   it('a claim over an answered step writes nothing and hands back the record; a claim never resets an answered row', () => withFreshStore(leg, async (s) => {

@@ -17,7 +17,8 @@
     "check:hygiene": "node scripts/check-hygiene.mjs",
     "check:option-docs": "node scripts/check-option-docs.mjs",
     "check:option-names": "node scripts/check-option-names.mjs",
-    "check:sql-reserved": "node scripts/check-sql-reserved.mjs"
+    "check:sql-reserved": "node scripts/check-sql-reserved.mjs",
+    "check:statements": "node scripts/check-statements.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
