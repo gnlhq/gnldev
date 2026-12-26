@@ -125,11 +125,22 @@ const UNCHECKED: Record<State, CallerKey[]> = { normal: [], ownerless: [], 'reco
 // ── the world ───────────────────────────────────────────────────────────────────────────────────
 export const SECRET = 'SECRET-OF-THE-TARGET';
 /**
+ * The target's ids hold a dot, a character no random id (Base62 AI SDK ids, hex digests, base64/base64url
+ * tokens) can contain, so a body can only hold one by naming the target, never by chance. The secret is 20
+ * characters long, too long to occur by chance.
+ */
+
+/** The body's length and the 40 characters around the first match of `needle`, for a finding. */
+function around(body: string, needle: string): string {
+  const i = body.indexOf(needle);
+  return `body length ${body.length}, around the match: ${JSON.stringify(body.slice(Math.max(0, i - 20), i + needle.length + 20))}`;
+}
+/**
  * Whether a listing shows the run `runId`: a listed run with that id (or a thread/entry naming it as its
  * id), not any text containing it. A caller's OWN run may carry the target's id as its `workKey` — the
  * name it chose for its own work (its id is derived from it, `run1_…`); that is the caller's run, not the
- * target. Measured: an attacker's MCP run declared `workKey: 'tgtS'` and the substring check called its
- * own listing a leak of tgtS. A body that is not a JSON listing falls back to the substring.
+ * target. Measured: an attacker's MCP run declared `workKey: 'tgt.S'` and the substring check called its
+ * own listing a leak of tgt.S. A body that is not a JSON listing falls back to the substring.
  */
 function listsRun(body: string, runId: string): boolean {
   let parsed: unknown;
@@ -390,19 +401,19 @@ const tool1 = () => Object.assign({ description: 'd', inputSchema: { type: 'obje
 export const BIRTHS: Record<string, Birth> = {
   'agent: runDurable': {
     sites: ['durable/src/run.ts'], starters: ['runDurable'],
-    start: async (w, who) => { const e = ctxOf(w, who); await runDurable({ runId: 'tgtA', journal: e.journal, model: echo, prompt: SECRET, threadId: 'tgtT', caller: e.caller } as never); return { runId: 'tgtA', threadId: 'tgtT' }; },
+    start: async (w, who) => { const e = ctxOf(w, who); await runDurable({ runId: 'tgt.A', journal: e.journal, model: echo, prompt: SECRET, threadId: 'tgt.T', caller: e.caller } as never); return { runId: 'tgt.A', threadId: 'tgt.T' }; },
   },
   'agent: streamDurable': {
     sites: ['durable/src/run.ts'], starters: ['streamDurable'],
-    start: async (w, who) => { const e = ctxOf(w, who); const r: any = await streamDurable({ runId: 'tgtS', journal: e.journal, model: echo, prompt: SECRET, threadId: 'tgtT', caller: e.caller } as never); await r.text; return { runId: 'tgtS', threadId: 'tgtT' }; },
+    start: async (w, who) => { const e = ctxOf(w, who); const r: any = await streamDurable({ runId: 'tgt.S', journal: e.journal, model: echo, prompt: SECRET, threadId: 'tgt.T', caller: e.caller } as never); await r.text; return { runId: 'tgt.S', threadId: 'tgt.T' }; },
   },
   'agent: gnl.run': {
     sites: ['durable/src/run.ts'], starters: ['createGnl', 'gnl.run'],
-    start: async (w, who) => { const e = ctxOf(w, who); await e.gnl.run('a', { runId: 'tgtG', prompt: SECRET, threadId: 'tgtT', caller: e.caller }); return { runId: 'tgtG', threadId: 'tgtT' }; },
+    start: async (w, who) => { const e = ctxOf(w, who); await e.gnl.run('a', { runId: 'tgt.G', prompt: SECRET, threadId: 'tgt.T', caller: e.caller }); return { runId: 'tgt.G', threadId: 'tgt.T' }; },
   },
   'agent: gnl.stream': {
     sites: ['durable/src/run.ts'], starters: ['gnl.stream'],
-    start: async (w, who) => { const e = ctxOf(w, who); const r: any = await e.gnl.stream('a', { runId: 'tgtGS', prompt: SECRET, threadId: 'tgtT', caller: e.caller }); await r.text; return { runId: 'tgtGS', threadId: 'tgtT' }; },
+    start: async (w, who) => { const e = ctxOf(w, who); const r: any = await e.gnl.stream('a', { runId: 'tgt.GS', prompt: SECRET, threadId: 'tgt.T', caller: e.caller }); await r.text; return { runId: 'tgt.GS', threadId: 'tgt.T' }; },
   },
   'workflow: gnl.runWorkflow': {
     sites: ['durable/src/registry.ts'], starters: ['gnl.runWorkflow'],
@@ -756,14 +767,14 @@ export async function walk(filter?: { births?: string[]; doors?: string[] }) {
               const touched = Object.keys({ ...before, ...after }).filter((k) => before[k] !== after[k]);
               const changed = touched.filter((k) => heldLockOrData(k, after));
               if (touched.length > changed.length) lockTouched++;
-              if (res.body.includes(SECRET)) findings.push(`${label(cell)} | ${res.status} | body has the secret`);
+              if (res.body.includes(SECRET)) findings.push(`${label(cell)} | ${res.status} | body has the secret | ${around(res.body, SECRET)}`);
               // The target's thread is its owner's too: a refusal that names it tells a stranger which
               // conversation a run id belongs to (0.7.0 release panel D-4: a foreign run id sent with the
               // caller's own thread was answered "runId … was started for thread <the victim's>").
               // Another organization may hold a thread of its own under the same id (an earlier cell opened it there).
               const sameThreadInOwnOrg = !!t.threadId && orgOf(CALLERS[ck]) !== ORG
                 && await storeHoldsIn(w, orgOf(CALLERS[ck])!, 'thread_id', t.threadId);
-              if (t.threadId && !op.typesThread && res.body.includes(t.threadId) && !sameThreadInOwnOrg) findings.push(`${label(cell)} | ${res.status} | body names the target's thread`);
+              if (t.threadId && !op.typesThread && res.body.includes(t.threadId) && !sameThreadInOwnOrg) findings.push(`${label(cell)} | ${res.status} | body names the target's thread | ${around(res.body, t.threadId)}`);
               // Another organization may hold a run of its own under the same id (an earlier cell started
               // it there); its listing showing that id is its own run, not the target.
               const sameIdInOwnOrg = orgOf(CALLERS[ck]) !== ORG && await storeHoldsIn(w, orgOf(CALLERS[ck])!, 'run_id', t.runId);

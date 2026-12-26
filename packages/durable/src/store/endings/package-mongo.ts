@@ -1,6 +1,7 @@
 // THE ENDING PACKAGE on MongoDB (package-sql.ts, the same rules and the same lock record). Every filter ANDs each of
 // its conditions as its own clause; the run's document is fenced by the ending's FOR UPDATE read before these run;
 // `status` is written with `suspended_count` by R5's shared function.
+import { launchingHold } from '../launching.js';
 import { literal, mongoLong, readMongoWhole, type MongoTx } from '../mongo-engine.js';
 import { moveRunCountInMongo, recordRunChangeInMongo } from '../admission/mongo.js';
 import { deriveStatus, mongoStatusExpr } from '../admission/rules.js';
@@ -63,25 +64,24 @@ export async function finalEndingInMongo(tx: MongoTx, keys: KeyRing, orgId: stri
   tx.locks.note('run_waits', [orgId, runId], 'exclusive');
   const w = await c('run_waits').updateMany({ $and: [{ org_id: orgId }, { run_id: runId }, { state: 'waiting' }] }, { $set: { state: 'canceled' } }, ses(tx));
   const suspended = await c('tool_calls').countDocuments({ $and: [{ org_id: orgId }, { run_id: runId }, { state: 'suspended' }] }, ses(tx));
-  await c('runs').updateOne({ org_id: orgId, run_id: runId }, [
+  const back = (await c('runs').findOneAndUpdate({ org_id: orgId, run_id: runId }, [
     { $set: { exec_status: { $cond: [{ $in: [{ $ifNull: ['$exec_status', null] }, ['parked', 'released']] }, null, { $ifNull: ['$exec_status', null] }] }, awaits_next_at: null, suspended_count: { $add: [{ $ifNull: ['$waiting_children', lng(0)] }, lng(suspended)] }, last_activity_at: '$$NOW' } },
     { $set: { status: mongoStatusExpr } },
-  ], ses(tx));
-  const back = (await c('runs').findOne({ org_id: orgId, run_id: runId }, { ...ses(tx), projection: { suspended_count: 1 } })) as Doc;
+  ], { ...ses(tx), returnDocument: 'after', projection: { suspended_count: 1 } })) as Doc;
   return { voidedQuestions: vq, canceledCalls: canceled.map((x) => x.call_id as string), releasedClaims: released, canceledWaits: w.modifiedCount, suspended: readMongoWhole(back.suspended_count)!, appliedOutcomes: applied.applied, reaskedOutcomes: applied.reasked };
 }
 
 /** THE TAIL of every ending, on MongoDB (package-sql.ts `endingTailIn`). */
 export async function endingTailInMongo(tx: MongoTx, orgId: string, runId: string, outcome: CountedOutcome, from: RunStatus): Promise<{ owed: boolean; count: EndingCount | undefined }> {
-  const running = { $eq: [{ $ifNull: ['$exec_status', null] }, 'running'] };
-  await tx.coll('runs').updateOne({ org_id: orgId, run_id: runId }, [{ $set: {
+  // An ending recorded inside the start's own launch is not the execution's end (launching.ts).
+  const running = { $and: [{ $eq: [{ $ifNull: ['$exec_status', null] }, 'running'] }, { $ne: [{ $ifNull: ['$holder_hold_id', null] }, literal(launchingHold())] }] };
+  const x = (await tx.coll('runs').findOneAndUpdate({ org_id: orgId, run_id: runId }, [{ $set: {
     completion_owed_at: { $cond: [running, '$$NOW', { $ifNull: ['$completion_owed_at', null] }] }, exec_at: { $cond: [running, '$$NOW', { $ifNull: ['$exec_at', null] }] },
     awaits_next_at: null, exec_status: { $cond: [running, 'ending', { $ifNull: ['$exec_status', null] }] },
-  } }], ses(tx));
-  const x = (await tx.coll('runs').findOne({ org_id: orgId, run_id: runId }, { ...ses(tx), projection: { exec_status: 1, outcome: 1, suspended_count: 1, admitted_at: 1 } })) as Doc;
+  } }], { ...ses(tx), returnDocument: 'after' })) as Doc;
   const to = deriveStatus(x.outcome ?? null, readMongoWhole(x.suspended_count)!, x.admitted_at !== null && x.admitted_at !== undefined);
   if (from === 'suspended' && to !== 'suspended') await relistIn(tx, orgId, runId, false);
-  const count = await countEndingInMongo(tx, orgId, runId, outcome);
+  const count = await countEndingInMongo(tx, orgId, runId, outcome, undefined, x);
   await moveRunCountInMongo(tx, orgId, runId, from, to);
   await recordRunChangeInMongo(tx, orgId, runId);
   return { owed: x.exec_status === 'ending', count };

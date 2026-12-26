@@ -357,3 +357,7 @@ export function refuseOtherInput(runId: string, stored: Uint8Array | null, mine:
     { runId, expectedHash: expected, actualHash: actual },
   );
 }
+
+/** How a run ended, as its row's `outcome` says; undefined for one that runs (again), or whose outcome is not written. */
+export const endedAs = (outcome: string | null): 'completed' | 'failed' | 'canceled' | undefined =>
+  (outcome === 'completed' || outcome === 'failed' || outcome === 'canceled' ? outcome : undefined);

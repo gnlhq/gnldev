@@ -5,6 +5,9 @@
 // - The connection keeps the `FOUND_ROWS` client flag (as today's CONNECTION_DEFAULTS, mysql-storage.ts), so a
 //   row count never tells "inserted" from "existed": every first-wins insert whose outcome decides is taken
 //   LOCK-FIRST (§9e THE FIRST-WINS INSERT ON MYSQL; sql-helpers.ts `firstWinsInsert`).
+// - The store's own pool may send SEVERAL STATEMENTS IN ONE TEXT (`multipleStatements`; mysql-transaction.ts says why and
+//   what for); `?multipleStatements=false` in the connection string turns it off. A handed pool is used as it came:
+//   without the option each statement is sent on its own, as before.
 // - Every text column is binary (VARBINARY / LONGBLOB, R0b), so the driver hands back raw bytes and the
 //   readers decide per column: `readText` decodes UTF-8, `readBytes` keeps a digest's bytes.
 // - The server must be MySQL 8.0.16 or later (CHECK constraints are enforced from 8.0.16; earlier 8.0 parses
@@ -14,6 +17,8 @@ import { requireOptionalPeer } from '../../optional-peer.js';
 import { StoreServerError } from '../errors.js';
 import { LockLog, type LockRecorder } from '../lock-record.js';
 import { exactRaw, exactTime, type ExactTime } from '../time.js';
+import { laneOf, NarrowLane } from '../together.js';
+import { answerOf, canSendTogether, mysqlSingle, mysqlTransaction, ReadsInOneText } from './mysql-transaction.js';
 import { runTransaction, type RetryReason, type TxOptions } from '../transaction.js';
 import { money, type Money } from '../values.js';
 import { bigIntOf, bufferOf, intOf, positional, shortName, type QueryResult, type SqlDialect, type SqlDialectName, type SqlEngine, type SqlQuery, type SqlTx } from './dialect.js';
@@ -112,7 +117,7 @@ interface MyPool {
   query(sql: string, values?: unknown[]): Promise<[unknown, unknown]>;
   getConnection(): Promise<MyConn>;
   end(): Promise<void>;
-  readonly pool?: { on?(event: 'connection', fn: (c: { query(sql: string): unknown }) => void): unknown };
+  readonly pool?: { on?(event: 'connection', fn: (c: { query(sql: string): unknown }) => void): unknown; readonly config?: { readonly connectionConfig?: { readonly multipleStatements?: unknown } } };
 }
 
 import { explainRefusal, warnThinBudget, type ConnectionBudget } from './budget.js';
@@ -123,14 +128,13 @@ const SESSION_SETUP = [
   `SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED`,
   `SET SESSION time_zone = '+00:00'`,
 ];
-/** The connection's options: the FOUND_ROWS flag (head of file), exact numbers, times as text, raw bytes. */
-export const MYSQL_CONNECTION = Object.freeze({ flags: ['FOUND_ROWS'], supportBigNumbers: true, bigNumberStrings: false, dateStrings: true, decimalNumbers: false, charset: 'utf8mb4', timezone: 'Z' });
+/** The connection's options: the FOUND_ROWS flag and several statements in one text (head of file), exact numbers, times as text, raw bytes. */
+export const MYSQL_CONNECTION = Object.freeze({ flags: ['FOUND_ROWS'], multipleStatements: true, supportBigNumbers: true, bigNumberStrings: false, dateStrings: true, decimalNumbers: false, charset: 'utf8mb4', timezone: 'Z' });
 
 async function run(c: Pick<MyConn, 'query'>, sql: string, params?: readonly unknown[]): Promise<QueryResult> {
   const [text, values] = positional(sql, params);
   const [res] = await c.query(text, values);
-  if (Array.isArray(res)) return { rows: res as Record<string, unknown>[], rowCount: res.length };
-  return { rows: [], rowCount: Number((res as { affectedRows?: number })?.affectedRows ?? 0) };
+  return answerOf(res);
 }
 
 // THE PARTITION DETECTION (one owner: the store's open warns here, MysqlStorage.durabilityReport reports here).
@@ -174,8 +178,10 @@ export interface MysqlOpenOptions {
 
 export async function openMysql(opts: MysqlOpenOptions): Promise<SqlEngine> {
   const handed = opts.pool as MyPool | undefined;
+  // The driver lets an option win over the string, so what the string says is read here.
+  const turnedOff = /[?&]multipleStatements=(false|0)(&|$)/i.test(opts.connectionString ?? '');
   if (!handed && !opts.connectionString) throw new Error('@gnldev/durable: a MySQL store needs a pool or a connection string');
-  const pool: MyPool = handed ?? requireOptionalPeer<{ createPool(o: Record<string, unknown>): MyPool }>('mysql2/promise').createPool({ uri: opts.connectionString, ...MYSQL_CONNECTION, waitForConnections: true, connectionLimit: opts.poolSize ?? 10 });
+  const pool: MyPool = handed ?? requireOptionalPeer<{ createPool(o: Record<string, unknown>): MyPool }>('mysql2/promise').createPool({ uri: opts.connectionString, ...MYSQL_CONNECTION, multipleStatements: !turnedOff, waitForConnections: true, connectionLimit: opts.poolSize ?? 10 });
   // A handed pool's sessions are set by its class (`MysqlStorage` sets the same statements on its pool).
   if (!handed) pool.pool?.on?.('connection', (c) => { for (const sql of SESSION_SETUP) c.query(sql); });
   const endOwn = (): Promise<void> => (handed ? Promise.resolve() : pool.end());
@@ -204,29 +210,39 @@ export async function openMysql(opts: MysqlOpenOptions): Promise<SqlEngine> {
   const explain = (e: unknown): never => { throw explainRefusal('mysql', budget, e); };
   const dialect = name === 'mariadb' ? mariadbDialect : mysqlDialect;
   const log = new LockLog();
+  const together = await canSendTogether(pool);
+  if (!together && !handed && !turnedOff) {
+    (opts.warn ?? ((m: string) => console.warn(m)))('@gnldev/durable: this server, or a proxy in front of it, does not take several statements in one text, so each is sent on its own (correct, and slower the farther the database is). '
+      + 'Add `multipleStatements=false` to the connection string to say so yourself.');
+  }
+  const attemptOn = async <T>(work: (c: MyConn, brokenBy: () => void) => Promise<T>): Promise<T> => {
+    const c = await pool.getConnection().catch(explain);
+    let broken = false;
+    try { return await work(c, () => { broken = true; }); } finally { if (broken) c.destroy(); else c.release(); }
+  };
   const runner = {
     classify: dialect.classify,
-    async attempt<T>(fn: (tx: SqlTx) => Promise<T>, locks: LockRecorder, attempt: number): Promise<T> {
-      const c = await pool.getConnection().catch(explain);
-      let broken = false;
-      try {
-        await c.query('START TRANSACTION');
-        const out = await fn({ dialect, locks, attempt, query: (sql, p) => run(c, sql, p) });
-        await c.query('COMMIT');
-        return out;
-      } catch (e) {
-        await c.query('ROLLBACK').catch(() => { broken = true; });
-        throw e;
-      } finally { if (broken) c.destroy(); else c.release(); }
-    },
+    attempt: <T>(fn: (tx: SqlTx) => Promise<T>, locks: LockRecorder, attempt: number): Promise<T> =>
+      attemptOn((c, brokenBy) => mysqlTransaction(c, together, (t) => fn({ dialect, locks, attempt, ...t }), brokenBy)),
+  };
+  const single = {
+    classify: dialect.classify,
+    attempt: <T>(fn: (tx: SqlTx) => Promise<T>, locks: LockRecorder, attempt: number): Promise<T> =>
+      attemptOn((c, brokenBy) => mysqlSingle(c, (query) => fn({ dialect, locks, attempt, query, mayFail: query }), brokenBy)),
   };
   return {
     family: 'sql',
     dialect,
     log,
     serverVersion,
-    transaction: (fn, o?: TxOptions) => runTransaction(runner, log, fn, o),
-    query: (sql, p) => run(pool, sql, p).catch(explain),
+    transaction: (fn, o?: TxOptions) => runTransaction(o?.single && together ? single : runner, log, fn, o),
+    query: (sql, p) => {
+      const one = () => run(pool, sql, p).catch(explain);
+      if (together && !ReadsInOneText.takes(sql)) return one();
+      const lane = laneOf(pool, () => (together ? new ReadsInOneText(pool) : new NarrowLane()));
+      if (!lane) return one();
+      return lane instanceof NarrowLane ? lane.run(one) : lane.run(sql, p).catch(explain);
+    },
     async schemaSession(fn) {
       const c = await pool.getConnection().catch(explain);
       try {

@@ -80,6 +80,7 @@ for (const leg of LEGS.filter((l) => l.name.startsWith('sqlite'))) {
       const attempts = Math.max(...f.of(OP).map((s) => s.tx?.attempt ?? 0));
       expect(attempts).toBeGreaterThan(1);                  // it DID retry
       expect(attempts).toBeLessThanOrEqual(TX_RETRY.maxAttempts); // …but a bounded number of times
+      // wall-clock bound: the retries of a busy database are bounded in time as well as in number.
       expect(elapsed).toBeLessThan(5_000);                  // and within the time bound
       expect(await names(f)).not.toContain('busy-permanent'); // the failed write left NOTHING behind
     });

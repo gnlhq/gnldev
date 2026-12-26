@@ -6,6 +6,7 @@ import { approxTokens, usageAndCostFromModelValue } from './cost.js';
 import { stepMinter, renameAnswerPart, restoreProviderIds } from './call-identity.js';
 import { ctxGet, runKeys } from './journal.js';
 import { scopeOf, type StoreScope } from './store-scope.js';
+import { together } from './store/together.js';
 import { runEpochOf } from './call-row.js';
 import { moneyOfUsd } from './store/steps/rules.js';
 import type { StepClaim, StepSpend } from './store/steps/types.js';
@@ -79,6 +80,25 @@ function stepStore(ctx: DurableCtx): Promise<StoreScope> {
   return scopeOf(ctx.journal, 'withDurableModel');
 }
 
+/** The gates of a fresh step, and beside them the run's attempt epoch its claim is taken under. */
+const askGates = async (ctx: DurableCtx, s: StoreScope): Promise<[void, number | undefined]> => {
+  const [, , epoch] = await Promise.all([assertNotCanceled(ctx.journal, ctx.runId), assertNotErased(ctx.journal, ctx.runId, ctx.erasure), runEpochOf(s, ctx.runId)]);
+  // 0: no row yet (a primitive's run is born by the claim): read again there.
+  return [undefined, epoch === 0 ? undefined : epoch];
+};
+
+/**
+ * A fresh step's gates (canceled, deleted), asked beside its row's read: a run with no replay snapshot most likely has no
+ * row for this step. They bind only a step that is not recorded (a replayed one ignores them); a run replaying from a
+ * snapshot asks them when it reaches its first fresh step.
+ */
+function startGates(ctx: DurableCtx, s: StoreScope, beside: ReturnType<typeof together>): ReturnType<typeof askGates> | undefined {
+  if (ctx.replayCache) return undefined;
+  const gates = beside(() => askGates(ctx, s));
+  gates.catch(() => undefined); // thrown where it is awaited
+  return gates;
+}
+
 /**
  * THE STEP AS RECORDED on the store: the run's replay snapshot (its model entries are the store's rows, read once at
  * the resume), else the store's row. Undefined: the step has no answer.
@@ -110,6 +130,7 @@ async function acquireModelClaim(
   step: number,
   reqHash: string | undefined,
   exclusive: ExclusiveStepOptions | undefined,
+  seenEpoch: number | undefined,
 ): Promise<ModelClaim | { answered: unknown }> {
   // A primitive's run is born at its first record (run-identity.ts): the store keeps a step only under a run it holds.
   await birthBeforeStoreWrite(ctx.journal, ctx.runId);
@@ -123,7 +144,8 @@ async function acquireModelClaim(
   let last: { epoch: number; attempts: number } = { epoch: 0, attempts: 0 };
   for (let round = 0; round < 3; round++) {
     const hold = newHoldId();
-    const epoch = await runEpochOf(s, ctx.runId);
+    // Read beside the gates when the step asked it there; one that moved since is answered `stale` and read again here.
+    const epoch = (round === 0 ? seenEpoch : undefined) ?? await runEpochOf(s, ctx.runId);
     const out = await s.store.steps.claimModelStep({
       ...s.at, runId: ctx.runId, step, attemptEpoch: epoch, holdId: hold, ...(proc !== undefined ? { processId: proc } : {}),
       ...(reqHash !== undefined ? { reqHash } : {}), ...(exclusive ? { exclusive: { ttlMs, isLive } } : {}),
@@ -182,17 +204,18 @@ async function spendOf(ctx: DurableCtx, record: unknown): Promise<StepSpend | un
  * transaction — the winner's on the run and its request, a loser's once through its late report. Returns the
  * step's answer as recorded — this attempt's own when it won, or the one that was there (`lost: true`).
  */
-async function answerOnStore(ctx: DurableCtx, s: StoreScope, step: number, claimed: ModelClaim, record: object): Promise<{ lost: boolean; recorded: unknown }> {
+async function answerOnStore(ctx: DurableCtx, s: StoreScope, step: number, claimed: ModelClaim, record: object): Promise<{ lost: boolean; settled: boolean; recorded: unknown }> {
   const key = runKeys.model(ctx.runId, step);
   const spend = await spendOf(ctx, record);
   const out = await s.store.steps.answerModelStep({
     ...s.at, runId: ctx.runId, step, holdId: claimed.hold, attemptEpoch: claimed.epoch, claimNo: claimed.claimNo, record,
     ...(spend ? { spend } : {}), requestRootId: ctx.identity ? requestOf(ctx.identity) : ctx.runId,
   });
-  if (out.outcome === 'won' || out.outcome === 'own') return { lost: false, recorded: record };
+  // Won: the same transaction settled this attempt's claim, where it still stood.
+  if (out.outcome === 'won' || out.outcome === 'own') return { lost: false, settled: out.outcome === 'won', recorded: record };
   // The run went away under this attempt (an erasure): its spend went to the request's late report.
   if (out.outcome === 'run-deleted' || out.recorded === undefined) throw new AttemptLost(key);
-  return { lost: true, recorded: upgradeFormat(out.recorded, key) };
+  return { lost: true, settled: false, recorded: upgradeFormat(out.recorded, key) };
 }
 
 /**
@@ -515,7 +538,9 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
     wrapGenerate: async ({ doGenerate, params }) => {
       const s = await stepStore(ctx);
       const reqHash = safeRequestHash(params);
-      const hit = await readStep(ctx, s, step);
+      const beside = together(); // the step's reads share a connection
+      const gates = startGates(ctx, s, beside);
+      const hit = await beside(() => readStep(ctx, s, step));
       // A step recorded already is replayed: read as the content it generated (asGenerateRecord), the divergence
       // checked, the limits checked again.
       const replay = async (recorded: RecordedStep): Promise<Awaited<ReturnType<typeof doGenerate>>> => {
@@ -549,18 +574,20 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
       // next model-step boundary regardless of which worker is executing it.
       // …and the run was not DELETED since this attempt started (erasure-fence.ts): same boundary, one read
       // beside the flag's — the deletion took the flag with everything else.
-      await Promise.all([assertNotCanceled(ctx.journal, ctx.runId), assertNotErased(ctx.journal, ctx.runId, ctx.erasure)]);
+      const [, seenEpoch] = await (gates ?? beside(() => askGates(ctx, s)));
       // GRACEFUL DRAIN (process-liveness.ts): a process shutting down starts no new model step.
       if (isDraining()) throw new RunDrainedError(ctx.runId);
       // A new step spends budget: none left (the request's — a sibling may have used it), no step.
       if (ctx.limits) await enforceStepLimits(ctx.journal as unknown as JournalReader, ctx.runId, ctx.limits, {}, ctx.identity ? requestOf(ctx.identity) : ctx.runId, 'before');
-      const took = await acquireModelClaim(ctx, s, step, reqHash, opts?.exclusiveStep);
+      const took = await acquireModelClaim(ctx, s, step, reqHash, opts?.exclusiveStep, seenEpoch);
       // Answered meanwhile (a twin, a takeover): this step's record, replayed.
       if ('answered' in took) return replay({ record: upgradeFormat(took.answered, runKeys.model(ctx.runId, step)) });
       const claimed = took;
       let result: Awaited<ReturnType<typeof doGenerate>>;
       let recorded: object | undefined;
       try {
+        // A run stopped on its way here asks no model: thrown as the provider's own refusal of an aborted signal would be.
+        params.abortSignal?.throwIfAborted();
         // Y1: opt-in step timeout — a timeout falls into the catch, claim becomes 'failed' (retry key does not shift).
         const raw = opts?.stepTimeoutMs
           ? await withTimeout(doGenerate(), opts.stepTimeoutMs, `model step ${step}`)
@@ -576,7 +603,7 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
         const answered = await answerOnStore(ctx, s, step, claimed, mine);
         result = answered.lost ? (asGenerateRecord(answered.recorded) as typeof generated) : generated;
         if (!answered.lost) recorded = mine;
-        await settleModelClaim(ctx, s, step, claimed, 'succeeded');
+        if (!answered.settled) await settleModelClaim(ctx, s, step, claimed, 'succeeded');
       } catch (error) {
         // Transient error: mark the claim as 'failed' → the NEXT attempt (retry/resume) continues
         // immediately — the existing "retry does not shift the replay key" behavior is PRESERVED (step did not advance).
@@ -598,7 +625,9 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
       const key = runKeys.model(ctx.runId, step);
       const s = await stepStore(ctx);
       const reqHash = safeRequestHash(params);
-      const stored = await readStep(ctx, s, step);
+      const beside = together(); // the step's reads share a connection
+      const gates = startGates(ctx, s, beside);
+      const stored = await beside(() => readStep(ctx, s, step));
       const replay = async (recorded: RecordedStep) => {
         // A step the generate path journaled is read as the parts a provider streams for it (asStreamRecord).
         const hit = asStreamRecord(recorded.record);
@@ -624,16 +653,18 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
       // next model-step boundary regardless of which worker is executing it.
       // …and the run was not DELETED since this attempt started (erasure-fence.ts): same boundary, one read
       // beside the flag's — the deletion took the flag with everything else.
-      await Promise.all([assertNotCanceled(ctx.journal, ctx.runId), assertNotErased(ctx.journal, ctx.runId, ctx.erasure)]);
+      const [, seenEpoch] = await (gates ?? beside(() => askGates(ctx, s)));
       // GRACEFUL DRAIN (process-liveness.ts): a process shutting down starts no new model step.
       if (isDraining()) throw new RunDrainedError(ctx.runId);
       // A new step spends budget: none left (the request's — a sibling may have used it), no step.
       if (ctx.limits) await enforceStepLimits(ctx.journal as unknown as JournalReader, ctx.runId, ctx.limits, {}, ctx.identity ? requestOf(ctx.identity) : ctx.runId, 'before');
-      const took = await acquireModelClaim(ctx, s, step, reqHash, opts?.exclusiveStep);
+      const took = await acquireModelClaim(ctx, s, step, reqHash, opts?.exclusiveStep, seenEpoch);
       if ('answered' in took) return replay({ record: upgradeFormat(took.answered, key) });
       const claimed = took;
       let result: Awaited<ReturnType<typeof doStream>>;
       try {
+        // A run stopped on its way here asks no model: thrown as the provider's own refusal of an aborted signal would be.
+        params.abortSignal?.throwIfAborted();
         // Y1: in stream, the timeout is applied to the doStream call (up to the first byte) — see DurableModelOptions.
         result = opts?.stepTimeoutMs
           ? await withTimeout(doStream(), opts.stepTimeoutMs, `model stream step ${step}`)
@@ -747,7 +778,7 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
           // Happy path: the final record is written with the full `parts` (H13), over this attempt's own copy.
           const final = stampFormat({ parts, rest, ...configuredModelId });
           const answered = await answerOnStore(ctx, s, myStep, claimed, final);
-          await settleModelClaim(ctx, s, myStep, claimed, 'succeeded');
+          if (!answered.settled) await settleModelClaim(ctx, s, myStep, claimed, 'succeeded');
           if (answered.lost) throw new AttemptLost(runKeys.model(ctx.runId, myStep));
           // SAME post-hoc check as generate (see wrapGenerate) — the step is already journaled.
           if (ctx.limits) await enforceStepLimits(ctx.journal as unknown as JournalReader, ctx.runId, ctx.limits, {}, ctx.identity ? requestOf(ctx.identity) : ctx.runId, 'after', final);
