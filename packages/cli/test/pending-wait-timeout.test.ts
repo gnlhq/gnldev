@@ -77,6 +77,7 @@ describe('gnl pending --wait ends', () => {
     await commands.pending!.run({ argv: ['--wait', '--timeout', '1s', '--json'] });
     const took = Date.now() - t0;
     expect(process.exitCode).toBe(2);
+    // wall-clock bound: `--timeout 1s` is a time the user gave; what it waits for never ends here.
     expect(took).toBeLessThan(1_000 + 2_000);
     const out = JSON.parse(logged.join('\n'));
     expect(out.timedOut).toBe(true);
@@ -193,6 +194,7 @@ describe.skipIf(process.platform === 'win32')('a frozen holder (real process, SI
       await upgradeCommand.run({ argv: ['--wait', '--timeout', '1s'] });
       const took = Date.now() - t0;
       expect(process.exitCode).toBe(2);
+      // wall-clock bound: `--timeout 1s` is a time the user gave; what it waits for never ends here.
       expect(took).toBeLessThan(1_000 + 2_000);
       expect(ran.mock.calls.filter(([o]) => !(o as { dryRun?: boolean } | undefined)?.dryRun)).toHaveLength(0);
       expect(plain()).toContain(holder!);

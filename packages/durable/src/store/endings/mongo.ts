@@ -31,8 +31,7 @@ export function mongoEndings(engine: MongoEngine, keys: KeyRing): EndingsImpl {
       const run = await stepRunIn(q, orgId, p.runId, 'exclusive');
       if (!run) throw new Rollback({ outcome: 'no-run' as const });
       if (run.epoch !== p.attemptEpoch) throw new Rollback({ outcome: 'stale' as const });
-      const doc = (await q.coll('runs').findOne({ org_id: orgId, run_id: p.runId }, { ...ses(q), projection: { canceled_at: 1 } })) as Doc;
-      if (doc.canceled_at !== null && doc.canceled_at !== undefined) throw new Rollback({ outcome: 'ended' as const });
+      if (run.canceled) throw new Rollback({ outcome: 'ended' as const });
       let messages: Extract<CompleteRunAnswer, { outcome: 'completed' }>['messages'];
       if (p.thread) {
         const th = p.thread;

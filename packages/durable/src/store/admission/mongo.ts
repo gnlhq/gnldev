@@ -15,8 +15,8 @@ import { RunOwnerDeletedError, RunParentEndedError, ThreadNotLiveError } from '.
 import { CompensatedRunError } from '../../compensation.js';
 import type { KeyRing } from '../keys.js';
 import { literal, mongoBytes, mongoLong, mongoMoney, mongoTime, readMongoBytes, readMongoMoney, readMongoTime, readMongoWhole, type MongoEngine, type MongoTx } from '../mongo-engine.js';
-import { mongoFenceUpdate, mongoFirstWins, mongoLockedRead } from '../sql-helpers.js';
-import { STORE_NOW, displayMillis } from '../time.js';
+import { mongoFenceUnlessMade, mongoFenceUpdate, mongoFirstWins, mongoFirstWinsOr, mongoLockedRead, mongoMadeAt } from '../sql-helpers.js';
+import { STORE_NOW, StoreNowPlus, displayMillis } from '../time.js';
 import { payloadOrAbsent, nanoToMoney, type Money } from '../values.js';
 import { readOwnerMarksInMongo, tombstoneCheckInMongo } from '../owners/mongo.js';
 import { runDigestsOf } from '../owners/rules.js';
@@ -27,7 +27,7 @@ import {
 import type { AdmissionImpl, AdmitPlan, HoldKey, ListPlan, OwnerRow } from './ops.js';
 import type { RunLineage } from './sql.js';
 import { relistIn as relistInMongo } from '../tool-calls/mongo.js';
-import type { Admitted, Birth, FrozenRequest, HoldTake, HoldTakeover, LimitsWrite, RunLimitColumns, RunListItem, RunStatus, TurnAnswer } from './types.js';
+import type { Admitted, Birth, Executor, FrozenRequest, HoldTake, HoldTakeover, LimitsWrite, RunLimitColumns, RunListItem, RunStatus, TurnAnswer } from './types.js';
 
 type Doc = Record<string, any>;
 const lng = (n: number | bigint) => mongoLong('value', n);
@@ -59,10 +59,9 @@ export async function moveRunCountInMongo(tx: MongoTx, orgId: string, runId: str
   await carryWaitInMongo(tx, orgId, runId, from === 'suspended', to === 'suspended', lineage);
   const shard = runShard(runId);
   const moves = [...(from ? [[from, -1] as const] : []), ...(to ? [[to, 1] as const] : [])].sort((a, b) => (a[0] < b[0] ? -1 : 1));
-  for (const [status, delta] of moves) {
-    tx.locks.note('org_run_counts', [orgId, status, shard], 'exclusive');
-    await tx.coll('org_run_counts').updateOne({ org_id: orgId, status, shard: lng(shard) }, { $inc: { count: lng(delta) } }, { upsert: true, ...ses(tx) });
-  }
+  if (moves.length === 0) return;
+  for (const [status] of moves) tx.locks.note('org_run_counts', [orgId, status, shard], 'exclusive');
+  await tx.coll('org_run_counts').bulkWrite(moves.map(([status, delta]) => ({ updateOne: { filter: { org_id: orgId, status, shard: lng(shard) }, update: { $inc: { count: lng(delta) } }, upsert: true } })), { ordered: true, ...ses(tx) });
 }
 
 /** A PARENT WAITS WITH ITS CHILD on MongoDB (sql.ts `carryWaitIn`): the parent's document moved by one, `status` in the same write. */
@@ -115,11 +114,8 @@ export async function takeHoldInMongo(tx: MongoTx, orgId: string, h: HoldKey, ta
     );
     return u.matchedCount === 1 ? 'taken-over' : 'held';
   }
-  const found = await mongoLockedRead(tx, { table: 'run_holds', key, mode: 'exclusive' });
-  if (!found) {
-    const r = await tx.coll('run_holds').updateOne(key, [{ $set: { ...setOf(key), ...fields } }], { upsert: true, ...ses(tx) });
-    return r.upsertedCount === 1 ? 'taken' : 'held';
-  }
+  const found = await mongoFirstWinsOr(tx, { table: 'run_holds', key, values: { owner: take.owner, process_id: take.processId ?? null, hold_id: holdId, token: take.token, expires_at: new StoreNowPlus(take.ttlMs), acquired_at: STORE_NOW } });
+  if (!found) return 'taken';
   if (takeover === 'never') return 'held';
   const u = await tx.coll('run_holds').updateOne({ ...key, token: found.token, $expr: { $lt: ['$expires_at', '$$NOW'] } }, [{ $set: fields }], ses(tx));
   return u.matchedCount === 1 ? 'taken-over' : 'held';
@@ -127,7 +123,7 @@ export async function takeHoldInMongo(tx: MongoTx, orgId: string, h: HoldKey, ta
 
 // ── the rows ─────────────────────────────────────────────────────────────────────────────────────
 
-export function newRunDoc(v: { kind: RunKind | null; startedBy: string; entityName: string | null; parentRunId: string | null; parentCallId: string | null; requestRootId: string; familyRootId: string; caller: Caller; threadId: string | null; outcome: string | null; admitted: boolean; epoch: number }): Record<string, unknown> {
+export function newRunDoc(v: { kind: RunKind | null; startedBy: string; entityName: string | null; parentRunId: string | null; parentCallId: string | null; requestRootId: string; familyRootId: string; caller: Caller; threadId: string | null; outcome: string | null; admitted: boolean; epoch: number; executor?: Executor }): Record<string, unknown> {
   const z = lng(0);
   const m0 = mongoMoney(nanoToMoney(0n));
   return {
@@ -138,6 +134,7 @@ export function newRunDoc(v: { kind: RunKind | null; startedBy: string; entityNa
     cost_usd: m0, loop_repeats: z, loop_reflected: false, user_append_state: 'none', produced_append_state: 'none',
     counted_input_tokens: z, counted_output_tokens: z, counted_total_tokens: z, counted_model_steps: z, counted_tool_calls: z, counted_cost_usd: m0,
     counted_once: false, suspend_seq: z, next_ord: z, created_at: STORE_NOW, last_activity_at: STORE_NOW, held_by_owner: false, owner_recorded: true,
+    ...(v.executor ? { holder_process_id: v.executor.processId, holder_hold_id: v.executor.holdId, exec_status: 'running', exec_at: STORE_NOW, events_from_seq: lng(v.executor.eventsFromSeq) } : {}),
   };
 }
 
@@ -164,20 +161,13 @@ export function mongoAdmission(engine: MongoEngine, keys: KeyRing): AdmissionImp
     return out as RunLimitColumns;
   }
 
-  /** The run_details upsert that fills only the fields still NULL; its insert sets `created_at`. */
+  /** The run_details upsert that fills only the fields still NULL, in one statement; its insert sets `created_at`. */
   async function upsertDetails(tx: MongoTx, orgId: string, runId: string, cols: Record<string, unknown>): Promise<void> {
     const key = { org_id: orgId, run_id: runId };
-    const found = await mongoLockedRead(tx, { table: 'run_details', key, mode: 'exclusive' });
-    if (!found) {
-      await tx.coll('run_details').updateOne(key, [{ $set: { ...setOf(key), ...setOf(cols), created_at: '$$NOW' } }], { upsert: true, ...ses(tx) });
-      return;
-    }
-    // Only the fields still NULL, and only when one is: a row that has them all is not written.
-    const fill = Object.entries(cols).filter(([k]) => found[k] === null || found[k] === undefined);
-    if (!fill.length) return;
-    const s: Record<string, unknown> = {};
-    for (const [k, v] of fill) s[k] = { $ifNull: [`$${k}`, v === STORE_NOW ? '$$NOW' : literal(v)] };
-    await tx.coll('run_details').updateOne(key, [{ $set: s }], ses(tx));
+    tx.locks.note('run_details', [orgId, runId], 'exclusive');
+    const fill = Object.fromEntries(Object.entries(setOf(cols)).map(([k, v]) => [k, { $ifNull: [`$${k}`, v] }]));
+    // `$created_at` of a document that is there is its own, also when it has none.
+    await tx.coll('run_details').updateOne(key, [{ $set: { ...setOf(key), ...fill, ...mongoMadeAt('created_at'), ...mongoFenceUnlessMade() } }], { upsert: true, ...ses(tx) });
   }
 
   function detailCols(p: AdmitPlan, insertsRun: boolean): Record<string, unknown> {
@@ -282,7 +272,7 @@ export function mongoAdmission(engine: MongoEngine, keys: KeyRing): AdmissionImp
             const won = await mongoFirstWins(tx, { table: 'runs', key: runKey, values: newRunDoc({
               kind: p.kind, startedBy: p.startedBy, entityName: p.entityName, parentRunId: p.parentRunId, parentCallId: p.parentCallId,
               requestRootId: p.requestRootId ?? p.runId, familyRootId: p.familyRootId ?? p.runId, caller: p.caller, threadId: p.threadId,
-              outcome: p.writesOutcome ? 'running' : null, admitted: true, epoch: 1,
+              outcome: p.writesOutcome ? 'running' : null, admitted: true, epoch: 1, executor: p.executor,
             }) });
             if (won === 'existed') continue;
             let acting = p.caller;
@@ -325,6 +315,8 @@ export function mongoAdmission(engine: MongoEngine, keys: KeyRing): AdmissionImp
             Object.assign(s, { admitted_at: '$$NOW', ended_at: null, kind: { $ifNull: ['$kind', literal(p.kind)] }, entity_name: { $ifNull: ['$entity_name', literal(p.entityName)] }, thread_id: { $ifNull: ['$thread_id', literal(p.threadId)] } });
             if (p.parentRunId !== null) Object.assign(s, { parent_run_id: literal(p.parentRunId), parent_call_id: literal(p.parentCallId), request_root_id: literal(p.requestRootId ?? p.parentRunId), family_root_id: literal(p.familyRootId ?? p.parentRunId) });
           }
+          // A detached start entering a row another caller bore: its executor's record where the row has none (as sql.ts).
+          if (p.executor && row.exec_status == null) Object.assign(s, { holder_process_id: literal(p.executor.processId), holder_hold_id: literal(p.executor.holdId), events_from_seq: literal(lng(p.executor.eventsFromSeq)), exec_at: '$$NOW', exec_status: literal('running') });
           const u = await tx.coll('runs').updateOne({ ...runKey, attempt_epoch: row.attempt_epoch }, [{ $set: s }, { $set: { status: mongoStatusExpr } }], ses(tx));
           if (u.matchedCount !== 1) throw new TypeError('@gnldev/durable: the run document changed in its transaction');
           if (p.threadId !== null) await threadStep(tx, orgId, p, owner);
@@ -339,7 +331,7 @@ export function mongoAdmission(engine: MongoEngine, keys: KeyRing): AdmissionImp
       }, { label: 'admitRun' });
     },
 
-    async birth(orgId, runId, caller, gate): Promise<Birth> {
+    async birth(orgId, runId, caller, gate, executor): Promise<Birth> {
       if (await c('runs').findOne({ org_id: orgId, run_id: runId }, { projection: { _id: 1 } })) return { outcome: 'existed' };
       if (gate) await gate(runId);
       return engine.transaction(async (tx): Promise<Birth> => {
@@ -349,7 +341,7 @@ export function mongoAdmission(engine: MongoEngine, keys: KeyRing): AdmissionImp
         tombstoneAnswer(runId, await tombstoneCheckInMongo(tx, keys, orgId, runId, marks.organization?.adoptedRoot ?? false), false, false);
         const won = await mongoFirstWins(tx, { table: 'runs', key: { org_id: orgId, run_id: runId }, values: newRunDoc({
           kind: null, startedBy: startedByOfId(runId), entityName: null, parentRunId: null, parentCallId: null, requestRootId: runId, familyRootId: runId,
-          caller, threadId: null, outcome: null, admitted: false, epoch: 0,
+          caller, threadId: null, outcome: null, admitted: false, epoch: 0, executor,
         }) });
         if (won === 'existed') {
           const r = (await tx.coll('runs').findOne({ org_id: orgId, run_id: runId }, ses(tx)))!;

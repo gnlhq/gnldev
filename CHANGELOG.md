@@ -9,6 +9,44 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+**A message waits for the database less often; on Postgres with `pg` 8.23 or later, about half as often.** Measured with one
+client calling `runDurable` (no HTTP, no streaming), the model's own time excluded: the statements a plain answer waits for
+one after another went from 94 to 45, and from 150 to 86 with one tool call. The gain grows with the distance to the
+database (medians):
+
+| Postgres | plain answer | with one tool call |
+|---|---|---|
+| 0.9 ms away | 130 → 107 ms | 189 → 173 ms |
+| 22.6 ms away | 2187 → 1098 ms | 3445 → 2063 ms |
+
+A statement whose answer the next one does not need is sent without waiting for it, and every answer is read before the
+transaction commits. **New refusal:** some of these writes now state how many rows they change; another number rolls the whole
+transaction back with an error, where it passed unseen before. On Postgres a message alone holds one pooled connection at a time, where
+it held up to two. An older `pg`, and a `pg.native` pool, send nothing ahead and gain less (not measured). SQLite was not measured.
+
+**On MySQL and MariaDB the statements nobody waits for travel in one text with the next.** 22 ms away (medians; before is 0.19,
+measured on another day of the same setup):
+
+| | plain answer | with one tool call |
+|---|---|---|
+| MySQL | 2323 → 1202 ms | 3649 → 2234 ms |
+
+MariaDB takes the same time as MySQL now (1201 and 2214 ms). With the database about 1 ms away the gain is small. For this the
+store opens its own pool with the driver's `multipleStatements` option. Values are given to the
+driver separately and it escapes each one, as before; but the option widens what a SQL injection could do on such a
+connection. `?multipleStatements=false` in the connection string turns it off, and each statement is sent on its own. A pool
+you pass in keeps the options you gave it: with `multipleStatements` it is used this way, without it nothing changes. Each open
+asks the server whether it takes such a text. When that fails (a proxy in front of it, for one), statements are sent one by
+one, and the store warns when the pool is its own.
+MongoDB gains from fewer statements only: about 13 % for a plain answer 22 ms away.
+
+**A detached run names its executor from its birth.** A start through `DetachedRuns` with no `admit` recorded who executes the
+run after its launch had written the run's row. When another transaction held the row at that moment, or the store failed, the
+run stayed `running` with nobody executing it and its reader got an empty end. The executor is now written in the same
+transaction as the run's row, or as the launch's entry into a row another caller wrote first. A start that fails after its
+launch began stops what it launched and gives the run back: a retry continues it, and so does a sweep once a step is recorded and the run has not failed.
+A run stopped before a model step begins no longer asks the model, whether or not that model honours the abort signal.
+
 ---
 
 ## [0.19.0] — 2026-12-22
