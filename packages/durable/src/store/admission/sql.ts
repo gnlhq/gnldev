@@ -229,9 +229,9 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
   /** The run_details upsert that fills only the columns still NULL; its insert sets `created_at`. */
   async function upsertDetails(tx: SqlTx, orgId: string, runId: string, cols: Record<string, unknown>): Promise<void> {
     const names = Object.keys(cols);
-    const insert = firstWinsInsert(tx, { table: 'run_details', key: { org_id: orgId, run_id: runId }, values: { ...cols, created_at: STORE_NOW } });
-    if (!names.length) return later(tx, insert, whicheverItWas); // nothing to fill: whether the row was there decides nothing
-    if ((await insert) === 'inserted') return;
+    const insert = () => firstWinsInsert(tx, { table: 'run_details', key: { org_id: orgId, run_id: runId }, values: { ...cols, created_at: STORE_NOW } });
+    if (!names.length) return later(tx, insert(), whicheverItWas); // nothing to fill: whether the row was there decides nothing
+    if ((await insert()) === 'inserted') return;
     const params: unknown[] = [];
     const sets = names.map((c) => { if (cols[c] === STORE_NOW) return `${d.id(c)} = COALESCE(${d.id(c)}, ${d.storeNow})`; params.push(cols[c] === undefined ? null : typeof cols[c] === 'boolean' ? d.bindBool(cols[c] as boolean) : typeof cols[c] === 'bigint' ? d.bindInt(cols[c] as bigint) : cols[c]); return `${d.id(c)} = COALESCE(${d.id(c)}, $${params.length})`; });
     await tx.query(`UPDATE ${t('run_details')} SET ${sets.join(', ')} WHERE org_id = $${params.length + 1} AND run_id = $${params.length + 2}`, [...params, orgId, runId]);

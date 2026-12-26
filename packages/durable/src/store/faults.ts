@@ -135,7 +135,11 @@ export function faultSeams(initial: readonly Fault[] = []): { seams: NonNullable
 
   const sqlQuery = (q: SqlQuery, tx?: TxInfo): SqlQuery => (sql, params) => statement(sql, () => q(sql, params), { params: params ?? [], tables: tablesOfSql(sql), ...(tx ? { tx } : {}) });
   function wrapSql(e: SqlEngine): SqlEngine {
-    const txOf = (label: string | undefined) => (t: SqlTx): SqlTx => ({ dialect: t.dialect, locks: t.locks, attempt: t.attempt, query: sqlQuery(t.query, { id: ++txSeq, label, attempt: t.attempt }) });
+    // No `defer`: with a fault to place at a chosen statement, each is sent and answered before the next.
+    const txOf = (label: string | undefined) => (t: SqlTx): SqlTx => {
+      const info: TxInfo = { id: ++txSeq, label, attempt: t.attempt };
+      return { dialect: t.dialect, locks: t.locks, attempt: t.attempt, query: sqlQuery(t.query, info), mayFail: sqlQuery(t.mayFail, info) };
+    };
     return {
       family: 'sql',
       dialect: e.dialect,

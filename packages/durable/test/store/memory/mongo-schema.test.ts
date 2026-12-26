@@ -9,6 +9,7 @@ import { mongoMemory } from '../../../src/store/memory/mongo.js';
 import { user } from '../../../src/contract/identity.js';
 import type { KeyRing } from '../../../src/store/keys.js';
 import type { MongoEngine } from '../../../src/store/mongo-engine.js';
+import { bulkDocumentsOf, newDocumentOf } from '../mongo-upsert-document.js';
 
 type Schema = { required?: string[]; properties?: Record<string, { bsonType?: string | string[]; enum?: unknown[]; minimum?: number }> };
 
@@ -54,12 +55,20 @@ function recorder(sources: Record<string, Record<string, unknown>> = {}, matched
   const writes: { table: string; doc: Record<string, unknown> }[] = [];
   const coll = (table: string) => ({
     findOne: async () => sources[table] ?? null,
-    findOneAndUpdate: async () => sources[table] ?? null,
+    // A first-wins insert that answers the document that was there (`mongoFirstWinsOr`) is an upsert; a locked read is a fence write without one.
+    findOneAndUpdate: async (_f: unknown, update: unknown, opts?: { upsert?: boolean }) => {
+      if (!opts?.upsert) return sources[table] ?? null;
+      if (sources[table]) return { lastErrorObject: { updatedExisting: true }, value: sources[table] };
+      const doc = newDocumentOf(update)!;
+      writes.push({ table, doc });
+      return { lastErrorObject: { updatedExisting: false }, value: doc };
+    },
     find: () => ({ sort: () => ({ toArray: async () => [] }), toArray: async () => [] }),
     insertOne: async (doc: Record<string, unknown>) => { writes.push({ table, doc }); return {}; },
+    bulkWrite: async (ops: unknown[]) => { for (const doc of bulkDocumentsOf(ops)) writes.push({ table, doc }); return {}; },
     deleteMany: async () => ({ deletedCount: 0 }),
     updateOne: async (_f: unknown, update: unknown, opts?: { upsert?: boolean }) => {
-      if (opts?.upsert && Array.isArray(update)) writes.push({ table, doc: Object.fromEntries(Object.entries((update[0] as { $set: Record<string, unknown> }).$set).map(([k, v]) => [k, unwrap(v)])) });
+      if (opts?.upsert && Array.isArray(update)) writes.push({ table, doc: newDocumentOf(update)! });
       return { upsertedCount: opts?.upsert ? 1 : 0, matchedCount: opts?.upsert ? 0 : matched };
     },
   });

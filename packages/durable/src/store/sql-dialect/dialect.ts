@@ -66,13 +66,22 @@ export interface SqlTx {
   readonly locks: LockRecorder;
   /** 1 for the first attempt of this transaction. */
   readonly attempt: number;
+  /** On Postgres and MySQL a failure is the transaction's even when the body catches it (on MySQL it is what the transaction then throws). */
   query: SqlQuery;
   /**
-   * Given by an engine that sends a statement before the one ahead of it is answered (Postgres): takes a statement already
-   * sent whose answer nothing waits for. The engine waits for every one of them before the transaction is over, and any that
-   * failed fails the transaction. Absent: each statement is awaited. Called through `later`, never on its own.
+   * Given by an engine that need not wait for one statement to send the next (Postgres; MySQL and MariaDB when a text may
+   * hold several): takes `answer`, which nothing waits for, of the statement `sent`. The engine reads every one of them
+   * before the transaction is over, and any that failed fails the transaction. False: `sent` is not one statement but a
+   * helper's work (it may make another later), and is awaited, so the order stays the one written. Absent: each statement
+   * is awaited. Called through `later`, never on its own.
    */
-  defer?(sent: Promise<unknown>): void;
+  defer?(answer: Promise<unknown>, sent: Promise<unknown>): boolean;
+  /**
+   * A statement whose DUPLICATE KEY the body handles, and then goes on (MySQL and MariaDB, where a failed statement does not end the
+   * transaction). Any other failure is the transaction's. Elsewhere it is `query`. Never absent: through `query` a handled
+   * duplicate would still fail the transaction, so whatever wraps a transaction must hand this on too.
+   */
+  mayFail: SqlQuery;
 }
 
 /**
@@ -87,7 +96,8 @@ export const whicheverItWas = (): void => undefined;
 
 /**
  * A statement whose answer the next one does not need: sent now, in its place in the transaction's order (so the locks are
- * taken in the order written), its answer read before the commit and held to `expected`.
+ * taken in the order written), its answer read before the commit and held to `expected`. `sent` is made in the call itself
+ * and awaited nowhere else: on MySQL a statement handed over leaves only with a later one, or at the commit.
  */
 export async function later<T>(tx: SqlTx, sent: Promise<T>, expected: Expected<T>): Promise<void> {
   const done = sent.then((answer) => {
@@ -95,7 +105,7 @@ export async function later<T>(tx: SqlTx, sent: Promise<T>, expected: Expected<T
     const got = (answer as unknown as QueryResult).rowCount;
     if (expected.rows !== 'any' && got !== expected.rows) throw new TypeError(`@gnldev/durable: a statement changed ${got} rows where ${expected.rows} were expected: the transaction is rolled back`);
   });
-  if (tx.defer) tx.defer(done); else await done;
+  if (!tx.defer?.(done, sent)) await done;
 }
 
 /** A SQL store's connection: transactions, one-statement reads, the schema session, close. */

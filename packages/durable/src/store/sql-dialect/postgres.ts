@@ -165,7 +165,7 @@ export async function openPostgres(opts: { connectionString?: string; pool?: unk
       const c = await checkout();
       let broken: unknown;
       try {
-        return await pgTransaction(c, (t) => fn({ dialect: postgresDialect, locks, attempt, ...t }), (e) => { broken = e; });
+        return await pgTransaction(c, (t) => fn({ dialect: postgresDialect, locks, attempt, ...t, mayFail: t.query }), (e) => { broken = e; });
       } finally { lent(c, false); c.release(broken); }
     },
   };
@@ -174,14 +174,12 @@ export async function openPostgres(opts: { connectionString?: string; pool?: unk
     classify: postgresDialect.classify,
     async attempt<T>(fn: (tx: SqlTx) => Promise<T>, locks: LockRecorder, attempt: number): Promise<T> {
       let made = false;
-      return fn({
-        dialect: postgresDialect, locks, attempt,
-        query: async (sql, p) => {
-          if (made) throw new TypeError('@gnldev/durable: a single-statement transaction made a second statement');
-          made = true;
-          return query(sql, p);
-        },
-      });
+      const one: SqlQuery = async (sql, p) => {
+        if (made) throw new TypeError('@gnldev/durable: a single-statement transaction made a second statement');
+        made = true;
+        return query(sql, p);
+      };
+      return fn({ dialect: postgresDialect, locks, attempt, query: one, mayFail: one });
     },
   };
   const engine: SqlEngine = {

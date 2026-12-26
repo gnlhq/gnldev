@@ -74,7 +74,7 @@ class FakePg implements PgWire {
 }
 
 const err = (code: string, message = `server said ${code}`): Error => Object.assign(new Error(message), { code });
-const asTx = (t: { query: SqlTx['query']; defer: (a: Promise<unknown>) => void }): SqlTx => ({ dialect: undefined as never, locks: undefined as never, attempt: 1, query: t.query, defer: t.defer });
+const asTx = (t: { query: SqlTx['query']; defer: (a: Promise<unknown>) => void }): SqlTx => ({ dialect: undefined as never, locks: undefined as never, attempt: 1, query: t.query, mayFail: t.query, defer: t.defer });
 const run = <T>(wire: FakePg, body: (tx: SqlTx) => Promise<T>, broken: (e: unknown) => void = () => undefined): Promise<T> => pgTransaction(wire, (t) => body(asTx(t)), broken);
 
 /** `n` unawaited writes `W1 … Wn`; statement `failAt` (1-based) fails with `error`; the body then awaits one read, or not. */

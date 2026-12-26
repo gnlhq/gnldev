@@ -57,7 +57,8 @@ export async function firstWinsInsert(tx: SqlTx, o: { table: string; key: Record
   }
   const found = await lockedRead(tx, { table: o.table, key: o.key, mode: 'exclusive', columns: ['1 AS found'] });
   if (found) return 'existed';
-  await tx.query(`INSERT INTO ${d.table(o.table)} (${cols}) VALUES (${vals})`, params);
+  // Its one failure is another's insert in between, and that runs the whole transaction again.
+  await later(tx, tx.query(`INSERT INTO ${d.table(o.table)} (${cols}) VALUES (${vals})`, params), { rows: 1 });
   return 'inserted';
 }
 
@@ -82,7 +83,7 @@ export async function firstUseInsert(tx: SqlTx, o: { table: string; key: Record<
     return;
   }
   try {
-    await tx.query(`INSERT INTO ${d.table(o.table)} (${cols}) VALUES (${vals})`, params);
+    await tx.mayFail(`INSERT INTO ${d.table(o.table)} (${cols}) VALUES (${vals})`, params);
   } catch (e) {
     if (!d.isDuplicateKey(e)) throw e;
   }
@@ -90,9 +91,10 @@ export async function firstUseInsert(tx: SqlTx, o: { table: string; key: Record<
 
 // ── MongoDB ─────────────────────────────────────────────────────────────────────────────────────────
 
-/** A value for an update pipeline's `$set`: STORE_NOW as `$$NOW`, an ExactTime as its Date, anything else a literal. */
+/** A value for an update pipeline's `$set`: STORE_NOW (and a time from it on) as `$$NOW`, an ExactTime as its Date, anything else a literal. */
 export function mongoValue(v: unknown): unknown {
   if (v === STORE_NOW) return '$$NOW';
+  if (v instanceof StoreNowPlus) return { $add: ['$$NOW', v.ms] };
   if (isExactTime(v)) return literal(mongoTime(v));
   return literal(v === undefined ? null : v);
 }
@@ -135,34 +137,59 @@ export async function mongoFenceMany(tx: MongoTx, table: string, filter: Record<
   await tx.coll(table).updateMany(filter, mongoFenceUpdate(), { session: tx.session });
 }
 
+/** In an upsert's update pipeline: whether the document is being made by it. One that exists has its `_id`. */
+const BEING_MADE = { $eq: [{ $type: '$_id' }, 'missing'] };
+
+/** `mongoFenceUpdate`'s write inside a pipeline that may also make the document: a document being made keeps the one it is given, if any. */
+export const mongoFenceUnlessMade = (): Record<string, unknown> => ({
+  fence: { $cond: [BEING_MADE, { $ifNull: ['$fence', '$$REMOVE'] }, { $add: [{ $ifNull: ['$fence', mongoLong('fence', 0)] }, mongoLong('fence', 1)] }] },
+});
+
+/** A time field set only on a document being made. */
+export const mongoMadeAt = (field: string): Record<string, unknown> => ({ [field]: { $cond: [BEING_MADE, '$$NOW', `$${field}`] } });
+
+/** One upsert that makes the document when its key is absent, and else writes its `fence` alone (MONGODB'S FOR UPDATE). */
+function firstWinsPipeline(o: { key: Record<string, unknown>; values: Record<string, unknown> }): unknown[] {
+  const made: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries({ ...o.key, ...o.values })) made[k] = mongoValue(v);
+  return [{ $replaceWith: { $cond: [BEING_MADE, { $mergeObjects: ['$$ROOT', made] }, '$$ROOT'] } }, { $set: mongoFenceUnlessMade() }];
+}
+
 /**
  * THE FIRST-USE INSERT on MongoDB, the form of `firstUseInsert`: noted in the lock record as a shared lock of
  * the key (as on the SQL engines). The key is read in the transaction first and the document is inserted
  * (an upsert through an update pipeline) ONLY when it is absent, so a reader of an existing owner writes
  * nothing and two readers of one owner do not conflict. A concurrent first use meets a write conflict or a
- * duplicate key, and the transaction helper runs the whole transaction again.
+ * duplicate key, and the transaction helper runs the whole transaction again. Answers the document when it was there:
+ * the transaction reads one snapshot, so reading it again would give the same.
  */
-export async function mongoFirstUseInsert(tx: MongoTx, o: { table: string; key: Record<string, unknown>; values: Record<string, unknown> }): Promise<void> {
+export async function mongoFirstUseInsert(tx: MongoTx, o: { table: string; key: Record<string, unknown>; values: Record<string, unknown> }): Promise<Record<string, any> | undefined> {
   tx.locks.note(o.table, Object.values(o.key), 'shared');
-  if (await tx.coll(o.table).findOne(o.key, { session: tx.session })) return;
+  const found = await tx.coll(o.table).findOne(o.key, { session: tx.session });
+  if (found) return found;
   const set: Record<string, unknown> = {};
   for (const [k, v] of Object.entries({ ...o.key, ...o.values })) set[k] = mongoValue(v);
   await tx.coll(o.table).updateOne(o.key, [{ $set: set }], { upsert: true, session: tx.session });
+  return undefined;
 }
 
 /**
- * THE FIRST-WINS INSERT on MongoDB: the key read in the transaction, exclusive as MySQL's lock-first read (so a
- * document that exists is fenced, MONGODB'S FOR UPDATE); found: it existed; absent: an upsert
- * through an update pipeline (so STORE_NOW is `$$NOW`). A concurrent creator meets a write conflict or a
- * duplicate key, and its whole transaction runs again and reads the winner's document.
+ * THE FIRST-WINS INSERT on MongoDB, in ONE statement: an upsert that makes the document when the key is absent
+ * (STORE_NOW is `$$NOW`), and else fences the one that is there (MONGODB'S FOR UPDATE), leaving the rest of it as it
+ * is. A concurrent creator meets a write conflict or a duplicate key, and its whole transaction runs again and finds
+ * the winner's document.
  */
 export async function mongoFirstWins(tx: MongoTx, o: { table: string; key: Record<string, unknown>; values: Record<string, unknown> }): Promise<'inserted' | 'existed'> {
-  const found = await mongoLockedRead(tx, { table: o.table, key: o.key, mode: 'exclusive' });
-  if (found) return 'existed';
-  const set: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries({ ...o.key, ...o.values })) set[k] = mongoValue(v);
-  const r = await tx.coll(o.table).updateOne(o.key, [{ $set: set }], { upsert: true, session: tx.session });
+  tx.locks.note(o.table, Object.values(o.key), 'exclusive');
+  const r = await tx.coll(o.table).updateOne(o.key, firstWinsPipeline(o), { upsert: true, session: tx.session });
   return r.upsertedCount === 1 ? 'inserted' : 'existed';
+}
+
+/** `mongoFirstWins` for a caller that goes on with the document that was there: it comes with the answer (absent: this one made it). */
+export async function mongoFirstWinsOr(tx: MongoTx, o: { table: string; key: Record<string, unknown>; values: Record<string, unknown> }): Promise<Record<string, any> | undefined> {
+  tx.locks.note(o.table, Object.values(o.key), 'exclusive');
+  const r = await tx.coll(o.table).findOneAndUpdate(o.key, firstWinsPipeline(o), { upsert: true, returnDocument: 'after', includeResultMetadata: true, session: tx.session });
+  return r.lastErrorObject?.updatedExisting === true ? r.value : undefined;
 }
 
 /**

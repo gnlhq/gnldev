@@ -9,6 +9,7 @@ import { mongoSystem } from '../../../src/store/system/mongo.js';
 import type { KeyRing } from '../../../src/store/keys.js';
 import type { MongoEngine } from '../../../src/store/mongo-engine.js';
 import type { AuditRow } from '../../../src/store/system/ops.js';
+import { bulkDocumentsOf, newDocumentOf } from '../mongo-upsert-document.js';
 
 type Schema = { required?: string[]; properties?: Record<string, { bsonType?: string | string[]; enum?: unknown[] }> };
 
@@ -66,18 +67,20 @@ function equalities(f: Record<string, unknown>): Record<string, unknown> {
 function recorder() {
   const writes: { table: string; doc: Record<string, unknown>; whole: boolean }[] = [];
   const coll = (table: string) => ({
+    bulkWrite: async (ops: unknown[]) => { for (const doc of bulkDocumentsOf(ops)) writes.push({ table, doc, whole: true }); return {}; },
     findOne: async () => null,
     find: () => ({ sort: () => ({ toArray: async () => [] }), toArray: async () => [] }),
     distinct: async () => [],
     countDocuments: async () => 0,
     findOneAndUpdate: async (filter: Record<string, unknown>, u: Record<string, Record<string, unknown>>, o: { upsert?: boolean }) => {
+      if (Array.isArray(u) && o?.upsert) { const made = newDocumentOf(u)!; writes.push({ table, doc: made, whole: true }); return { lastErrorObject: { updatedExisting: false }, value: made }; } // a first-wins insert that answers the document that was there
       if (!o?.upsert) return null; // a fence read of an absent document
       const doc = { ...equalities(filter), ...(u.$setOnInsert ?? {}), ...(u.$inc ?? {}), ...Object.fromEntries(Object.keys(u.$currentDate ?? {}).map((k) => [k, new Date()])) };
       writes.push({ table, doc, whole: true });
       return { ...doc, value: Number((u.$inc as { value: { valueOf(): number } }).value.valueOf()) };
     },
     updateOne: async (filter: Record<string, unknown>, u: unknown, o?: { upsert?: boolean }) => {
-      const set = Array.isArray(u) ? Object.fromEntries(Object.entries((u[0] as { $set: Record<string, unknown> }).$set).map(([k, v]) => [k, resolve(v)])) : (u as { $set: Record<string, unknown> }).$set;
+      const set = Array.isArray(u) ? newDocumentOf(u)! : (u as { $set: Record<string, unknown> }).$set;
       writes.push({ table, doc: o?.upsert ? { ...equalities(filter), ...set } : set, whole: !!o?.upsert });
       return { upsertedCount: o?.upsert ? 1 : 0, modifiedCount: 1, matchedCount: 1 };
     },

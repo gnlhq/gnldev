@@ -6,7 +6,7 @@
 // writer of the row meets a write conflict, and the transaction helper runs it again. The same rules as sql.ts, the
 // same lock record.
 import { literal, mongoBytes, mongoLong, mongoMoney, mongoTime, readMongoBytes, readMongoMoney, readMongoTime, readMongoWhole, type MongoEngine, type MongoTx } from '../mongo-engine.js';
-import { FinalEventTakenError, appendRunEventInMongo, mongoFirstWins, mongoLockedRead, mongoValue } from '../sql-helpers.js';
+import { FinalEventTakenError, appendRunEventInMongo, mongoFirstWins, mongoFirstWinsOr, mongoLockedRead, mongoValue } from '../sql-helpers.js';
 import { STORE_NOW, displayMillis, type ExactTime } from '../time.js';
 import { moveRunCountInMongo, recordRunChangeInMongo, takeHoldInMongo } from '../admission/mongo.js';
 import { DELEGATED, deriveStatus, mongoStatusExpr } from '../admission/rules.js';
@@ -37,7 +37,7 @@ const msOf = (v: unknown): number | null => { const t = readMongoTime(v); return
 // ── the run's row ─────────────────────────────────────────────────────────────────────────────────
 
 export interface StepRun {
-  epoch: number; final: boolean; outcome: string | null; suspended: number; admitted: boolean; status: RunStatus; nextOrd: number; root: string; execStatus: string | null;
+  epoch: number; final: boolean; canceled: boolean; outcome: string | null; suspended: number; admitted: boolean; status: RunStatus; nextOrd: number; root: string; execStatus: string | null;
   holderProcessId: string | null; suspendSeq: number; startedBy: StartedBy; parentRunId: string | null; awaitsCallId: string | null; awaitsAsks: number | null;
 }
 /** A WORKFLOW'S SUSPENSION in the run's status (sql.ts `moveWorkflowSuspensionIn`); the caller holds the run's row exclusive. */
@@ -64,8 +64,9 @@ export async function stepRunIn(tx: MongoTx, orgId: string, runId: string, mode:
   const outcome = r.outcome ?? null;
   const suspended = readMongoWhole(r.suspended_count)!;
   const admitted = r.admitted_at !== null && r.admitted_at !== undefined;
+  const canceled = r.canceled_at !== null && r.canceled_at !== undefined;
   return {
-    epoch: readMongoWhole(r.attempt_epoch)!, final: (r.canceled_at !== null && r.canceled_at !== undefined) || outcome === 'completed', outcome, suspended, admitted, status: deriveStatus(outcome, suspended, admitted),
+    epoch: readMongoWhole(r.attempt_epoch)!, final: canceled || outcome === 'completed', canceled, outcome, suspended, admitted, status: deriveStatus(outcome, suspended, admitted),
     nextOrd: readMongoWhole(r.next_ord)!, root: r.request_root_id, execStatus: r.exec_status ?? null, holderProcessId: r.holder_process_id ?? null, suspendSeq: readMongoWhole(r.suspend_seq) ?? 0,
     startedBy: r.started_by, parentRunId: r.parent_run_id ?? null, awaitsCallId: r.awaits_call_id ?? null, awaitsAsks: readMongoWhole(r.awaits_asks),
   };
@@ -145,9 +146,8 @@ export function mongoSteps(engine: MongoEngine, _keys: KeyRing): StepsImpl {
     mongoFirstWins(q, { table: 'run_events', key: { org_id: orgId, run_id: runId, seq: lng(seq) }, values: { v: lng(1), payload, created_at: STORE_NOW } });
   const setStep = async (q: MongoTx, filter: Doc, set: Record<string, unknown>) => (await q.coll('steps').updateOne(filter, [{ $set: setOf(set) }], ses(q))).matchedCount;
   const bareIfAbsent = async (q: MongoTx, orgId: string, runId: string, step: number): Promise<StepRow> => {
-    const row = await stepIn(q, orgId, runId, step, 'exclusive');
-    if (row) return row;
-    await mongoFirstWins(q, { table: 'steps', key: stepKeyOf(orgId, runId, step), values: BARE() });
+    const found = await mongoFirstWinsOr(q, { table: 'steps', key: stepKeyOf(orgId, runId, step), values: BARE() });
+    if (found) return stepOf(found);
     return (await stepIn(q, orgId, runId, step, 'exclusive'))!;
   };
   const answerFilter = (orgId: string, runId: string, step: number, holdId: string) => ({ ...stepKeyOf(orgId, runId, step), $or: [{ payload: null }, { $and: [{ partial: true }, { answered_hold_id: holdId }] }] });
@@ -161,19 +161,16 @@ export function mongoSteps(engine: MongoEngine, _keys: KeyRing): StepsImpl {
       const key = stepKeyOf(orgId, p.runId, p.step);
       const ttl = p.exclusive ? lng(p.exclusive.ttlMs) : null;
       const reqHash = p.reqHash ? mongoBytes(p.reqHash) : null;
-      let row = await stepIn(q, orgId, p.runId, p.step, 'exclusive');
-      if (!row) {
-        const won = await mongoFirstWins(q, { table: 'steps', key, values: {
-          kind: 'model', state: 'running', claim_started_at: STORE_NOW, renewed_at: STORE_NOW, claim_ttl_ms: ttl, holder_process_id: p.processId, holder_hold_id: p.holdId, req_hash: reqHash,
-          attempts: lng(1), created_at: STORE_NOW, partial: false, estimate_charged: false,
-        } });
-        if (won === 'inserted') return { outcome: 'taken', attempts: 1 };
-        row = (await stepIn(q, orgId, p.runId, p.step, 'exclusive'))!;
-      }
+      const found = await mongoFirstWinsOr(q, { table: 'steps', key, values: {
+        kind: 'model', state: 'running', claim_started_at: STORE_NOW, renewed_at: STORE_NOW, claim_ttl_ms: ttl, holder_process_id: p.processId, holder_hold_id: p.holdId, req_hash: reqHash,
+        attempts: lng(1), created_at: STORE_NOW, partial: false, estimate_charged: false,
+      } });
+      if (!found) return { outcome: 'taken', attempts: 1 };
+      const row = stepOf(found);
       if (row.record !== undefined) return { outcome: 'answered', record: row.record, partial: row.partial };
       const claimOf = async (): Promise<StepClaim> => {
         const [x] = await q.coll('steps').aggregate([{ $match: key }, { $limit: 1 }, { $project: { live: { $and: [{ $ne: [{ $ifNull: ['$renewed_at', null] }, null] }, { $ne: [{ $ifNull: ['$claim_ttl_ms', null] }, null] }, { $gt: [{ $add: ['$renewed_at', { $ifNull: ['$claim_ttl_ms', 0] }] }, '$$NOW'] }] } } }], ses(q)).toArray();
-        return { holdId: row!.holdId, processId: row!.processId, attempts: row!.attempts, liveByAge: x?.live === true };
+        return { holdId: row.holdId, processId: row.processId, attempts: row.attempts, liveByAge: x?.live === true };
       };
       if (p.exclusive && row.state === 'running') {
         const claim = await claimOf();

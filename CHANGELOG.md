@@ -22,8 +22,23 @@ database (medians):
 A statement whose answer the next one does not need is sent without waiting for it, and every answer is read before the
 transaction commits. **New refusal:** some of these writes now state how many rows they change; another number rolls the whole
 transaction back with an error, where it passed unseen before. On Postgres a message alone holds one pooled connection at a time, where
-it held up to two. An older `pg`, and a `pg.native` pool, send nothing ahead and gain less (not measured). MySQL, MariaDB
-and MongoDB gain from fewer statements only: about 13 % for a plain answer 22 ms away. SQLite was not measured.
+it held up to two. An older `pg`, and a `pg.native` pool, send nothing ahead and gain less (not measured). SQLite was not measured.
+
+**On MySQL and MariaDB the statements nobody waits for travel in one text with the next.** 22 ms away (medians; before is 0.19,
+measured on another day of the same setup):
+
+| | plain answer | with one tool call |
+|---|---|---|
+| MySQL | 2323 → 1202 ms | 3649 → 2234 ms |
+
+MariaDB takes the same time as MySQL now (1201 and 2214 ms). With the database about 1 ms away the gain is small. For this the
+store opens its own pool with the driver's `multipleStatements` option. Values are given to the
+driver separately and it escapes each one, as before; but the option widens what a SQL injection could do on such a
+connection. `?multipleStatements=false` in the connection string turns it off, and each statement is sent on its own. A pool
+you pass in keeps the options you gave it: with `multipleStatements` it is used this way, without it nothing changes. Each open
+asks the server whether it takes such a text. When that fails (a proxy in front of it, for one), statements are sent one by
+one, and the store warns when the pool is its own.
+MongoDB gains from fewer statements only: about 13 % for a plain answer 22 ms away.
 
 **A detached run names its executor from its birth.** A start through `DetachedRuns` with no `admit` recorded who executes the
 run after its launch had written the run's row. When another transaction held the row at that moment, or the store failed, the

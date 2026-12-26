@@ -15,8 +15,8 @@ import { RunOwnerDeletedError, RunParentEndedError, ThreadNotLiveError } from '.
 import { CompensatedRunError } from '../../compensation.js';
 import type { KeyRing } from '../keys.js';
 import { literal, mongoBytes, mongoLong, mongoMoney, mongoTime, readMongoBytes, readMongoMoney, readMongoTime, readMongoWhole, type MongoEngine, type MongoTx } from '../mongo-engine.js';
-import { mongoFenceUpdate, mongoFirstWins, mongoLockedRead } from '../sql-helpers.js';
-import { STORE_NOW, displayMillis } from '../time.js';
+import { mongoFenceUnlessMade, mongoFenceUpdate, mongoFirstWins, mongoFirstWinsOr, mongoLockedRead, mongoMadeAt } from '../sql-helpers.js';
+import { STORE_NOW, StoreNowPlus, displayMillis } from '../time.js';
 import { payloadOrAbsent, nanoToMoney, type Money } from '../values.js';
 import { readOwnerMarksInMongo, tombstoneCheckInMongo } from '../owners/mongo.js';
 import { runDigestsOf } from '../owners/rules.js';
@@ -59,10 +59,9 @@ export async function moveRunCountInMongo(tx: MongoTx, orgId: string, runId: str
   await carryWaitInMongo(tx, orgId, runId, from === 'suspended', to === 'suspended', lineage);
   const shard = runShard(runId);
   const moves = [...(from ? [[from, -1] as const] : []), ...(to ? [[to, 1] as const] : [])].sort((a, b) => (a[0] < b[0] ? -1 : 1));
-  for (const [status, delta] of moves) {
-    tx.locks.note('org_run_counts', [orgId, status, shard], 'exclusive');
-    await tx.coll('org_run_counts').updateOne({ org_id: orgId, status, shard: lng(shard) }, { $inc: { count: lng(delta) } }, { upsert: true, ...ses(tx) });
-  }
+  if (moves.length === 0) return;
+  for (const [status] of moves) tx.locks.note('org_run_counts', [orgId, status, shard], 'exclusive');
+  await tx.coll('org_run_counts').bulkWrite(moves.map(([status, delta]) => ({ updateOne: { filter: { org_id: orgId, status, shard: lng(shard) }, update: { $inc: { count: lng(delta) } }, upsert: true } })), { ordered: true, ...ses(tx) });
 }
 
 /** A PARENT WAITS WITH ITS CHILD on MongoDB (sql.ts `carryWaitIn`): the parent's document moved by one, `status` in the same write. */
@@ -115,11 +114,8 @@ export async function takeHoldInMongo(tx: MongoTx, orgId: string, h: HoldKey, ta
     );
     return u.matchedCount === 1 ? 'taken-over' : 'held';
   }
-  const found = await mongoLockedRead(tx, { table: 'run_holds', key, mode: 'exclusive' });
-  if (!found) {
-    const r = await tx.coll('run_holds').updateOne(key, [{ $set: { ...setOf(key), ...fields } }], { upsert: true, ...ses(tx) });
-    return r.upsertedCount === 1 ? 'taken' : 'held';
-  }
+  const found = await mongoFirstWinsOr(tx, { table: 'run_holds', key, values: { owner: take.owner, process_id: take.processId ?? null, hold_id: holdId, token: take.token, expires_at: new StoreNowPlus(take.ttlMs), acquired_at: STORE_NOW } });
+  if (!found) return 'taken';
   if (takeover === 'never') return 'held';
   const u = await tx.coll('run_holds').updateOne({ ...key, token: found.token, $expr: { $lt: ['$expires_at', '$$NOW'] } }, [{ $set: fields }], ses(tx));
   return u.matchedCount === 1 ? 'taken-over' : 'held';
@@ -165,20 +161,13 @@ export function mongoAdmission(engine: MongoEngine, keys: KeyRing): AdmissionImp
     return out as RunLimitColumns;
   }
 
-  /** The run_details upsert that fills only the fields still NULL; its insert sets `created_at`. */
+  /** The run_details upsert that fills only the fields still NULL, in one statement; its insert sets `created_at`. */
   async function upsertDetails(tx: MongoTx, orgId: string, runId: string, cols: Record<string, unknown>): Promise<void> {
     const key = { org_id: orgId, run_id: runId };
-    const found = await mongoLockedRead(tx, { table: 'run_details', key, mode: 'exclusive' });
-    if (!found) {
-      await tx.coll('run_details').updateOne(key, [{ $set: { ...setOf(key), ...setOf(cols), created_at: '$$NOW' } }], { upsert: true, ...ses(tx) });
-      return;
-    }
-    // Only the fields still NULL, and only when one is: a row that has them all is not written.
-    const fill = Object.entries(cols).filter(([k]) => found[k] === null || found[k] === undefined);
-    if (!fill.length) return;
-    const s: Record<string, unknown> = {};
-    for (const [k, v] of fill) s[k] = { $ifNull: [`$${k}`, v === STORE_NOW ? '$$NOW' : literal(v)] };
-    await tx.coll('run_details').updateOne(key, [{ $set: s }], ses(tx));
+    tx.locks.note('run_details', [orgId, runId], 'exclusive');
+    const fill = Object.fromEntries(Object.entries(setOf(cols)).map(([k, v]) => [k, { $ifNull: [`$${k}`, v] }]));
+    // `$created_at` of a document that is there is its own, also when it has none.
+    await tx.coll('run_details').updateOne(key, [{ $set: { ...setOf(key), ...fill, ...mongoMadeAt('created_at'), ...mongoFenceUnlessMade() } }], { upsert: true, ...ses(tx) });
   }
 
   function detailCols(p: AdmitPlan, insertsRun: boolean): Record<string, unknown> {
