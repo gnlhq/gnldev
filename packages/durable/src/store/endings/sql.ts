@@ -17,6 +17,7 @@ import type { SqlEngine, SqlTx } from '../sql-dialect/dialect.js';
 import { displayMillis } from '../time.js';
 import { FinalEventTakenError, appendRunEventIn } from '../sql-helpers.js';
 import { recordRunChangeIn } from '../admission/sql.js';
+import { endedAs } from '../admission/rules.js';
 import { endingLevel1In, stepRunIn, writeOutcomeIn } from '../steps/sql.js';
 import { advanceThreadIn, appendHalfIn, lockLiveThreadIn } from '../messages/sql.js';
 import type { KeyRing } from '../keys.js';
@@ -30,6 +31,9 @@ class Rollback<T> { constructor(readonly answer: T) {} }
 export function sqlEndings(engine: SqlEngine, keys: KeyRing): EndingsImpl {
   const d = engine.dialect;
   const t = (s: string) => d.table(s);
+  /** The executor's record back to "none" (`no`: a bound false); `exec_status` last, MySQL assigning left to right. */
+  const CLEARED = (no: string) => 'holder_process_id = NULL, holder_hold_id = NULL, completion_owed_at = NULL, parked_reason = NULL, awaits_call_id = NULL, awaits_asks = NULL, '
+    + `events_from_seq = NULL, exec_last_holder = NULL, awaits_person = ${d.boolParam(no)}, awaits_woken = ${d.boolParam(no)}, exec_status = NULL`;
   const tx = <T>(label: string, fn: (tx: SqlTx) => Promise<T>) => engine.transaction(fn, { label }).catch((e: unknown) => { if (e instanceof Rollback) return e.answer as T; throw e; });
   const ms = (v: unknown) => { const x = d.readTime(v); return x ? displayMillis(x) : null; };
   return {
@@ -93,9 +97,7 @@ export function sqlEndings(engine: SqlEngine, keys: KeyRing): EndingsImpl {
       if (delivered) await q.query(`UPDATE ${t('runs')} SET completion_delivered_at = ${d.storeNow} WHERE org_id = $1 AND run_id = $2`, [orgId, runId]);
       // (3b) THE CLEAR (g), by the holder's own hold: the record's columns back to "no executor record".
       const u = await q.query(
-        `UPDATE ${t('runs')} SET holder_process_id = NULL, holder_hold_id = NULL, completion_owed_at = NULL, parked_reason = NULL, awaits_call_id = NULL, awaits_asks = NULL, `
-        + `events_from_seq = NULL, exec_last_holder = NULL, awaits_person = ${d.boolParam('$4')}, awaits_woken = ${d.boolParam('$4')}, exec_status = NULL `
-        + `WHERE org_id = $1 AND run_id = $2 AND exec_status = 'ending' AND holder_hold_id = $3`,
+        `UPDATE ${t('runs')} SET ${CLEARED('$4')} WHERE org_id = $1 AND run_id = $2 AND exec_status = 'ending' AND holder_hold_id = $3`,
         [orgId, runId, holdId, d.bindBool(false)],
       );
       if (u.rowCount !== 1) return 'not-holder' as const;
@@ -143,20 +145,31 @@ export function sqlEndings(engine: SqlEngine, keys: KeyRing): EndingsImpl {
     takeOver: (orgId, p: TakeOverEndingPlan) => tx('endings.takeOverEnding', async (q): Promise<TakeOverEndingAnswer> => {
       q.locks.note('runs', [orgId, p.runId], 'exclusive');
       const skip = d.name === 'sqlite' ? '' : `${d.lockSuffix('exclusive')} SKIP LOCKED`;
-      const got = await q.query(`SELECT attempt_epoch FROM ${t('runs')} WHERE org_id = $1 AND run_id = $2${skip}`, [orgId, p.runId]);
+      const got = await q.query(`SELECT outcome FROM ${t('runs')} WHERE org_id = $1 AND run_id = $2${skip}`, [orgId, p.runId]);
       if (!got.rows[0]) {
         const there = await q.query(`SELECT 1 AS x FROM ${t('runs')} WHERE org_id = $1 AND run_id = $2`, [orgId, p.runId]);
         return { outcome: there.rows[0] ? 'skipped' : 'lost' };
       }
-      const which = p.dead === null ? 'holder_hold_id IS NULL AND holder_process_id IS NULL' : 'holder_process_id = $6';
+      const ended = endedAs(d.readText(got.rows[0].outcome));
+      const gone = (place: string) => (p.dead === null ? 'holder_hold_id IS NULL AND holder_process_id IS NULL' : `holder_process_id = ${place}`);
+      const dead = p.dead === null ? [] : [p.dead];
+      if (!ended) {
+        // IT RUNS AGAIN: no ending is owed (TakeOverEndingInput). `running` under its gone holder, or THE CLEAR's columns.
+        const back = p.dead !== null
+          ? await q.query(`UPDATE ${t('runs')} SET exec_status = 'running', completion_owed_at = NULL WHERE org_id = $1 AND run_id = $2 AND attempt_epoch = $3 AND exec_status = 'ending' AND ${gone('$4')}`, [orgId, p.runId, d.bindInt(p.seenEpoch), p.dead])
+          : await q.query(`UPDATE ${t('runs')} SET ${CLEARED('$4')} WHERE org_id = $1 AND run_id = $2 AND attempt_epoch = $3 AND exec_status = 'ending' AND ${gone('')}`, [orgId, p.runId, d.bindInt(p.seenEpoch), d.bindBool(false)]);
+        if (back.rowCount !== 1) return { outcome: 'lost' };
+        await recordRunChangeIn(q, orgId, p.runId);
+        return { outcome: p.dead !== null ? 'reopened' : 'cleared' };
+      }
       // ONE conditional update: the taker as holder, a new attempt, `exec_status` stays `ending`; no `last_activity_at` (PL63a).
       const u = await q.query(
-        `UPDATE ${t('runs')} SET holder_process_id = $3, holder_hold_id = $4, attempt_epoch = attempt_epoch + 1, exec_at = ${d.storeNow} WHERE org_id = $1 AND run_id = $2 AND attempt_epoch = $5 AND exec_status = 'ending' AND ${which}`,
-        [orgId, p.runId, p.holder.processId, p.holder.holdId, d.bindInt(p.seenEpoch), ...(p.dead === null ? [] : [p.dead])],
+        `UPDATE ${t('runs')} SET holder_process_id = $3, holder_hold_id = $4, attempt_epoch = attempt_epoch + 1, exec_at = ${d.storeNow} WHERE org_id = $1 AND run_id = $2 AND attempt_epoch = $5 AND exec_status = 'ending' AND ${gone('$6')}`,
+        [orgId, p.runId, p.holder.processId, p.holder.holdId, d.bindInt(p.seenEpoch), ...dead],
       );
       if (u.rowCount !== 1) return { outcome: 'lost' };
       await recordRunChangeIn(q, orgId, p.runId);
-      return { outcome: 'taken', attemptEpoch: p.seenEpoch + 1 };
+      return { outcome: 'taken', attemptEpoch: p.seenEpoch + 1, ended };
     }),
   };
 }
