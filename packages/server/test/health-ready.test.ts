@@ -104,6 +104,7 @@ describe('liveness and readiness', () => {
     // An unreachable database usually hangs rather than refusing. A probe that never answers is read
     // as a timeout by some orchestrators and as success by others; answer either way.
     expect(res.status).toBe(503);
+    // wall-clock bound: a probe must answer while the storage hangs; an orchestrator gives up on one that does not.
     expect(Date.now() - started).toBeLessThan(10_000);
   }, 20_000);
 

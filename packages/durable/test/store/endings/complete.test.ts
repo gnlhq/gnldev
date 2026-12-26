@@ -148,7 +148,7 @@ eachLeg('endings: the executor\'s record after an ending', (leg, it) => {
     const [o] = await s.endings.pickOwedEndings({ orgId: O });
     expect(o).toMatchObject({ runId: 'r1', holderProcessId: null, attemptEpoch: e });
     expect(await s.endings.takeOverEnding({ orgId: O, runId: 'r1', seenEpoch: e, from: { deadProcessId: 'p1' }, holder: { processId: 'p2', holdId: 'y' } })).toEqual({ outcome: 'lost' });
-    expect(await s.endings.takeOverEnding({ orgId: O, runId: 'r1', seenEpoch: e, from: { noHolder: true }, holder: { processId: 'p2', holdId: 'y' } })).toEqual({ outcome: 'taken', attemptEpoch: e + 1 });
+    expect(await s.endings.takeOverEnding({ orgId: O, runId: 'r1', seenEpoch: e, from: { noHolder: true }, holder: { processId: 'p2', holdId: 'y' } })).toEqual({ outcome: 'taken', attemptEpoch: e + 1, ended: 'completed' });
     expect(await s.endings.readCompletion({ orgId: O, runId: 'r1' })).toMatchObject({ execStatus: 'ending', holderProcessId: 'p2', holderHoldId: 'y', attemptEpoch: e + 1 });
     // The old holder's late clear lands on nothing (no notice twice while a holder lives: the taker clears).
     expect(await s.endings.finishEnding({ orgId: O, runId: 'r1', holdId: 'x1', delivered: true })).toBe('not-holder');
