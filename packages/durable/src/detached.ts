@@ -614,7 +614,8 @@ export class DetachedRuns {
   /**
    * Takes over the ENDING of a run whose holder is gone (or gave it back) and closes it here: the run's last status
    * event when the log lacks it, its end hook, its notice (at least once), then THE CLEAR. Nothing of the run is
-   * executed again. True when this process took it.
+   * executed again. True when this process took it. A run that RUNS AGAIN (it failed and was retried before its ending was
+   * closed) has not ended: the store gives its record back to an execution to continue, or clears it (`TakeOverEndingInput`).
    */
   private async takeEnding(key: string, journal: Journal, row: CompletionRow | ExecutionRow, scope: string | undefined, runId: string): Promise<boolean> {
     const s = await scopeOf(journal, 'DetachedRuns.takeEnding');
@@ -624,8 +625,9 @@ export class DetachedRuns {
     const t = await s.store.endings.takeOverEnding({ ...s.at, runId, seenEpoch: row.attemptEpoch, from, holder: { processId: this.liveness.id, holdId: h } });
     if (t.outcome !== 'taken') { releaseHold(h, this.opts.journal); return false; }
     try {
+      // As the takeover's own transaction read it: a caller may have started the run again since.
+      const state: RunState = t.ended;
       const o = await readRunOutcome(journal, runId);
-      const state: RunState = o?.status === 'failed' ? 'failed' : o?.status === 'canceled' ? 'canceled' : 'completed';
       const rec: ExecRecord = { ...recordOf(runId, scope, row)!, owner: this.liveness.id, hold: h, status: 'ending', epoch: t.attemptEpoch, at: Date.now() };
       // The end hook is the launch's own (`LaunchEnd`, given with the launch): asked of `resume`, never launched.
       let end: LaunchEnd | undefined;
@@ -1297,7 +1299,10 @@ export class DetachedRuns {
     // `ending` and the hook and notice are owed like any ending's.
     if (ended === 'completed' || ended === 'failed' || ended === 'canceled') {
       loc.final = true;
-      if (!(await this.recordEnding(loc, rec, ended, end))) return;
+      const recorded = await this.recordEnding(loc, rec, ended, end);
+      if (!recorded) return;
+      // What is told is what the store holds: a stream that finished with no ending recorded is a failed run.
+      if (recorded.state !== ended) { ended = recorded.state; end = { error: { ...errorData(recorded.error), code: 'run_ending_not_recorded' } }; }
     }
     // A RUN THAT IS OVER IS PUBLISHED ONLY ONCE ITS ENDING HAS SETTLED (its record cleared): a reader told `completed`
     // or `canceled` who starts the run again is answered `finished`, never attached to an ending still under way.
@@ -1343,21 +1348,25 @@ export class DetachedRuns {
   /**
    * Makes sure the run's ending is on the store before it is published: the record is `ending` under this execution's
    * hold (the engine's complete / fail moved it), or, still `running` under it with no ending recorded, the run is
-   * recorded failed here (fenced by its attempt). False: this execution no longer holds the run.
+   * recorded failed here (fenced by its attempt). Answers the state the store then holds; undefined: this execution no
+   * longer holds the run.
    */
-  private async recordEnding(loc: Local, rec: ExecRecord, state: RunState, end: Record<string, unknown>): Promise<boolean> {
-    if (await this.erasedRun(loc, true)) return false;
+  private async recordEnding(loc: Local, rec: ExecRecord, state: RunState, end: Record<string, unknown>): Promise<{ state: RunState; error?: Error } | undefined> {
+    if (await this.erasedRun(loc, true)) return undefined;
     const row = await readExec(loc.journal, loc.runId);
-    if (!row || row.holderHoldId !== rec.hold) return false;
-    if (row.execStatus === 'ending' || row.execStatus !== 'running' || state === 'canceled') return true;
+    if (!row || row.holderHoldId !== rec.hold) return undefined;
+    // An `ending` whose run runs again (its launch retried it) is the earlier attempt's: this one's is recorded like any other's.
+    const over = row.execStatus === 'ending' ? row.outcome !== 'running' : row.execStatus !== 'running';
+    if (over || state === 'canceled') return { state };
     const err = (end.error as { message?: unknown } | undefined);
     const why = new Error(typeof err?.message === 'string' ? err.message : `run ended ${state} without its ending recorded`);
     Object.assign(why, end.error ?? {});
     try { await failRunOnStore(loc.journal, loc.runId, row.attemptEpoch, why); } catch (e) {
       console.warn(`@gnldev/durable: the ending of '${loc.runId}' could not be recorded (released; continued by the next sweep):`, e);
-      return false;
+      return undefined;
     }
-    return true;
+    // (A run already over keeps its ending: the fail yields to it.)
+    return (await readRunOutcome(loc.journal, loc.runId))?.status === 'failed' ? { state: 'failed', error: why } : { state };
   }
 
   /** Settles this execution's record for `state`; true when an ending was closed and its record cleared here. */

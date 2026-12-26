@@ -128,6 +128,7 @@ describe.skipIf(!RUN)(`real provider — ${process.env.NVIDIA_API_KEY ? 'NVIDIA 
     expect(calls(), 'the tool did not run a second time').toBe(callsAfterFirst);
     // A real completion takes seconds; a journal replay is milliseconds. This is the product's
     // central claim, measured against a provider that actually charges for the difference.
+    // wall-clock bound: a replay asks no model; a real provider's answer takes seconds, and its calls cannot be counted from here.
     expect(replayMs, `replay took ${replayMs}ms — that looks like a real model call`).toBeLessThan(2_000);
   }, 180_000);
 

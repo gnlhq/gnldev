@@ -76,6 +76,7 @@ for (const [name, make, open] of stores) {
       const { readDeadAt, abortAt } = await watch(a, b, 20_000);
       expect(abortAt, 'its bodies were told to stop').toBeDefined();
       expect(readDeadAt, 'it is read as dead in the end').toBeDefined();
+      // wall-clock bound: an order, not a speed: two readings of one clock, told first and read dead after.
       expect(abortAt!, 'told before it was read as dead').toBeLessThan(readDeadAt!);
     }, 40_000);
   });
