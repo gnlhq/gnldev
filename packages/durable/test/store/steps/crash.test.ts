@@ -19,7 +19,8 @@ interface Path {
   prepare(s: Store, orgId: string): Promise<Ctx>;
   call(s: Store, orgId: string, c: Ctx): Promise<unknown>;
   readonly answer: object;
-  readonly atLeast: number;
+  /** The fewest statements the path makes; where a store makes fewer than the others, its own minimum. */
+  readonly atLeast: number | { readonly mongodb: number; readonly others: number };
 }
 
 async function snapshot(s: Store, orgId: string): Promise<unknown> {
@@ -54,7 +55,8 @@ const answer = (s: Store, o: string, c: Ctx, holdId: string, claimNo = 1) =>
   s.steps.answerModelStep({ orgId: o, runId: RUN, step: 0, holdId, attemptEpoch: c.epoch, claimNo, record: answerRecord(holdId), spend: spend(4), event: { seq: 1, event: { kind: 'step' } } });
 
 const PATHS: readonly Path[] = [
-  { name: 'a model step\'s claim (the row inserted)', op: 'steps.claimModelStep', atLeast: 3, answer: { outcome: 'taken' }, prepare: admitted,
+  // MongoDB: the claim of a new step is ONE statement (an upsert that makes the row, or fences the one there) after the run's read: 2; the SQL stores read the step, then insert it: 3.
+  { name: 'a model step\'s claim (the row inserted)', op: 'steps.claimModelStep', atLeast: { mongodb: 2, others: 3 }, answer: { outcome: 'taken' }, prepare: admitted,
     call: (s, o, c) => s.steps.claimModelStep({ orgId: o, runId: RUN, step: 0, attemptEpoch: c.epoch, holdId: 'h1' }) },
   { name: 'the first partial copy (`ord`, `model_steps`, the feed)', op: 'steps.recordPartialCopy', atLeast: 5, answer: { outcome: 'written', first: true }, prepare: claimedStep,
     call: (s, o) => s.steps.recordPartialCopy({ orgId: o, runId: RUN, step: 0, holdId: 'h1', record: copyRecord('t1') }) },
@@ -91,7 +93,8 @@ async function killEach(target: Target, path: Path, mode: 'throw' | 'throw-after
   let m = r.mark();
   expect(await path.call(r.store, scratch, ctx)).toEqual(expect.objectContaining(path.answer));
   const N = r.since(path.op, m).length;
-  expect(N).toBeGreaterThanOrEqual(path.atLeast);
+  const least = typeof path.atLeast === 'number' ? path.atLeast : target.leg.name === 'mongodb' ? path.atLeast.mongodb : path.atLeast.others;
+  expect(N).toBeGreaterThanOrEqual(least);
   for (let n = 1; ; n++) {
     const org = `${mode}-${n}`;
     ctx = await path.prepare(r.store, org);

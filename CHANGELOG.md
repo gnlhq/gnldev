@@ -9,6 +9,65 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+**A message waits for the database less often; on Postgres with `pg` 8.23 or later, about half as often.** Measured with one
+client calling `runDurable` (no HTTP, no streaming), the model's own time excluded: the statements a plain answer waits for
+one after another went from 94 to 45, and from 150 to 86 with one tool call. The gain grows with the distance to the
+database (medians):
+
+| Postgres | plain answer | with one tool call |
+|---|---|---|
+| 0.9 ms away | 130 → 107 ms | 189 → 173 ms |
+| 22.6 ms away | 2187 → 1098 ms | 3445 → 2063 ms |
+
+A statement whose answer the next one does not need is sent without waiting for it, and every answer is read before the
+transaction commits. **New refusal:** some of these writes now state how many rows they change; another number rolls the whole
+transaction back with an error, where it passed unseen before. On Postgres a message alone holds one pooled connection at a time, where
+it held up to two. An older `pg` sends nothing ahead and gains less (8.11.3: 94 to 76, and 150 to 127); so does a `pg.native` pool (not measured). SQLite was not measured.
+
+**On MySQL and MariaDB the statements nobody waits for travel in one text with the next.** 22 ms away (medians; before is 0.19,
+measured on another day of the same setup):
+
+| | plain answer | with one tool call |
+|---|---|---|
+| MySQL | 2323 → 1202 ms | 3649 → 2234 ms |
+
+MariaDB takes the same time as MySQL now (1201 and 2214 ms). With the database about 1 ms away the gain is small. For this the
+store opens its own pool with the driver's `multipleStatements` option. Values are given to the
+driver separately and it escapes each one, as before; but the option widens what a SQL injection could do on such a
+connection. `?multipleStatements=false` in the connection string turns it off, and each statement is sent on its own. A pool
+you pass in keeps the options you gave it: with `multipleStatements` it is used this way, without it nothing changes. Each open
+asks the server whether it takes such a text. When that fails (a proxy in front of it, for one), statements are sent one by
+one, and the store warns when the pool is its own.
+
+**On MongoDB a message makes fewer commands.** A first-wins insert is one statement where it was a read and then a write, a write
+and its reading back are one, and writes of one collection in a row go as one bulk. A plain answer makes about 70 commands
+where it made 85, and about 116 with one tool call where it made 137. About 23 ms away (medians; before is 0.19, measured on
+another day of the same setup):
+
+| | plain answer | with one tool call |
+|---|---|---|
+| MongoDB | 2318 → 1630 ms | 3600 → 2670 ms |
+
+With the database near, the gain is within the noise. Measured on MongoDB 8.0; the statements it rests on were tried on 7.0 too.
+
+**A detached run names its executor from its birth.** A start through `DetachedRuns` with no `admit` recorded who executes the
+run after its launch had written the run's row. When another transaction held the row at that moment, or the store failed, the
+run stayed `running` with nobody executing it and its reader got an empty end. The executor is now written in the same
+transaction as the run's row, or as the launch's entry into a row another caller wrote first. A start that fails after its
+launch began stops what it launched and gives the run back: a retry continues it, and so does a sweep once a step is recorded and the run has not failed.
+A run stopped before a model step begins no longer asks the model, whether or not that model honours the abort signal.
+
+**A run that was still working could be announced as `completed`.** A run started through `DetachedRuns` failed, and was run again
+while that failure's ending was still owed (its end hook, its notice). When the process holding it died or stopped, another
+one closed the ending and, finding no failure recorded any more, told the end hook, the completion notice and the readers
+`completed`; nothing continued the run. The attempt that enters the run now settles that ending in its own transaction. An
+execution that retries its own run keeps it, so another process continues it after a death, as any other run. A run that
+another caller runs again, directly, is that caller's: the earlier attempt's ending is dropped, and no sweep closes or continues the run for
+that ending. A failure not yet delivered is not told any more (one whose end hook was already running still is), and a reader connected to that attempt ends without a last status. A retry
+made from the end hook or the completion notice is another caller's; so is one that a launch hands to a queue's worker or a
+shared pool. A launch whose own stream finishes while the run it started again has
+not ended is told `failed`, with the code `run_ending_not_recorded`.
+
 ---
 
 ## [0.19.0] — 2026-12-22

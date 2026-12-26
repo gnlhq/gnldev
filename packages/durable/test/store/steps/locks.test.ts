@@ -21,8 +21,10 @@ async function locksOf(s: Store, label: string, fn: () => Promise<unknown>): Pro
 eachLeg('steps: the lock order', (leg, it) => {
   it('every transaction of the slice takes its rows in R13\'s order', () => withFreshStore(leg, async (s) => {
     const e = await admitRun(s, O, 'r1');
+    // The claim of a new step: the SQL stores read its row (`steps:X`) and then insert it (`steps:X`); MongoDB makes it in ONE statement
+    // that makes the row or fences the one there (`steps:X` once).
     expect(await locksOf(s, 'steps.claimModelStep', () => s.steps.claimModelStep({ orgId: O, runId: 'r1', step: 0, attemptEpoch: e, holdId: 'h1' })))
-      .toEqual(['runs:S', 'steps:X', 'steps:X']);
+      .toEqual(leg.name === 'mongodb' ? ['runs:S', 'steps:X'] : ['runs:S', 'steps:X', 'steps:X']);
     expect(await locksOf(s, 'steps.renewModelStep', () => s.steps.renewModelStep({ orgId: O, runId: 'r1', step: 0, holdId: 'h1' }))).toEqual(['runs:S', 'steps:X']);
     expect(await locksOf(s, 'steps.recordPartialCopy', () => s.steps.recordPartialCopy({ orgId: O, runId: 'r1', step: 0, holdId: 'h1', record: copyRecord('t') })))
       .toEqual(['runs:X', 'steps:X', 'run_changes:X']);

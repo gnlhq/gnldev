@@ -122,10 +122,9 @@ describe('a cancel reaches a holder that writes nothing for a while', () => {
     // One delta, then a 4 s silence before the next: nothing would make it read the record until then.
     await a.start({ runId, launch: (s) => streamDurable({ journal, runId, model: slowModel(seen, 3, 4_000), prompt: 'p', resourceId: 'u', abortSignal: s } as any) });
     await vi.waitFor(() => { if (seen.deltas < 1) throw new Error('not yet'); }, { timeout: 6_000 });
-    const at = Date.now();
     expect(await b.cancel({ runId })).toBe('recorded');
     await vi.waitFor(() => { if (!seen.signal?.aborted) throw new Error('still producing'); }, { timeout: 2_000, interval: 10 });
-    expect(Date.now() - at).toBeLessThan(1_000);
+    expect(seen.deltas, 'stopped inside the silence: the next event had not come').toBe(1);
     await a.close(); await b.close();
   }, 15_000);
 

@@ -41,6 +41,11 @@ export interface TxOptions {
   readonly label?: string;
   /** Fewer attempts than the engine's bound (never more). */
   readonly maxAttempts?: number;
+  /**
+   * The body makes ONE statement and nothing after it depends on a rollback: an engine may run it on its own, without
+   * BEGIN and COMMIT (Postgres does). Retried and recorded as any transaction; a second statement is refused.
+   */
+  readonly single?: boolean;
 }
 
 /** What an engine provides: one attempt (begin, body, commit; rolled back when it throws), its error classes, its bound. */

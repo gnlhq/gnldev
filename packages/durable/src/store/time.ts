@@ -61,3 +61,6 @@ export function displayMillis(t: ExactTime): number {
  */
 export const STORE_NOW: unique symbol = Symbol('gnl.STORE_NOW');
 export type StoreNow = typeof STORE_NOW;
+
+/** The store's clock plus `ms` as a value of a SQL statement (a life that starts now), rendered as STORE_NOW is. */
+export class StoreNowPlus { constructor(readonly ms: number) {} }
