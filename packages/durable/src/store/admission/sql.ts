@@ -28,6 +28,7 @@ import { relistIn } from '../tool-calls/sql.js';
 import {
   DELEGATED, LIMIT_COLUMNS, deriveStatus, ownerColumns, ownerOfRow, runShard, startedByOfId, threadOwnerDecision, tombstoneAnswer,
 } from './rules.js';
+import { executingHere } from '../executing.js';
 import type { AdmissionImpl, AdmitPlan, HoldKey, ListPlan, OwnerRow } from './ops.js';
 import type { Admitted, Birth, Executor, FrozenRequest, HoldTake, HoldTakeover, LimitsWrite, RunLimitColumns, RunListItem, RunListPage, RunStatus, TurnAnswer } from './types.js';
 
@@ -169,14 +170,19 @@ async function releaseLockIn(tx: SqlTx, orgId: string, runId: string, token: str
 
 // ── the rows ─────────────────────────────────────────────────────────────────────────────────────
 
-const RUN_COLS = ['admitted_at', 'owner_kind', 'subject_id', 'kind', 'outcome', 'status', 'canceled_at', 'attempt_epoch', 'thread_id'];
+const RUN_COLS = ['admitted_at', 'owner_kind', 'subject_id', 'kind', 'outcome', 'status', 'canceled_at', 'attempt_epoch', 'thread_id', 'exec_status', 'holder_hold_id'];
 
-interface RunRow { admitted: boolean; ownerKind: string; subjectId: string | null; kind: string | null; outcome: string | null; status: RunStatus; canceled: boolean; epoch: number }
+interface RunRow { admitted: boolean; ownerKind: string; subjectId: string | null; kind: string | null; outcome: string | null; status: RunStatus; canceled: boolean; epoch: number; execStatus: string | null; holdId: string | null }
 const runRowOf = (d: SqlDialect, r: Row): RunRow => ({
   admitted: r.admitted_at !== null && r.admitted_at !== undefined, ownerKind: d.readText(r.owner_kind)!, subjectId: d.readText(r.subject_id),
   kind: d.readText(r.kind), outcome: d.readText(r.outcome), status: d.readText(r.status) as RunStatus, canceled: r.canceled_at !== null && r.canceled_at !== undefined,
-  epoch: d.readInt(r.attempt_epoch)!,
+  epoch: d.readInt(r.attempt_epoch)!, execStatus: d.readText(r.exec_status), holdId: d.readText(r.holder_hold_id),
 });
+
+/** The executor's record back to "none" (`no`: the place of a bound false), in an UPDATE's SET; `exec_status` last, MySQL assigning left to right. */
+export const noExecutor = (d: SqlDialect, no: string): string =>
+  'holder_process_id = NULL, holder_hold_id = NULL, completion_owed_at = NULL, parked_reason = NULL, awaits_call_id = NULL, awaits_asks = NULL, '
+  + `events_from_seq = NULL, exec_last_holder = NULL, awaits_person = ${d.boolParam(no)}, awaits_woken = ${d.boolParam(no)}, exec_status = NULL`;
 
 /** A new `runs` row's values: the NOT NULL columns at their start, the identity and owner given (a fork's and a rollover's birth record add their own columns over it). */
 export function newRunValues(tx: SqlTx, v: { kind: RunKind | null; startedBy: string; entityName: string | null; parentRunId: string | null; parentCallId: string | null; requestRootId: string; familyRootId: string; caller: Caller; threadId: string | null; outcome: string | null; admitted: boolean; epoch: number; executor?: Executor }): Record<string, unknown> {
@@ -390,7 +396,23 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
               extra += ', parent_run_id = $7, parent_call_id = $8, request_root_id = $9, family_root_id = $10';
             }
           }
-          if (p.executor) {
+          // A FAILED RUN RUNS AGAIN while its ending is still owed (executing.ts): nothing is owed any more. Its holder's own attempt
+          // keeps the record, `running` again; another caller's drops it, or a sweep would close, or continue, a run that caller works on.
+          const own = p.writesOutcome && !row.canceled && row.outcome === 'failed' ? executingHere(row.holdId) : undefined;
+          if (own) own.ranAgain = true;
+          const owed = p.writesOutcome && row.execStatus === 'ending' && !row.canceled && row.outcome === 'failed';
+          if (owed && own) extra += `, completion_owed_at = NULL, exec_status = 'running'`;
+          else if (owed) {
+            params.push(d.bindBool(false));
+            const no = `$${params.length}`;
+            if (p.executor) {
+              // A detached start that enters it: its own record takes the place of the one that is dropped.
+              params.push(p.executor.processId, p.executor.holdId, d.bindInt(p.executor.eventsFromSeq));
+              const n = params.length;
+              extra += `, holder_process_id = $${n - 2}, holder_hold_id = $${n - 1}, completion_owed_at = NULL, parked_reason = NULL, awaits_call_id = NULL, awaits_asks = NULL, `
+                + `events_from_seq = $${n}, exec_last_holder = NULL, awaits_person = ${d.boolParam(no)}, awaits_woken = ${d.boolParam(no)}, exec_at = ${d.storeNow}, exec_status = 'running'`;
+            } else extra += `, ${noExecutor(d, no)}`;
+          } else if (p.executor) {
             // A detached start entering a row another caller bore: its executor's record where the row has none. `exec_status`
             // last: MySQL assigns left to right, and every CASE tests it.
             const free = (col: string, v: unknown) => { params.push(v); return `, ${col} = CASE WHEN exec_status IS NULL THEN $${params.length} ELSE ${col} END`; };

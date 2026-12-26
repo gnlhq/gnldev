@@ -26,6 +26,7 @@ import {
 } from './rules.js';
 import type { AdmissionImpl, AdmitPlan, HoldKey, ListPlan, OwnerRow } from './ops.js';
 import type { RunLineage } from './sql.js';
+import { executingHere } from '../executing.js';
 import { relistIn as relistInMongo } from '../tool-calls/mongo.js';
 import type { Admitted, Birth, Executor, FrozenRequest, HoldTake, HoldTakeover, LimitsWrite, RunLimitColumns, RunListItem, RunStatus, TurnAnswer } from './types.js';
 
@@ -43,6 +44,12 @@ const setOf = (values: Record<string, unknown>) => {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(values)) out[k] = v === STORE_NOW ? '$$NOW' : literal(v);
   return out;
+};
+
+/** The executor's record back to "none". */
+export const NO_EXECUTOR = {
+  holder_process_id: null, holder_hold_id: null, completion_owed_at: null, parked_reason: null, awaits_call_id: null, awaits_asks: null, events_from_seq: null, exec_last_holder: null,
+  awaits_person: false, awaits_woken: false, exec_status: null,
 };
 
 // ── the feed and the count ───────────────────────────────────────────────────────────────────────
@@ -315,8 +322,14 @@ export function mongoAdmission(engine: MongoEngine, keys: KeyRing): AdmissionImp
             Object.assign(s, { admitted_at: '$$NOW', ended_at: null, kind: { $ifNull: ['$kind', literal(p.kind)] }, entity_name: { $ifNull: ['$entity_name', literal(p.entityName)] }, thread_id: { $ifNull: ['$thread_id', literal(p.threadId)] } });
             if (p.parentRunId !== null) Object.assign(s, { parent_run_id: literal(p.parentRunId), parent_call_id: literal(p.parentCallId), request_root_id: literal(p.requestRootId ?? p.parentRunId), family_root_id: literal(p.familyRootId ?? p.parentRunId) });
           }
-          // A detached start entering a row another caller bore: its executor's record where the row has none (as sql.ts).
-          if (p.executor && row.exec_status == null) Object.assign(s, { holder_process_id: literal(p.executor.processId), holder_hold_id: literal(p.executor.holdId), events_from_seq: literal(lng(p.executor.eventsFromSeq)), exec_at: '$$NOW', exec_status: literal('running') });
+          // A failed run runs again while its ending is still owed (as sql.ts); a detached start entering a row another caller bore
+          // writes its executor's record where the row has none, or in the place of the one that is dropped.
+          const own = p.writesOutcome && row.canceled_at == null && row.outcome === 'failed' ? executingHere(row.holder_hold_id ?? null) : undefined;
+          if (own) own.ranAgain = true;
+          const owed = p.writesOutcome && row.exec_status === 'ending' && row.canceled_at == null && row.outcome === 'failed';
+          const mine = p.executor ? { holder_process_id: literal(p.executor.processId), holder_hold_id: literal(p.executor.holdId), events_from_seq: literal(lng(p.executor.eventsFromSeq)), exec_at: '$$NOW', exec_status: literal('running') } : undefined;
+          if (owed) Object.assign(s, own ? { completion_owed_at: null, exec_status: literal('running') } : { ...setOf(NO_EXECUTOR), ...mine });
+          else if (mine && row.exec_status == null) Object.assign(s, mine);
           const u = await tx.coll('runs').updateOne({ ...runKey, attempt_epoch: row.attempt_epoch }, [{ $set: s }, { $set: { status: mongoStatusExpr } }], ses(tx));
           if (u.matchedCount !== 1) throw new TypeError('@gnldev/durable: the run document changed in its transaction');
           if (p.threadId !== null) await threadStep(tx, orgId, p, owner);
