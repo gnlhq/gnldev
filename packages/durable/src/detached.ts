@@ -46,6 +46,7 @@ import {
 import { appendRunEvent, endsFollow, lastRunEvent, readRunEvents, readRunEventsBack, type RunEvent, type RunState } from './run-events.js';
 import { EXEC_PREFIX, execKey } from './exec-record.js';
 import { settleErasedRun } from './model.js';
+import { withStartSeat } from './start-seat.js';
 import { scopeOf } from './store-scope.js';
 import type { CompletionRow } from './store/endings/types.js';
 import type { ExecutionRow } from './store/reads/types.js';
@@ -302,6 +303,18 @@ const EXEC_PARK_WAIT = 'exec-park';
 /** How long a start with no row yet holds its run id (a `lease` hold) while its launch's admission bears the row. */
 const START_GUARD_MS = 60_000;
 
+/** The wait for a run's row another transaction holds (`skipped`): 5 ms doubling to 100 ms a call, RunBusyError past ENDING_SETTLE_MS. */
+function waitForLockedRow(runId: string, retry: string): () => Promise<void> {
+  let until: number | undefined;
+  let wait = 5;
+  return async () => {
+    until ??= Date.now() + ENDING_SETTLE_MS;
+    if (Date.now() >= until) throw new RunBusyError(`@gnldev/durable: run '${runId}' is held by another transaction and was not given free in time — retry ${retry} shortly`);
+    await new Promise((r) => setTimeout(r, wait));
+    wait = Math.min(wait * 2, 100);
+  };
+}
+
 /** How often (at most) an executor reads its run's erasure fence before an append. */
 const FENCE_EVERY_MS = 250;
 
@@ -480,14 +493,7 @@ export class DetachedRuns {
     // the start waits for it (5 ms doubling to 100 ms, as `recordMoves`) and reads it again. Before, eight such rounds
     // passed in milliseconds and the start fell through to the log read from 0: an answer read the earlier question
     // again and was dropped. Past ENDING_SETTLE_MS the request is refused as busy (retried, never dropped).
-    let lockedUntil: number | undefined;
-    let lockedWait = 5;
-    const rowFree = async (): Promise<void> => {
-      lockedUntil ??= Date.now() + ENDING_SETTLE_MS;
-      if (Date.now() >= lockedUntil) throw new RunBusyError(`@gnldev/durable: run '${req.runId}' is held by another transaction and was not given free in time — retry ${req.resumeIntent ? 'the answer' : 'the call'} shortly`);
-      await new Promise((r) => setTimeout(r, lockedWait));
-      lockedWait = Math.min(lockedWait * 2, 100);
-    };
+    const rowFree = waitForLockedRow(req.runId, req.resumeIntent ? 'the answer' : 'the call');
     for (let round = 0; round < 8; round++) {
       const row = await readExec(runJournal, req.runId);
       if (row === undefined || row.execStatus === null) {
@@ -999,25 +1005,57 @@ export class DetachedRuns {
     this.local.set(key, loc);
     // The holder of a run hears a cancel sent from another process (the signal's stop nudge).
     await this.ensureSubscribed().catch(() => undefined);
-    let result: { fullStream: AsyncIterable<any>; steps?: unknown };
+    let result: { fullStream: AsyncIterable<any>; steps?: unknown } | undefined;
+    const bornHere = opts.guard !== undefined;
     try {
-      result = (await within(loc.done, () => launch(grant.signal))) as typeof result;
+      const launched = () => within(loc.done, () => launch(grant.signal)) as Promise<NonNullable<typeof result>>;
+      // A run with no row yet is born by the launch, and this execution's record with it, in one write (start-seat.ts).
+      result = opts.guard === undefined ? await launched()
+        : await withStartSeat(s, rec.runId, { processId: this.liveness.id, holdId: rec.hold!, eventsFromSeq: rec.from! }, launched);
       // Read once it has launched: a sweep's launch learns its run's launch (and its end) from `resume` inside it.
       if (typeof launch.end === 'function') loc.end = launch.end;
       if (opts.guard !== undefined) {
-        // THE START'S RECORD, now that the launch's admission has born the row: written on it, or this execution
-        // stops (another start recorded itself first) before its stream is read.
-        const row = await readExec(journal, rec.runId);
-        const t = row && row.execStatus === null
-          ? await s.store.steps.takeOver({ ...s.at, runId: rec.runId, seenEpoch: row.attemptEpoch, from: { none: true }, holder: { processId: this.liveness.id, holdId: rec.hold! } })
-          : undefined;
+        // Born or admitted by the launch: the row names this execution. A launch that did neither (a loop of its own, on a
+        // row another caller bore meanwhile): the record is written on it here, or this execution stops (another start
+        // recorded itself first) before its stream is read. A row locked this moment (`skipped`) is not another start's: it is waited for.
+        const rowFree = waitForLockedRow(rec.runId, 'the call');
+        let row = await readExec(journal, rec.runId);
+        let mine = row?.holderHoldId === rec.hold;
+        while (!mine && row?.execStatus === null) {
+          const t = await s.store.steps.takeOver({ ...s.at, runId: rec.runId, seenEpoch: row.attemptEpoch, from: { none: true }, holder: { processId: this.liveness.id, holdId: rec.hold! } });
+          mine = t.outcome === 'taken';
+          if (t.outcome !== 'skipped') break;
+          await rowFree();
+          row = await readExec(journal, rec.runId);
+          mine = row?.holderHoldId === rec.hold;
+        }
         await unguard();
-        if (t?.outcome !== 'taken') {
+        if (!mine) {
           if (row !== undefined) { grant.revoke('lease-lost', `run '${rec.runId}' is executed by another process`); settled(); ended(Promise.resolve()); return; }
           // No row: the launch began no run (executeBody says so and writes nothing).
-        } else rec.epoch = t.attemptEpoch;
+        } else rec.epoch = row!.attemptEpoch;
       }
     } catch (e) {
+      // A run its launch already took to `failed` or `canceled` is run again by a new call only, never by a sweep: its record is
+      // cleared, not given back.
+      const overAsRecorded = async (): Promise<boolean> => bornHere && ['failed', 'canceled'].includes((await readRunOutcome(journal, rec.runId))?.status ?? '');
+      if (result !== undefined) {
+        // THE LAUNCH IS UNDER WAY and could not be recorded or read back (a row never given free, a store error): it is
+        // stopped, and its record is given back once its stream has settled (`released`: a sweep, or the caller's retry,
+        // continues the run); until then a start here waits for it (`final`). A tool body that ignores the abort may end
+        // later still, as after any stop: its call's claim is what keeps the effect to one.
+        const stopped = result;
+        loc.final = true;
+        grant.revoke('lease-lost', `run '${rec.runId}' could not be recorded as executing here`);
+        ended(quiesced(stopped).catch(() => undefined).then(async () => { 
+          void grant.dispose(); settled(); this.wakeAll(loc); await unguard();
+          if (await overAsRecorded().catch(() => false)) await s.store.steps.settleExecution({ ...s.at, runId: rec.runId, holdId: rec.hold!, to: 'cleared' }).catch(() => undefined);
+          await this.giveBackRecord(key, rec); // nothing to give back once cleared
+        }));
+        throw e;
+      }
+      // A launch may have started the run and then thrown: what it started is stopped before its record is decided.
+      grant.revoke('lease-lost', `the launch of run '${rec.runId}' failed`);
       settled();
       ended(Promise.resolve());
       await unguard();
@@ -1050,6 +1088,9 @@ export class DetachedRuns {
           else if (own === 'refuses') { if ((await settle('released')) === 'settled') this.fates.set(key, 'released-upgrade'); }
           else if (own === 'unknown') { if ((await settle('released')) === 'settled') this.fates.set(key, 'released'); }
           else if (!(await runHasPast(journal, rec.runId))) { if ((await settle('cleared')) === 'settled') this.fates.set(key, 'removed'); }
+          // A NEW run whose launch began it and then failed: given back, and the caller's retry or a sweep continues it.
+          else if (await overAsRecorded()) { if ((await settle('cleared')) === 'settled') this.fates.set(key, 'removed'); }
+          else if (bornHere) { if ((await settle('released')) === 'settled') this.fates.set(key, 'released'); }
           // Waiting on a call's outcome: the next ask backs off like any other, not every sweep (the store counts it).
           else if ((await settle({ parked: `${NOT_CONTINUED}${errorData(e).message}`, ...(this.opts.outcomeAskMs !== undefined ? { outcomeAskMs: this.opts.outcomeAskMs } : {}) })) === 'settled') this.fates.set(key, 'parked');
         }
@@ -1060,13 +1101,14 @@ export class DetachedRuns {
       }
       throw e;
     }
-    ended(within(loc.done, () => this.executeBody(loc, rec, result))
+    const running = result;
+    ended(within(loc.done, () => this.executeBody(loc, rec, running))
       .catch((e) => console.warn(`@gnldev/durable: detached run '${rec.runId}' stopped:`, e))
       // THE SETTLE, after the run's stream has quiesced — never on an early exit before it: a write in
       // flight when the run was stopped (a stream checkpoint) lands after the worker's own settle
       // (erasure-fence.ts "once more after its LAST write").
       .then(async () => {
-        await quiesced(result);
+        await quiesced(running);
         if (loc.erased || (await this.erasedRun(loc, true))) await settleErasedRun(loc.journal, loc.runId, loc.baseline).catch(() => undefined);
       })
       // A settle that fails (a store error) is said, as a stopped body is — never an unhandled rejection.

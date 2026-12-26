@@ -51,6 +51,7 @@ describe('the default set is satisfiable and strict', () => {
     hung.modelId = 'hung';
     const t0 = Date.now();
     const r = await runSuite({ model: hung, scenarios: DEFAULT_SUITE.slice(0, 2), timeoutMs: 200 });
+    // wall-clock bound: `timeoutMs: 200` must stop a model that never answers.
     expect(Date.now() - t0).toBeLessThan(5000);
     expect(r.errored).toBe(2);
     expect(r.results.every((x) => /no answer within 200 ms/.test(x.error ?? ''))).toBe(true);

@@ -7,6 +7,7 @@ import { mongoLineage } from '../../../src/store/lineage/mongo.js';
 import { user } from '../../../src/contract/identity.js';
 import type { KeyRing } from '../../../src/store/keys.js';
 import type { MongoEngine } from '../../../src/store/mongo-engine.js';
+import { bulkDocumentsOf, newDocumentOf } from '../mongo-upsert-document.js';
 
 type Schema = { required?: string[]; properties?: Record<string, { bsonType?: string | string[]; enum?: unknown[]; minimum?: number }> };
 
@@ -47,22 +48,24 @@ function problems(schema: Schema, doc: Record<string, unknown>): string[] {
   return out;
 }
 
-/** The document a first-wins upsert's `$set` stage leaves: the `$literal`s unwrapped, `$$NOW` a Date. */
-function resolved(stage: Record<string, unknown>): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(stage)) out[k] = v === '$$NOW' ? new Date() : (v as { $literal: unknown }).$literal;
-  return out;
-}
-
-/** An engine that records the upserts; a read finds the table's source document, a locked read finds nothing. */
+/** An engine that records the documents the upserts make; a read finds the table's source document, a locked read finds nothing. */
 function recorder(sources: Record<string, Record<string, unknown>> = {}) {
   const writes: { table: string; doc: Record<string, unknown> }[] = [];
   const tx = {
     session: undefined, db: undefined, attempt: 1, locks: { note() {} },
     coll: (table: string) => ({
       findOne: async () => sources[table] ?? null,
-      findOneAndUpdate: async () => null,
-      updateOne: async (_f: unknown, pipeline: [{ $set: Record<string, unknown> }]) => { writes.push({ table, doc: resolved(pipeline[0].$set) }); return { upsertedCount: 1 }; },
+      // An upsert that answers the document that was there (`mongoFirstWinsOr`); a fence read of an absent document answers nothing.
+      findOneAndUpdate: async (_f: unknown, update: unknown, opts?: { upsert?: boolean }) => {
+        if (!(Array.isArray(update) && opts?.upsert)) return null;
+        if (sources[table]) return { lastErrorObject: { updatedExisting: true }, value: sources[table] };
+        const doc = newDocumentOf(update)!;
+        writes.push({ table, doc });
+        return { lastErrorObject: { updatedExisting: false }, value: doc };
+      },
+      bulkWrite: async (ops: unknown[]) => { for (const doc of bulkDocumentsOf(ops)) writes.push({ table, doc }); return {}; },
+      // The document a new key gets from the update pipeline (the first-wins one, or a `$set` one), worked out as a server does.
+      updateOne: async (_f: unknown, pipeline: unknown) => { writes.push({ table, doc: newDocumentOf(pipeline)! }); return { upsertedCount: 1 }; },
     }),
   };
   const engine = { family: 'mongo', coll: () => ({}), transaction: async (fn: (t: typeof tx) => Promise<unknown>) => fn(tx) } as unknown as MongoEngine;

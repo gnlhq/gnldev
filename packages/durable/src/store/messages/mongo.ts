@@ -2,7 +2,7 @@
 // FOR UPDATE read writes its `fence`; the run's FOR SHARE read writes nothing; every filter ANDs each condition as its
 // own clause. A message's number is `threads.next_seq` read under the thread's fence, as on SQL.
 import { literal, mongoBytes, mongoLong, readMongoTime, readMongoWhole, type MongoEngine, type MongoTx } from '../mongo-engine.js';
-import { mongoFirstWins, mongoLockedRead } from '../sql-helpers.js';
+import { mongoFirstWinsOr, mongoLockedRead } from '../sql-helpers.js';
 import { STORE_NOW, displayMillis } from '../time.js';
 import { payloadOf, payloadOrAbsent, payloadText, payloadTextOrNull } from '../values.js';
 import { StoreValueError } from '../errors.js';
@@ -27,24 +27,21 @@ export async function lockLiveThreadInMongo(tx: MongoTx, orgId: string, threadId
 export async function appendHalfInMongo(tx: MongoTx, orgId: string, threadId: string, runId: string | null, half: TurnHalf, n: number): Promise<{ stored: boolean; seqFrom: number; seqTo: number }> {
   const k = half.messages.length;
   const key = { org_id: orgId, thread_id: threadId, kind: 'turn', batch_key: half.batchKey };
-  const won = await mongoFirstWins(tx, { table: 'message_batches', key, values: { seq_from: lng(n), seq_to: lng(n + k - 1), created_at: STORE_NOW } });
-  if (won === 'existed') {
-    const b = (await tx.coll('message_batches').findOne(key, ses(tx))) as Doc;
-    return { stored: false, seqFrom: readMongoWhole(b.seq_from)!, seqTo: readMongoWhole(b.seq_to)! };
-  }
+  const b = await mongoFirstWinsOr(tx, { table: 'message_batches', key, values: { seq_from: lng(n), seq_to: lng(n + k - 1), created_at: STORE_NOW } });
+  if (b) return { stored: false, seqFrom: readMongoWhole(b.seq_from)!, seqTo: readMongoWhole(b.seq_to)! };
   await insertMessagesInMongo(tx, orgId, threadId, runId, half.messages, n);
   return { stored: true, seqFrom: n, seqTo: n + k - 1 };
 }
 
-/** The k messages from `seq = n` on, under the thread's fence (`run_id` null for a plain append). */
+/** The k messages from `seq = n` on, in one statement, under the thread's fence (`run_id` null for a plain append). */
 export async function insertMessagesInMongo(tx: MongoTx, orgId: string, threadId: string, runId: string | null, messages: readonly MessageInput[], n: number): Promise<void> {
-  for (let i = 0; i < messages.length; i++) {
-    const m = messages[i]!;
+  if (messages.length === 0) return;
+  await tx.coll('messages').bulkWrite(messages.map((m, i) => {
     tx.locks.note('messages', [orgId, threadId, n + i], 'exclusive');
-    await tx.coll('messages').updateOne({ org_id: orgId, thread_id: threadId, seq: lng(n + i) }, [{ $set: {
+    return { updateOne: { upsert: true, filter: { org_id: orgId, thread_id: threadId, seq: lng(n + i) }, update: [{ $set: {
       run_id: literal(runId), role: literal(m.role), content: literal(payloadText(m.content ?? null)), text: literal(m.text ?? null), embedding: literal(m.embedding ?? null), metadata: literal(payloadTextOrNull(m.metadata ?? undefined)), created_at: '$$NOW',
-    } }], { upsert: true, ...ses(tx) });
-  }
+    } }] } };
+  }), { ordered: true, ...ses(tx) });
 }
 
 export async function advanceThreadInMongo(tx: MongoTx, orgId: string, threadId: string, nextSeq: number, o: { title?: string; taintHashes?: readonly string[] } = {}): Promise<void> {
