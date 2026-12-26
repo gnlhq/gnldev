@@ -1,6 +1,7 @@
 // THE ENDING PACKAGE on MongoDB (package-sql.ts, the same rules and the same lock record). Every filter ANDs each of
 // its conditions as its own clause; the run's document is fenced by the ending's FOR UPDATE read before these run;
 // `status` is written with `suspended_count` by R5's shared function.
+import { launchingHold } from '../launching.js';
 import { literal, mongoLong, readMongoWhole, type MongoTx } from '../mongo-engine.js';
 import { moveRunCountInMongo, recordRunChangeInMongo } from '../admission/mongo.js';
 import { deriveStatus, mongoStatusExpr } from '../admission/rules.js';
@@ -73,7 +74,8 @@ export async function finalEndingInMongo(tx: MongoTx, keys: KeyRing, orgId: stri
 
 /** THE TAIL of every ending, on MongoDB (package-sql.ts `endingTailIn`). */
 export async function endingTailInMongo(tx: MongoTx, orgId: string, runId: string, outcome: CountedOutcome, from: RunStatus): Promise<{ owed: boolean; count: EndingCount | undefined }> {
-  const running = { $eq: [{ $ifNull: ['$exec_status', null] }, 'running'] };
+  // An ending recorded inside the start's own launch is not the execution's end (launching.ts).
+  const running = { $and: [{ $eq: [{ $ifNull: ['$exec_status', null] }, 'running'] }, { $ne: [{ $ifNull: ['$holder_hold_id', null] }, literal(launchingHold())] }] };
   await tx.coll('runs').updateOne({ org_id: orgId, run_id: runId }, [{ $set: {
     completion_owed_at: { $cond: [running, '$$NOW', { $ifNull: ['$completion_owed_at', null] }] }, exec_at: { $cond: [running, '$$NOW', { $ifNull: ['$exec_at', null] }] },
     awaits_next_at: null, exec_status: { $cond: [running, 'ending', { $ifNull: ['$exec_status', null] }] },

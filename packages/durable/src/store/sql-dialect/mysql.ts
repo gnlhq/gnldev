@@ -14,6 +14,7 @@ import { requireOptionalPeer } from '../../optional-peer.js';
 import { StoreServerError } from '../errors.js';
 import { LockLog, type LockRecorder } from '../lock-record.js';
 import { exactRaw, exactTime, type ExactTime } from '../time.js';
+import { laneOf, NarrowLane } from '../together.js';
 import { runTransaction, type RetryReason, type TxOptions } from '../transaction.js';
 import { money, type Money } from '../values.js';
 import { bigIntOf, bufferOf, intOf, positional, shortName, type QueryResult, type SqlDialect, type SqlDialectName, type SqlEngine, type SqlQuery, type SqlTx } from './dialect.js';
@@ -226,7 +227,10 @@ export async function openMysql(opts: MysqlOpenOptions): Promise<SqlEngine> {
     log,
     serverVersion,
     transaction: (fn, o?: TxOptions) => runTransaction(runner, log, fn, o),
-    query: (sql, p) => run(pool, sql, p).catch(explain),
+    query: (sql, p) => {
+      const one = () => run(pool, sql, p).catch(explain);
+      return laneOf(pool, () => new NarrowLane())?.run(one) ?? one();
+    },
     async schemaSession(fn) {
       const c = await pool.getConnection().catch(explain);
       try {
