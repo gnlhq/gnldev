@@ -126,6 +126,7 @@ describe.each(kinds())('K-7a R-C3: the upgrade from 0.18.0 costs one pass and on
     });
     it(`${name}: time stays within 4 × (time per tombstone on S0 × tombstones + one plain pass) + 2 s`, () => {
       const x = m[name]!;
+      // wall-clock bound: relative to this machine's own rate on S0; it sees the work in memory that the statement count beside it cannot.
       expect(x.ms, `${name}: ${x.ms} ms (S0 ${m.S0!.ms} ms for ${m.S0!.tombstones}; plain pass ${x.passMs} ms)`).toBeLessThanOrEqual(Math.ceil(4 * (msPer() * x.tombstones + x.passMs) + 2000));
     });
   }

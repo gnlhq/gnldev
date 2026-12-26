@@ -15,9 +15,12 @@ const ses = (tx: MongoTx) => ({ session: tx.session });
 const ms = (v: unknown): number | null => { const t = readMongoTime(v); return t ? displayMillis(t) : null; };
 const money = (v: unknown): Money => readMongoMoney(v) ?? ('0.000000000' as Money);
 
-/** THE ENDING'S COUNTS on MongoDB (sql.ts `countEndingIn`): the marks, then `org_usage`, then `daily_stats` in order. */
-export async function countEndingInMongo(tx: MongoTx, orgId: string, runId: string, outcome: CountedOutcome, spentAtMs?: number): Promise<EndingCount | undefined> {
-  const r = (await tx.coll('runs').findOne({ org_id: orgId, run_id: runId }, ses(tx))) as Doc | null;
+/**
+ * THE ENDING'S COUNTS on MongoDB (sql.ts `countEndingIn`): the marks, then `org_usage`, then `daily_stats` in order.
+ * `run`: the run's document as this transaction last wrote it, when the caller has it whole.
+ */
+export async function countEndingInMongo(tx: MongoTx, orgId: string, runId: string, outcome: CountedOutcome, spentAtMs?: number, run?: Doc): Promise<EndingCount | undefined> {
+  const r = run ?? (await tx.coll('runs').findOne({ org_id: orgId, run_id: runId }, ses(tx))) as Doc | null;
   if (!r) return undefined;
   const x = (await tx.coll('run_details').findOne({ org_id: orgId, run_id: runId }, { ...ses(tx), projection: { input_at: 1 } })) as Doc | null;
   const ended = ms(r.ended_at);
@@ -41,12 +44,13 @@ export async function countEndingInMongo(tx: MongoTx, orgId: string, runId: stri
     tx.locks.note('org_usage', [orgId], 'exclusive');
     await tx.coll('org_usage').updateOne({ org_id: orgId }, { $inc: { runs: lng(u.runs), input_tokens: lng(u.input), output_tokens: lng(u.output), total_tokens: lng(u.total), cost_usd: mongoMoney(u.cost) } }, { upsert: true, ...ses(tx) });
   }
-  for (const s of c.stats) {
+  const stats = c.stats.map((s) => {
     tx.locks.note('daily_stats', [orgId, s.agent, s.day, s.shard], 'exclusive');
     const inc: Doc = { cost_usd: mongoMoney(nanoToMoney(s.delta.cost_nano)) };
     for (const k of STATS_INT_COLS) inc[k] = lng(s.delta[k]);
-    await tx.coll('daily_stats').updateOne({ org_id: orgId, agent: s.agent, day: s.day, shard: lng(s.shard) }, { $inc: inc }, { upsert: true, ...ses(tx) });
-  }
+    return { updateOne: { filter: { org_id: orgId, agent: s.agent, day: s.day, shard: lng(s.shard) }, update: { $inc: inc }, upsert: true } };
+  });
+  if (stats.length) await tx.coll('daily_stats').bulkWrite(stats, { ordered: true, ...ses(tx) });
   return c;
 }
 

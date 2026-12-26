@@ -8,6 +8,7 @@ import { user } from '../../../src/contract/identity.js';
 import type { KeyRing } from '../../../src/store/keys.js';
 import type { MongoTx } from '../../../src/store/mongo-engine.js';
 import { exactTime } from '../../../src/store/time.js';
+import { bulkDocumentsOf, newDocumentOf } from '../mongo-upsert-document.js';
 import { schedulerTxOfMongo } from '../../../src/store/scheduler/mongo.js';
 import { definitionHash, gateDefinition } from '../../../src/store/scheduler/rules.js';
 
@@ -44,18 +45,24 @@ function problems(schema: Schema, doc: Record<string, unknown>): string[] {
   }
   return out;
 }
-const resolved = (stage: Record<string, unknown>) => Object.fromEntries(Object.entries(stage).map(([k, v]) => [k, v === '$$NOW' ? new Date() : (v as { $literal: unknown }).$literal]));
 
 function recorder() {
   const writes: { table: string; doc: Record<string, unknown> }[] = [];
   const tx = {
     session: undefined, db: undefined, attempt: 1, locks: { note() {} },
     coll: (table: string) => ({
+      bulkWrite: async (ops: unknown[]) => { for (const doc of bulkDocumentsOf(ops)) writes.push({ table, doc }); return {}; },
       findOne: async () => null,
-      findOneAndUpdate: async () => null,
+      // An upsert that answers the document that was there (`mongoFirstWinsOr`): none was; a fence read of an absent document answers nothing.
+      findOneAndUpdate: async (_f: unknown, u: unknown, o?: { upsert?: boolean }) => {
+        if (!(Array.isArray(u) && o?.upsert)) return null;
+        const doc = newDocumentOf(u)!;
+        writes.push({ table, doc });
+        return { lastErrorObject: { updatedExisting: false }, value: doc };
+      },
       // A whole document is an upsert's pipeline; a counter's or a feed's `$inc`/`$set` update is not one.
       updateOne: async (_f: unknown, u: unknown, o?: { upsert?: boolean }) => {
-        if (Array.isArray(u) && o?.upsert) writes.push({ table, doc: resolved((u as [{ $set: Record<string, unknown> }])[0].$set) });
+        if (Array.isArray(u) && o?.upsert) writes.push({ table, doc: newDocumentOf(u)! });
         return { upsertedCount: 1, matchedCount: 1 };
       },
     }),

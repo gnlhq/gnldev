@@ -71,8 +71,8 @@ export async function readOwnerMarksInMongo(tx: MongoTx, orgId: string, subjectI
   let person: OwnerMarks['person'];
   if (subjectId !== undefined) {
     for (let i = 0; ; i++) {
-      await mongoFirstUseInsert(tx, { table: 'subjects', key: { org_id: orgId, subject_id: subjectId }, values: { state: 'active', created_at: STORE_NOW } });
-      const row = await mongoLockedRead(tx, { table: 'subjects', key: { org_id: orgId, subject_id: subjectId }, mode: 'shared' });
+      const row = await mongoFirstUseInsert(tx, { table: 'subjects', key: { org_id: orgId, subject_id: subjectId }, values: { state: 'active', created_at: STORE_NOW } })
+        ?? await mongoLockedRead(tx, { table: 'subjects', key: { org_id: orgId, subject_id: subjectId }, mode: 'shared' });
       if (row) { person = { state: row.state as 'active' | 'erasing', ...(row.erasure_id != null ? { erasureId: String(row.erasure_id) } : {}) }; break; }
       if (i + 1 >= MISSING_ROW_TRIES) throw new OwnerMarkPendingError(orgId, subjectId, 'missing');
     }
@@ -80,12 +80,13 @@ export async function readOwnerMarksInMongo(tx: MongoTx, orgId: string, subjectI
   let organization: OwnerMarks['organization'];
   if (orgId !== '') {
     for (let i = 0; ; i++) {
-      await mongoFirstUseInsert(tx, { table: 'organizations', key: { org_id: orgId }, values: newOrgValues() });
-      if (newTenancy && (await tx.coll('organizations').findOne({ org_id: orgId }, { session: tx.session }))?.status === 'purged') {
+      const found = await mongoFirstUseInsert(tx, { table: 'organizations', key: { org_id: orgId }, values: newOrgValues() });
+      const revived = newTenancy && found?.status === 'purged'; // one made here is `active`
+      if (revived) {
         tx.locks.note('organizations', [orgId], 'exclusive');
         await tx.coll('organizations').updateOne({ org_id: orgId, status: 'purged' }, set({ status: 'active', adopted_root: false }), { session: tx.session });
       }
-      const row = await mongoLockedRead(tx, { table: 'organizations', key: { org_id: orgId }, mode: 'shared' });
+      const row = (!revived && found) || await mongoLockedRead(tx, { table: 'organizations', key: { org_id: orgId }, mode: 'shared' });
       if (row) { organization = { status: row.status as OrganizationStatus, adoptedRoot: row.adopted_root === true }; break; }
       if (i + 1 >= MISSING_ROW_TRIES) throw new OwnerMarkPendingError(orgId, '', 'missing');
     }

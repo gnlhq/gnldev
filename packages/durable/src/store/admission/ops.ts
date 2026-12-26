@@ -16,6 +16,7 @@ import { digestBytes, gateId } from '../values.js';
 import { isExactTime } from '../time.js';
 import { LIMIT_COLUMNS, kindExpression, limitValue, ownerOfRow, rebuildRecord } from './rules.js';
 import type {
+  Executor,
   AdmissionOps, Admitted, Birth, FrozenRequest, HoldKind, HoldTake, HoldTakeover, LimitsWrite, RunLimitColumns, RunListPage, RunListPlace, RunStatus, StartedBy, ThreadAccess, TurnAnswer, TurnJudge,
 } from './types.js';
 
@@ -49,6 +50,7 @@ export interface AdmitPlan {
   readonly writesOutcome: boolean;
   /** "run a swept id again" asked: `tombstonePolicy: 'ignore'` on an agent run (the raw id is checked by the rule). */
   readonly again: boolean;
+  readonly executor?: Executor;
 }
 
 /** The run list's walk, gated. */
@@ -88,7 +90,7 @@ export interface OwnerRow {
 /** What sql.ts and mongo.ts implement, with the organization resolved and every id gated. */
 export interface AdmissionImpl {
   admit(orgId: string, p: AdmitPlan): Promise<Admitted>;
-  birth(orgId: string, runId: string, caller: Caller, gate: ((runId: string) => Promise<void>) | undefined): Promise<Birth>;
+  birth(orgId: string, runId: string, caller: Caller, gate: ((runId: string) => Promise<void>) | undefined, executor: Executor | undefined): Promise<Birth>;
   takeHold(orgId: string, h: HoldKey, take: HoldTake, takeover: HoldTakeover): Promise<'taken' | 'taken-over' | 'held'>;
   renewHold(orgId: string, h: HoldKey, token: string, ttlMs: number): Promise<boolean>;
   releaseHold(orgId: string, h: HoldKey, token: string): Promise<boolean>;
@@ -148,6 +150,11 @@ async function idemConflictLine(s: Store, orgId: string, runId: string, code: st
   }
 }
 
+function gateExecutor(x: Executor): Executor {
+  if (!Number.isSafeInteger(x.eventsFromSeq) || x.eventsFromSeq < 0) throw new StoreValueError('eventsFromSeq', `must be a whole number of at least 0, got ${x.eventsFromSeq}`);
+  return { processId: gate('processId', x.processId), holdId: gate('holdId', x.holdId), eventsFromSeq: x.eventsFromSeq };
+}
+
 export function admissionOps(store: () => Store, impl: AdmissionImpl): AdmissionOps {
   const at = (i: { via?: unknown; orgId?: string }, where: string, decides = false) => landing(store(), i, where, decides);
   return {
@@ -174,6 +181,7 @@ export function admissionOps(store: () => Store, impl: AdmissionImpl): Admission
         ...(dt.inputHash && i.kind === 'workflow' ? { inputHash: { hash: digestBytes('inputHash', dt.inputHash.hash), form: dt.inputHash.form } } : {}),
         ...(dt.wfInputHash !== undefined && i.kind === 'workflow' ? { wfInputHash: digestBytes('wfInputHash', dt.wfInputHash) } : {}),
         limits, writesOutcome: i.writesOutcome !== false, again: i.tombstonePolicy === 'ignore' && i.kind === 'agent',
+        ...(i.executor ? { executor: gateExecutor(i.executor) } : {}),
       };
       try {
         return await impl.admit(orgId, plan);
@@ -186,7 +194,7 @@ export function admissionOps(store: () => Store, impl: AdmissionImpl): Admission
     },
     async birthIfMissing(i) {
       const { orgId } = at(i, 'birthIfMissing', true);
-      return impl.birth(orgId, gate('runId', i.runId), gateCaller(i.caller), i.gate);
+      return impl.birth(orgId, gate('runId', i.runId), gateCaller(i.caller), i.gate, i.executor && gateExecutor(i.executor));
     },
     async takeHold(i) {
       const { orgId } = at(i, 'takeHold');
