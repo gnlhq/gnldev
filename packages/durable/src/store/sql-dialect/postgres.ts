@@ -8,8 +8,10 @@
 import { requireOptionalPeer } from '../../optional-peer.js';
 import { LockLog, type LockRecorder } from '../lock-record.js';
 import { exactRaw, exactTime, type ExactTime } from '../time.js';
+import { laneOf, NarrowLane, SharedLane } from '../together.js';
 import { runTransaction, type RetryReason, type TxOptions } from '../transaction.js';
 import { money, type Money } from '../values.js';
+import { canSendAhead, pgTransaction } from './postgres-transaction.js';
 import { bigIntOf, bufferOf, intOf, shortName, type QueryResult, type SqlDialect, type SqlEngine, type SqlQuery, type SqlTx } from './dialect.js';
 
 const code = (e: unknown): string | undefined => (e as { code?: unknown } | null)?.code as string | undefined;
@@ -103,11 +105,25 @@ export async function openPostgres(opts: { connectionString?: string; pool?: unk
     prepared.add(c);
     return c;
   };
-  const query: SqlQuery = async (sql, params) => {
+  // A client that can send ahead (`pg` 8.23: its `pipeline` is there, and off) carries a group's reads alone; an older one two at a time.
+  let sendsAhead: boolean | undefined;
+  const alone: SqlQuery = async (sql, params) => {
     const c = await checkout();
+    sendsAhead ??= canSendAhead(c);
     let broken: unknown;
     // As `pool.query` did: a statement that failed gives its client back as broken (the pool drops it).
     try { return result(await c.query(sql, params as unknown[])); } catch (e) { broken = e; return explain(e); } finally { lent(c, false); c.release(broken); }
+  };
+  const query: SqlQuery = (sql, params) => {
+    const lane = laneOf(pool, () => (sendsAhead
+      ? new SharedLane<PgClient>(
+        async () => { const c = await checkout(); (c as { pipeline?: unknown }).pipeline = true; return c; },
+        (c, broken) => { (c as { pipeline?: unknown }).pipeline = false; lent(c, false); c.release(broken); },
+      )
+      : new NarrowLane()));
+    if (!lane) return alone(sql, params);
+    if (lane instanceof NarrowLane) return lane.run(() => alone(sql, params));
+    return lane.run((c) => c.query(sql, params as unknown[])).then(result, explain);
   };
   // The budget is read FIRST, by the pool's own one-statement call (no session setting is needed to read it), so a
   // refusal of the store's first checkout -- its first statement or its schema at `init()` -- already names the
@@ -148,24 +164,24 @@ export async function openPostgres(opts: { connectionString?: string; pool?: unk
     async attempt<T>(fn: (tx: SqlTx) => Promise<T>, locks: LockRecorder, attempt: number): Promise<T> {
       const c = await checkout();
       let broken: unknown;
-      // A transaction's statements go to its one client in turn: two started together (a `Promise.all` in `fn`)
-      // are chained here, in the order they were made, rather than handed to a client still executing the first.
-      let turn: Promise<unknown> = Promise.resolve();
-      const inTurn = (sql: string, p?: readonly unknown[]) => { const r = turn.then(() => c.query(sql, p as unknown[])); turn = r.catch(() => undefined); return r; };
       try {
-        // The level is named on every transaction, a handed pool's too (whose sessions the store does not set): a database
-        // whose default is REPEATABLE READ or SERIALIZABLE would roll back two writers of one counter row (40001) where
-        // READ COMMITTED waits for the first and reads its commit.
-        await c.query('BEGIN ISOLATION LEVEL READ COMMITTED');
-        const tx: SqlTx = { dialect: postgresDialect, locks, attempt, query: async (sql, p) => result(await inTurn(sql, p)) };
-        const out = await fn(tx);
-        await inTurn('COMMIT');
-        return out;
-      } catch (e) {
-        // In turn too: a statement `fn` started and did not wait for (a `Promise.all` that rejected early) ends first.
-        await inTurn('ROLLBACK').catch((r) => { broken = r; });
-        throw e;
+        return await pgTransaction(c, (t) => fn({ dialect: postgresDialect, locks, attempt, ...t }), (e) => { broken = e; });
       } finally { lent(c, false); c.release(broken); }
+    },
+  };
+  // ONE STATEMENT IS ITS OWN TRANSACTION (`TxOptions.single`): BEGIN and COMMIT around it add two waits and no promise.
+  const single = {
+    classify: postgresDialect.classify,
+    async attempt<T>(fn: (tx: SqlTx) => Promise<T>, locks: LockRecorder, attempt: number): Promise<T> {
+      let made = false;
+      return fn({
+        dialect: postgresDialect, locks, attempt,
+        query: async (sql, p) => {
+          if (made) throw new TypeError('@gnldev/durable: a single-statement transaction made a second statement');
+          made = true;
+          return query(sql, p);
+        },
+      });
     },
   };
   const engine: SqlEngine = {
@@ -173,7 +189,7 @@ export async function openPostgres(opts: { connectionString?: string; pool?: unk
     dialect: postgresDialect,
     log,
     serverVersion,
-    transaction: (fn, o?: TxOptions) => runTransaction(runner, log, fn, o),
+    transaction: (fn, o?: TxOptions) => runTransaction(o?.single ? single : runner, log, fn, o),
     query,
     schemaSession: (fn) => runTransaction(runner, log, async (tx) => { await tx.query(SCHEMA_LOCK); return fn(tx.query); }, { label: 'schema' }),
     async catalog(q) {

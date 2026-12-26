@@ -54,8 +54,10 @@ describe.skipIf(!PG)('AO2 · a script that answers through a store it never clos
       await Promise.all([inDoubtCall(dbT), inDoubtCall(dbB)]);
       const [tip, before] = await Promise.all([script(dbT, op), script(dbB, op, BEFORE)]);
       console.log(`[t13-ao2] ${op} tip=${textOf(tip)} before(4996b7ef)=${textOf(before)}`);
+      // wall-clock bound: setup only: Infinity stands for a script killed at 60 s.
       expect(before.exitAfterMs, `setup: the script exits on the round-10 tip: ${textOf(before)}`).toBeLessThan(60_000);
       expect(tip.answer, 'setup: the answer was taken (the holder is dead)').toBe(op === 'recover' ? 'not-happened' : 'true');
+      // wall-clock bound: compared with the older code run beside it on the same machine.
       expect(tip.exitAfterMs, `AO2: the script stayed open after its answer (tip ${tip.exitAfterMs} ms; before ${before.exitAfterMs} ms)`).toBeLessThanOrEqual(before.exitAfterMs + 3000);
     });
   }

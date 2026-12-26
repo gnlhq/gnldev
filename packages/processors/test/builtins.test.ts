@@ -258,6 +258,7 @@ describe('redaction cost is linear in the input', () => {
     const ms = Date.now() - started;
     // Generous by two orders of magnitude against the 5290ms this measured before, so the assertion
     // is about the complexity class rather than about this machine's speed.
+    // wall-clock bound: the cost class of a regular expression cannot be counted; quadratic took 5290 ms, linear a few.
     expect(ms, `80k characters took ${ms}ms`).toBeLessThan(500);
   });
 

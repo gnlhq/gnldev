@@ -9,7 +9,8 @@ import { z } from 'zod';
 import { DetachedRuns, streamDurable, inMemoryLiveness, pendingWork, readRunOutcome, RunBusyError, STAFF } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { scopeOf } from '../src/store-scope.js';
-import { execRowOf } from './fixtures/exec-store.js';
+import { execRowOf, seedExec } from './fixtures/exec-store.js';
+import { birthIfMissing } from '../src/run-identity.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 let cleanup: Array<() => Promise<unknown> | unknown> = [];
@@ -93,5 +94,79 @@ describe('an answer meeting a locked run row', () => {
     expect(started.state).not.toBe('attached');
     await vi.waitFor(async () => { if ((await readRunOutcome(w.journal, w.runId))?.status !== 'completed') throw new Error('not completed'); }, { timeout: 15_000 });
     expect(w.body.n, 'the retried yes ran the body once').toBe(1);
+  }, 30_000);
+});
+
+// A start with no `admit` of a run NOBODY HAS BORN is recorded by the launch's own birth (start-seat.ts); of a row ANOTHER
+// caller bore while the start was on its way, by the launch's ADMISSION, in its own transaction (a37e10ba, 452534fc). A lock on
+// the row afterwards cannot touch either. What stays is a launch that neither bears nor admits the run (a caller's own loop of
+// primitives): its start records itself on the row after the launch, waits while it is locked, and past the bound is refused as
+// busy. (Rewritten from the situation before a37e10ba, where the launch's own row was recorded after the launch and a lock there
+// left the run `running` with nobody executing, and again from the one before 452534fc, where an entry on another caller's row
+// waited for a record and met RunBusyError; neither exists now. The skip is made on `takeOver`; the row is born by another
+// caller from the start's own lease hold, outside its seat.)
+describe('a new run whose row another caller bore while its start was on its way, every later record answering `skipped`', () => {
+  const fresh = async (skip: () => boolean, launchOf?: (journal: any, runId: string) => (signal: AbortSignal) => Promise<any>, afterBirth?: (journal: any, runId: string) => Promise<void>) => {
+    const storage = new SqliteStorage(':memory:');
+    const journal: any = storage.runs;
+    const runId = 'r-locked-birth';
+    let calls = 0;
+    const answers: any = { ...model, doStream: async () => { calls++; return model.doStream({ prompt: [{ role: 'tool' }] }); } };
+    const normal = (signal: AbortSignal) => streamDurable({ journal, runId, model: answers, prompt: 'p', caller: STAFF, abortSignal: signal } as any);
+    const launch = launchOf ? launchOf(journal, runId) : normal;
+    const runs = new DetachedRuns({ journal, liveness: inMemoryLiveness('one'), sweepMs: 0, coalesceMs: 5, resume: () => normal });
+    cleanup.push(async () => { await runs.close(); await storage.close(); });
+    const store = (await scopeOf(journal, 'locked-row-test')).store;
+    const realHold = store.admission.takeHold.bind(store.admission);
+    // Another caller bears the row between the start's first look and its launch (outside the start's seat: it names nobody).
+    vi.spyOn(store.admission, 'takeHold').mockImplementation(async (q: any) => { const r = await realHold(q); await birthIfMissing(journal, runId, STAFF, undefined); await afterBirth?.(journal, runId); return r; });
+    const real = store.steps.takeOver.bind(store.steps);
+    const met = { skipped: 0 };
+    vi.spyOn(store.steps, 'takeOver').mockImplementation(async (q: any) => {
+      if ((q.from as any)?.none && skip()) { met.skipped++; return { outcome: 'skipped' } as any; }
+      return real(q);
+    });
+    const read = async () => { const evs: any[] = []; for await (const ev of runs.follow({ runId })) evs.push(ev); return evs; };
+    return { runs, journal, runId, met, models: () => calls, read, normal, start: () => runs.start({ runId, launch }) };
+  };
+  const words = (evs: any[]) => evs.filter((e) => e.kind === 'text').map((e) => e.data.text).join('');
+
+  it('the admission of the launch records the executor: the start is `started` at once, no record is asked for, the reader gets the whole answer', async () => {
+    const w = await fresh(() => true);
+    expect((await w.start()).state).toBe('started');
+    expect(w.met.skipped, 'no record was asked of the locked row').toBe(0);
+    const row = await execRowOf(w.journal, w.runId);
+    expect(['running', 'ending', undefined], 'the row named this execution, or its ending already cleared it').toContain(row?.execStatus);
+    const evs = await w.read();
+    expect(words(evs)).toBe('done');
+    expect(evs.at(-1)).toMatchObject({ kind: 'status', data: { state: 'completed' } });
+    expect(w.models(), 'the model was asked once').toBe(1);
+  }, 30_000);
+
+  it('a launch that neither bears nor admits the run, on a row that never frees: the caller is told RunBusyError, never `started`; the same start with a launch that admits it then gives the whole answer', async () => {
+    let locked = true;
+    const w = await fresh(() => locked, (journal, runId) => async () => {
+      await birthIfMissing(journal, runId, STAFF, undefined); // a primitive's first write: the row exists, nothing names an executor
+      return { fullStream: (async function* () { /* its own loop: nothing to read */ })() };
+    });
+    await expect(w.start()).rejects.toBeInstanceOf(RunBusyError);
+    await vi.waitFor(async () => { if ((await execRowOf(w.journal, w.runId))?.execStatus === 'running') throw new Error('still recorded as running'); }, { timeout: 15_000 });
+    expect(w.models(), 'the launch never asked a model').toBe(0);
+    locked = false;
+    const again = await w.runs.start({ runId: w.runId, launch: w.normal });
+    expect(['started', 'attached', 'took-over']).toContain(again.state);
+    await vi.waitFor(async () => { if ((await readRunOutcome(w.journal, w.runId))?.status !== 'completed') throw new Error('not completed'); }, { timeout: 15_000 });
+    const evs = await w.read();
+    expect(words(evs), 'the retry gives its reader the whole answer').toBe('done');
+    expect(evs.at(-1)).toMatchObject({ kind: 'status', data: { state: 'completed' } });
+    expect(w.models()).toBe(1);
+  }, 30_000);
+
+  it('a row that already names another process\'s executor when the launch enters it is not written over by the entry', async () => {
+    const w = await fresh(() => false, undefined, async (journal, runId) => { await seedExec(journal, runId, { owner: 'other', hold: 'other-hold', status: 'running', admit: false }); });
+    await w.start().catch(() => undefined);
+    const after = await execRowOf(w.journal, w.runId);
+    expect(after?.holderHoldId, 'the entry did not take the other process\'s record').toBe('other-hold');
+    expect(after?.holderProcessId).toBe('other');
   }, 30_000);
 });
