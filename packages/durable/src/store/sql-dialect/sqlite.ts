@@ -190,7 +190,8 @@ export async function openSqlite(opts: { path: string; driver?: SqliteDriver }):
       return serial(async () => {
         db.exec('BEGIN IMMEDIATE');
         try {
-          const out = await fn({ dialect: sqliteDialect, locks, attempt, query: async (sql, p) => run(db, sql, p) });
+          const inTx: SqlQuery = async (sql, p) => run(db, sql, p);
+          const out = await fn({ dialect: sqliteDialect, locks, attempt, query: inTx, mayFail: inTx });
           db.exec('COMMIT');
           return out;
         } catch (e) {

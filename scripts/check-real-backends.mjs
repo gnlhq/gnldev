@@ -18,7 +18,10 @@
 // This script closes the loop the way it can be closed locally: bring the servers up, run every
 // env-gated test against them, tear the servers down.
 //
-//   node scripts/check-real-backends.mjs          # Postgres (+ the model provider if a key is set)
+//   node scripts/check-real-backends.mjs          # both Postgres legs, as CI (+ the model provider if a key is set)
+//   node scripts/check-real-backends.mjs --pg C       # one leg: C or utf8
+//   node scripts/check-real-backends.mjs <test file> [...]  # only these files, on the same servers
+//   node scripts/check-real-backends.mjs --workers 2   # fewer test files side by side (default 3, as CI)
 //   node scripts/check-real-backends.mjs --failover  # also the kill-the-primary scenario
 //   node scripts/check-real-backends.mjs --keep      # leave the containers up afterwards
 //
@@ -26,17 +29,47 @@
 // skips. The failover leg is opt-in because it KILLS a container and needs a fresh compose each run.
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { realBackendTests } from './real-backend-tests.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const args = new Set(process.argv.slice(2));
-const withFailover = args.has('--failover');
-const keep = args.has('--keep');
+const usage = (why) => {
+  console.error(`check-real-backends: ${why}\n  usage: node scripts/check-real-backends.mjs [--pg C|utf8|both] [--workers N] [--failover] [--keep] [test file ...]`);
+  process.exit(2);
+};
+let withFailover = false;
+let keep = false;
+let pg = 'both';
+let workers = 3;
+const named = [];
+for (let argv = process.argv.slice(2); argv.length;) {
+  const a = argv.shift();
+  if (a === '--failover') withFailover = true;
+  else if (a === '--keep') keep = true;
+  else if (a === '--pg') pg = argv.shift();
+  else if (a === '--workers') workers = Number(argv.shift());
+  else if (a.startsWith('-')) usage(`unknown option ${a}`);
+  else named.push(relative(root, resolve(a)).split('\\').join('/'));
+}
+if (!['C', 'utf8', 'both'].includes(pg)) usage('--pg takes C, utf8 or both');
+if (!Number.isInteger(workers) || workers < 1) usage('--workers takes a whole number of 1 or more');
 
-// docker-compose.yml sets POSTGRES_PASSWORD and POSTGRES_DB but not POSTGRES_USER, so the role is the
-// image default `postgres` — the same URL integration-real.test.ts falls back to when GNL_PG_URL is unset.
-const PG_URL = 'postgres://postgres:gnl@localhost:55432/gnl';
+// A named file must be one the rule finds: another file needs no server, and running it here would report
+// the real-backend gate on a test that never met one.
+const known = new Map(realBackendTests().map((f) => [f.path, f.alone]));
+const strangers = named.filter((f) => !known.has(f));
+if (strangers.length) usage(`not a test that reads a real server (or no such file): ${strangers.join(', ')}`);
+const only = (alone) => named.filter((f) => known.get(f) === alone).flatMap((f) => ['--only', f]);
+
+// CI's two Postgres legs (ci.yml, `integration`): byte ordering, and a linguistic collation under which a
+// prefix range can miss keys. docker-compose.yml sets POSTGRES_PASSWORD and POSTGRES_DB but not
+// POSTGRES_USER, so the role is the image default `postgres`. `collation` is what the leg asserts it got.
+const LEGS = [
+  { name: 'C', label: 'Postgres C', service: 'postgres', pooler: 'pgbouncer', collation: 'C', port: 55432, poolerPort: 55435 },
+  { name: 'utf8', label: 'Postgres en_US.utf8', service: 'postgres-utf8', pooler: 'pgbouncer-utf8', collation: 'en_US.utf8', port: 55434, poolerPort: 55436 },
+].filter((l) => pg === 'both' || l.name === pg);
+const SHARED_SERVICES = ['pgvector', 'mysql', 'mariadb', 'mongo', 'mongo-standalone'];
 // The `pgvector` service: same credentials, its own port (docker-compose.yml).
 const PGVECTOR_URL = 'postgres://postgres:gnl@localhost:55433/gnl';
 // The `mysql` and `mariadb` services (MysqlStorage): root, the compose file's password, their own ports.
@@ -144,33 +177,35 @@ function step(label, fn) {
   if (!ok) failures.push(label);
 }
 
-try {
-  step('postgres up', () => composeRun('docker-compose.yml', 'up', '-d').status === 0);
-  if (failures.length) throw new Error('compose up failed');
-
-  for (const service of ['postgres', 'pgvector']) {
-    if (!waitForPostgres(service)) {
-      failures.push(`${service} never became reachable`);
-      throw new Error(`${service} unreachable`);
-    }
-  }
-  for (const [service, client] of [['mysql', 'mysql'], ['mariadb', 'mariadb']]) {
-    if (!waitForMysql(service, client)) {
-      failures.push(`${service} never became reachable`);
-      throw new Error(`${service} unreachable`);
-    }
-  }
-  if (!initiateMongo()) {
-    failures.push('mongo never became a replica set primary');
-    throw new Error('mongo unreachable');
-  }
+/** One Postgres leg: fresh servers, as every CI job has, then the two groups the CI job runs. */
+function runLeg(leg) {
+  const services = [leg.service, leg.pooler, ...SHARED_SERVICES];
+  composeRun('docker-compose.yml', 'rm', '-sfv');
+  step(`${leg.label}: servers up`, () => composeRun('docker-compose.yml', 'up', '-d', ...services).status === 0
+    && waitForPostgres(leg.service) && waitForPostgres('pgvector')
+    && waitForMysql('mysql', 'mysql') && waitForMysql('mariadb', 'mariadb')
+    && initiateMongo());
+  if (failures.at(-1) === `${leg.label}: servers up`) return;
 
   // The env names matter and have been wrong before: the CI job originally exported PG_URL,
   // which the tests never read, so it connected to the built-in defaults and failed on a retry timeout
   // while looking like a real-backend run. These are the names integration-real.test.ts actually reads.
-  // GNL_PGVECTOR_URL was missing until the erasure contract round: the real pgvector test listed below
-  // was skipped by its own `skipIf` on every run of this gate, and the gate said nothing.
-  const env = { ...process.env, GNL_INTEGRATION: '1', GNL_PG_URL: PG_URL, GNL_PGVECTOR_URL: PGVECTOR_URL, GNL_MYSQL_URL: MYSQL_URL, GNL_MARIADB_URL: MARIADB_URL, GNL_MONGO_URL: MONGO_URL, GNL_MONGO_STANDALONE_URL: MONGO_STANDALONE_URL };
+  // GNL_PGVECTOR_URL was missing until the erasure contract round, and GNL_PG_TXPOOL_URL and
+  // GNL_PG_EXPECT_COLLATION until 24 Dec 2026: the tests that read them were skipped by their own
+  // `skipIf` on every run of this gate, and the gate said nothing.
+  // test/real-backend-servers-match-ci.test.ts holds these names to the CI job's.
+  const env = {
+    ...process.env,
+    GNL_INTEGRATION: '1',
+    GNL_PG_URL: `postgres://postgres:gnl@localhost:${leg.port}/gnl`,
+    GNL_PG_TXPOOL_URL: `postgres://postgres:gnl@127.0.0.1:${leg.poolerPort}/gnl`,
+    GNL_PG_EXPECT_COLLATION: leg.collation,
+    GNL_PGVECTOR_URL: PGVECTOR_URL,
+    GNL_MYSQL_URL: MYSQL_URL,
+    GNL_MARIADB_URL: MARIADB_URL,
+    GNL_MONGO_URL: MONGO_URL,
+    GNL_MONGO_STANDALONE_URL: MONGO_STANDALONE_URL,
+  };
 
   // Every test that needs the server, found by rule (scripts/real-backend-tests.mjs) — the same two
   // runs as the CI integration job. These were named by hand here and in ci.yml, and on 12 Oct 2026
@@ -178,18 +213,31 @@ try {
   //
   // `alone` first and by itself: integration-real's failover case terminates every backend on the
   // database, and run beside the others it reached their open pools (4 uncaught 57P01 errors, a red
-  // caused by the schedule, not by any store). --maxWorkers=3 keeps a many-core machine under the
+  // caused by the schedule, not by any store). --maxWorkers keeps a many-core machine under the
   // server's 100 connections — the multi-process tests open several pools per file.
-  step('real Postgres — the tests that terminate backends, alone', () =>
-    run('node', ['scripts/real-backend-tests.mjs', '--run', 'alone'], { env }).status === 0);
-  step('real Postgres + pgvector + MySQL + MariaDB + MongoDB — every other real-backend test', () =>
-    run('node', ['scripts/real-backend-tests.mjs', '--run', 'shared', '--', '--maxWorkers=3', '--minWorkers=1'], { env }).status === 0);
+  if (!named.length || only(true).length) {
+    step(`${leg.label}: the tests that terminate backends, alone`, () =>
+      run('node', ['scripts/real-backend-tests.mjs', '--run', 'alone', ...only(true)], { env }).status === 0);
+  }
+  if (!named.length || only(false).length) {
+    step(`${leg.label} + pgvector + MySQL + MariaDB + MongoDB: ${named.length ? 'the named files' : 'every other real-backend test'}`, () =>
+      run('node', ['scripts/real-backend-tests.mjs', '--run', 'shared', ...only(false), '--', `--maxWorkers=${workers}`, '--minWorkers=1'], { env }).status === 0);
+  }
+}
+
+try {
+  for (const leg of LEGS) runLeg(leg);
+  for (const name of ['C', 'utf8']) {
+    if (!LEGS.some((l) => l.name === name)) skipped.push(`the Postgres ${name} leg — left out by --pg ${pg}; CI runs both`);
+  }
+  if (named.length) skipped.push(`every other real-backend test — ${named.length} of ${known.size} files were named`);
 
   // docker-compose.yml opens none of these: the files that read them skip themselves, and only CI's
   // integration job runs them. A green run here says nothing about them (test/vector-servers-gate.test.ts).
   skipped.push('vector servers — Qdrant, Chroma, Weaviate, Elasticsearch and OpenSearch run only in CI\'s integration job');
 
-  step('real model provider', () => {
+  if (named.length) skipped.push('real model provider — a run of named files leaves it out');
+  else step('real model provider', () => {
     if (!process.env.NVIDIA_API_KEY && !process.env.OPENAI_API_KEY) {
       skipped.push('real model provider — no NVIDIA_API_KEY or OPENAI_API_KEY in the environment');
       console.log('  skipped: no NVIDIA_API_KEY or OPENAI_API_KEY set');
@@ -228,7 +276,8 @@ try {
     skipped.push('failover — pass --failover to include it (it kills a container)');
   }
 } finally {
-  if (!keep) composeRun('docker-compose.yml', 'down');
+  // -v: the images' anonymous volumes, which nothing could reach again, would pile up run after run.
+  if (!keep) composeRun('docker-compose.yml', 'down', '-v');
 }
 
 console.log('');
@@ -241,4 +290,4 @@ if (failures.length) {
 // provider and failover legs skipped has not covered them — reporting a clean bill for a partial run is
 // how a gate turns into decoration.
 console.log('\x1b[32m✓ every real-backend leg that ran, passed.\x1b[0m'
-  + (skipped.length ? ' See the not-run list above before calling this a full pass.' : ''));
+  + (skipped.length ? ' See the not-run list above, and the skipped tests each group printed, before calling this a full pass.' : ''));

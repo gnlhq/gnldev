@@ -2,8 +2,8 @@
 // FIRST-WINS INSERT, each noting its row lock in the transaction's lock record; and their MongoDB forms.
 import { literal, mongoLong, mongoTime, type MongoTx } from './mongo-engine.js';
 import type { LockMode } from './lock-record.js';
-import { STORE_NOW, isExactTime } from './time.js';
-import type { Row, SqlTx } from './sql-dialect/dialect.js';
+import { STORE_NOW, StoreNowPlus, isExactTime } from './time.js';
+import { later, type Row, type SqlTx } from './sql-dialect/dialect.js';
 
 /**
  * A value for a column, rendered for the dialect: STORE_NOW as the store's clock, an ExactTime bound back
@@ -13,6 +13,7 @@ import type { Row, SqlTx } from './sql-dialect/dialect.js';
 export function render(tx: SqlTx, value: unknown, params: unknown[]): string {
   const d = tx.dialect;
   if (value === STORE_NOW) return d.storeNow;
+  if (value instanceof StoreNowPlus) return d.plusMs(d.storeNow, String(value.ms));
   if (isExactTime(value)) { params.push(d.bindTime(value)); return d.exactTimeBind(`$${params.length}`); }
   if (typeof value === 'boolean') params.push(d.bindBool(value));
   else if (typeof value === 'bigint') params.push(d.bindInt(value));
@@ -56,7 +57,8 @@ export async function firstWinsInsert(tx: SqlTx, o: { table: string; key: Record
   }
   const found = await lockedRead(tx, { table: o.table, key: o.key, mode: 'exclusive', columns: ['1 AS found'] });
   if (found) return 'existed';
-  await tx.query(`INSERT INTO ${d.table(o.table)} (${cols}) VALUES (${vals})`, params);
+  // Its one failure is another's insert in between, and that runs the whole transaction again.
+  await later(tx, tx.query(`INSERT INTO ${d.table(o.table)} (${cols}) VALUES (${vals})`, params), { rows: 1 });
   return 'inserted';
 }
 
@@ -77,11 +79,11 @@ export async function firstUseInsert(tx: SqlTx, o: { table: string; key: Record<
   const vals = Object.values(all).map((v) => render(tx, v, params)).join(', ');
   tx.locks.note(o.table, Object.values(o.key), 'shared');
   if (d.firstWins === 'on-conflict') {
-    await tx.query(`INSERT INTO ${d.table(o.table)} (${cols}) VALUES (${vals}) ON CONFLICT (${Object.keys(o.key).map((c) => d.id(c)).join(', ')}) DO NOTHING`, params);
+    await later(tx, tx.query(`INSERT INTO ${d.table(o.table)} (${cols}) VALUES (${vals}) ON CONFLICT (${Object.keys(o.key).map((c) => d.id(c)).join(', ')}) DO NOTHING`, params), { rows: 'any' });
     return;
   }
   try {
-    await tx.query(`INSERT INTO ${d.table(o.table)} (${cols}) VALUES (${vals})`, params);
+    await tx.mayFail(`INSERT INTO ${d.table(o.table)} (${cols}) VALUES (${vals})`, params);
   } catch (e) {
     if (!d.isDuplicateKey(e)) throw e;
   }

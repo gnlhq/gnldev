@@ -27,6 +27,7 @@ import { sweptRunRefusal, type RunTombstone } from './run-tombstone.js';
 import { isBookkeepingRest, isRunRecordRest, isComposedRunId, admitRunId, ENGINE_MINT, withMintOf, isDerivedRunId, callOfRunId } from './run-id-grammar.js';
 import { isVersionedRecord, type Journal, type JournalBatch } from './journal.js';
 import { argsHash, contentFingerprint } from './hash.js';
+import { seatedExecutor } from './start-seat.js';
 import { scopeOf } from './store-scope.js';
 import { startedByOfId } from './store/admission/rules.js';
 import type { AdmitDetails, Admitted, RunLimitColumns, StartedBy, ThreadAccess } from './store/admission/types.js';
@@ -525,7 +526,7 @@ export async function admitIn(journal: object, a: EngineAdmission): Promise<Admi
     ...(a.requestRootId !== undefined ? { requestRootId: a.requestRootId } : {}),
     ...(a.threadId !== undefined ? { threadId: a.threadId, ...(a.threadAccess ? { threadAccess: a.threadAccess } : {}) } : {}),
     ...(a.details ? { details: a.details } : {}), ...(a.writesOutcome === false ? { writesOutcome: false } : {}),
-    ...(a.again ? { tombstonePolicy: 'ignore' as const } : {}),
+    ...(a.again ? { tombstonePolicy: 'ignore' as const } : {}), ...seatedExecutor(s, a.runId),
   });
 }
 
@@ -538,7 +539,7 @@ export async function admitIn(journal: object, a: EngineAdmission): Promise<Admi
 async function birthRecordIn(journal: Journal, runId: string, caller: Caller, mint: unknown): Promise<Caller> {
   const s = await scopeOf(journal, 'birthIfMissing');
   const b = await s.store.admission.birthIfMissing({
-    ...s.at, runId, caller: callerOf(caller),
+    ...s.at, runId, caller: callerOf(caller), ...seatedExecutor(s, runId),
     // The erasure fence is THE TOMBSTONE CHECK's `erased` refusal in the birth's transaction (one read of the tombstone).
     gate: async (id) => { await admitRunId(id, { journal, mint }); },
   });
@@ -630,7 +631,7 @@ export async function birthIfMissing(journal: Journal, runId: string, caller: Ca
   const s = await scopeOf(journal, 'birthIfMissing');
   const mint = (withMintOf({}, marked) as Record<symbol, unknown>)[ENGINE_MINT];
   await s.store.admission.birthIfMissing({
-    ...s.at, runId, caller: callerOf(caller),
+    ...s.at, runId, caller: callerOf(caller), ...seatedExecutor(s, runId),
     // The erasure fence is THE TOMBSTONE CHECK's `erased` refusal in the birth's transaction (one read of the tombstone).
     gate: async (id) => { await admitRunId(id, { journal, mint }); },
   });

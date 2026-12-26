@@ -283,6 +283,7 @@ export interface StepsOps {
   /** The claim's outcome over this attempt's own claim only (today `settleModelClaim`). */
   settleModelStep(i: StepHolderInput & { readonly state: 'succeeded' | 'failed' }): Promise<'written' | 'lost' | 'no-run'>;
   recordPartialCopy(i: PartialCopyInput): Promise<PartialCopyAnswer>;
+  /** The step's one answer. Won: it also settles (`succeeded`) this attempt's own claim, where that claim still stands. */
   answerModelStep(i: AnswerStepInput): Promise<AnswerStepAnswer>;
   adoptStepEvent(i: AdoptEventInput): Promise<AdoptEventAnswer>;
   chargePartialEstimate(i: ChargeEstimateInput): Promise<ChargeEstimateAnswer>;
@@ -290,7 +291,7 @@ export interface StepsOps {
   /**
    * A run's own steps claimed `running` right now (its model steps and its workflow, network and processor steps; a
    * thread's builder steps are not the run's) whose answer is not recorded yet, or is a stream still being written
-   * (`partial`): an answered step's claim stays `running` until its settle, and asks for nothing more. By step key, in
+   * (`partial`): an answered step asks for nothing more. By step key, in
    * key order: what `hasRunningClaim` reads. A person's port reads none.
    */
   readRunningSteps(i: Scoped & { readonly runId: string }): Promise<Array<{ readonly stepKey: string; readonly kind: string }>>;
