@@ -85,6 +85,8 @@ jobs:
       # name is reserved on MySQL 8.4, MariaDB or Postgres must go through the dialect's quoting; this
       # finds one named bare in the store's SQL.
       - run: pnpm check:sql-reserved
+      # A store statement written without `await` compiles, is sent, and its failure is seen by no one.
+      - run: pnpm check:statements
 
   # The lockfile pins one AI SDK; a user installs the newest one the ranges allow. ai@7.0.132 added two
   # UI stream options, and the build broke on them only when a lockfile happened to be regenerated

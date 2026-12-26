@@ -43,9 +43,9 @@ describe('PostgresStorage.close() and its pool connections', () => {
     const storage = new PostgresStorage({ pool: f.pool as any });
     f.pool.emit('connect', f.client);
     f.answer();
-    const t0 = Date.now();
     await storage.close();
-    expect(Date.now() - t0).toBeLessThan(1_000);
+    // A wait for it would end only by giving up on it, and giving up destroys the connection.
+    expect(f.destroyed(), 'nobody waited for the goodbye it had already said').toBe(false);
   });
 
   it('a goodbye never answered (a server gone silent) is destroyed after the wait, close() does not hang', async () => {

@@ -128,6 +128,7 @@ describe.skipIf(!PG_URL)('a body whose process cannot get its session back', () 
     expect(finished).toBe(false);
     expect(out).toBeInstanceOf(Error);
     // Half a grace after the last proof, which is before the session went: within the 600 ms grace.
+    // wall-clock bound: the grace is the promise: after it another process may read this one dead and take the call.
     expect(took, 'told within the grace (ms after the session went)').toBeLessThan(600);
   }, 30_000);
 

@@ -226,7 +226,7 @@ export function mongoSteps(engine: MongoEngine, _keys: KeyRing): StepsImpl {
       const overOwnCopy = row.record !== undefined && row.partial && row.answeredHoldId === p.holdId;
       if (row.record === undefined || overOwnCopy) {
         const ord = row.ord ?? run.nextOrd + 1;
-        if ((await setStep(q, answerFilter(orgId, p.runId, p.step, p.holdId), { payload: payloadText(p.record), partial: false, answered_hold_id: p.holdId, seq: lng(p.step), ord: lng(ord) })) === 1) {
+        if ((await setStep(q, answerFilter(orgId, p.runId, p.step, p.holdId), { payload: payloadText(p.record), partial: false, answered_hold_id: p.holdId, seq: lng(p.step), ord: lng(ord), ...(row.holdId === p.holdId && row.state === 'running' ? { state: 'succeeded' } : {}) })) === 1) {
           const spend = p.spend && !(overOwnCopy && row.charged) ? p.spend : ZERO;
           await addToRunIn(q, orgId, p.runId, spend, row.ord === null ? { steps: 1, nextOrd: ord } : {});
           let event: 'appended' | 'not-appended' = 'not-appended';
