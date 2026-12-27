@@ -902,7 +902,10 @@ export class Workflow<I = any, O = any> {
     return this.extend<OT[]>(composite);
   }
 
-  /** Repeat `run` while `cond` is true (each round journaled separately). */
+  /** Repeat `run` while `cond` is true (each round journaled separately). At most `maxIters` rounds run (default 100).
+   * If they run out and `cond` never ended the loop, the step throws `LoopExhaustedError` and the next step does not run;
+   * `cond` ending it on the last allowed round is success. Raise `maxIters` and run the same runId again: finished rounds
+   * are not repeated. A `maxIters` of 0, below 0 or NaN runs no round and throws the same way when the step runs. */
   loop(
     run: (input: O, iter: number, ctx: StepCtx) => Promise<O>,
     cond: (output: O, iter: number) => boolean,
@@ -917,9 +920,9 @@ export class Workflow<I = any, O = any> {
         let cur = input;
         for (let iter = 0; iter < max; iter++) {
           cur = await runStep({ id: `${id}#${iter}`, run: (inp, c) => run(inp, iter, c) }, cur, ctx);
-          if (!cond(cur, iter)) break;
+          if (!cond(cur, iter)) return cur;
         }
-        return cur;
+        throw new LoopExhaustedError(id, max);
       },
     };
     BODIES.set(composite.run, { kind: 'composite', id, claims: () => [{ key: id, kind: 'loop', from: `the rounds of loop '${id}'`, fix: `give loop '${id}' another id`, owner: id }] });
@@ -927,7 +930,8 @@ export class Workflow<I = any, O = any> {
   }
 
   /** Common workflow-DSL `.dowhile` semantics: run `run` at least once, repeat while `cond` stays TRUE.
-   * Each round journaled separately (`dowhile#<iter>`) → completed rounds don't re-run on crash/resume. */
+   * Each round journaled separately (`dowhile#<iter>`) → completed rounds don't re-run on crash/resume.
+   * Limit as in `loop`: `maxIters` rounds (default 100), then `LoopExhaustedError` unless `cond` ended it. */
   dowhile(
     run: (input: O, iter: number, ctx: StepCtx) => Promise<O>,
     cond: (output: O, iter: number) => boolean,
@@ -937,7 +941,8 @@ export class Workflow<I = any, O = any> {
     return this.loop(run, cond, { id: opts.id ?? `dowhile#${this.steps.length}`, maxIters: opts.maxIters });
   }
 
-  /** Common workflow-DSL `.dountil` semantics: run `run` at least once, repeat UNTIL `cond` becomes TRUE. */
+  /** Common workflow-DSL `.dountil` semantics: run `run` at least once, repeat UNTIL `cond` becomes TRUE.
+   * Limit as in `loop`: `maxIters` rounds (default 100), then `LoopExhaustedError` unless `cond` became TRUE. */
   dountil(
     run: (input: O, iter: number, ctx: StepCtx) => Promise<O>,
     cond: (output: O, iter: number) => boolean,
@@ -1412,6 +1417,22 @@ export class RetryExhaustedError extends Error {
   ) {
     super(`@gnldev/workflow: '${stepId}' failed after ${attempts} attempts.`);
     this.name = 'RetryExhaustedError';
+  }
+}
+
+/** A loop used up its `maxIters` rounds and its condition never ended it. Carries no output of the loop. */
+export class LoopExhaustedError extends Error {
+  constructor(
+    readonly stepId: string,
+    readonly maxIters: number,
+  ) {
+    const rounds = maxIters > 0 ? Math.ceil(maxIters) : 0;
+    super(
+      rounds > 0
+        ? `@gnldev/workflow: loop '${stepId}' ran ${rounds} ${rounds === 1 ? 'round' : 'rounds'} and its condition never ended it. Raise \`maxIters\` and run the same runId again: finished rounds are not repeated.`
+        : `@gnldev/workflow: loop '${stepId}' ran no rounds because \`maxIters\` is ${maxIters}. Set \`maxIters\` to 1 or more and run the same runId again.`,
+    );
+    this.name = 'LoopExhaustedError';
   }
 }
 
