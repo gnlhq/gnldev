@@ -31,7 +31,8 @@ setInterval(() => pollScheduler(journal, gnl), 30_000);
 ```
 
 Give exactly one of `at` (epoch ms), `every` (ms, greater than 0) or `cron` (5 fields, UTC unless you
-give `tz` — see [Time zones](#time-zones)). A spec that
+give `tz` — see [Time zones](#time-zones)). A cron field takes `*`, a value, a list `a,b`, a range `a-b` and a step
+`/n`; one value with a step (`5/15`) runs from it to the field's maximum (5, 20, 35, 50). A spec that
 could not fire — a cron with hour 25, `every: 0`, two of the three, `0 0 30 2 *` (there is no 30
 February) — is refused before anything is written. Whether a cron can fire does not depend on the date
 you ask: `0 0 29 2 *` fires on every leap day, four (across 2100, eight) years apart.
