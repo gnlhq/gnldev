@@ -26,7 +26,8 @@ const out = await wf.run(1, { runId: 'w1', journal: new SqliteStorage('runs.db')
 ```
 
 ## API
-- `workflow<I>()` → builder: `.then(step)` · `.parallel([a, b])` · `.branch(pred, ifStep, elseStep)` · `.foreach(...)` · `.loop(...)`
+- `workflow<I>()` → builder: `.then(step)` · `.parallel([a, b])` · `.branch(pred, ifStep, elseStep)` · `.foreach(...)` · `.loop(...)` · `.dowhile(...)` · `.dountil(...)`
+- `loop` / `dowhile` / `dountil` run at most `maxIters` rounds (default 100). If the rounds run out and the condition never ended the loop, the step throws `LoopExhaustedError` and the next step does not run; ending it on the last allowed round is success. Raise `maxIters` and run the same `runId` again: finished rounds are not repeated. A `maxIters` of 0, below 0 or NaN runs no round and throws the same way A loop meant to run exactly N rounds ends itself in the condition (`(_, i) => i < N - 1`). Inside `retry` each attempt replays the finished rounds and throws again.
 - `step(id, async (input, ctx) => out)` — every step journaled; a completed step is replayed, not re-run, whatever it returned (`undefined` included)
 - a step id is unique within one workflow: `.then(inc).then(inc)` throws at build time. Reuse the body under a second id: `.then(step('inc-2', inc.run))`. The two arms of a `branch` and a nested workflow (`asStep`) may reuse an id
 - `wf.run(input, { runId, journal })` — one-shot

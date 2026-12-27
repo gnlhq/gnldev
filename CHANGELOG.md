@@ -9,6 +9,34 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+**Breaking: a loop that runs out of rounds now fails instead of returning its last value.** `loop`, `dowhile` and `dountil` run at most
+`maxIters` rounds (100 by default). When the rounds ran out and the condition never ended the loop, the loop returned the last value as
+a success. Measured on 0.19.0: condition `x >= 5` with `maxIters: 3` gave `{"status":"completed","output":3}`. Now the loop's step
+throws `LoopExhaustedError` (it carries `stepId` and `maxIters`, never the loop's output) and the next step does not run. A condition
+that ends the loop on the last allowed round is still a success. This affects anyone whose loop stopped silently at the limit, at 100
+rounds or at their own `maxIters`. To fix it, raise `maxIters` and run the same `runId` again: the finished rounds are not repeated. A
+run whose loop already finished under an older version keeps its recorded result. A `maxIters` of 0, below 0 or NaN used to run no
+round and count as success; it now throws the same error when the step runs.
+
+What follows from it:
+
+- A loop written to run exactly N rounds with a condition that is always true now throws. End it in the condition:
+  `(_, iter) => iter < N - 1`.
+- A loop inside `retry` is not helped by the retry: each attempt replays the finished rounds and throws again, and once the
+  attempts are spent, raising `maxIters` no longer continues that loop.
+- Under a scheduler trigger the fire fails. The trigger tries it again `maxAttempts` times (5 by default), each try fails the
+  same way, and the trigger then stops as `failed`, as it does for any workflow that keeps failing. Raise `maxIters`, then
+  `unscheduleWorkflow` the trigger and schedule it again.
+
+**A cron field written as one value with a step steps through the field.** `5/15` in minutes matched minute 5 alone, so
+`5/15 * * * *` fired once an hour, and `0 0 1 1/3 *` once a year. It now runs from the value to the field's maximum, as cronie
+and Debian cron read it: `5/15` is 5, 20, 35, 50, and `1/3` in months is 1, 4, 7, 10. `*/n`, `a-b/n` and a value with no step
+read as before. Day of week ends at 6 here (7 is not accepted), so `1/2` there is 1, 3, 5. **A trigger already stored with
+such a field keeps the next fire time it has stored and follows the new schedule after it**, which is more often than it did.
+That stored time can be far away: `0 0 1 1/3 *` stored under the old reading waits for 1 January. Scheduling the same
+definition again changes nothing; to move to the new schedule now, `unscheduleWorkflow` the trigger and schedule it again. To
+keep one value, write it with no step (`5`). Reported in issue #62.
+
 **A message waits for the database less often; on Postgres with `pg` 8.23 or later, about half as often.** Measured with one
 client calling `runDurable` (no HTTP, no streaming), the model's own time excluded: the statements a plain answer waits for
 one after another went from 94 to 45, and from 150 to 86 with one tool call. The gain grows with the distance to the

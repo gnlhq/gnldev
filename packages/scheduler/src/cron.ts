@@ -18,7 +18,10 @@ export function parseField(field: string, min: number, max: number): Set<number>
       lo = a!;
       hi = b!;
     } else {
-      lo = hi = parseInt(rangeRaw, 10);
+      // A single value with a step ('5/15') steps from it to the field's maximum, as cronie and Debian cron read it:
+      // '5/15' in minutes is 5,20,35,50. Without a step it is that value alone.
+      lo = parseInt(rangeRaw, 10);
+      hi = stepRaw !== undefined ? max : lo;
     }
     if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo < min || hi > max || lo > hi) {
       throw new Error(`cron: invalid range '${part}' (expected ${min}-${max})`);
