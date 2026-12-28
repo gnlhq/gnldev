@@ -22,27 +22,41 @@ import type { FrozenRequest, RunLimitColumns, RunStatus, StartedBy } from './typ
 // ── R5: the status, derived in one place ──────────────────────────────────────────────────────────
 
 /**
- * R5's precedence: canceled, suspended, failed, running; then a run that was never admitted and has no recorded outcome
+ * WHETHER A RUN IS CANCELED, by its row, for every reader: its cancel flag (`canceled_at`), or its outcome. A cancel writes both,
+ * but a job's or a schedule's ending of a run it never started wrote the outcome alone before 0.20, and a reader that asked
+ * the flag let such a run be started, and completed. Never asked of the flag alone.
+ */
+export const canceledRow = (canceledAt: unknown, outcome: unknown): boolean => (canceledAt !== null && canceledAt !== undefined) || outcome === 'canceled';
+
+/**
+ * R5's precedence: A RUN THAT ENDED READS ITS ENDING (canceled, failed, completed), whatever still waits under it; then
+ * suspended, running; then a run that was never admitted and has no recorded outcome
  * (a record opened ahead of its work: a queued job's run, a schedule fire, a batch item, `birthIfMissing`) is `pending`;
  * else completed (an admitted run of no outcome record reads `completed`, TC21). The SQL stores hold it as a STORED
  * generated column with this CASE; MongoDB writes `status` in the same write, by `mongoStatusExpr`.
  */
 export function deriveStatus(outcome: string | null | undefined, suspendedCount: number, admitted: boolean): RunStatus {
-  if (outcome === 'canceled') return 'canceled';
+  if (outcome === 'canceled' || outcome === 'failed' || outcome === 'completed') return outcome;
   if (suspendedCount > 0) return 'suspended';
-  if (outcome === 'failed') return 'failed';
   if (outcome === 'running') return 'running';
   if (!admitted && (outcome === null || outcome === undefined)) return 'pending';
   return 'completed';
 }
+
+/**
+ * SOMETHING STILL WAITS at the run or right under it, by its counters, whatever its status says: an ended run reads its
+ * ending while a delegated run waits, and a deletion nobody asked for must not take that tree. A cancel ends what waited.
+ */
+export const stillWaits = (outcome: string | null | undefined, suspendedCount: number): boolean => suspendedCount > 0 && outcome !== 'canceled';
 
 /** The same function as a MongoDB expression over the document's own fields (an update pipeline's second stage). */
 export const mongoStatusExpr = {
   $switch: {
     branches: [
       { case: { $eq: ['$outcome', 'canceled'] }, then: 'canceled' },
-      { case: { $gt: ['$suspended_count', 0] }, then: 'suspended' },
       { case: { $eq: ['$outcome', 'failed'] }, then: 'failed' },
+      { case: { $eq: ['$outcome', 'completed'] }, then: 'completed' },
+      { case: { $gt: ['$suspended_count', 0] }, then: 'suspended' },
       { case: { $eq: ['$outcome', 'running'] }, then: 'running' },
       { case: { $and: [{ $eq: [{ $ifNull: ['$admitted_at', null] }, null] }, { $eq: [{ $ifNull: ['$outcome', null] }, null] }] }, then: 'pending' },
     ],
@@ -356,6 +370,21 @@ export function refuseOtherInput(runId: string, stored: Uint8Array | null, mine:
     `@gnldev/durable: workflow run '${runId}' was started with DIFFERENT input (fingerprint ${expected} != ${actual}) — one runId carries one request; use a fresh runId for new content.`,
     { runId, expectedHash: expected, actualHash: actual },
   );
+}
+
+/**
+ * A run no entry begins again (W12), decided on the row the admission holds locked: entered as `final`, with nothing
+ * written, on every store. A CANCEL FLAG IS A CANCEL, for every kind of run: a flagged run whose outcome does not say so
+ * (`failed`, which the cancel of a parent keeps on its failed child; an open one an older version left) is never made
+ * `running` again. A workflow run with any final ending is entered so. A workflow or a network run whose outcome is
+ * `canceled` is, one canceled before it ever started (a fire's record, a queued job's) included: calling it again is refused.
+ * Another kind's `canceled` or `completed` outcome is kept by the entry itself, and its door answers from the run's records
+ * (a batch item whose effect landed before the cancel reads `replayed`, never as work that did not happen).
+ */
+export function entersFinal(kind: string, row: { readonly admitted: boolean; readonly canceled: boolean; readonly outcome: string | null }): boolean {
+  if ((kind === 'workflow' || kind === 'network') && row.outcome === 'canceled') return true;
+  if (kind === 'workflow' && row.admitted && (row.canceled || row.outcome === 'completed')) return true;
+  return row.canceled && (row.outcome === 'failed' || (row.admitted && (row.outcome === 'running' || row.outcome === null)));
 }
 
 /** How a run ended, as its row's `outcome` says; undefined for one that runs (again), or whose outcome is not written. */

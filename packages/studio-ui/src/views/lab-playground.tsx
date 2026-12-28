@@ -62,10 +62,11 @@ function SourceTag({ source }: { source: LabPlaygroundCall['source'] }) {
 
 function MeasureBlock({ m, label }: { m: LabPlaygroundMeasure; label: string }) {
   const { t } = useTranslation('lab');
-  const n = m.passed + m.failed + m.undetermined;
+  const n = m.passed + m.failed + m.undetermined + m.errored;
   return (
     <div className="rounded-md border border-border bg-card p-3" data-testid="pg-measure">
       <p className="font-medium tabular-nums">{label}: {t('pgPassed', { passed: m.passed, n })}</p>
+      {m.errored > 0 && <p className="text-destructive" data-testid="pg-errored">{t('playsUnfinished', { n: m.errored })}{m.error ? ` ${m.error}` : ''}</p>}
       {m.undetermined > 0 && <p className="text-warning">{t('savedUndetermined', { n: m.undetermined, calls: m.pending.map(callLabel).join(', ') })}</p>}
       <ul className="mt-1 space-y-1">
         {m.paths.map((p, i) => (

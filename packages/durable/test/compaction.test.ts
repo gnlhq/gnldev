@@ -36,7 +36,7 @@ describe('H12 — SQLite compaction (disk reclamation)', () => {
       expect(free0).toBe(0); // full DB: no waste
 
       // Purge half of them.
-      for (let k = 0; k < 20; k++) await purgeRun(st.runs, `run-${k}`);
+      for (let k = 0; k < 20; k++) await purgeRun(st.runs, `run-${k}`, undefined, { allowUnfinished: true });
       const freeAfterPurge = await freePages(st);
       expect(freeAfterPurge).toBeGreaterThan(0); // 🔑 rows are gone but PAGES are still idle (bloat)
 

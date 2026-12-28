@@ -7,8 +7,8 @@ import type { Caller } from '../../contract/identity.js';
 import type { KeyRing } from '../keys.js';
 import { literal, mongoBytes, mongoLong, readMongoBytes, readMongoTime, readMongoWhole, mongoTime, type MongoEngine, type MongoTx } from '../mongo-engine.js';
 import { moveRunCountInMongo, newRunDoc, recordRunChangeInMongo, takeHoldInMongo } from '../admission/mongo.js';
-import { startedByOfId } from '../admission/rules.js';
-import { mongoCancel } from '../cancel/mongo.js';
+import { canceledRow, startedByOfId } from '../admission/rules.js';
+import { cancelInsideInMongo, mongoCancel } from '../cancel/mongo.js';
 import { removeItemRunPath } from '../cancel/paths.js';
 import { endPendingInMongo } from '../endings/package-mongo.js';
 import { readOwnerMarksInMongo, tombstoneCheckInMongo } from '../owners/mongo.js';
@@ -148,6 +148,9 @@ export function queueTxOfMongo(q: MongoTx, keys: KeyRing): QueueTx {
       await recordRunChangeInMongo(q, orgId, runId);
       return won === 'inserted' ? 'born' : 'existed';
     },
+    async runCanceled(orgId, runId) {
+      return (await c('runs').findOne({ $and: [{ org_id: orgId }, { run_id: runId }, { $or: [{ outcome: 'canceled' }, { $and: [{ canceled_at: { $ne: null } }, { outcome: { $ne: 'completed' } }] }] }] }, { ...ses(q), projection: { _id: 1 } })) !== null;
+    },
     async lastJobOfRun(orgId, runId) {
       const x: Doc | null = await c('jobs').findOne({ $and: [{ org_id: orgId }, { run_id: runId }] }, { ...ses(q), sort: { finished_at: -1, seq: -1 } });
       return x ? { status: x.status as JobStatus, lastError: (x.last_error as string | null | undefined) ?? null } : undefined;
@@ -168,7 +171,11 @@ export function queueTxOfMongo(q: MongoTx, keys: KeyRing): QueueTx {
       const set: Record<string, unknown> = { held_by_owner: false };
       if (!ending) set.ended_at = { $cond: [{ $and: [unset('admitted_at'), unset('ended_at')] }, '$$NOW', '$ended_at'] };
       await c('runs').updateOne({ $and: [{ org_id: orgId }, { run_id: runId }] }, [{ $set: set }], ses(q));
-      if (!(ending && (await endPendingInMongo(q, orgId, runId, ending)))) await recordRunChangeInMongo(q, orgId, runId);
+      if (ending && (await endPendingInMongo(q, orgId, runId, ending))) return;
+      // The job is canceled and its run had started: the run is canceled with it (sql.ts `endRun`).
+      if (ending?.status === 'canceled' && ending.reason === undefined && run.outcome !== 'completed' && !canceledRow(run.canceled_at, run.outcome)
+        && (await cancelInsideInMongo(q, keys, orgId, runId, { kind: 'job_canceled' }, 'caller'))) return;
+      await recordRunChangeInMongo(q, orgId, runId);
     },
     takeLease: (orgId, runId, take) => takeHoldInMongo(q, orgId, { runId, kind: 'lease' }, take),
     async dropLease(orgId, runId, token, reclaim) {

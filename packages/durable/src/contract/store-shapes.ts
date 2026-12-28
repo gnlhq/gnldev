@@ -128,7 +128,7 @@ export type RunKind = 'agent' | 'workflow' | 'network' | 'batch' | 'other';
  */
 export type RunOwner =
   | { state: 'missing' }
-  | { state: 'owned'; owner: Caller; kind: RunKind; recorded: boolean; record?: OwnerRecord; /** The run has started (false: a record opened ahead of its work, `pending`); absent when not read. */ admitted?: boolean; /** Carried from 0.18 and not yet entered by this version (attempt 0). */ carried?: boolean }
+  | { state: 'owned'; owner: Caller; kind: RunKind; recorded: boolean; record?: OwnerRecord; /** The run has started (false: a record opened ahead of its work, `pending`); absent when not read. */ admitted?: boolean; /** Carried from 0.18 and not yet entered by this version (attempt 0). */ carried?: boolean; /** The run's recorded outcome (`running`, `completed`, `failed`, `canceled`), absent when none; absent when not read. */ outcome?: string; /** A workflow run its caller stopped at a step limit; absent otherwise. */ paused?: boolean; /** The run carries a cancel; absent when it does not, and when not read. */ canceled?: boolean }
   | { state: 'unreadable'; error: unknown };
 
 /**

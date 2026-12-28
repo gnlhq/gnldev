@@ -10,7 +10,7 @@ import { portOfGiven } from '../link.js';
 import { describeRestriction } from '../restriction.js';
 import type { Store } from '../port.js';
 import { gateId } from '../values.js';
-import type { SidesByRun } from '../cancel/types.js';
+import type { RunHolders, SidesByRun } from '../cancel/types.js';
 import { ImportItemsError, MemoryOwnerDeletedError, ThreadCopyConflictError, ThreadMissingError, ThreadRunsHeldError, WorkingMemoryContendedError } from './errors.js';
 import type { Caller } from '../../contract/identity.js';
 import { matchFilter } from '../../storage.js';
@@ -164,6 +164,10 @@ export interface MemoryImpl {
   purgeStart(orgId: string, threadId: string, o: { allowInFlight: boolean; buildingHorizonMs?: number; idle?: IdlePick }): Promise<PurgeStart>;
   /** The thread's runs as `purgeStart` judges them (CELL M, held), read only: nothing marked. */
   threadRunFlags(orgId: string, threadId: string): Promise<readonly ThreadRunFlag[]>;
+  /** Who holds these runs and the runs under them. */
+  treeHolders(orgId: string, runIds: readonly string[]): Promise<RunHolders[]>;
+  /** Whether a run under these (its own thread or none) is unfinished, a call or a step of it in doubt included. */
+  unfinishedUnder(orgId: string, runIds: readonly string[]): Promise<boolean>;
   /** A run of the thread, children first, each with its `erased` tombstone; `none`: thread retention writes none. */
   purgeRun(orgId: string, runId: string, sides: SidesByRun, ttlMs: number | undefined, tomb?: 'erased' | 'none'): Promise<string[]>;
   /**
@@ -666,6 +670,11 @@ export function memoryOps(store: () => Store, impl: MemoryImpl): MemoryOps {
       const purged: string[] = [];
       const kept: string[] = [];
       for (const t of ids) {
+        // A run a living process holds keeps its thread, however long it has written nothing.
+        const runIds = (await impl.threadRunFlags(orgId, t)).map((r) => r.runId);
+        if (i.living && (await i.living(await impl.treeHolders(orgId, runIds))).size) { kept.push(t); continue; }
+        // So does an unfinished run under one of them: a run that waits, or one with a call or a step whose effect nobody has told.
+        if (await impl.unfinishedUnder(orgId, runIds)) { kept.push(t); continue; }
         // The start repeats the pick under the thread's lock (a turn since the pick keeps the thread), then the purge's own checks.
         const s = await impl.purgeStart(orgId, t, { allowInFlight: false, idle: pick });
         if (s.outcome === 'not-building' || s.outcome === 'no-thread') continue;

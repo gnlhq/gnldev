@@ -1,9 +1,12 @@
-# The table model of gnl's store (0.19): one model, five schema files.
+# The table model of gnl's store: one model, five schema files.
 # Emits postgres.sql, mysql.sql, mariadb.sql, sqlite.sql and mongodb.js from the same model.
 # Run from this directory: python3 -I generate.py .
 # The check `node scripts/check-ddl.mjs` regenerates the five files and fails when they differ from the checked-in ones.
 # Codes in comments (TC, PL, R, IN ...) name the design decisions each choice follows.
 import sys, os
+
+# The store format these files create: STORE_FORMAT in store/schema/types.ts (scripts/check-ddl.mjs compares the two).
+STORE_FORMAT = 2
 
 # ---------------------------------------------------------------- column kinds
 # id     : id or key text, 191 characters (R0b): PG text COLLATE "C", MySQL VARBINARY(764)
@@ -100,9 +103,10 @@ def btw(name, vals):  # nullable IN
 
 
 # R5: a record never admitted with outcome NULL (a birth record opened ahead of its work) derives 'pending';
-# an admitted run with outcome NULL derives 'completed' (TC21).
-STATUS_EXPR = ("CASE WHEN outcome = 'canceled' THEN 'canceled' WHEN suspended_count > 0 THEN 'suspended' "
-               "WHEN outcome = 'failed' THEN 'failed' WHEN outcome = 'running' THEN 'running' "
+# an admitted run with outcome NULL derives 'completed' (TC21). A RUN THAT ENDED READS ITS ENDING, whatever still waits under
+# it (store format 2; format 1 read `suspended` there): suspended_count and waiting_children say what waits.
+STATUS_EXPR = ("CASE WHEN outcome = 'canceled' THEN 'canceled' WHEN outcome = 'failed' THEN 'failed' "
+               "WHEN outcome = 'completed' THEN 'completed' WHEN suspended_count > 0 THEN 'suspended' WHEN outcome = 'running' THEN 'running' "
                "WHEN outcome IS NULL AND admitted_at IS NULL THEN 'pending' ELSE 'completed' END")
 
 # ================================================================ §3 people and conversations
@@ -170,7 +174,7 @@ add(T('messages', 'memory', '§3b.2', [
 add(T('message_batches', 'memory', '§3b.2', [
     nn('org_id', 'id'), nn('thread_id', 'id'), nn('kind', 'enum', ins=('turn', 'import', 'clone')), nn('batch_key', 'id'),
     op('seq_from', 'big'), op('seq_to', 'big'), op('cursor', 'big'), op('source_incarnation', 'id'),
-    op('dest_incarnation', 'id'), op('dest_owner_kind', 'enum'), op('dest_owner_subject_id', 'id'),
+    op('dest_incarnation', 'id'), op('dest_owner_kind', 'enum', ins=('user', 'staff', 'anonymous', 'unnamed')), op('dest_owner_subject_id', 'id'),
     op('finished_at', 'ts'), nn('created_at', 'ts')], ['org_id', 'thread_id', 'kind', 'batch_key'],
     checks=['seq_from <= seq_to + 1',
             "(kind = 'turn') = (seq_from IS NOT NULL AND seq_to IS NOT NULL)",
@@ -209,6 +213,8 @@ add(T('vectors', 'memory', '§3b.2', [
                 'no shared thread vector: a validator (TC28, the same "not" with anyOf: thread_id a string and shared true)']))
 
 # ================================================================ §4.1 runs
+# The run status the generated column derives (STATUS_EXPR); org_run_counts counts runs by it (store format 2).
+RUN_STATUSES = ('pending', 'running', 'suspended', 'failed', 'completed', 'canceled')
 RUN_KINDS = ('agent', 'workflow', 'network', 'batch', 'other')
 STARTED_BY = ('direct', 'sub_agent', 'workflow_tool', 'task', 'continuation', 'network_step', 'batch_item', 'fire', 'job',
               'eval', 'fork')
@@ -224,7 +230,8 @@ add(T('runs', 'core', '§4.1', [
     op('outcome', 'enum', ins=('running', 'completed', 'failed', 'canceled')), op('outcome_attempt', 'ts'),
     op('outcome_at', 'ts'), nn('suspended_count', 'big', ge=0), op('admitted_at', 'ts'),
     # The part of suspended_count its delegated children hold: one per direct child (same organization) whose status
-    # is suspended, moved in the transaction that moves the child's status (a parent reads suspended while a child waits).
+    # is suspended, moved in the transaction that moves the child's status (a parent that has not ended reads suspended
+    # while a child waits; one that has ended reads its ending, and this number says how many still wait).
     nn('waiting_children', 'big', '0', ge=0),
     op('canceled_at', 'ts'), op('cancel_reason', 'opaque'), op('canceled_by', 'enum', ins=('caller', 'parent', 'retention', 'scheduler')),
     op('compensated_at', 'ts'),
@@ -252,7 +259,7 @@ add(T('runs', 'core', '§4.1', [
     op('completion_delivered_at', 'ts'),
     nn('suspend_seq', 'big', '0'), op('scores_counted_at', 'ts'), op('completion_owed_at', 'ts'),  # PL52e, PL55b (bigint), PL53b, PL53c
     nn('next_ord', 'int', '0'),  # PL55a: the run's order counter; its new value is a step's or a call's ord
-    op('wf_status', 'enum', ins=('suspended', 'completed', 'canceled', 'forked')),  # PL56a: today's wfrun: status, stored
+    op('wf_status', 'enum', ins=('suspended', 'completed', 'canceled', 'forked', 'failed', 'paused')),  # PL56a: today's wfrun: status, stored
     op('wf_step_id', 'id'), op('forked_from_step_id', 'id'),  # PL56a
     nn('created_at', 'ts'), nn('last_activity_at', 'ts'), op('ended_at', 'ts'),
     op('cancel_cascade_at', 'ts'), nn('held_by_owner', 'bool', 'false'),
@@ -427,7 +434,9 @@ add(T('question_twins', 'core', '§4.3', [
             my=['org_id', 'twin_subject_id'])]))
 
 # ================================================================ §4.4 exactly-once
-TC_STATES = ('running', 'succeeded', 'failed', 'denied', 'reflected', 'refused', 'suspended', 'given_back', 'canceled')
+# A window's scope kind: call_claims.scope_kind, and the window a call or a late report names (store format 2).
+SCOPE_KINDS = ('request', 'run', 'thread', 'subject', 'org')
+TC_STATES = ('running', 'succeeded', 'failed', 'denied', 'reflected', 'refused', 'suspended', 'given_back', 'canceled', 'skipped')
 add(T('tool_calls', 'core', '§4.4', [
     nn('org_id', 'id'), nn('call_id', 'id'), op('run_id', 'id'), nn('request_root_id', 'id'), nn('call_address', 'text'),
     nn('tool_call_id', 'id'), op('subject_id', 'id'), nn('tool_name', 'id'), op('args_hash', 'hvar'),
@@ -439,7 +448,7 @@ add(T('tool_calls', 'core', '§4.4', [
     op('task_run_id', 'id'), op('task_spec', 'opaque'), op('task_condemned_at', 'ts'), op('ran_by_call_id', 'id'),
     op('concluded_dead_at', 'ts'), op('declared_not_done', 'json'), op('declared_not_done_attempts', 'int'),
     op('result', 'opaque'), op('output_erased_at', 'ts'),
-    op('source_claim_kind', 'enum'), op('source_scope_kind', 'enum'), op('source_scope_id', 'id'),
+    op('source_claim_kind', 'enum', ins=('idem',)), op('source_scope_kind', 'enum', ins=SCOPE_KINDS), op('source_scope_id', 'id'),
     op('source_tool_name', 'id'), op('source_key_hash', 'h32'), op('source_subject_id', 'id'),
     op('error', 'opaque'), nn('seat_state', 'enum', "'none'", ins=('none', 'held', 'counted')), op('event_seq', 'big'),
     # ruling (4 Dec 2026, the three S2.2 questions, 3): the passes that hold the `held` seat, one token each (the pass's
@@ -481,7 +490,7 @@ add(T('tool_call_late_reports', 'core', '§4.4', [
     nn('org_id', 'id'), op('call_id', 'id'), nn('report_id', 'id'), op('attempt', 'int'),  # m6 (PL124): today's `LateReport.attempt` is optional
    
     nn('outcome', 'enum', ins=('succeeded', 'failed')), op('result', 'opaque'), op('same_as_settled', 'bool'),
-    nn('reported_at', 'ts'), op('run_id', 'id'), op('claim_kind', 'enum'), op('scope_kind', 'enum'), op('scope_id', 'id'),
+    nn('reported_at', 'ts'), op('run_id', 'id'), op('claim_kind', 'enum', ins=('idem',)), op('scope_kind', 'enum', ins=SCOPE_KINDS), op('scope_id', 'id'),
     op('claim_tool_name', 'id'), op('claim_key_hash', 'h32'), op('subject_id', 'id'), op('writer_subject_id', 'id'),
     op('erased_at', 'ts')], ['org_id', 'report_id'],
     idx=[Ix('tool_call_late_reports_call', ['org_id', 'call_id'], where='call_id IS NOT NULL', my=['org_id', 'call_id'],
@@ -503,7 +512,7 @@ CC_IDEM_ONLY = ('attempts', 'result', 'error', 'args_hash', 'idempotency_key', '
                 'side_records', 'side_records_due', 'suspend_kind', 'suspend_call_id', 'suspend_in_doubt', 'record_rest')
 add(T('call_claims', 'core', '§4.4', [
     nn('org_id', 'id'), nn('kind', 'enum', ins=('idem', 'dup', 'xid', 'sem', 'declined', 'dup_nudge', 'taint_nudge')),
-    nn('scope_kind', 'enum', ins=('request', 'run', 'thread', 'subject', 'org')), nn('scope_id', 'id'),
+    nn('scope_kind', 'enum', ins=SCOPE_KINDS), nn('scope_id', 'id'),
     nn('tool_name', 'id'), nn('key_hash', 'h32'),
     nn('state', 'enum'),  # per kind: the table's first CHECK (PL97, replaces the one value list)
     op('holder_call_id', 'id'),  # PL100a, PL122c: nullable on every kind; NULL where none is known
@@ -513,7 +522,7 @@ add(T('call_claims', 'core', '§4.4', [
     op('windowed_call', 'bool'),  # PL128d: NOT NULL on dup/xid/sem (whether the row's call ran under a window key), NULL on idem and the marks
     op('completed_by_call_id', 'id'), op('completed_by_at', 'ts'), op('completed_by_nonce', 'text'),
     op('completed_by_amounts', 'json'), op('completed_by_channel', 'text'), op('prior_holder_call_id', 'id'),
-    op('prior_holder_at', 'ts'), nn('digest_alg', 'enum'),
+    op('prior_holder_at', 'ts'), nn('digest_alg', 'enum', ins=('hmac-sha256',)),
     op('owner_kind', 'enum', ins=('user', 'staff', 'unknown', 'system')),  # NULL only on a cross-run idem row
     op('subject_id', 'id'), op('owner_org_id', 'id'),  # PL128c: the cross-run owner companion's orgId, cross-run idem only
     op('thread_id', 'id'),
@@ -555,7 +564,7 @@ add(T('call_claims', 'core', '§4.4', [
 
 add(T('semantic_pairs', 'core', '§4.4, §7d', [
     nn('org_id', 'id'), nn('thread_id', 'id'), nn('tool_name', 'id'), nn('kind', 'enum', ins=('tomb', 'judge')),
-    nn('prior_digest', 'h32'), nn('new_digest', 'h32'), nn('digest_alg', 'enum'), op('verdict', 'text'),
+    nn('prior_digest', 'h32'), nn('new_digest', 'h32'), nn('digest_alg', 'enum', ins=('hmac-sha256',)), op('verdict', 'text'),
     op('judge_model', 'text'), op('judge_prompt_version', 'text'), op('ruleset_version', 'text'),  # PL54d; embed_model removed (PL54g)
     op('by_call_ref', 'id'), nn('at', 'ts')],
     ['org_id', 'thread_id', 'tool_name', 'kind', 'prior_digest', 'new_digest']))
@@ -614,7 +623,7 @@ add(T('triggers', 'scheduler', '§5', [
     nn('kind', 'enum', ins=('at', 'every', 'cron')), op('at_time', 'ts'), op('every_ms', 'ms'), op('cron_expr', 'text'),
     op('tz', 'text'), nn('max_attempts', 'int', ge=1), op('misfire', 'enum', ins=('latest', 'earliest', 'none', 'catchup')),
     op('max_catchup', 'int', ge=1), nn('definition_hash', 'h32'),
-    nn('status', 'enum', ins=('pending', 'paused', 'done', 'failed', 'removed')), op('finished_at', 'ts'),
+    nn('status', 'enum', ins=('pending', 'paused', 'done', 'failed', 'removed', 'canceled')), op('finished_at', 'ts'),
     nn('next_run_at', 'ts'), op('slot', 'ts'), op('resume_at', 'ts'), nn('slot_born', 'bool', 'false'),
     op('born_next', 'enum', ins=('continue', 'retry')), nn('attempts', 'int', ge=0),
     nn('fire_entries', 'int', '0', ge=0), op('entry_epoch', 'big'), nn('fire_count', 'big', ge=0),
@@ -667,11 +676,11 @@ add(T('batches', 'core', '§5', [
 add(T('batch_items', 'core', '§5', [
     nn('org_id', 'id'), nn('batch_id', 'id'), nn('item_key', 'id'), nn('run_id', 'id'), op('subject_id', 'id'),
     op('preflight', 'json'),
-    op('outcome', 'enum', ins=('done', 'replayed', 'skipped', 'denied', 'suspended', 'failed', 'not-run')),
+    op('outcome', 'enum', ins=('done', 'replayed', 'skipped', 'denied', 'suspended', 'failed', 'not-run', 'in-doubt', 'canceled')),
     op('detail', 'text'), nn('updated_at', 'ts')], ['org_id', 'batch_id', 'item_key'], idx=[sub_ix('batch_items')]))
 
 add(T('batch_tombstones', 'core', '§5, §7d', [
-    nn('org_id', 'id'), nn('batch_digest', 'h32'), nn('digest_alg', 'enum'), op('key_id', 'id'), nn('at', 'ts'),
+    nn('org_id', 'id'), nn('batch_digest', 'h32'), nn('digest_alg', 'enum', ins=('hmac-sha256',)), op('key_id', 'id'), nn('at', 'ts'),
     op('expires_at', 'ts')], ['org_id', 'batch_digest'],
     idx=[Ix('batch_tombstones_key_id', ['key_id'], where='key_id IS NOT NULL', my=['key_id'],
             note='global, an R3 exception (TC26): the boot check'),
@@ -734,11 +743,11 @@ add(T('daily_scores', 'core', '§6', [
     ['org_id', 'agent', 'day', 'shard', 'score_name']))
 
 add(T('org_run_counts', 'core', '§6', [
-    nn('org_id', 'id'), nn('status', 'enum'), nn('shard', 'int'), nn('count', 'big')], ['org_id', 'status', 'shard']))
+    nn('org_id', 'id'), nn('status', 'enum', ins=RUN_STATUSES), nn('shard', 'int'), nn('count', 'big')], ['org_id', 'status', 'shard']))
 
 # ================================================================ §7 tombstones, audit, people
 add(T('run_tombstones', 'core', '§7, §7d', [
-    nn('org_id', 'id'), nn('run_digest', 'h32'), nn('kind', 'enum', ins=('swept', 'erased')), nn('digest_alg', 'enum'),
+    nn('org_id', 'id'), nn('run_digest', 'h32'), nn('kind', 'enum', ins=('swept', 'erased')), nn('digest_alg', 'enum', ins=('hmac-sha256', 'sha256')),
     op('key_id', 'id'), nn('at', 'ts'), op('expires_at', 'ts'), op('work_scope', 'id'), op('work_key_hash', 'h32')],
     ['org_id', 'run_digest'],
     idx=[Ix('run_tombstones_key_id', ['key_id'], where='key_id IS NOT NULL', my=['key_id'],
@@ -847,7 +856,7 @@ add(T('ext_records', 'core', '§7b', [
 # PL78b (27 Nov 2026): subject_id (nullable; set for a counter kept for a person, NULL for a developer's counter)
 # and the erasure index (org_id, subject_id) over rows where it is set, as ext_records has.
 add(T('counters', 'core', '§7b', [
-    nn('org_id', 'id'), nn('namespace', 'enum'), nn('key_hash', 'h32'), nn('field_hash', 'h32'),
+    nn('org_id', 'id'), nn('namespace', 'enum', ins=('user', 'suggstats')), nn('key_hash', 'h32'), nn('field_hash', 'h32'),
     nn('counter_key', 'text'), nn('field', 'text'), op('subject_id', 'id'), nn('value', 'dbl'),
     nn('updated_at', 'ts')],
     ['org_id', 'namespace', 'key_hash', 'field_hash'],
@@ -951,8 +960,8 @@ def emit_sql(d):
     T_ = TYPES[d]
     out = []
     head = {'pg': 'Postgres 16', 'my': 'MySQL 8.4', 'ma': 'MariaDB 11.4', 'sq': 'SQLite (3.37 or later, STRICT tables)'}[d]
-    out.append('-- gnl schema 0.19, generated by generate.py: do not edit by hand. '
-               '%s. 65 tables.' % head)
+    out.append('-- gnl store format %d, generated by generate.py: do not edit by hand. '
+               '%s. %d tables.' % (STORE_FORMAT, head, len(TABLES)))
     out.append('-- A column has a DEFAULT only where the design states one (TC25); a write that omits another column fails.')
     out.append('-- Generated by generate.py from one table model; every table and index is named gnl_<name> (R0).')
     if d in ('my', 'ma'):
@@ -1055,8 +1064,8 @@ def js(v):
 
 
 def emit_mongo():
-    out = ['// gnl schema 0.19, generated by generate.py: do not edit by hand. MongoDB',
-           '// (replica set). 65 collections.',
+    out = ['// gnl store format %d, generated by generate.py: do not edit by hand. MongoDB' % STORE_FORMAT,
+           '// (replica set). %d collections.' % len(TABLES),
            '// Generated by generate.py. Every statement sits in one function, createGnlSchema(db), and nothing runs when the',
            '// file is loaded: the package is "sideEffects": false, and the store calls the function with a recorder in',
            '// place of mongosh\'s db (store/schema/ddl.ts). By hand, against the target database:',

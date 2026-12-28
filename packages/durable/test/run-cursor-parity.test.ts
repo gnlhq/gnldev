@@ -100,8 +100,8 @@ for (const [name, make] of stores) {
       const shown = p1.items.map((r: RunSummary) => r.runId);
       // Delete two runs the reader has already seen, and add three new ones.
       const j = toJournal(s.runs);
-      await purgeRun(j, shown[1]!);
-      await purgeRun(j, shown[2]!);
+      await purgeRun(j, shown[1]!, undefined, { allowUnfinished: true });
+      await purgeRun(j, shown[2]!, undefined, { allowUnfinished: true });
       for (const id of ['z1', 'z2', 'z3']) await seedModelStep(j, id, { text: 'x' });
       const rest: string[] = [];
       let cursor: string | undefined = p1.nextCursor;

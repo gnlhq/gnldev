@@ -14,8 +14,8 @@
 //   cancel     → @gnldev/durable `cancelAgentRun` (durable, terminal) + this process's in-flight abort
 import {
   createGnl, scopeConfigToOrg, resolveWorkIdentity, sealRequestContext, sealFieldsOf, runOwnerOf, decideDoorRunAccess,
-  cancelAgentRun, isOutcomeQuestion, readRunOutcome, summarizeRun, settleModelContent, surfacedInterrupts, callerConflictAnswer, requestRefusal, agentVisibleToOrg, readJsonObject, assertRunTarget,
-  RUN_ID_NAMED_BY,
+  cancelAgentRun, isOutcomeQuestion, readRunOutcome, summarizeRun, settleModelContent, modelStepFinishReason, readRunOutputOf, surfacedInterrupts, callerConflictAnswer, requestRefusal, agentVisibleToOrg, readJsonObject, assertRunTarget, runTargetOf,
+  RUN_ID_NAMED_BY, outcomeQuestionOf, outcomeQuestionsOf, publicEndingOf, recordedFailure, hearRunFailures,
 } from '@gnldev/durable';
 import type { CreateGnlConfig, Journal, JournalReader, RawJournal, Caller, Interrupt, RunOwner } from '@gnldev/durable';
 import { doorGate, AGENTS_RUN, markRefusal, settleDecision, decisionNotRecorded, type AccessDecision, type Authorize, type Identify, refuseMisplacedOptions, doorOptionKeys } from '@gnldev/auth';
@@ -183,22 +183,35 @@ export function createA2AServer(config: CreateGnlConfig, opts: A2AServerOptions 
   /** The task a run is, read from the journal — no model call, no side effect. */
   const taskOf = async (journal: Journal, runId: string, owner: RunOwner & { state: 'owned' }): Promise<A2ATask> => {
     const entries = await (journal as Journal & JournalReader).readRun(runId);
-    const status = summarizeRun(runId, entries, await readRunOutcome(journal, runId)).status;
+    const outcome = await readRunOutcome(journal, runId);
+    const status = summarizeRun(runId, entries, outcome).status;
     const record = owner.record as { threadId?: string } | undefined;
     const contextId = record?.threadId ?? runId;
     const models = entries.filter((e) => e.kind === 'model');
     const last = models[models.length - 1]?.value;
     // A suspended tool record keeps the sentinel; `surfacedInterrupts` is the engine's one reading of it.
-    const interrupts: Interrupt[] = entries
+    const suspended: Interrupt[] = entries
       .filter((e) => e.kind !== 'model' && (e.value as { status?: string } | undefined)?.status === 'suspended')
       .flatMap((e) => surfacedInterrupts((e.value as { output?: { __gnl_suspend?: unknown } }).output?.__gnl_suspend));
+    // A run that waits for a person to say whether a call's effect happened reads `running` in the lists; here it is what it
+    // waits for: A2A's word for a task that goes on once somebody answers is `input-required`.
+    const interrupts = status === 'running' ? await outcomeQuestionsOf(journal, runId) : suspended;
     // A run record that has not started (`pending`) is A2A's `submitted`.
-    const state: A2ATaskState = status === 'suspended' ? 'input-required' : status === 'running' ? 'working' : status === 'pending' ? 'submitted' : status;
-    // Either path's step record (a streamed one keeps parts): the engine's one reading of it.
-    return toTask(runId, contextId, state, textOf(settleModelContent(last)), interrupts);
+    const state: A2ATaskState = status === 'suspended' || (status === 'running' && interrupts.length > 0) ? 'input-required' : status === 'running' ? 'working' : status === 'pending' ? 'submitted' : status;
+    // The answer `message/send` gave: what the run's output processors returned. None changed it: its last step's text, from
+    // either path's record (a streamed one keeps parts), by the engine's one reading of it.
+    const text = state === 'completed' ? await readRunOutputOf(journal, runId) ?? textOf(settleModelContent(last)) : '';
+    const task = toTask(runId, contextId, state, text, interrupts, state === 'completed' ? modelStepFinishReason(last) : undefined);
+    // WHY it failed, as the engine's one mapping words it for a reader outside the deployment (`publicEndingOf`): the same code
+    // `message/send` gave, and no text gnl did not write.
+    if (state === 'failed' && outcome?.status === 'failed') {
+      const { message, ...error } = publicEndingOf(recordedFailure(outcome));
+      task.status.message = { kind: 'message', role: 'agent', messageId: `${runId}:${state}`, taskId: runId, contextId, parts: [{ kind: 'text', text: message }, { kind: 'data', data: { error } }] };
+    }
+    return task;
   };
 
-  const toTask = (runId: string, contextId: string, state: A2ATaskState, text: string, interrupts: Interrupt[]): A2ATask => {
+  const toTask = (runId: string, contextId: string, state: A2ATaskState, text: string, interrupts: Interrupt[], finishReason?: string): A2ATask => {
     const msg = (parts: A2APart[]): A2AMessage => ({ kind: 'message', role: 'agent', messageId: `${runId}:${state}`, taskId: runId, contextId, parts });
     const task: A2ATask = { kind: 'task', id: runId, contextId, status: { state, timestamp: new Date().toISOString() } };
     if (state === 'input-required') {
@@ -215,6 +228,8 @@ export function createA2AServer(config: CreateGnlConfig, opts: A2AServerOptions 
     } else if (state === 'completed') {
       task.status.message = msg([{ kind: 'text', text }]);
       task.artifacts = [{ artifactId: `${runId}:answer`, name: 'answer', parts: [{ kind: 'text', text }] }];
+      // A2A has no word for an answer cut at the model's output limit (`length`): a completed task says it in its metadata.
+      if (finishReason !== undefined) task.metadata = { finishReason };
     }
     return task;
   };
@@ -234,7 +249,8 @@ export function createA2AServer(config: CreateGnlConfig, opts: A2AServerOptions 
     } catch {
       return undefined; // another agent's task: not found on this route
     }
-    return owner;
+    // An agent's run has no input recorded yet while it begins, or when a processor refused it: its record names the agent.
+    return owner.kind === 'agent' || runTargetOf(owner.record)?.kind === 'agent' ? owner : undefined;
   };
 
   const handle = async (req: Request): Promise<Response> => {
@@ -306,7 +322,7 @@ export function createA2AServer(config: CreateGnlConfig, opts: A2AServerOptions 
     if (method === 'tasks/get' || method === 'tasks/cancel') {
       if (typeof params.id !== 'string' || params.id === '') return rpcError(id, A2A_ERROR_CODES.invalidParams, 'Invalid params: id (the task id) is required');
       const owner = await ownedTask(req, journal, params.id, caller, name);
-      if (!owner || owner.kind !== 'agent') return rpcError(id, A2A_ERROR_CODES.taskNotFound, `Task not found: ${params.id}`);
+      if (!owner) return rpcError(id, A2A_ERROR_CODES.taskNotFound, `Task not found: ${params.id}`);
       if (method === 'tasks/get') return rpcResult(id, await taskOf(journal, params.id, owner));
       const current = await taskOf(journal, params.id, owner);
       // A final state cannot be canceled (canceled included: the SDK reference answers -32002 for it too).
@@ -333,7 +349,7 @@ export function createA2AServer(config: CreateGnlConfig, opts: A2AServerOptions 
     if (typeof message.taskId === 'string' && message.taskId !== '') {
       // A reply on an existing task: the run continues as its recorded owner, from its frozen input.
       const owner = await ownedTask(req, journal, message.taskId, caller, name);
-      if (!owner || owner.kind !== 'agent') return rpcError(id, A2A_ERROR_CODES.taskNotFound, `Task not found: ${message.taskId}`);
+      if (!owner) return rpcError(id, A2A_ERROR_CODES.taskNotFound, `Task not found: ${message.taskId}`);
       if (!approvals) return rpcError(id, A2A_ERROR_CODES.invalidParams, 'Invalid params: a reply on a task carries a data part { approvals: { <toolCallId>: boolean } }');
       runId = message.taskId;
       runAs = owner.owner;
@@ -384,9 +400,9 @@ export function createA2AServer(config: CreateGnlConfig, opts: A2AServerOptions 
         // Only an explicit tasks/cancel (ctrl) stops the run: it executes apart from this request
         // (@gnldev/durable), so a dropped connection leaves it running and a re-send reads its answer.
         abortSignal: ctrl.signal,
-      } as never) as { text: string; interrupts?: Interrupt[] };
+      } as never) as { text: string; interrupts?: Interrupt[]; finishReason?: string };
       const interrupts = r.interrupts ?? [];
-      return rpcResult(id, toTask(runId, threadId ?? runId, interrupts.length ? 'input-required' : 'completed', r.text ?? '', interrupts));
+      return rpcResult(id, toTask(runId, threadId ?? runId, interrupts.length ? 'input-required' : 'completed', r.text ?? '', interrupts, r.finishReason));
     } catch (e: any) {
       if (e?.name === 'RunCanceledError') return rpcResult(id, toTask(runId, threadId ?? runId, 'canceled', '', []));
       // Someone else's run, under an id this caller named: the same answer as an id that does not exist.
@@ -401,7 +417,16 @@ export function createA2AServer(config: CreateGnlConfig, opts: A2AServerOptions 
       // may not give is 403 `approval_not_permitted`): the same code and status, here in JSON-RPC's data.
       const refusal = requestRefusal(e);
       if (refusal) return rpcError(id, A2A_ERROR_CODES.refused, refusal.body.error, { status: refusal.status, code: refusal.body.code }, refusal.status);
-      return rpcError(id, A2A_ERROR_CODES.internalError, String(e?.message ?? e), e?.code ? { code: e.code } : undefined);
+      // The run waits for a person to say whether a call's effect happened: a task that needs input, as tasks/get says.
+      if (outcomeQuestionOf(e)) {
+        const owner = await runOwnerOf(journal as RawJournal, runId);
+        if (owner.state === 'owned') return rpcResult(id, await taskOf(journal, runId, owner));
+      }
+      // The run failed, or was stopped: its code and status, in JSON-RPC's data, and a sentence gnl wrote. The error itself is
+      // the operator's: it is in the run's record and in this process's log.
+      const { message, ...data } = publicEndingOf(e);
+      if (message !== (e as { message?: unknown } | null)?.message) console.error(`@gnldev/a2a: run '${runId}' ended with an error:`, e);
+      return rpcError(id, A2A_ERROR_CODES.internalError, message, { ...data, runId });
     } finally {
       set.delete(ctrl);
       if (!set.size) inflight.delete(key);
@@ -418,5 +443,6 @@ export function createA2AServer(config: CreateGnlConfig, opts: A2AServerOptions 
       return decisionNotRecorded(err);
     }
   };
-  return Object.assign(serve, { fetch: serve });
+  const heard = (...a: Parameters<typeof serve>): ReturnType<typeof serve> => hearRunFailures(() => serve(...a)); // the runs a request drives, and what they fail with
+  return Object.assign(heard, { fetch: heard });
 }

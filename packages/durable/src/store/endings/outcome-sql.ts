@@ -14,7 +14,7 @@
 // REFUSED while the call's body still runs (its holder alive, §4.4 THE CALL'S CLAIM HOLDER, PF8).
 import type { Row, SqlTx } from '../sql-dialect/dialect.js';
 import { lockedRead } from '../sql-helpers.js';
-import { deriveStatus } from '../admission/rules.js';
+import { deriveStatus, canceledRow } from '../admission/rules.js';
 import type { KeyRing } from '../keys.js';
 import { closeQuestionsIn, deleteSlotIn, flipSeatIn, leaveSuspendedIn, wakeParkedOnCallIn, type RunState } from '../tool-calls/sql.js';
 import { notRunSidesIn, successSidesIn } from '../tool-calls/side-sql.js';
@@ -41,7 +41,7 @@ export async function outcomeRunIn(tx: SqlTx, orgId: string, runId: string, held
   if (!r) return undefined;
   const outcome = d.readText(r.outcome);
   const suspended = d.readInt(r.suspended_count)!;
-  const canceled = r.canceled_at !== null && r.canceled_at !== undefined;
+  const canceled = canceledRow(r.canceled_at, outcome);
   return {
     epoch: d.readInt(r.attempt_epoch)!, final: canceled || outcome === 'completed', canceled, compensated: r.compensated_at !== null && r.compensated_at !== undefined, nextOrd: d.readInt(r.next_ord)!, suspended, outcome, admitted: r.admitted_at !== null && r.admitted_at !== undefined, status: deriveStatus(outcome, suspended, r.admitted_at !== null && r.admitted_at !== undefined),
     owner: { ownerKind: d.readText(r.owner_kind)!, subjectId: d.readText(r.subject_id) },

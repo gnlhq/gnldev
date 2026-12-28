@@ -71,9 +71,16 @@ export interface Processor {
    *  subset on resume. */
   processTools?(tools: Record<string, any>, ctx: ProcessorCtx): Record<string, any> | Promise<Record<string, any>>;
   /**
-   * Transform the final output/messages AFTER the model (output redaction, moderation). D4-retry:
-   * may also throw `ProcessorRetry` — same retry-with-feedback ladder as `processOutputStep` (see its
-   * doc below), just decided once at the end of the turn instead of after every step.
+   * Transform the final output/messages AFTER the model (output redaction, moderation).
+   *
+   * A THROW FAILS THE RUN, on every entry: it is recorded `failed` with the error, the caller is given the error and never
+   * the model's text, and no thread, parent agent or channel gets that text either (a stream's live parts have left by
+   * then). `ProcessorTripwire` says the block is meant; any other error reads as the processor's own fault. The same
+   * run again replays the model's recorded answer and calls this hook on it again.
+   *
+   * D4-retry: may also throw `ProcessorRetry` — same retry-with-feedback ladder as `processOutputStep` (see its
+   * doc below), just decided once at the end of the turn instead of after every step. Only `runDurable` has the ladder:
+   * a stream (and so `gnl.run`/`gnl.stream`) has already shown the turn, and fails with the `ProcessorRetry`.
    */
   processOutput?(output: ProcessorOutput, ctx: ProcessorCtx): Promise<ProcessorOutput> | ProcessorOutput;
   /**

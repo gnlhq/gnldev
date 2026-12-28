@@ -22,8 +22,8 @@ What follows from it:
 
 - A loop written to run exactly N rounds with a condition that is always true now throws. End it in the condition:
   `(_, iter) => iter < N - 1`.
-- A loop inside `retry` is not helped by the retry: each attempt replays the finished rounds and throws again, and once the
-  attempts are spent, raising `maxIters` no longer continues that loop.
+- A loop inside `retry` is not helped by the retry: each attempt replays the finished rounds and throws again. Raise `maxIters` and
+  start the run again.
 - Under a scheduler trigger the fire fails. The trigger tries it again `maxAttempts` times (5 by default), each try fails the
   same way, and the trigger then stops as `failed`, as it does for any workflow that keeps failing. Raise `maxIters`, then
   `unscheduleWorkflow` the trigger and schedule it again.
@@ -36,6 +36,368 @@ such a field keeps the next fire time it has stored and follows the new schedule
 That stored time can be far away: `0 0 1 1/3 *` stored under the old reading waits for 1 January. Scheduling the same
 definition again changes nothing; to move to the new schedule now, `unscheduleWorkflow` the trigger and schedule it again. To
 keep one value, write it with no step (`5`). Reported in issue #62.
+
+**Breaking: store format 2. Run `gnl upgrade` once.** Real states had no value in the store's lists, so the store could only record
+something else. `runs.wf_status` gains `failed` and `paused`; `triggers.status` gains `canceled`; `batch_items.outcome` gains
+`in-doubt` and `canceled`; `tool_calls.state` gains `skipped`. Columns that had no list get one, so a wrong write is refused. A
+store written by 0.19 is refused at open until `gnl upgrade` (or `storage.upgrade()`) has run once; after that 0.19 refuses it. A
+0.18 store upgrades straight to format 2. The step `format-2` changes constraints (on MongoDB, validators), the recorded format, and
+what a run that had ended while a run it delegated still waited reads as (below): its status, the counts and the waiting lists.
+No run, step or message is removed. It stops before changing anything when a stored value is outside a list, when a right it needs
+is missing, or when a column was added to a store table on SQLite, and names what to do (`gnl upgrade --list` shows it beforehand);
+it can be stopped at any point and run again.
+
+- **Plan for it on Postgres and MySQL.** The step on `runs` with 200,000 rows, 1% of them waiting for a run they delegated, one
+  measurement each on a shared server (MongoDB on another one), beside one connection that wrote and one that read:
+
+  | | the step | longest wait of a write | longest wait of a read |
+  |---|---|---|---|
+  | Postgres 16 | 16 s | 11 s | 11 s |
+  | Postgres 17 | 22 s | 17 s | 17 s |
+  | MySQL 8.4 | 62 s | 50 s | 1 s |
+  | MariaDB 11 | 31 s | 0.4 s | 0.3 s |
+  | MongoDB | 6 s | 0.1 s | 0.1 s |
+
+  Postgres writes `gnl_runs` again and holds the table while it does; MySQL and MariaDB copy each changed table. That time grows
+  with the size of the table. Much of the rest grows with the number of waiting runs and of organizations: MongoDB took 19 minutes
+  with every one of the 200,000 rows waiting, each in an organization of its own. SQLite holds its write lock while it rewrites
+  a table (6 s, measured on an earlier build of this step).
+- On every server the step waits at most 10 s for a table another transaction holds, then stops and says so. It needs the right to
+  alter the tables: on MongoDB `dbAdmin` (not `readWrite`), on Postgres their owner. On Postgres before 17 a view of yours on
+  `gnl_runs.status` must be dropped first.
+- `gnl upgrade` exits 0 once every step has run, also while calls in doubt or runs under way are in hand; it lists them.
+- On SQLite your own views, triggers and indexes on the store's tables are kept; a foreign key from a table of yours to one of
+  them must be removed first.
+- Opening a store of another format changes nothing any more: the format is checked before a missing table is created. If a 0.19
+  process still made a table in the old shape in an upgraded store, `gnl doctor` reports it and `gnl upgrade` repairs it.
+- **A 0.18 process that still runs no longer locks an upgraded store.** It left an empty table behind before it was refused, and
+  then neither the open nor `gnl upgrade` went on; 0.19.0 has this fault too. An empty table is now ignored and replaced on first
+  use. If it wrote rows, the store asks for `gnl upgrade`, which keeps them as `gnl_kept018_<name>`. An upgrade stopped right
+  after its rename finishes even if a 0.18 process made the tables again; if that process ran runs, or a backup was restored over
+  the store, the upgrade changes nothing and names what to do. On MongoDB `gnl upgrade` also drops the index a refused
+  0.18 process leaves on `gnl_runs`, and `gnl doctor` names it.
+
+**Endings tell the truth.** A search for one kind of defect, "the work did not finish and the caller was told it did", found these.
+Each was reproduced before it was fixed.
+
+- **`Workflow.run()` honours a cancel.** A run canceled with `cancelWorkflowRun` (or by any cancel of the run) kept running its
+  remaining steps through `run()`, side effects included, and its status went from `canceled` to `completed`. Now the next step
+  does not run, the status stays `canceled`, and `run()` throws `RunCanceledError` (exported from `@gnldev/workflow`; `code:
+  'run_canceled'`, `runId`, `reason`). A canceled run is never recorded `completed`, even when the cancel lands during its last
+  step. **Breaking:** code that called `run()` on a canceled run and read an output now gets the throw; catch it, or use
+  `runResumable` and read `{ status: 'canceled' }`. A cancel that lands while the last step runs is the run's ending too: the
+  step's output stays recorded, `run()` throws, `runResumable` returns `{ status: 'canceled', reason }` with no `stepId`, and
+  `runWorkflow` reports `canceled: true`.
+- **`cancelWorkflowRun` cancels a workflow run that has not suspended yet.** It threw `RunNotFoundError` for a run that was
+  executing its first steps, and the run went on to `completed`. It now cancels it: the next step boundary stops it. This holds
+  for a run started through `createGnl().runWorkflow`, the server or the scheduler too. Studio's cancel and the server's `POST
+  /workflows/runs/:id/cancel` answered 404 for such a run and now cancel it. A run that does not exist, a run of another kind
+  and a workflow record opened ahead of its work are refused as before.
+- **A cancel never rewrites a workflow run that has ended and that nobody runs** (one that failed and left something open can be
+  canceled for good, below). For a completed run, and for a failed run,
+  `cancelWorkflowRun` returns `false` and writes nothing, Studio's cancel answers `cancelled: false`, and the server answers
+  `cancelled: false` with a note naming the real ending (`run already failed`, `run already completed`). Before, a failed run was
+  relabelled canceled, or reported as not found. A completed run called again with its runId returns its recorded result on
+  `run()`, `runResumable` and `runWorkflow`, even if a general cancel (`cancelAgentRun`) was written after it ended; before,
+  `runResumable` and `runWorkflow` then answered canceled and relabelled the run.
+- **A cancel of a run that has ended changes nothing, and says so** (the same exception). `cancelAgentRun`, `gnl.cancel`, `DetachedRuns.cancel`, `POST
+  /runs/:id/cancel`, Studio's run cancel and `gnl pending` wrote a cancel on a run that had already completed or failed, and
+  answered that it was recorded. They now write nothing. `cancelAgentRun` returns `{ canceled: true }` or `{ canceled: false,
+  ended }` (it returned nothing); `gnl.cancel` and `DetachedRuns.cancel` may return `{ ended }`; the server answers `cancel:
+  'none'` with `ended` and a note. **Breaking:** canceling a run that had ended no longer forbids running it again with the same
+  runId. A cancel of a run that executes or waits is as before: that run never continues.
+- **A canceled run is never entered again, whatever its kind.** A batch or a network run again over a failed run that carried a
+  cancel wrote `running` on it, and no ending could follow. It is refused now and the run's record is left as it was; the batch
+  reports the item as `failed`, says its run was canceled, and goes on. A run an earlier version left `running` with a cancel on
+  it is ended `canceled` by canceling it again.
+- **Data loss fixed: the retention sweep could delete a run while it executed.** A failed run that was run again kept the time of
+  its first ending. Once that was older than the retention horizon, `sweepRuns` deleted the run and its records in the middle of
+  the new attempt, even with its lock held. This affects 0.19 too. A run that runs again has no ending time until it ends; the
+  sweep keeps a run whose lock or lease is held, and keeps a run together with its sub-agent runs while one of them executes.
+- **The retention sweep deletes a run and its delegated runs together, or not at all.** It deleted them one by one, the children
+  first: a parent run again in between was left `running` over deleted children. A tree now goes in one transaction, once its
+  youngest run is past the horizon. **Breaking:** a finished sub-agent run is no longer swept before its parent; it is kept until
+  the whole tree is due.
+- **Running a workflow run that is already canceled is refused.** `run()`, `runResumable`, `gnl.runWorkflow`, the server and
+  Studio answered such a call with a canceled result. They now throw `RunCanceledError` (`run_canceled`, HTTP 409) and write
+  nothing, as the agent doors do. A run canceled while the call executes it still answers its canceled result. A scheduled fire
+  whose run is already canceled ends canceled with no attempt spent, and `retry` neither retries nor runs its fallback.
+  **Breaking:** code that read `{ status: 'canceled' }` from a second call catches `RunCanceledError`.
+- **A network run canceled while it works says so.** It answered `done` over a canceled run. It now throws `RunCanceledError`, and
+  starts no router call or member after the cancel, and tells its observer of none.
+- **`purgeRun` deletes a run and every run under it, or nothing.** It deleted them one by one, so a process that died in the middle
+  left a run over deleted children.
+- **Runs the retention sweep keeps no longer stop it.** With as many kept runs in front as its `limit`, no later run was ever
+  swept. `limit` now counts the runs taken.
+- **The organization's run counts stay exact** after a person is erased and after a cancel reaches a failed run that waited; they
+  could drift below zero.
+- **A run whose fate is not known is not deleted unasked.** The retention sweep deleted a run that had recorded no ending once it had
+  been idle past the horizon, so what it had done could no longer be found out. `sweepRuns`, `createRetentionSweeper` and `gnl
+  sweep` now keep it, with the whole tree it belongs to, and report it (`keptUnfinished`, `unfinishedRuns`); `keepUnfinished:
+  false` (`--include-unfinished`) deletes it. `purgeRun` refuses such a tree with `PurgeUnfinishedRunError`, which names each run
+  and its state, unless it is given `{ allowUnfinished: true }`; `gnl rm` says so in its question, and `--yes` alone is not
+  enough; Studio answers 409 `run_not_ended`. Erasing a person and purging a thread or an organization are unchanged.
+  Runs kept because they wait are named too (`waitingRuns`), with what each waits for; those with a call whose effect is not
+  known come first. Each list holds at most 1,000 runs per organization and says when there are more.
+  **Breaking:** abandoned runs stay until you cancel them or ask for their deletion.
+- **A queued job whose own run was canceled or erased ends `cancelled`.** It was retried and ended as a dead letter, `failed`.
+- **A run canceled during its last model call says so.** `runDurable`, `streamDurable`, a delegated agent and a network member
+  returned the answer as if the run had finished, while its record said `canceled`. They now answer `RunCanceledError`; what the
+  model wrote stays in the run's record.
+  So does a run canceled while it waits on a person, or whose provider failed after the cancel, through `gnl.run` and
+  `gnl.stream` too. A canceled stream sends no `finish`: it ends with the error, its `text` rejects, and `onError` is called, not
+  `onFinish`. A network's `onFinal` is not called for a canceled run. Studio's `run-stream` error event carries the refusal's
+  code, and no longer names the owner of a run that belongs to someone else.
+  The error carries the cancel's reason wherever the cancel landed; a provider that failed after it is its `cause`. Once the
+  cancel is seen, no output processor starts and nothing partial is saved to the thread.
+- **A stream that failed or was canceled rejects every promise about its end.** `text`, `steps`, `finishReason`, `usage` and the others
+  could resolve to nothing, or to an earlier step's text, as if the run had finished. They now reject with the error the stream
+  ended with, whichever step failed. **Breaking:** a failure in the first step rejects with the provider's error, not
+  `AI_NoOutputGeneratedError`. A limit or a block still leaves `steps`, `finishReason` and `usage` readable. Awaiting one of them
+  inside `onFinish` or `onError` no longer hangs.
+- **Security: `gnl.stream` and `gnl.follow` handed back what an output processor had removed.** Their `text` was the model's own text,
+  not what the processors returned, so personal data a redactor had taken out was in it; A2A `tasks/get` did the same. This
+  affects 0.19 too. They answer the processed text now, and so do `responseMessages` and `output` when it is the answer's text.
+  `steps`, `content` and the live parts of a stream stay the model's own, as documented: the parts leave before the turn ends.
+- **A failed run's stream tells its error once, and last.** `gnl.stream` sent it twice; REST `/stream` and Studio then sent `done`, and
+  AG-UI `RUN_FINISHED`, so a client could take a failed run for a finished one. A model call that ends with `finishReason:
+  'error'` and no error part now fails like any other, and the run's record keeps the error it failed with. **Breaking:** no
+  `finish`, `done` or `RUN_FINISHED` follows an error, and the client's `streamTo` does not call `onDone` for a failed run. AG-UI
+  sends a streaming tool's earlier output as `gnl.tool-progress`, not as a `TOOL_CALL_RESULT` each time.
+- **An output processor that throws fails the run, on every door.** `gnl.run`, `gnl.stream` and `streamDurable` returned the model's
+  own text and recorded the run `completed`, so a processor written to stop an answer did not stop it. The text now reaches nobody
+  and is not saved to the thread. The error is the processor's (`ProcessorTripwire` when it blocks on purpose). Run the same
+  `runId` again and the processors run again on the recorded answer, with no second model call. **Breaking:** `ProcessorRetry` is
+  honoured by `runDurable` alone; on `gnl.run`, `gnl.stream` and `streamDurable` it fails the run, where the refused text was returned.
+- **A failed run leaves only its question in the thread.** A run whose provider failed in a later step saved the part it had, and the
+  retry's full answer was then never saved. The retry's answer now reaches the thread once. With the store's own memory this holds
+  too for a thread in which an older version left such a part: the part stays, and the answer follows it.
+- **A failed stream calls `onError` once and never `onFinish`.** `runDurable` calls `onFinish` only when the run completed or waits for
+  a person.
+- **A chat rebuilt after a page reload shows the text the run returned.** `readUIMessages` showed the model's own last answer, before
+  the output processors. An answer a failed or canceled run never returned is not shown. Text of earlier steps and reasoning are
+  the record's, as before. `toUIMessages` takes the text as `returnedText`.
+- **An answer that did not finish is not a completed run.** `runDurable` returned such an answer and recorded `completed` when the
+  model call ended with `finishReason: 'error'` or was cut before it named a reason; it now rejects with `RunUnfinishedError`
+  (`run_unfinished`). A direct `streamDurable` that was cut, or stopped by a limit, stayed `running`; it is recorded `failed`.
+- **An agent stopped by its step bound is not a completed run.** An agent that reached `maxSteps` (12 by default; `createAgentTool` 8)
+  while its model still asked for tools was recorded `completed`, often with an empty text. It now fails with
+  `RunLimitExceededError` (`run_limit_exceeded`, `detail.kind: 'maxSteps'`) on every door, and a parent agent gets it as a failed
+  call. A run whose last allowed step is its answer completes, and so does a run your own `stopWhen` ends. **Breaking:** code that
+  read an empty answer catches the error; code that switches on `RunLimitKind` or a stream breach's `kind` needs `maxSteps`.
+- **`maxSteps` on `runDurable`, `streamDurable` and `resumeRun` names the run's step bound.** On a run that exists it replaces the
+  recorded one, so a run its bound stopped continues after its recorded steps. Raising an agent's `maxSteps` changes new runs only;
+  `gnl resume` applies the config's value to the run it resumes. With the bound unchanged the same run answers the same error, with
+  no model call.
+- **An answer cut at the model's output limit says so on more doors.** It still completes. `finishReason` is now also in a
+  sub-agent's result, a network's step, the `metadata` of an A2A task, the A2A client tool's result, Studio's `/run`, `gnl resume`,
+  the client's `RunResult` and `streamTo()`, and both React hooks.
+- **A run finished by another door reads finished everywhere.** After `resumeRun`, `runDurable` or `streamDurable` finished a run
+  that had failed or waited, `gnl.run`, `gnl.stream`, `gnl.follow` and `GET /runs/:id/events` kept telling the earlier failure or
+  question. The run's record decides now. **Breaking:** a follow passes over an ending the run went past, and waits up to a minute
+  for a run a direct call works on, then gets `run_busy`.
+- **A stream always gives back its run's lock,** also when the store refuses to record how it ended; `onError` is then called once.
+  The next attempt was told `run_busy` until the lock ran out.
+- **A run that failed by its own work answers 500 `run_failed`, not 400.** A failed step, tool or processor carried no code and
+  read as the caller's bad request. `run_ending_not_recorded` and `run_limits_unreadable` answer the 500 they were documented
+  with. Sending the same `runId` again repeats no finished step. **Breaking:** code that read 400 for a failed workflow step or tool.
+- **A compensated run answers 409 `run_compensated`.** It was `run_busy`, which invites a retry, in a stream, and 400 with no code
+  afterwards.
+- **A2A says what a task waits for and why it failed.** A run that waits for a person to say whether a side effect happened is
+  `input-required` with the question; `message/send` answered "internal error" and `tasks/get` `working`. A failure carries its code
+  and status. **Breaking:** a provider's or your code's own error text, which could hold a secret, is no longer sent to the other
+  agent; it is logged.
+- **A chat turn stopped at a call whose effect is unknown ends with an error,** not with `finish`.
+- **An exported trace's root span tells how the run ended.** A failed tool call the run recovered from no longer marks it ERROR; a
+  run that waits is not a failed one.
+- **The client's failures carry `code`, `retryable` and `runId`** (`GnlRunError`; also on `GnlHttpError` and
+  `GnlStreamIncompleteError`), in `onError` and in both hooks' `error`. AG-UI's `RUN_ERROR` carries `runId`, `retry`, `retryAfter`
+  and `resumable`. **Breaking:** `retryAfter` is absent, not `0`, when the server sent no `Retry-After`.
+- **Two calls on one run end it once, truthfully.** The call that lost its attempt recorded a healthy run `failed`, and the call that
+  finished the run could leave it `running` for good. The call that brings the answer now ends the run, and a `gnl.run` that lost
+  returns the recorded answer. **Breaking:** a direct `streamDurable` that lost ends with `run_busy`, not `AttemptLost` with no code.
+- **Security: a provider's error message no longer carries the key it quotes.** Messages and stacks are masked on every door, in the
+  stream events and in the run's record; the rest of the text stays. Records written before keep their text.
+- **A conversation is told that its background task was canceled,** on its next turn. It was told only of a task that completed or
+  failed. The cancel itself starts no model call.
+- **A queue job, and so a channel's run, that fails for good is logged once** when the worker has no `onError`; nothing was printed.
+- **Following a workflow's, a network's or a batch item's run answers `run_target_mismatch`.** **Breaking:** it read as an empty, ended
+  run.
+- **A workflow run canceled just before its ending is `canceled` everywhere.** Its status said `completed` and the caller got the
+  output.
+- **`llmJudge` reads `**SCORE:** 0.8` and `SCORE = 0.8`;** they scored 0.
+- **MongoDB refuses an observation past the thread's last message,** as the SQL stores do; the refusal is a `StoreValueError` on every
+  store.
+- **A processor's deliberate refusal answers 422 `blocked_by_processor`, not 500 `run_failed`.** This holds for `ProcessorTripwire`, and
+  for a `ProcessorRetry` that ran out or that the door does not give. The client reports `retryable: false`: the same call is refused
+  again. The same `runId` goes on once the processor is repaired. **Breaking:** code that read another code for a blocked run.
+- **An input processor that throws fails the run.** `gnl.run`, `gnl.stream` and `streamDurable` left it `running` with nobody on it, and
+  the doors answered 400. **Breaking:** `gnl.stream` returns a stream that ends with the error instead of rejecting, so REST
+  `/stream`, the chat and AG-UI tell it in the stream.
+- **A run whose calls have all left it is not left `running`.** When two calls worked on one run and the one ahead failed, the last to
+  leave records the failure. Across two processes the record may say `run_unfinished` in place of the failure's own error.
+- **Following a run that does not exist fails with `run_not_found`.** **Breaking:** it read as an empty, finished answer.
+- **When a workflow run has failed.** The verdict on `parallel` steps depended on which one ended first: a failure after another step had
+  begun to wait was told nowhere, and a run read `failed` while a step of it went on working. Now nothing is cut off, and one
+  verdict is given when the last step has stopped: canceled; else failed when one failed (the first in written order is thrown,
+  `failedStepsOf(error)` and the status's `failedSteps` list all); else suspended on every wait (`waits`). A failed step is logged at
+  once. **Breaking:** the caller hears of a failure when the last step has stopped.
+- **Paid twice, fixed: a workflow step marked `sideEffect`.** Three ways existed, in 0.19 too. A `retry` with a fallback ran the fallback
+  after the first way's answer was lost. A body that outlived its claim was run again by another call; the claim is renewed now
+  while the body runs. A person's "it never fired" was accepted while the body was still running.
+- **Paid twice, fixed: a call that was taken over.** A process that froze between two attempts of a `retry`, or while a tool call wrote its
+  last records, was judged dead; another call did the work, and the first did it again when it woke. The claim is proven again before
+  a body starts.
+- **"I did not run" counts only as the word of the body that says it.** `ToolDidNotRunError` from another tool, an agent or a workflow that
+  a tool called after its own effect was believed, and the effect was repeated. **Breaking:** throw `new ToolDidNotRunError(...)` or
+  `new StepDidNotRunError(...)` in the body itself; a constant made elsewhere, or an error rebuilt by name, leaves the effect in doubt
+  and somebody is asked. Any other error out of a step's body is a doubt too, also one from a run or an agent it called.
+- **One call executes a workflow run at a time.** A step that is not marked `sideEffect` ran twice when a person answered one parallel
+  step, or started a failed run again, while another step worked; and a second start could leave a healthy run `failed`. A second
+  call is refused with `RunBusyError` (`run_busy`), across processes too, with nothing run and nothing written; an answer it brought is
+  kept (`answersKept`) and used. **Breaking:** two calls at once no longer both return the result. A call whose run was taken over ends
+  with `run_busy` and writes nothing. Where no liveness can tell whether a process lives, a second call is never let in by itself;
+  `releaseWorkflowRun(journal, runId)` does it, on your word. A step that calls its own run is refused (`run_inside_itself`).
+- **A `sideEffect` step nobody can speak for waits for an answer.** When it threw or was cut off and there is no `recover()`, or that
+  throws, the run is `suspended` (`reason.kind` `outcome`), as an agent's tool call in that state is; it read `failed`, and starting it
+  again could not help. `gnl pending` and Studio list the step, also when its run has failed, and take the answer: it happened, with
+  its output, or it did not. New: `stepsInDoubt`, `resolveStepInDoubt`, and `StepDidNotRunError`, which a step throws to say that
+  nothing was sent. **Breaking:** `StepRetryBlockedError` now means only that another attempt runs the step;
+  `resolveWorkflowStep(..., { kind: 'landed' })` needs an `output` (`null` for none).
+- **Starting a failed run again gives its unfinished steps their attempts back.** After `retry(step, { attempts: 3 })` had used three, the
+  step was never tried again. A crash, a wait or a pause gives nothing back. A trigger with `maxAttempts: 5` tries such a step at most
+  15 times.
+- **A cancel reaches every step that has not run:** nested workflows, parallel steps, loop rounds, and a retry's next attempt. A wait no
+  longer overwrites `canceled` or `completed`, and `run()` records a wait as `suspended`, not `failed`. A cancel, an aborted signal or a
+  lost right to run stops a step or a tool up to the moment its body starts, also while `recover()` is being asked.
+- **Breaking: a run that ended reads its own ending while a run it delegated still waits.** It read `suspended`, and a failed one was in
+  no list or count of failed runs. `waitingChildren` on the run says how many still wait. A run that has not ended waits with its
+  child as before.
+- **A failed run that left something open can be canceled for good:** a delegated run that waits or works, a question, or a call or
+  step in doubt. It ends `canceled` with its error kept, the cancel goes down, and it never runs again.
+- **Data loss fixed: retention and `purgeRun` deleted a workflow run whose `sideEffect` step was in doubt,** and a thread's age sweep
+  deleted an unfinished run under it. With `keepUnfinished: false` a sweep could delete a workflow, network or batch run at work; every
+  run a living call works on is kept now, here and in other processes.
+- **On MySQL and MariaDB the text an output processor returned could not be read back.** `gnl.stream`, `gnl.follow`, `readUIMessages` and the
+  scorers failed for such a run; 0.19 has this fault too.
+- **A run's stored error text is at most 2,000 characters.** Known limit, as before: a run resumed from a wait reads `suspended` until it ends
+  or waits again.
+- **A canceled job never runs.** A queued job canceled between two attempts could still be run through its run id: its tool ran, and
+  its record went from `canceled` to `completed`. `canceled` is final now for every kind of run and at every door.
+- **A run a living call works on is not recorded `failed`, and can be canceled.** A second call of the same run that failed wrote `failed`
+  over it, and a cancel was then told that the run had ended. A failure, and a stop by the caller's own `stopWhen`, are written by
+  the last call to leave. A completed run's recorded answer is never written again.
+- **A failed workflow started again with `journal: storage.runs` reads `running` while it works.** That handle also applies the owner
+  check and the run-id gate now, as `toJournal(storage.runs)` does.
+- **Every ending of a detached run is announced, each under its own id.** A failed run that was run again announced nothing for
+  its next ending. It does now, and the notice's `id` names the ending: `<scope>/<runId>@<when it ended>` (UTC, six digits of a
+  second). It is the same in every delivery of that ending and new for another one, so a receiver that drops an id it has seen
+  drops repeats only. A notice still being delivered when its run is started again no longer hides the next ending's notice.
+  **Breaking:** the id was `<scope>/<runId>`; code that parses it, or looks a run up by it, reads `runId` and `scope` from the
+  notice.
+- **A workflow run reads `running` while it runs.** A run started through `createGnl().runWorkflow` (the server, Studio, the
+  scheduler) recorded no outcome until it ended, so the run row and `listRuns` read `completed` while it executed, while it was
+  paused, and for ever if its process died. It is now recorded `running` at its entry, as an agent run is; a run that waits reads
+  `suspended`. **Breaking:** code that read `completed` for such a run before it had ended reads `running`.
+- **A workflow run that fails has the status `failed`.** After a wait it stayed `suspended`, and with no wait it had no status; now
+  its status and its run row say `failed` on every door, and the wait it stood at is closed. `listWorkflowRuns` and `GET
+  /workflows/runs?status=` (the server's and Studio's) accept `failed`, `paused` and `forked`; Studio's list of one workflow's runs
+  gives each run's real status, where it called canceled and forked runs `completed`. **Breaking:** the workflow waker ran a run
+  that had failed after a sleep again on every tick, for ever. It no longer does: wrap a step that may fail for a moment in
+  `retry`, or run the same runId again.
+- **A run stopped by `maxSteps` has the status `paused`,** with the step it would run next, and its run row reads `suspended`; it read
+  `running` with nobody running it. `maxSteps` on a completed run returns its result.
+- **A one-shot trigger ends as its fire ended.** It was `done` whatever happened. It is now `canceled` when the run was canceled,
+  `failed` when the fire was given up or its run was deleted, and `done` only when the run completed; `listTriggers` gives the
+  reason in `lastError`. One that was given up, or whose run was deleted, never fires again after a sweep: it is
+  swept only past `failedHorizonMs` and the smallest `doneHorizonMs` ever used, and stays while there is none.
+- **A batch reports an item whose effect may have happened as `in-doubt`,** and never runs it again before a person answers; it
+  said `failed`, "busy". An item whose run was canceled is `canceled`. **Breaking:** an item another worker holds is `not-run`, no
+  longer `failed`. An item whose call reached its retry limit ends its run too; the run stayed `running`. The plan lists
+  items in doubt (`BatchPlan.inDoubt`); they were counted as `fresh`.
+- **A duplicate call the policy skips is recorded `skipped`.** It was recorded `denied`, as a person's refusal is. What the call
+  does and what the model is told are unchanged. **Breaking:** code that switches on a tool record's status needs the new value.
+- **Running a failed workflow run again is a new attempt.** With the same runId on `run`, `runResumable` or `runWorkflow`, the
+  run read `failed` while it executed again. It now reads `running` from its entry and ends `completed`, `failed` or `canceled`
+  with that attempt, and a cancel during it lands.
+- **A scheduled fire whose run was canceled is counted as canceled.** It was recorded as completed and counted in
+  `PollResult.fired`. It is now recorded with the store's canceled ending and counted in the new `PollResult.canceled`; fires
+  found canceled when continued or given up, which were counted in `rescheduled`, are counted there too. `WorkflowRunner`
+  declares the `canceled` field `runWorkflow` returns. **Breaking:** a dashboard that adds up `fired` and `rescheduled` reads
+  `canceled` as well; a custom `WorkflowRunner` returns `canceled: true` for a canceled run; code that builds a `PollResult`
+  itself gives it `canceled`.
+- **`@gnldev/client`: a stream cut before the run's ending is an error.** A response that closed with no `done`, `error` or
+  `interrupt` event (a proxy time-out, a server restart) ended like a finished answer: `streamTo` returned `{ runId }` and the
+  hooks ended with `error: null` and half an answer. `stream()` and `streamTo()` now throw `GnlStreamIncompleteError` (`code:
+  'stream_incomplete'`, `runId`), and the hooks set `error`; the text received so far stays in `messages`, as after a server
+  `error` event. **Breaking:** code that iterates `stream()` or awaits `streamTo()` handles the throw, as it does for a refused
+  request. The run is durable: stream the same `runId` again to read how it ended. `parseSSEStream` yields complete frames
+  only: a frame still open when the body ends is dropped, and an ending counts only when its data parsed, so a cut inside the
+  final `done`, `error` or `interrupt` frame throws too.
+- **`@gnldev/chat-adapter`: a chat turn whose run failed ends on an error chunk.** A run stopped by a limit (`limits.maxToolCalls`)
+  is recorded `failed`, yet the UI message stream ended with a normal `finish`, so `useChat` showed a finished turn. The stream
+  now ends with `{ type: 'error', errorText }` and no `finish` when the run ended `failed` or `canceled`; `errorText` is
+  `[code] message` for errors gnl authored, or your `onError`'s text. **Breaking:** a client that read every `finish` as success
+  sees `useChat`'s error state for these turns. Once an `error` chunk is on the wire, no `finish` and no second `error`
+  follow it: a run canceled during its last step, or between steps, ends on one `run_canceled` error. This holds for a run
+  started through `gnl.stream()`; a stream result that carries no ending of its own (a direct `streamDurable` result, the replay
+  of a run recorded before 0.19) ends as it did.
+- **Studio reads the newest runs.** `GET /semantic-guard` scanned the 500 oldest runs, so past 500 runs a new incident never
+  appeared; `GET /metrics/runs?limit=N` returned the N oldest, so the Inspector's newest runs had no metrics past 200. Both read
+  the newest now; the order of the answer is unchanged. Both ask the store for the newest runs (`listRunsPaged({ order: 'desc'
+  })`) and no longer read every run and trust the order `listRuns()` gave; `totalRuns` comes from the store's count.
+- **Studio's promote gate rejects a suite whose cases did not finish.** It read the averages only, so a version of which some cases
+  crashed was promoted. It answers 412 now, with the cases in `unfinished`. **Breaking:** `evalGate.minAvg` must be from 0 to 1;
+  your `datasets.run` must return each case's `error`, as `evalDataset` does. `checkEvalThresholds` no longer passes a mean that is
+  not a number, or a suite stopped before every case ran.
+- **The optimizer does not recommend a model that gave no answer.** One that timed out in nine replays of ten was recommended for its
+  price. A time-out or a model error counts against the candidate and is named; the newest replay decides.
+- **A lab scenario with a play that did not finish has not passed.** Two crashed plays of three read "1/1 passed". `runScenarios` and
+  the playground give the first `error`; `bestForm` never picks a form with unfinished runs.
+- **Studio shows every state by its own name and colour.** Canceled, failed, paused and forked workflow runs were a green "ok", and a
+  live run that was canceled had every step painted done. Jobs in doubt, cancelled and moved have their own cards, and a job in doubt
+  has no Retry button: its effect may have happened. The success rate is completed over completed and failed; runs that have not
+  ended are named beside it. A paused trigger no longer looks overdue. The step graph of the Workflows page had no height; it shows.
+- **Studio's workflow `run-stream` ends a canceled run with `canceled`, and a paused one with `paused`.** **Breaking:** both were
+  `done`. `GET /workflows/run/:runId` gives `status`, `stepId`, `reason` and `error`.
+- **A workflow run forked from Studio is listed as `forked` at once.** Forking into an id that already holds a run is refused (409); it
+  mixed the two runs. **Breaking:** `forkedFrom.fromStepId` is absent when every step was kept.
+- **`PollResult.rescheduled` is the sum of four new counters:** `retrying`, `waiting`, `runDeleted` and `missed`. **Breaking:** code that
+  builds a `PollResult` gives them.
+- **The semantic guard's precision has `notDecided`,** for questions that closed without a person's answer; they counted as pending for
+  ever. An approved call that then failed, runs, or was refused by the tool counts as approved.
+- **The retention sweep no longer touches the rows of runs that are there.** Its orphan pass sent one DELETE for every run and, on
+  MySQL and MariaDB, waited for each live run's lock; a held run stalled the sweep, and an admission could deadlock with it.
+- **A run tree of any size can be swept and purged.** A removal sends one statement per table and 500 runs instead of about 42 per
+  run; on MongoDB a tree of some hundred runs passed the server's 60 s limit and was never deleted. A tree of more than 20,000 rows
+  is removed in two steps: every reader sees it gone at one moment, no id of it can be entered meanwhile, and a sweep finishes what
+  a crash left. One tree that cannot be deleted no longer stops the sweep: `sweepRuns` names it in `failedTrees` with its size and
+  the reason, and `gnl sweep` and Studio show it. **Breaking:** `sweepRuns` does not throw for it.
+- **Retention never deletes a run a living process executes, whatever its options.** With `keepUnfinished: false`, a call without a
+  lock that waited longer than the horizon was deleted while it ran.
+- **A canceled or failed run with a call whose effect is not known is not deleted unasked.** It was swept without a word. It is kept
+  and named in `waitingRuns` (`effect`), `sweepThreads` keeps its thread, and `purgeRun` refuses it without `allowUnfinished`.
+- **A workflow fork into a run that has started is refused** (409 in Studio); a run inside its first step went on with the source's
+  outputs. A fork that crashed halfway can be made again into the same id.
+- **New: `@gnldev/durable/states`** tells what each stored state means.
+- **`llmJudge` no longer turns a reply on another scale into a perfect score.** The judge is asked for a number between 0.0 and
+  1.0, and the first number after `SCORE:` was clamped into that range: `SCORE: 2/10`, `15%` and `3 out of 10` all scored 1.
+  Now only a plain number that is itself between 0 and 1 counts. Any other reply scores 0, and `reason` says the reply carried
+  no score between 0.0 and 1.0 and quotes it (the judge's own reason follows). Every built-in scorer goes through `llmJudge`.
+  The rest of the SCORE line is read with one rule: words without digits and a denominator of exactly one are accepted (`0.8
+  (mostly faithful)`, `0.8/1.0`, `0.9 out of 1`); any other digit, `%`, `percent` or `point` on that line means another scale and
+  no score (`1 of 10`, `1 percent`, `1 (on a 1-10 scale)`, a comma decimal `0,8`). **Breaking:** a rubric that asks the judge for
+  another scale scores 0 until it asks for 0.0 to 1.0; a judge that writes a digit after its score (`0.8 (see criterion 2)`)
+  scores 0 with the reason.
+- **An eval case that did not finish fails its suite, with or without `thresholds`.** A suite with no `thresholds` passed, and
+  `gnl eval` exited 0, while every case threw. `checkEvalThresholds` and `assertEvalThresholds` now take `thresholds` as
+  optional and always check that every case finished; `gnl eval` exits non-zero and names the case, whichever `@gnldev/evals`
+  version the project has installed: it holds the rule itself for the cases it can see.
+- **`runSuite`: a scenario that hit the deadline counts as run and failed.** It was reported as an `error` and left out of
+  `passRate`, so one pass and three time-outs read `passRate = 1`. It now carries `timedOut: true` and a `failures` line, counts
+  in `passRate`, and `SuiteResult.timedOut` counts them. A model that could not be asked (not found, rate-limited, network
+  error) keeps its `error` and stays out of `passRate`. **Breaking:** code that read a time-out from `error` reads `timedOut`;
+  code that builds a `SuiteResult` itself gives it `timedOut`.
 
 **A message waits for the database less often; on Postgres with `pg` 8.23 or later, about half as often.** Measured with one
 client calling `runDurable` (no HTTP, no streaming), the model's own time excluded: the statements a plain answer waits for

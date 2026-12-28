@@ -65,7 +65,7 @@ eachLeg('reads: order and paging', (leg, it) => {
     const p1 = await r.listRuns({ orgId: O, limit: 3 });
     expect(p1.items.map((x) => x.runId)).toEqual(['a', 'b', 'c']);
     // `c`, the cursor's own run, is removed; a run is born before the cursor's time (`aa` ties with `a`, byte-before `c`).
-    expect((await s.cancel.purgeRun({ orgId: O, runId: 'c' })).deleted).toEqual(['c']);
+    expect((await s.cancel.purgeRun({ orgId: O, runId: 'c', allowUnfinished: true })).deleted).toEqual(['c']);
     await runOf(s, O, 'aa', 'ann');
     await tieCreatedAt(s, O, 'aa', 'a');
     const p2 = await r.listRuns({ orgId: O, limit: 3, cursor: p1.nextCursor! });

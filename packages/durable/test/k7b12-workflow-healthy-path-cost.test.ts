@@ -29,7 +29,16 @@ const N = 3000;
 // fresh one-step workflow in k7b-run-start-cost.test.ts); it does not grow with the 3000 items.
 // RESTATED IN STORE UNITS (db16/b18): each item is its own store step: 2 reads and 2 writes + BEGIN/COMMIT, plus the fixed start and
 // end. MEASURED on this branch: reads 6022 = 3000 x 2 + 22; writes 12025 = 3000 x (2 + 2) + 25. The Journal carries none of it.
-const BASE = { ratio: [3.086, 3.177, 2.747, 3.016, 2.693], calls: { reads: 6022, writes: 12025 } };
+// WRITES 12027 (+2) SINCE 98abc295, the registry door records its workflow run `running` at the entry (it no longer passes
+// `writesOutcome: false`). MEASURED (bySql, the old door reproduced by handing the store's admission `writesOutcome: false`,
+// N = 1, 5 and 50 items): reads unchanged; the run's INSERT is the same statement with `outcome = 'running'`; the two new
+// writes are two upserts of the organization's run counter (`INSERT INTO gnl_org_run_counts … ON CONFLICT … DO UPDATE`):
+// the ending moves the run's count from `running` to `completed` (-1 running, +1 completed). Before, the NULL outcome
+// already derived `completed` at the birth, so the ending moved nothing. +2 PER RUN, the same at 1, 5, 50 and 3000 items:
+// not per item.
+// READS 6021 (-1), WRITES 12024 (-3) SINCE 385db3d3: the run's status and its ending are one write, so a run that completes
+// has one transaction fewer (its BEGIN/COMMIT, the write of the status and the read before it). Once a run, not per item.
+const BASE = { ratio: [3.086, 3.177, 2.747, 3.016, 2.693], calls: { reads: 6021, writes: 12024 } };
 
 describe('K-7b B75: the healthy workflow path costs what the base costs', () => {
   it(`a fresh foreach over ${N} items: the same store calls as the base, and time within the base's measured variance`, async () => {

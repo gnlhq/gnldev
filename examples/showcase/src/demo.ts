@@ -256,16 +256,16 @@ await section('@gnldev/workflow — retry(attempts) (fails twice → succeeds on
   const wf = workflow<{}>().then(retry(flaky, { attempts: 3 }));
   const out: any = await wf.run({}, { runId: 'retry-1', journal });
   assert(out.ok === true && tries.n === 3, `did not succeed on the 3rd attempt (tries=${tries.n})`);
-  // Proof that the attempts survive: a step that always fails spends its 3 attempts in the first run; the same run id
-  // run again does not start over (the body is not entered, the run fails at once on the spent attempts).
+  // A step that always fails spends its 3 attempts and the run fails. Starting the failed run again is somebody's decision
+  // to try once more: the step has its 3 attempts back (a step that had finished would not run again).
   const dead = { n: 0 };
   const alwaysFails = step('dead-charge', async () => { dead.n++; throw new Error('down'); });
   const wf2 = workflow<{}>().then(retry(alwaysFails, { attempts: 3 }));
   await wf2.run({}, { runId: 'retry-2', journal }).then(() => assert(false, 'a step that always fails succeeded'), () => undefined);
   assert(dead.n === 3, `the 3 attempts were not all spent (tries=${dead.n})`);
-  await wf2.run({}, { runId: 'retry-2', journal }).then(() => assert(false, 'a spent step succeeded'), () => undefined);
-  assert(dead.n === 3, `the spent attempts started over (tries=${dead.n})`);
-  return `3rd attempt succeeded; a step whose 3 attempts were spent does not start over on the same run (tries=${dead.n})`;
+  await wf2.run({}, { runId: 'retry-2', journal }).then(() => assert(false, 'a step that always fails succeeded'), () => undefined);
+  assert(dead.n === 6, `the failed run's next start did not have its attempts back (tries=${dead.n})`);
+  return `3rd attempt succeeded; a run that failed after 3 attempts has them back when it is started again (tries=${dead.n})`;
 });
 
 await section('@gnldev/rag — chunkDocuments (markdown) → GraphRag indirect-relevance contrast', async () => {

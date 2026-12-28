@@ -3,6 +3,7 @@
 // entry of a call (design §9f item 6, THE ENTRY SHAPE).
 import { createHash } from 'node:crypto';
 import { partialStepUsage, usageAndCostFromModelValue, type RunCostOptions } from '../../cost.js';
+import { maskSecrets } from '../../errors.js';
 import { money, type Money } from '../values.js';
 import type { OutcomeError, StepSpend, WaitKind } from './types.js';
 import { windowKeyText } from '../tool-calls/window-rules.js';
@@ -52,10 +53,11 @@ export const OUTCOME_ASK_MS = 2_000;
 export const parkDelayMs = (person: boolean, asks: number, outcomeAskMs = OUTCOME_ASK_MS): number =>
   person ? PERSON_SAFETY_MS : Math.min(outcomeAskMs * 2 ** asks, PERSON_SAFETY_MS);
 
-/** `outcome_error` (§8 "write a run's outcome"): today's failed record's error fields, exactly. */
+/** `outcome_error` (§8 "write a run's outcome"): today's failed record's error fields. Its text is masked: every reader of the record is told it. */
 export function outcomeErrorValue(e: OutcomeError): Record<string, unknown> {
-  const out: Record<string, unknown> = { error: e.error };
+  const out: Record<string, unknown> = { error: maskSecrets(e.error) };
   for (const k of ['errorName', 'errorCode', 'errorStatus', 'errorUrl', 'errorBody', 'errorModel', 'errorProvider'] as const) if (e[k] !== undefined) out[k] = e[k];
+  if (e.failedSteps?.length) out.failedSteps = e.failedSteps.map((s) => ({ stepId: s.stepId, stepKey: s.stepKey, ...(s.name !== undefined ? { name: s.name } : {}), message: maskSecrets(s.message) }));
   return out;
 }
 
@@ -94,7 +96,7 @@ export interface CallEntryRow {
   readonly source: { readonly scopeKind: string; readonly scopeId: string; readonly toolName: string } | null;
 }
 
-const OUTPUT = new Set(['succeeded', 'denied', 'reflected', 'refused', 'suspended']);
+const OUTPUT = new Set(['succeeded', 'denied', 'skipped', 'reflected', 'refused', 'suspended']);
 const HASHED = new Set(['succeeded', 'reflected', 'refused']);
 const NOT_DONE = new Set(['suspended', 'failed', 'running']);
 

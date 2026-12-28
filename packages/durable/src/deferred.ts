@@ -16,6 +16,10 @@
 //                                result: written to the thread once (its batch identity), the model
 //                                called once (its step record), started once (its id + the executor)
 //
+// A task that is CANCELED wakes nobody: a person stopped it, and that must not start a model call. The agent is told all
+// the same, when its conversation next takes a turn: the message (`canceledTaskMessage`) is put on the thread before the
+// turn reads it (registry.ts `tellCanceledTasks`), once, whichever door or process canceled the task.
+//
 // Both derived runs are born to the parent's RECORDED owner through the engine's admission, in the
 // parent's journal (its organization), with the parent recorded as theirs: the parent's erasure is
 // theirs (erasure-fence.ts `lineage`), and the erasure model finds them from the parent's tool records
@@ -24,6 +28,7 @@ import { callOfRunId } from './run-id-grammar.js';
 import { runKeys, type Journal } from './journal.js';
 import { readCallOutcome } from './call-outcome.js';
 import { readRunOutcome } from './outcome.js';
+import { agentRunCanceled } from './cancel.js';
 import { scopeOf } from './store-scope.js';
 import { runErasedSince, RunErasedError, type ErasureBaseline } from './erasure-fence.js';
 import { isDraining } from './process-liveness.js';
@@ -99,8 +104,8 @@ export async function taskOutcome(journal: Journal, taskRunId: string, toolCallI
   // The call's records, read by their one reader (call-outcome.ts): its record and its late reports.
   const { record: rec, effect } = await readCallOutcome(journal, runKeys.tool(taskRunId, toolCallId));
   if (rec?.status === 'succeeded') return { state: 'completed', output: rec.output };
-  // Not executed: refused by a person, or answered by a "reconsider" nudge instead.
-  if (rec?.status === 'denied' || rec?.status === 'reflected' || rec?.status === 'refused') return { state: 'denied', output: rec.output };
+  // Not executed: refused by a person, skipped as a duplicate of work already done, or answered by a "reconsider" nudge instead.
+  if (rec?.status === 'denied' || rec?.status === 'skipped' || rec?.status === 'reflected' || rec?.status === 'refused') return { state: 'denied', output: rec.output };
   // A failure beside a late report: an attempt that lost the call ran it — the effect happened, with
   // that result. (A claim beside one is not decided here: its attempt settles its own record.)
   if (rec?.status === 'failed') return effect.state === 'happened' ? { state: 'completed', output: effect.output } : { state: 'failed', error: rec.error };
@@ -125,6 +130,21 @@ export function continuationPrompt(taskRunId: string, toolName: string, outcome:
   return `Background task ${taskRunId} (${toolName}) ${outcome.state}: ${JSON.stringify(body)}`;
 }
 
+/** How every message about a canceled task begins: what a memory that keeps no batch names is searched for. */
+export const canceledTaskHead = (taskRunId: string): string => `Background task ${taskRunId} (`;
+
+/** The batch the message about a canceled task is stored under on its thread: once per task. */
+export const canceledTaskKey = (taskRunId: string): string => `mem-task-canceled:${taskRunId}`;
+
+/** What the agent is told of a canceled task, on the next turn of its conversation: why, and how far its work had come. */
+export async function canceledTaskMessage(journal: Journal, taskRunId: string, toolName: string, toolCallId: string): Promise<string> {
+  const { record: rec, effect } = await readCallOutcome(journal, runKeys.tool(taskRunId, toolCallId));
+  const note = rec?.status === 'succeeded' || effect.state === 'happened' ? 'Its work had already finished; the result is not given.'
+    : rec?.status === 'failed' || rec?.status === 'running' ? 'It was stopped while it worked: part of the work may have been done.'
+      : 'It was stopped before its work began.';
+  const reason = (await agentRunCanceled(journal, taskRunId))?.reason;
+  return `${canceledTaskHead(taskRunId)}${toolName}) canceled: ${JSON.stringify({ ...(reason !== undefined ? { reason } : {}), note: `${note} It is not running and will send no result.` })}`;
+}
 
 /**
  * ONE WRITER AT A TIME ON A THREAD, for the writer a background tool adds: a continuation is born only

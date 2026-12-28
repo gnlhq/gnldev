@@ -9,7 +9,7 @@
 //   3. The queue's barrier on the lane, then her jobs (A7 `eraseSubjectJobs`); her batches by `purgeBatch` (A7),
 //      their tombstones written and left (a person's erasure leaves `batch_tombstones`).
 //   4. Her runs and every run on her threads, in BATCHES CLOSED UNDER DESCENDANTS, each with its `erased` tombstone,
-//      another owner's unfinished job on a deleted run ended `failed` in the batch (A6 `eraseRuns`, Q8).
+//      another owner's unfinished job on a deleted run ended `cancelled` in the batch (A6 `eraseRuns`, Q8).
 //   5. The table-by-table pass by `(org_id, subject_id)`, each batch transaction FENCED by the mark's `erasure_id`:
 //      her person records, labelled extension records, `suggstats` counters, document vectors and subject working
 //      memory (A11's helper), her side rows (shared scope `erased`, cross-run deleted), the personal columns of her

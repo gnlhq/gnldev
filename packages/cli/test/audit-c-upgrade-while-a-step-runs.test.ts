@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as durable from '@gnldev/durable';
-import { toJournal, runDurable } from '@gnldev/durable';
+import { toJournal, runDurable, registerUpgradeSteps } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
 
 const loadConfig = vi.fn();
@@ -18,12 +18,19 @@ const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 let dir: string;
 afterEach(() => { vi.restoreAllMocks(); process.exitCode = undefined; rmSync(dir, { recursive: true, force: true }); });
 
+/** A step that must not run beside the earlier version's processes: work in hand holds it back (the exit-2 case). */
+const heldStep = () => [
+  { name: 'held/first', description: 'already done', pending: async () => false, plan: async () => ({}), run: async () => ({}) },
+  { name: 'held/cleanup', description: 'waits for the earlier version', requires: ['held/first'], afterOlderGone: true, pending: async () => true, plan: async () => ({}), run: async () => ({}) },
+] as never;
+
 describe('gnl upgrade while a run is in its model step', () => {
-  it('refuses (exit 2): the run is work in hand', async () => {
+  it('holds back a step that waits for the earlier version (exit 2): the run is work in hand', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => {});
     dir = mkdtempSync(join(tmpdir(), 'gnl-up-step-'));
     const storage = new SqliteStorage(join(dir, 'runs.db'));
     await storage.init();
+    registerUpgradeSteps(storage, [heldStep]);
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     let inStep = false;
@@ -37,7 +44,7 @@ describe('gnl upgrade while a run is in its model step', () => {
     const ran = vi.spyOn(storage, 'upgrade');
     loadConfig.mockResolvedValue({ storage, agents: {} });
     vi.spyOn(storage, 'close').mockImplementation(async () => {});
-    await upgradeCommand.run({ argv: [] });
+    await upgradeCommand.run({ argv: ['--only', 'held/cleanup'] });
     const realSteps = ran.mock.calls.filter(([o]) => !(o as { dryRun?: boolean } | undefined)?.dryRun).length;
     const exit = process.exitCode ?? 0;
     release();

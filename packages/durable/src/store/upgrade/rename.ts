@@ -13,7 +13,7 @@
 // its legacy name is free; a table already renamed, a new table, or an absent one is left alone. Run again after
 // a kill anywhere, it finishes what is left and changes nothing else.
 import type { MongoEngine } from '../mongo-engine.js';
-import type { SqlEngine, SqlQuery } from '../sql-dialect/dialect.js';
+import type { SqlDialect, SqlEngine, SqlQuery } from '../sql-dialect/dialect.js';
 import { CLASHING_TABLES, isLegacyName, legacyName } from './names.js';
 
 export interface RenameReport {
@@ -44,10 +44,62 @@ async function sqlShape(engine: SqlEngine, q: SqlQuery, table: string): Promise<
   return c.rows.length ? 'new' : 'old';
 }
 
+/**
+ * SQLite: 0.18's two triggers on its journal that write `gnl_runs` (`gnl_run_unplace_insert`, `_update`), dropped when the
+ * runs table they name is not there: SQLite then refuses every ALTER TABLE in the file. They follow a rename and are made
+ * again by a 0.18 boot, so they name a table that is gone once one made again was dropped (recreated.ts), or by hand.
+ * They only keep two columns of 0.18's own index of runs, which no upgrade reads.
+ */
+export async function dropOrphanGuards(q: SqlQuery): Promise<void> {
+  for (const r of (await q(`SELECT name, sql FROM main.sqlite_master WHERE type = 'trigger' AND tbl_name = 'gnl_run_journal' AND name IN ('gnl_run_unplace_insert', 'gnl_run_unplace_update')`)).rows) {
+    const names = /\bUPDATE\s+"?(gnl_\w*runs\w*)"?\s+SET\b/i.exec(String(r.sql))?.[1];
+    if (names && !(await q(`SELECT name FROM main.sqlite_master WHERE type = 'table' AND name = $1`, [names])).rows.length) await q(`DROP TRIGGER main."${String(r.name)}"`);
+  }
+}
+
+/**
+ * One table renamed with every index and constraint of it (`nameOf`: each one's new name), or, on SQLite, its secondary
+ * indexes dropped; MySQL/MariaDB rename the table alone (see the file's head).
+ */
+export async function renameTable(d: SqlDialect, q: SqlQuery, table: string, to: string, nameOf: (name: string) => string): Promise<{ renamedObjects: string[]; droppedIndexes: string[] }> {
+  const id = (n: string) => d.id(n);
+  const renamedObjects: string[] = [];
+  const droppedIndexes: string[] = [];
+  if (d.name === 'postgres') {
+    await q(`ALTER TABLE ${id(table)} RENAME TO ${id(to)}`);
+    // A key or unique constraint first: its index is renamed with it.
+    const cons = await q(`SELECT conname FROM pg_constraint WHERE conrelid = to_regclass($1) ORDER BY conname`, [id(to)]);
+    for (const r of cons.rows) {
+      const name = String(r.conname);
+      if (nameOf(name) === name) continue;
+      await q(`ALTER TABLE ${id(to)} RENAME CONSTRAINT ${id(name)} TO ${id(nameOf(name))}`);
+      renamedObjects.push(`${name} -> ${nameOf(name)}`);
+    }
+    const idx = await q(`SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1 ORDER BY indexname`, [to]);
+    for (const r of idx.rows) {
+      const name = String(r.indexname);
+      if (nameOf(name) === name) continue;
+      await q(`ALTER INDEX ${id(name)} RENAME TO ${id(nameOf(name))}`);
+      renamedObjects.push(`${name} -> ${nameOf(name)}`);
+    }
+  } else if (d.name === 'sqlite') {
+    await dropOrphanGuards(q);
+    await q(`ALTER TABLE ${id(table)} RENAME TO ${id(to)}`);
+    // `sql IS NOT NULL`: the key's own autoindex has no statement and cannot be dropped; it moved with the table.
+    const idx = await q(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = $1 AND sql IS NOT NULL ORDER BY name`, [to]);
+    for (const r of idx.rows) {
+      await q(`DROP INDEX ${id(String(r.name))}`);
+      droppedIndexes.push(String(r.name));
+    }
+  } else {
+    await q(`RENAME TABLE ${id(table)} TO ${id(to)}`);
+  }
+  return { renamedObjects, droppedIndexes };
+}
+
 /** The rename step on a SQL store, in the schema session (one creator at a time). */
 export async function renameLegacySql(engine: SqlEngine): Promise<RenameReport> {
   const d = engine.dialect;
-  const id = (n: string) => d.id(n);
   const renamed: string[] = [];
   const renamedObjects: string[] = [];
   const droppedIndexes: string[] = [];
@@ -56,39 +108,14 @@ export async function renameLegacySql(engine: SqlEngine): Promise<RenameReport> 
     const legacy = legacyName(table);
     const [own, moved] = [await sqlShape(engine, q, table), await sqlShape(engine, q, legacy)];
     if (moved !== 'absent') {
-      if (own === 'old') throw new Error(`@gnldev/durable: the upgrade finds both ${table} (a 0.18 table) and ${legacy}; a 0.18 process wrote after the rename. Stop every 0.18 process, then run the upgrade again.`);
+      if (own === 'old') throw new Error(`@gnldev/durable: the upgrade finds both ${table} (a 0.18 table) and ${legacy}; a 0.18 process made it while the upgrade ran. Stop every 0.18 process, then run the upgrade again: it takes that one out of the way.`);
       legacyTables.push(legacy);
       return;
     }
     if (own !== 'old') return;
-    if (d.name === 'postgres') {
-      await q(`ALTER TABLE ${id(table)} RENAME TO ${id(legacy)}`);
-      // A key or unique constraint first: its index is renamed with it.
-      const cons = await q(`SELECT conname FROM pg_constraint WHERE conrelid = to_regclass($1) ORDER BY conname`, [id(legacy)]);
-      for (const r of cons.rows) {
-        const name = String(r.conname);
-        if (isLegacyName(name)) continue;
-        await q(`ALTER TABLE ${id(legacy)} RENAME CONSTRAINT ${id(name)} TO ${id(legacyName(name))}`);
-        renamedObjects.push(`${name} -> ${legacyName(name)}`);
-      }
-      const idx = await q(`SELECT indexname FROM pg_indexes WHERE schemaname = current_schema() AND tablename = $1 ORDER BY indexname`, [legacy]);
-      for (const r of idx.rows) {
-        const name = String(r.indexname);
-        if (isLegacyName(name)) continue;
-        await q(`ALTER INDEX ${id(name)} RENAME TO ${id(legacyName(name))}`);
-        renamedObjects.push(`${name} -> ${legacyName(name)}`);
-      }
-    } else if (d.name === 'sqlite') {
-      await q(`ALTER TABLE ${id(table)} RENAME TO ${id(legacy)}`);
-      // `sql IS NOT NULL`: the key's own autoindex has no statement and cannot be dropped; it moved with the table.
-      const idx = await q(`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = $1 AND sql IS NOT NULL ORDER BY name`, [legacy]);
-      for (const r of idx.rows) {
-        await q(`DROP INDEX ${id(String(r.name))}`);
-        droppedIndexes.push(String(r.name));
-      }
-    } else {
-      await q(`RENAME TABLE ${id(table)} TO ${id(legacy)}`);
-    }
+    const moved018 = await renameTable(d, q, table, legacy, (n) => (isLegacyName(n) ? n : legacyName(n)));
+    renamedObjects.push(...moved018.renamedObjects);
+    droppedIndexes.push(...moved018.droppedIndexes);
     renamed.push(`${table} -> ${legacy}`);
     legacyTables.push(legacy);
   };
@@ -119,7 +146,7 @@ export async function renameLegacyMongo(engine: MongoEngine): Promise<RenameRepo
     const legacy = legacyName(table);
     const [own, moved] = [await mongoShape(engine, table), await mongoShape(engine, legacy)];
     if (moved !== 'absent') {
-      if (own === 'old') throw new Error(`@gnldev/durable: the upgrade finds both ${table} (a 0.18 collection) and ${legacy}; a 0.18 process wrote after the rename. Stop every 0.18 process, then run the upgrade again.`);
+      if (own === 'old') throw new Error(`@gnldev/durable: the upgrade finds both ${table} (a 0.18 collection) and ${legacy}; a 0.18 process made it while the upgrade ran. Stop every 0.18 process, then run the upgrade again: it takes that one out of the way.`);
       legacyTables.push(legacy);
       continue;
     }

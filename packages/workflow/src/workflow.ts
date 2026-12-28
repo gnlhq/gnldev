@@ -2,6 +2,7 @@
 // On crash→resume, COMPLETED steps do NOT run again (exactly-once); resumes from where it left off.
 // The package imports nothing from @gnldev/durable: the store is reached through the object it is handed (THE LINK).
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { refuseUnknownNames } from '@gnldev/options';
 import { STEP_OPTS_NAMES, WAIT_FOR_RESUME_OPTS_NAMES, CANCEL_WORKFLOW_RUN_OPTS_NAMES, LIST_WORKFLOW_RUNS_OPTS_NAMES, LOOP_NAMES, RUN_RESUMABLE_NAMES, RESOLVE_STEP_DETAIL_NAMES } from './option-names.js';
 
@@ -55,27 +56,36 @@ type ClaimAnswer =
   | { readonly outcome: 'released'; readonly seen: SeenClaim }
   | { readonly outcome: 'in-flight'; readonly ageMs: number }
   | { readonly outcome: 'unresolved'; readonly seen: SeenClaim; readonly ageMs: number }
-  | { readonly outcome: 'no-run' };
+  | { readonly outcome: 'canceled'; readonly reason: unknown }
+  | { readonly outcome: 'no-run' | 'taken' };
+/** The call a write is made by (@gnldev/durable `ByCall`): refused with `taken` once another call has the run. */
+interface By { readonly by?: { readonly holdId: string } }
 interface StepRef { readonly runId: string; readonly stepKey: string }
+/** What a step's entry finds: its row, and why no body may start. `moved`: the claim the call named as its own is not any more. */
+interface StepAt { readonly step?: StepRow; readonly canceled?: { readonly reason: unknown }; readonly taken?: true; readonly moved?: true }
+type AttemptRefusal = { readonly outcome: 'canceled'; readonly reason: unknown } | { readonly outcome: 'taken' | 'moved' };
 /** The store's status of a workflow run, as it answers it. */
-type StoredRunStatus = Omit<WorkflowRunStatus, 'status'> & { status: WorkflowRunStatus['status'] | 'forked'; forkedFrom?: { runId: string; fromStepId: string } };
+type StoredRunStatus = WorkflowRunStatus;
 /** The store's workflow domain, the operations this engine calls (@gnldev/durable `store.workflow`). */
 interface WorkflowDomain {
-  beginRun(i: { runId: string; caller: unknown }): Promise<{ outcome: string }>;
+  beginRun(i: { runId: string; caller: unknown }): Promise<{ outcome: string; reason?: unknown }>;
   readStep(i: StepRef): Promise<StepRow | undefined>;
+  enterStep(i: StepRef & By & { mine?: unknown }): Promise<StepAt>;
   writeStepOutput(i: StepRef & { output: unknown }): Promise<{ outcome: 'written' } | { outcome: 'lost'; output: unknown } | { outcome: 'no-run' }>;
-  claimStep(i: StepRef & { claimTtlMs: number }): Promise<ClaimAnswer>;
-  adoptStep(i: StepRef & { seen: SeenClaim }): Promise<boolean>;
+  claimStep(i: StepRef & By & { claimTtlMs: number }): Promise<ClaimAnswer>;
+  adoptStep(i: StepRef & By & { seen: SeenClaim; claimTtlMs?: number }): Promise<{ outcome: 'adopted' | 'moved' | 'taken' } | { outcome: 'canceled'; reason: unknown }>;
+  renewStep(i: StepRef & { mine: unknown }): Promise<unknown>;
   stampStep(i: StepRef & { stamp: 'released' | 'failed'; mine: unknown }): Promise<boolean>;
-  countAttempt(i: StepRef): Promise<number>;
-  markFallback(i: StepRef & { fallbackStepKey: string }): Promise<boolean>;
+  countAttempt(i: StepRef & By & { mine?: unknown }): Promise<number | AttemptRefusal>;
+  markFallback(i: StepRef & By & { mine?: unknown; fallbackStepKey: string }): Promise<boolean | AttemptRefusal>;
   resolveStep(i: StepRef & { claimTtlMs: number; verdict: StepVerdict }): Promise<boolean>;
   putResumePayload(i: { runId: string; waitKey: string; payload: unknown }): Promise<'written' | 'no-run'>;
   readResumePayload(i: { runId: string; waitKey: string }): Promise<{ payload: unknown } | undefined>;
-  cancelAtBoundary(i: { runId: string; stepId: string; workflowName?: string }): Promise<{ reason: unknown }>;
-  suspendRun(i: { runId: string; stepId: string; waitKey: string; reason?: unknown; workflowName?: string }): Promise<{ suspendSeq: number }>;
-  completeRun(i: { runId: string; workflowName?: string; callerEnds?: boolean }): Promise<boolean>;
-  failRun(i: { runId: string; error: unknown }): Promise<string>;
+  cancelAtBoundary(i: By & { runId: string; stepId: string; workflowName?: string }): Promise<{ reason: unknown } | { ended: 'completed' }>;
+  suspendRun(i: By & { runId: string; stepId: string; waitKey: string; reason?: unknown; waits?: { waitKey: string; reason?: unknown; asked?: { payload: unknown } | null; stepKey?: string }[]; workflowName?: string }): Promise<{ suspendSeq: number } | { outcome: 'canceled'; reason: unknown } | { outcome: 'completed' | 'answered' | 'taken' }>;
+  pauseRun(i: By & { runId: string; stepId: string; passed: string[]; workflowName?: string }): Promise<{ outcome: 'paused' | 'completed' | 'canceled' | 'suspended' | 'taken' }>;
+  completeRun(i: By & { runId: string; workflowName?: string }): Promise<boolean>;
+  failRun(i: { runId: string; error: unknown; failedSteps?: readonly FailedStep[] }): Promise<string>;
   cancelRun(i: { runId: string; reason?: unknown }): Promise<boolean>;
   readStatus(i: { runId: string }): Promise<StoredRunStatus | undefined>;
   listRuns(i: { status?: string }): Promise<{ items: StoredRunStatus[] }>;
@@ -83,7 +93,10 @@ interface WorkflowDomain {
 }
 interface WorkflowStore {
   readonly workflow: WorkflowDomain;
-  readonly cancel: { readCancelFlag(i: { runId: string }): Promise<{ at: number; reason?: unknown } | undefined> };
+  /** The calls of this process that work on a run: a failure ends it only when the last of them leaves (@gnldev/durable's rule). */
+  readonly calls: { stepFailed(i: { runId: string; stepId: string; error: unknown; working: readonly string[]; inDoubt?: true }): Promise<void>; enter(i: { journal: unknown; runId: string; answers?: Record<string, unknown> }): Promise<By & { fail(error: unknown, failedSteps?: readonly FailedStep[]): Promise<boolean | 'taken'>; within<T>(work: () => Promise<T>): Promise<T>; takenOver(cause?: unknown): Error; leave(written: boolean): Promise<void> }>;
+    insideStep<T>(i: { journal: unknown; runId: string }, work: () => Promise<T>): Promise<T>; release(i: { journal: unknown; runId: string }): Promise<boolean>; working(i: { journal: unknown; runId: string }): Promise<boolean> };
+  readonly cancel: { cancelRun(i: { runId: string; reason?: unknown; working: true }): Promise<{ outcome: string }>; readCancelFlag(i: { runId: string }): Promise<{ at: number; reason?: unknown } | undefined> };
 }
 
 /**
@@ -95,7 +108,7 @@ function storeOf(given: unknown, where: string): WorkflowStore {
   const ops = (port as Record<symbol, unknown>)[STORE_OPS];
   if (typeof ops !== 'function') throw portRefusal(where);
   const domain = ops as (d: string) => unknown;
-  return { workflow: domain('workflow') as WorkflowDomain, cancel: domain('cancel') as WorkflowStore['cancel'] };
+  return { workflow: domain('workflow') as WorkflowDomain, cancel: domain('cancel') as WorkflowStore['cancel'], calls: domain('calls') as WorkflowStore['calls'] };
 }
 
 /** A workflow step's STORED KEY: `wf:<keyPrefix><step id>`. */
@@ -124,8 +137,8 @@ type WorkflowRunPlace = { runId: string; threadId?: string; parentRunId?: string
 
 /**
  * What the engine's own workflow knew about a run when a call began, from a read it makes anyway (K-7b B86/B89):
- * `'canceled'` — the run's cancel flag was already there at the first step boundary; `'open'` — nothing more is
- * certain. Told to the run's entry after the call (`WorkflowRunLease.ended`, `WorkflowEntryCtx.inputCompared`).
+ * `'canceled'` — the run's cancel flag was there at the first step boundary (the cancel landed after the call's entry,
+ * which refuses a run canceled before it), so no step ran; `'open'` — nothing more is certain. Told to the run's entry after the call (`WorkflowRunLease.ended`, `WorkflowEntryCtx.inputCompared`).
  */
 export type WorkflowKnownBefore = 'canceled' | 'open';
 
@@ -138,7 +151,7 @@ export type WorkflowEntryCtx = Omit<StepCtx, 'identity'> & {
    * after the attempt, what was known when the call began (`ended`). Taken off the context before any step
    * sees it, so a step that spreads its context into another run carries none of it. @internal
    */
-  inputCompared?: { ended(known: WorkflowKnownBefore): void };
+  inputCompared?: { ended(known: WorkflowKnownBefore): void; /** The steps that failed with the error the call then throws: this caller ends the run. */ failed?(steps: readonly FailedStep[]): void };
 };
 
 export interface StepCtx {
@@ -168,7 +181,7 @@ export interface StepCtx {
    */
   resumeData?<T = unknown>(waitId: string): Promise<T | undefined>;
   /**
-   * This step's own journal key (`<runId>:wf:<keyPrefix><stepId>`) — ENGINE-INJECTED by `runStep`
+   * This step's own journal key (`<runId>:wf:<keyPrefix><stepId>`) — ENGINE-INJECTED by `endStep`
    * before every step run, so inside a step's `run()` it is always present (optional only because
    * the ctx object callers construct doesn't carry it). Single source of truth with the record key.
    * Carry it to external APIs (e.g. as a Stripe-style Idempotency-Key header) and the journal's
@@ -197,7 +210,15 @@ export interface StepCtx {
  */
 export interface WorkflowRunLease {
   live(): Promise<void>;
-  settle(): Promise<void>;
+  /** `written`: this attempt wrote the run's ending, wait or pause (which also ended its hold on the run). */
+  settle(written?: boolean): Promise<void>;
+  /** Records the run's failure, thrown by this attempt, unless another call works on the run (its last call to leave does); whether it did (`taken`: another call has the run). */
+  fail?(error: unknown, failedSteps?: readonly FailedStep[]): Promise<boolean | 'taken' | void>;
+  /** Runs the attempt as part of the call that executes the run: a second call meanwhile is refused as busy. */
+  within?<T>(work: () => Promise<T>): Promise<T>;
+  /** The call this attempt is, said with the run's own writes, and what it throws once another call has taken the run over. */
+  readonly by?: { readonly holdId: string };
+  takenOver?(cause?: unknown): Error;
   /** Told after the call what was known when it began (structurally @gnldev/durable's `RunLease.ended`); never throws. */
   ended?(known: WorkflowKnownBefore): void;
 }
@@ -207,16 +228,30 @@ export interface WorkflowRunLease {
  * (its owner, the run-id gate, the erasure lease); any other object that carries the link births the run on the store
  * (a birth record of kind `workflow` for the caller's identity; a run that exists is entered as it is).
  */
-async function beginRunOn(journal: JournalLike, runId: string, ctx: { identity?: WorkflowRunIdentity; from?: string; input?: unknown; resuming?: boolean }): Promise<WorkflowRunLease | undefined> {
+async function beginRunOn(journal: JournalLike, runId: string, ctx: { identity?: WorkflowRunIdentity; from?: string; input?: unknown; resuming?: boolean; nested?: boolean; answers?: Record<string, unknown> }): Promise<WorkflowRunLease | undefined> {
   const begin = (journal as { beginRun?: unknown }).beginRun;
-  if (typeof begin === 'function') return ((await begin.call(journal, runId, ctx)) as WorkflowRunLease | void) ?? undefined;
+  if (typeof begin === 'function') {
+    try {
+      return ((await begin.call(journal, runId, ctx)) as WorkflowRunLease | void) ?? undefined;
+    } catch (e) {
+      // The entry's refusal of a canceled run, as this package's own error: what `run()` throws for every cancel.
+      const x = e as { name?: unknown; runId?: unknown; reason?: unknown } | null;
+      if (x?.name === 'RunCanceledError' && x.runId === runId) throw new RunCanceledError(runId, x.reason);
+      throw e;
+    }
+  }
   const st = storeOf(journal, 'a workflow run');
   const id = ctx.identity;
   const caller = id?.kind === 'user' ? { kind: 'user', id: id.id, ...(id.orgId !== undefined ? { orgId: id.orgId } : {}) }
     : id?.kind === 'staff' ? { kind: 'staff', ...(id.orgId !== undefined ? { orgId: id.orgId } : {}) } : { kind: 'unknown' };
   const a = await st.workflow.beginRun({ runId, caller });
+  // A run canceled before this call is not run: a nested workflow (`nested`) is part of a run already accepted, whose own
+  // boundaries answer for the cancel.
+  if (a.outcome === 'canceled' && ctx.nested !== true) throw new RunCanceledError(runId, a.reason);
   if (a.outcome === 'lost') throw new Error(`@gnldev/workflow: run '${runId.slice(0, 80)}' was begun by another caller at the same moment; nothing was written.`);
-  return undefined;
+  if (ctx.nested === true) return undefined;
+  const call = await st.calls.enter({ journal, runId, ...(ctx.answers ? { answers: ctx.answers } : {}) });
+  return { live: async () => {}, fail: call.fail, within: call.within, takenOver: call.takenOver, ...(call.by ? { by: call.by } : {}), settle: (written) => call.leave(written === true) };
 }
 
 /**
@@ -227,27 +262,30 @@ async function beginRunOn(journal: JournalLike, runId: string, ctx: { identity?:
 const entryInput = (entry: WorkflowEntryCtx, input: unknown): { input?: unknown } =>
   entry.keyPrefix !== undefined || entry.inputCompared !== undefined ? {} : { input };
 
+/** What an attempt learned of its run: what was known at its first boundary, and whether it wrote the run's ending, wait or pause. */
+interface AttemptSeen { known: WorkflowKnownBefore; written: boolean; failed?: { readonly error: unknown; readonly steps: readonly FailedStep[] } }
+
 /**
  * An attempt under its lease: settled after its last write, whichever way it ends — a deletion meanwhile wins over
  * the outcome. When it has settled, the lease's `ended` and the caller's (`inputCompared`) are told what was known
  * when the call began (they only word a warning with it, and never throw into the run).
  */
-async function underLease<T>(lease: WorkflowRunLease | undefined, entry: WorkflowEntryCtx, attempt: () => Promise<T>, known: () => WorkflowKnownBefore = () => 'open'): Promise<T> {
+async function underLease<T>(lease: WorkflowRunLease | undefined, entry: WorkflowEntryCtx, attempt: () => Promise<T>, seen: AttemptSeen): Promise<T> {
   const tell = () => {
-    const k = known();
+    const k = seen.known;
     try { lease?.ended?.(k); } catch { /* advice only */ }
     try { entry.inputCompared?.ended(k); } catch { /* advice only */ }
   };
   let out: T;
   try {
-    out = await attempt();
+    out = await (lease?.within ? lease.within(attempt) : attempt());
   } catch (e) {
     tell();
-    if (lease) await lease.settle();
+    if (lease) await lease.settle(seen.written);
     throw e;
   }
   tell();
-  if (lease) await lease.settle();
+  if (lease) await lease.settle(seen.written);
   return out;
 }
 
@@ -260,6 +298,20 @@ export class RunNotFoundError extends Error {
   constructor(readonly runId: string) {
     super(`@gnldev/workflow: run '${runId.slice(0, 80)}' does not exist — this operation continues a run and does not begin one.`);
     this.name = 'RunNotFoundError';
+  }
+}
+
+/**
+ * Thrown by `run()` — the door that returns the bare output — for a canceled run: at the first step boundary that finds
+ * the run's cancel flag, before that step runs (a canceled run never runs another step, and is never started or resumed
+ * again). Same name, code and fields as @gnldev/durable's, so a door answers both alike. `runResumable` answers the same
+ * cancel with its `{ status: 'canceled' }` result instead.
+ */
+export class RunCanceledError extends Error {
+  readonly code = 'run_canceled' as const;
+  constructor(readonly runId: string, readonly reason?: unknown) {
+    super(`run '${runId.slice(0, 80)}' was canceled${reason !== undefined ? ` (${typeof reason === 'string' ? reason : JSON.stringify(reason)})` : ''} — a canceled run never resumes; fork the completed prefix into a new runId (forkWorkflowRun) to continue the work`);
+    this.name = 'RunCanceledError';
   }
 }
 
@@ -279,7 +331,8 @@ function withIdentity(entry: WorkflowEntryCtx): StepCtx {
 /**
  * Whether the entry's caller writes the run's ending itself: the door (@gnldev/durable's `runWorkflow`, the one caller
  * that compares the input, `inputCompared`) ends the run it runs with its own ending package (`completeRunOnStore`,
- * `failRunOnStore`), so the workflow writes the status only and no second ending.
+ * `failRunOnStore`), which writes the run's status with it, in one transaction: the workflow writes neither. A cancel that
+ * lands before that ending is found by it.
  */
 const callerEnds = (entry: WorkflowEntryCtx): boolean => entry.inputCompared !== undefined;
 
@@ -288,11 +341,46 @@ const callerEnds = (entry: WorkflowEntryCtx): boolean => entry.inputCompared !==
  * the run's failure (the rule every run kind ends by), and nothing for any other (a cancel, an erasure, a refusal). A
  * workflow nested under another run's id (`keyPrefix`) is a step of that run, not its ending; an attempt whose right to
  * run was revoked leaves the run to whoever holds it now; a run whose caller ends it (`callerEnds`) is ended there. The
- * attempt's own error is what the caller gets, whatever the write answers.
+ * attempt's own error is what the caller gets, whatever the write answers; but one whose run another call took over is told that.
  */
-async function failedOn(entry: WorkflowEntryCtx, e: unknown): Promise<void> {
-  if (entry.keyPrefix !== undefined || callerEnds(entry) || (e as { name?: unknown } | null)?.name === 'ExecutionRevokedError') return;
-  try { await storeOf(entry.journal, 'a workflow run').workflow.failRun({ runId: entry.runId, error: e }); } catch { /* the attempt's own error stands */ }
+async function failedOn(entry: WorkflowEntryCtx, e: unknown, lease: WorkflowRunLease | undefined, seen: AttemptSeen): Promise<unknown> {
+  if (entry.keyPrefix !== undefined || callerEnds(entry) || (e as { name?: unknown } | null)?.name === 'ExecutionRevokedError') return e;
+  try {
+    const steps = failedStepsIn(seen, e);
+    if (lease?.fail) {
+      const wrote = await lease.fail(e, steps);
+      if (wrote === 'taken' && lease.takenOver) return lease.takenOver(e);
+      if (wrote === true) seen.written = true;
+    }
+    else await storeOf(entry.journal, 'a workflow run').workflow.failRun({ runId: entry.runId, error: e, ...(steps ? { failedSteps: steps } : {}) });
+  } catch { /* the attempt's own error stands */ }
+  return e;
+}
+/** The steps that failed with the error this attempt ends with. */
+const failedStepsIn = (seen: AttemptSeen, e: unknown): readonly FailedStep[] | undefined => (seen.failed && seen.failed.error === e ? seen.failed.steps : undefined);
+/** The error a call of the run throws, as it leaves the engine: which steps failed goes with it, to the caller that ends the run too. */
+function leaving(entry: WorkflowEntryCtx, e: unknown, seen: AttemptSeen): unknown {
+  const steps = failedStepsIn(seen, e);
+  if (steps) try { entry.inputCompared?.failed?.(steps); } catch { /* the error stands */ }
+  return tellFailed(e, entry.runId, steps);
+}
+
+/**
+ * The run's ending after its last step, as the store wrote it: `completeRun` answers false both for a canceled run (a
+ * cancel that landed during the last step: the store writes the status `canceled` there, no next step) and for a run
+ * that is not a workflow run's row; the status tells them apart. Canceled: what the door says, the status's own words
+ * (its step, absent at this boundary, and its reason — the run's `cancel_reason`, `"signal"` when it has none, as at
+ * every boundary). Completed, or the store could not answer (best-effort, as the write): undefined.
+ */
+async function endingAfterLastStep(st: WorkflowStore, runId: string, seen: AttemptSeen, write: () => Promise<boolean>): Promise<{ stepId?: string; reason: unknown } | undefined> {
+  let done: boolean;
+  try { done = await write(); } catch { return undefined; /* the run's own result stands */ }
+  if (done) { seen.written = true; return undefined; }
+  let s: StoredRunStatus | undefined;
+  try { s = await st.workflow.readStatus({ runId }); } catch { return undefined; }
+  if (s?.status !== 'canceled') return undefined;
+  seen.written = true;
+  return { ...(s.stepId !== undefined ? { stepId: s.stepId } : {}), reason: s.reason ?? 'signal' };
 }
 
 /** An abort reason that ends an execution's right to run without canceling the run (@gnldev/durable execution-grant.ts, read by name). */
@@ -317,9 +405,11 @@ export interface Step<I = any, O = any> {
  *   Claim absent            → never started, run normally.
  *   Output present          → completed, replay (unchanged).
  *   Claim live (< ttl)      → another worker / a very recent attempt is in flight → StepRetryBlockedError.
- *   Claim stale or `failed` → THE CRASH WINDOW: the effect may or may not have fired. `recover` is
- *     Asked first ("check the external system — did it land?"); without `recover`, the engine refuses
- *     To guess (StepRetryBlockedError with state 'unresolved') instead of silently double-firing.
+ *   The body THREW, or the claim is stale (the process died) → IN DOUBT: the effect may or may not have happened. In order:
+ *     the body threw `StepDidNotRunError` → an ordinary failure; `recover` is asked: done → that is the step's output, not
+ *     done → an ordinary failure, or the body runs; no `recover`, or it threw or answered nonsense → the engine never
+ *     guesses: THE RUN WAITS for a person's answer (`suspended`, waitId `outcome:<stepKey>`, reason kind `outcome`), given by
+ *     `resolveWorkflowStep`. No attempt of a `retry` is spent on it and no fallback stands in for it.
  * A step WITHOUT `sideEffect` keeps today's path byte-for-byte (no claim key is ever written).
  */
 export interface StepDurability<I = any, O = any> {
@@ -335,9 +425,10 @@ export interface StepDurability<I = any, O = any> {
   recover?(input: I, opts: { idempotencyKey: string }): Promise<{ done: true; output: O } | { done: false }>;
   /**
    * How long a claim with no output record is presumed IN-FLIGHT before a resume treats it as a
-   * crash (default 60s). Calibrate ABOVE the step's real worst-case duration: a too-short TTL lets a
-   * resume adopt a step that is still running on another worker (double side effect — the exact thing
-   * this exists to prevent); a too-long one only delays recovery after a genuine crash.
+   * crash (default 60s). It is renewed every third of that while the body runs, so a body may last longer than it: what it
+   * bounds is how long the engine waits after the process died before it asks what happened. It must be longer than the
+   * longest time the process can be stopped (a blocked event loop, a frozen machine): a claim not renewed for that long
+   * reads as a crash.
    */
   claimTtlMs?: number;
 }
@@ -345,32 +436,41 @@ export interface StepDurability<I = any, O = any> {
 const DEFAULT_CLAIM_TTL_MS = 60_000;
 
 /**
- * FAZ-1 — a side-effect step's resume was refused. Two states:
- * 'in-flight': a live claim exists (another worker, or an attempt younger than claimTtlMs) — retry
- *   After the TTL; the block clears on its own.
- * 'unresolved': the previous attempt died inside the crash window (stale claim / stamped `failed`)
- *   And the step has no `recover` — the engine will not guess whether the effect fired. Provide
- *   `recover()` on the step, or resolve it by hand after checking the external system:
- *   `resolveWorkflowStep(journal, err.detail, { kind: 'landed', output })` when the effect landed (the resume
- *   replays that output), `resolveWorkflowStep(journal, err.detail, { kind: 'never-fired' })` when it did not
- *   (the resume adopts the claim and runs the step again).
- * `detail.key` is the step's idempotency key (`<runId>:wf:<keyPrefix><stepId>`); `detail.runId`, `detail.stepId` and
- * `detail.stepKey` (the step's stored key, `wf:<keyPrefix><stepId>`) name the step to resolve.
+ * A step of the run is HELD by another live attempt: its side-effect claim is younger than its life (an attempt whose process
+ * died a moment ago looks the same until then). Nothing ran and nothing was written; it clears by itself, so call the run
+ * again after `claimTtlMs - ageMs`. It says nothing about the run, which is not failed by it.
+ * `detail.key` is the step's idempotency key (`<runId>:wf:<keyPrefix><stepId>`); `detail.stepKey` its stored key.
  */
 export class StepRetryBlockedError extends Error {
   constructor(
     stepId: string,
-    public readonly detail: { key: string; runId: string; stepId: string; stepKey: string; state: 'in-flight' | 'unresolved'; ageMs?: number; claimTtlMs?: number },
+    public readonly detail: { key: string; runId: string; stepId: string; stepKey: string; state: 'in-flight'; ageMs?: number; claimTtlMs?: number },
   ) {
-    super(
-      detail.state === 'in-flight'
-        ? `@gnldev/workflow: step '${stepId}' has a live side-effect claim (age ${detail.ageMs ?? '?'}ms < ttl ${detail.claimTtlMs ?? '?'}ms) — another worker may be running it; retry after the TTL.`
-        : `@gnldev/workflow: step '${stepId}' died inside the side-effect crash window — the effect may have fired. Provide 'recover()' on the step, or verify the external system and resolve it with resolveWorkflowStep(journal, error.detail, verdict).`,
-    );
+    super(`@gnldev/workflow: step '${stepId}' has a live side-effect claim (age ${detail.ageMs ?? '?'}ms < ttl ${detail.claimTtlMs ?? '?'}ms) — another worker may be running it; retry after the TTL.`);
     this.name = 'StepRetryBlockedError';
   }
 }
 
+/**
+ * Thrown BY A STEP that knows its effect did not happen: the connection was refused, the input was rejected before anything was
+ * sent. A `sideEffect` step that throws it has failed like any other step, instead of leaving a question: `retry` may run it
+ * again, a fallback may stand in for it. Throw it only when nothing of the step's effect can have happened. Read off the error
+ * the step throws itself, never off its `cause`; a tool's `ToolDidNotRunError` says it about the tool, not about the step. It speaks
+ * for the step that MAKES it, so make it where you throw it: one that comes out of another run the step called is that run's word.
+ */
+export class StepDidNotRunError extends Error {
+  constructor(message = 'the step did nothing', opts?: { cause?: unknown }) {
+    super(message, opts?.cause === undefined ? undefined : { cause: opts.cause });
+    this.name = 'StepDidNotRunError';
+    const body = bodies().getStore();
+    if (body !== undefined) Object.defineProperty(this, MADE_IN, { value: body, enumerable: false });
+  }
+}
+
+/**
+ * A step. AN UNMARKED STEP MAY RUN MORE THAN ONCE (a crash inside it, a new start of a failed run): mark one that sends, charges or
+ * writes somewhere else with `{ sideEffect: true }`, and give it a `recover()` (`StepDurability`).
+ */
 export function step<I = any, O = any>(
   id: string,
   run: (input: I, ctx: StepCtx) => Promise<O>,
@@ -425,8 +525,7 @@ export function isVoidStepRecord(v: unknown): boolean {
 }
 
 /** A step's completion, told apart from its value: `undefined` = no output recorded; `{ output }` = completed. */
-async function readStepRecord(st: WorkflowStore, ref: StepRef): Promise<{ output: unknown } | undefined> {
-  const row = await st.workflow.readStep(ref);
+function recordOf(row: StepRow | undefined): { output: unknown } | undefined {
   return row?.output ? { output: fromStepRecord(row.output.value) } : undefined;
 }
 
@@ -438,18 +537,19 @@ async function readStepRecord(st: WorkflowStore, ref: StepRef): Promise<{ output
  * `undefined` for a step that completed with `undefined`).
  */
 export async function readWorkflowStepOutput(journal: JournalLike, runId: string, stepKey: string): Promise<{ output: unknown } | undefined> {
-  return readStepRecord(storeOf(journal, 'readWorkflowStepOutput'), { runId, stepKey });
+  return recordOf(await storeOf(journal, 'readWorkflowStepOutput').workflow.readStep({ runId, stepKey }));
 }
 
 /** The developer's verdict on a step blocked `unresolved`: the effect landed (with its output), or it never fired. */
 export type StepVerdict = { kind: 'landed'; output: unknown } | { kind: 'never-fired' };
 
 /**
- * THE HAND EXIT of a side-effect step blocked `unresolved` (`StepRetryBlockedError`): after checking the external
- * system, record what happened. `{ kind: 'landed', output }`: the output is recorded as the step's, and the resume
- * replays it; `{ kind: 'never-fired' }`: the claim is released, and the resume adopts it and runs the step again.
- * Takes the error's `detail` (its `runId` and `stepKey`; `claimTtlMs` when it carries one). `true` when the verdict was
- * written; `false`, writing nothing, when the step is not unresolved (it completed, is in flight, or does not exist).
+ * THE ANSWER to a side-effect step in doubt (a run suspended with reason kind `outcome`, whose `stepKey` names it): after
+ * checking the external system, record what happened. `{ kind: 'landed', output }`: the output is recorded as the step's, and
+ * the next step reads it, so it must be given (`null` for a step that returns nothing). `{ kind: 'never-fired' }`: the claim is
+ * released, the step's `retry` attempts start over, and the step runs again. Then call the run again to go on; a run that has
+ * failed keeps the answer for its next start, and one still at work finds it itself. `true` when the verdict was written; `false`,
+ * writing nothing, when the step is not in doubt (it completed, its body may still run, or it does not exist).
  */
 export async function resolveWorkflowStep(
   journal: JournalLike,
@@ -457,6 +557,9 @@ export async function resolveWorkflowStep(
   verdict: StepVerdict,
 ): Promise<boolean> {
   refuseUnknownNames('resolveWorkflowStep', detail, RESOLVE_STEP_DETAIL_NAMES);
+  if (verdict.kind === 'landed' && verdict.output === undefined) {
+    throw new TypeError(`@gnldev/workflow: resolveWorkflowStep('${detail.stepKey}'): { kind: 'landed' } needs the step's output, which the next step reads. Pass \`output: null\` if it returns nothing.`);
+  }
   const st = storeOf(journal, 'resolveWorkflowStep');
   return st.workflow.resolveStep({
     runId: detail.runId, stepKey: detail.stepKey, claimTtlMs: detail.claimTtlMs ?? DEFAULT_CLAIM_TTL_MS,
@@ -475,18 +578,289 @@ async function recordStepOutput(st: WorkflowStore, ref: StepRef, out: unknown): 
   throw new RunNotFoundError(ref.runId);
 }
 
+// ── How a body ended, as a VALUE ────────────────────────────────────────────────────────────────
+
+/**
+ * HOW A STEP, OR ITS BODY, ENDED. The engine passes it on as a value, never as a mark on the error or a table keyed by it: two
+ * steps, or two runs, may throw one and the same object (`signal.reason`, a module constant), and what was learned of one of
+ * them read as the other's (a payment nobody knew the end of was run again). A caller's error is never written to.
+ */
+type Ended<O = any> = { readonly output: O } | Threw;
+interface Threw {
+  readonly error: unknown;
+  /** The steps that failed with it, in written order (absent: the step that carries this answer is the one). */
+  readonly steps?: readonly FailedStep[];
+  /**
+   * What is known of the effect of THIS attempt of THIS body, for the side-effect claim directly around it: it did not happen
+   * (the step said so, or `recover()`), or `recover()` was asked and failed. Absent: nothing is known.
+   */
+  readonly effect?: 'did-not-happen' | { readonly recoverFailed: { readonly error: unknown } };
+  /** It waits, to be run again: the body threw it so (`suspendWorkflow`), or a step of this run inside it waits. Not a wait of ANOTHER run it met on its way. */
+  readonly waits?: true;
+}
+
+/** The bodies the engine makes itself (`parallel`, `retry`, `asStep`, ...): asked for how they ended, where a caller's `run` only throws. */
+const OWN_BODIES = new WeakMap<Function, (input: any, ctx: StepCtx) => Promise<Ended>>();
+function ownBody<I, O>(end: (input: I, ctx: StepCtx) => Promise<Ended<O>>): (input: I, ctx: StepCtx) => Promise<O> {
+  const run = async (input: I, ctx: StepCtx): Promise<O> => {
+    const r = await bodies().run({}, () => end(input, ctx)); // called by a body: what the engine runs here is not that body
+    if ('output' in r) return r.output;
+    throw tellFailed(r.error, ctx.runId, r.steps);
+  };
+  OWN_BODIES.set(run, end);
+  return run;
+}
+
+/** The call that executes the run, for its steps: on the context under a symbol of the engine's own, so a nested workflow's steps have it too. */
+interface CallHere { readonly runId: string; readonly by: By; takenOver(cause?: unknown): Error }
+const CALL = Symbol('@gnldev/workflow.call');
+/** (A context a step spread into ANOTHER run carries the call of this one: not that run's.) */
+function callOf(ctx: StepCtx): CallHere | undefined {
+  const c = (ctx as unknown as Record<symbol, CallHere | undefined>)[CALL];
+  return c?.runId === ctx.runId ? c : undefined;
+}
+
+/** What one attempt of one caller-written body met: the errors of the workflow steps and runs it started itself. */
+interface BodyScope { readonly met?: Map<unknown, { readonly runId: string; readonly steps?: readonly FailedStep[] }> }
+/**
+ * The body at work: ONE context with @gnldev/durable's tools (its body-scope.ts says what for), reached by its registered symbol, so a tool
+ * inside a step and a step inside a tool each have their own.
+ */
+/** Made when it is first asked for: loading this file changes nothing. */
+const bodies = (): AsyncLocalStorage<BodyScope> => ((globalThis as unknown as Record<symbol, AsyncLocalStorage<BodyScope> | undefined>)[Symbol.for('@gnldev/durable.bodies')] ??= new AsyncLocalStorage<BodyScope>());
+/** The body an error of this package's own kind was made in. */
+const MADE_IN = Symbol.for('@gnldev/durable.madeIn');
+
+/** The steps a workflow call's error stands for, for `failedStepsOf`: written beside the error, as it leaves the engine. */
+const TOLD_FAILED = new WeakMap<object, readonly FailedStep[]>();
+/** An error leaves the engine for code it did not write: the caller may ask which steps failed, and the body that made the call knows where it came from. */
+function tellFailed(error: unknown, runId: string, steps: readonly FailedStep[] | undefined): unknown {
+  if (typeof error === 'object' && error !== null) { if (steps) TOLD_FAILED.set(error, steps); else TOLD_FAILED.delete(error); }
+  bodies().getStore()?.met?.set(error, { runId, ...(steps ? { steps } : {}) });
+  return error;
+}
+
+/** An error whose own fields cannot be read (a getter that throws) stands for what reading it threw: everything after reads it. */
+function legible(error: unknown): unknown {
+  try {
+    const x = error as { name?: unknown; message?: unknown; cause?: unknown; detail?: unknown } | null | undefined;
+    void x?.name; void x?.detail; void x?.cause; void String(x?.message ?? error); void (error instanceof Error);
+    return error;
+  } catch (thrown) {
+    try { void String((thrown as Error).message); return thrown; } catch { return new Error('@gnldev/workflow: a step threw a value that cannot be read.'); }
+  }
+}
+
+/**
+ * ONE ATTEMPT OF A STEP'S BODY. `waits`, and that the step says it did nothing, are read off what the body itself threw: a wait or a
+ * `StepDidNotRunError` that came to it out of another step or run it had started speaks for that one, not for this body.
+ */
+async function endBody(s: Step, input: any, ctx: StepCtx): Promise<Ended> {
+  const own = OWN_BODIES.get(s.run);
+  if (own) { try { return await own(input, ctx); } catch (error) { return { error: legible(error) }; } }
+  const met = new Map<unknown, { readonly runId: string; readonly steps?: readonly FailedStep[] }>();
+  const scope: BodyScope = { met };
+  let stopped: { readonly error: unknown } | undefined;
+  try {
+    // A call the body makes on its own run is refused while it is at work; a timer it leaves behind is a caller like any other.
+    const { calls } = storeOf(ctx.journal, 'a workflow step');
+    return { output: await bodies().run(scope, () => calls.insideStep({ journal: ctx.journal, runId: ctx.runId }, async () => {
+      // THE RUN'S OWN SIGNAL IS READ LAST, with nothing awaited between it and the body: every body of every step starts here.
+      const e = abortedAs(ctx);
+      if (e !== undefined) { stopped = { error: e }; throw e; }
+      return s.run(input, ctx);
+    })) };
+  } catch (thrown) {
+    if (stopped) return { error: stopped.error, effect: 'did-not-happen' };
+    const error = legible(thrown);
+    const from = met.get(error);
+    const steps = from?.runId === ctx.runId ? from.steps : undefined;
+    if (error instanceof WorkflowSuspended) return { error, ...(from === undefined || from.runId === ctx.runId ? { waits: true } : {}) };
+    return { error, ...(steps ? { steps } : {}), ...(didNotRun(error, scope) ? { effect: 'did-not-happen' } : {}) };
+  }
+}
+
 // Runs a step exactly-once: if its output is recorded, returns it (replay); otherwise runs it and records it
-// first-wins.
-async function runStep(s: Step, input: any, ctx: StepCtx): Promise<any> {
-  const st = storeOf(ctx.journal, 'a workflow step');
-  const ref: StepRef = { runId: ctx.runId, stepKey: stepKeyOf(ctx.keyPrefix, s.id) };
-  const cached = await readStepRecord(st, ref);
-  if (cached) return cached.output;
-  // FAZ-1: the step's key, under its run, doubles as its idempotencyKey — injected into ctx so the step body can hand
-  // it to external APIs (see StepCtx.idempotencyKey).
-  const ctx2: StepCtx = { ...ctx, idempotencyKey: `${ctx.runId}:${ref.stepKey}` };
-  if (s.durability?.sideEffect) return runSideEffectStep(st, s, s.durability, input, ctx2, ref);
-  return recordStepOutput(st, ref, await runStepBody(s, input, ctx2));
+// first-wins. How it ended is the answer: it throws nothing.
+// `shownId`: the id the workflow's author gave a parallel leg or a branch arm, whose record's id is scoped; its failure is named by it.
+async function endStep(s: Step & { shownId?: string }, input: any, ctx: StepCtx): Promise<Ended> {
+  let begun = false;
+  let r: Threw;
+  const stepKey = stepKeyOf(ctx.keyPrefix, s.id);
+  try {
+    const st = storeOf(ctx.journal, 'a workflow step');
+    const ref: StepRef = { runId: ctx.runId, stepKey };
+    const call = callOf(ctx);
+    const at = await st.workflow.enterStep({ ...ref, ...call?.by });
+    const cached = recordOf(at.step);
+    if (cached) return cached;
+    // A CANCEL REACHES EVERY STEP: a parallel leg, a nested workflow's step, a loop round, a foreach item, a fallback. One read
+    // tells the row and the cancel, so it costs a healthy step nothing.
+    if (at.canceled) throw new RunCanceledError(ctx.runId, at.canceled.reason ?? 'signal');
+    if (at.taken && call) throw call.takenOver(); // another call has the run: no further body starts here
+    stopWhenAborted(ctx);
+    begun = true;
+    // FAZ-1: the step's key, under its run, doubles as its idempotencyKey — injected into ctx so the step body can hand
+    // it to external APIs (see StepCtx.idempotencyKey).
+    const ctx2: StepCtx = { ...ctx, idempotencyKey: `${ctx.runId}:${ref.stepKey}` };
+    if (s.durability?.sideEffect) {
+      const x = await endSideEffectStep(st, s, s.durability, input, ctx2, ref);
+      if ('output' in x) return x;
+      r = x;
+    } else {
+      const x = await endBody(s, input, ctx2);
+      if ('output' in x) return { output: await recordStepOutput(st, ref, x.output) };
+      r = { ...x, error: outcomeWaitOf(x.error, s.id) ?? x.error };
+    }
+  } catch (error) { r = { error: legible(error) }; }
+  // (What is known of the effect was for the step's own claim, and ends with it.)
+  const steps = begun && endingOf(r.error, ctx.runId) === 'failed' ? r.steps ?? [failedStep(r.error, stepKey, s.shownId ?? s.id)] : undefined;
+  return { error: r.error, ...(steps ? { steps } : {}), ...(r.error instanceof WorkflowSuspended ? { waits: true as const } : {}) };
+}
+
+/** The signals `runResumable` was given: the ones the engine itself obeys (a signal a caller only put on its context is its steps' business). */
+const ENGINE_SIGNALS = new WeakSet<AbortSignal>();
+/** Stops before a new body when the run's own signal is aborted: a cancel, or this attempt's right to run ended. */
+function stopWhenAborted(ctx: StepCtx): void {
+  const e = abortedAs(ctx);
+  if (e !== undefined) throw e;
+}
+function abortedAs(ctx: StepCtx): unknown {
+  const signal = ctx.signal;
+  if (!signal?.aborted || !ENGINE_SIGNALS.has(signal)) return undefined;
+  return revokedNotCanceled(signal.reason) ? signal.reason : new RunCanceledError(ctx.runId, 'signal');
+}
+
+// ── How a step ended, and the ONE verdict of steps that ran together ────────────────────────────
+
+/** One step that failed: its id as the workflow names it, its stored key, and its error. */
+export interface FailedStep { readonly stepId: string; readonly stepKey: string; readonly name?: string; readonly message: string }
+
+/** More than a record keeps (2000 characters): the store masks the text before it cuts it, and a secret cut here would not be known for one. */
+const STEP_MESSAGE_MAX = 20_000;
+function failedStep(e: unknown, stepKey: string, stepId: string): FailedStep {
+  const name = (e as { name?: unknown } | null | undefined)?.name;
+  return { stepId, stepKey, ...(typeof name === 'string' ? { name } : {}), message: String((e as { message?: unknown } | null | undefined)?.message ?? e).slice(0, STEP_MESSAGE_MAX) };
+}
+
+/**
+ * Every step that failed, off the error a workflow call threw: one, or, when steps of a `parallel` failed together, all of
+ * them in the order the workflow writes them (the error thrown is the first one's own). The run's status keeps the same
+ * list (`WorkflowRunStatus.failedSteps`). Empty for an error no step threw. One error object that several calls threw answers for
+ * the last of them; each run's own status does not mix them.
+ */
+export function failedStepsOf(error: unknown): readonly FailedStep[] {
+  return (typeof error === 'object' && error !== null ? TOLD_FAILED.get(error) : undefined) ?? [];
+}
+
+/** How a step's error ends its run, in the order a verdict is taken: the first of these that any step ended with is the run's. */
+const ENDINGS = ['no-right', 'canceled', 'held', 'failed', 'waits'] as const;
+type StepEnding = (typeof ENDINGS)[number];
+/** Errors that say this attempt may write nothing about the run (@gnldev/durable's, read by name). */
+const NO_RIGHT = new Set(['ExecutionRevokedError', 'RunErasedError', 'RunDrainedError', 'LivenessUnavailableError']);
+function endingOf(e: unknown, runId: string): StepEnding {
+  if (e instanceof WorkflowSuspended) return 'waits';
+  const x = e as { name?: unknown; runId?: unknown; atLockAcquisition?: unknown; detail?: { state?: unknown; runId?: unknown } } | null | undefined;
+  if (typeof x?.name !== 'string') return 'failed';
+  // Another run's deletion or cancel is this step not having done its work: a failure.
+  if (NO_RIGHT.has(x.name)) return x.runId === undefined || x.runId === runId ? 'no-right' : 'failed';
+  if (x.name === 'RunCanceledError') return x.runId === runId ? 'canceled' : 'failed';
+  if (x.name === 'StepRetryBlockedError' && x.detail?.state === 'in-flight' && x.detail.runId === runId) return 'held';
+  // Another call executes THIS run (it took it over, or was there first): nothing is written over it.
+  if (x.name === 'RunBusyError' && x.runId === runId && x.atLockAcquisition === true) return 'held';
+  return 'failed';
+}
+
+/**
+ * STEPS THAT RUN TOGETHER GIVE ONE VERDICT, WHEN THE LAST OF THEM HAS STOPPED. None is cut off because another ended: each runs
+ * to its own end and its result is kept, so the verdict is the same whatever order they end in, and nothing of the run is
+ * still at work when it is given (a run read `failed` or `suspended` while a step worked was started again beside it, and the
+ * step ran twice). The verdict is the first of `ENDINGS` any of them ended with; within it, the first in written order. Every
+ * failure is told with the error (`failedStepsOf`), and every wait on the one thrown (`WorkflowSuspended.waits`). A failure is
+ * told at once, in the log, while the others still work.
+ */
+async function endTogether<T>(st: WorkflowStore, ctx: StepCtx, legs: readonly { id: string; end(): Promise<Ended<T>> }[]): Promise<Ended<T[]>> {
+  const working = new Set(legs.map((l) => l.id));
+  const ended = await Promise.all(legs.map(async (leg) => {
+    const r = await leg.end();
+    working.delete(leg.id);
+    if ('output' in r) return r;
+    const ending = endingOf(r.error, ctx.runId);
+    if (ending === 'failed' && working.size > 0) await st.calls.stepFailed({ runId: ctx.runId, stepId: leg.id, error: r.error, working: [...working] }).catch(() => undefined);
+    return { ...r, ending };
+  }));
+  const bad = ended.flatMap((x) => ('error' in x ? [x] : []));
+  if (bad.length === 0) return { output: ended.map((x) => (x as { output: T }).output) };
+  const verdict = ENDINGS.find((k) => bad.some((x) => x.ending === k))!;
+  const said = bad.filter((x) => x.ending === verdict);
+  const error = said[0]!.error;
+  if (verdict === 'failed') return { error, steps: said.flatMap((x) => x.steps ?? []) };
+  if (verdict === 'waits' && said.length > 1) {
+    const seen = new Set<string>();
+    const waits = said.flatMap((x) => (x.error as WorkflowSuspended).waits).filter((w) => !seen.has(w.waitId) && seen.add(w.waitId));
+    return { error: new WorkflowSuspended(waits[0]!.waitId, waits[0]!.reason, { waits, cause: said.map((x) => (x.error as { cause?: unknown }).cause).find((c) => c !== undefined) }), waits: true };
+  }
+  return { error, ...(verdict === 'waits' ? { waits: true } : {}) };
+}
+
+/** An interval no timer can hold (Node fires one above 2^31-1 at once) is cut to the longest it can. */
+const LONGEST_TIMER_MS = 2 ** 31 - 1;
+
+/**
+ * THE CLAIM LIVES AS LONG AS ITS BODY: renewed every third of its life while the body runs, so neither another call nor a
+ * person's verdict takes a body that is still at work for one that was cut off. A body shorter than that costs nothing.
+ * `stop` ends it and answers the claim's start as it stands now (what a stamp of this claim must name).
+ */
+function keepClaim(st: WorkflowStore, ref: StepRef, ttlMs: number, mine: unknown): KeptClaim | undefined {
+  if (mine === undefined) return undefined;
+  let held = mine;
+  let asking: Promise<void> | undefined;
+  const timer = setInterval(() => {
+    asking ??= st.workflow.renewStep({ ...ref, mine: held }).then(
+      (at) => { if (at === undefined) clearInterval(timer); else held = at; }, // no longer ours: nothing to keep
+      () => { /* asked again at the next turn; the life has two more thirds */ },
+    ).finally(() => { asking = undefined; });
+  }, Math.min(Math.max(1, Math.floor(ttlMs / 3)), LONGEST_TIMER_MS));
+  (timer as { unref?: () => void }).unref?.();
+  /** Asks with the claim's start as it stands: no renewal moves it meanwhile. */
+  const alone = async <T>(ask: (mine: unknown) => Promise<T>): Promise<T> => {
+    while (asking) await asking;
+    const answer = ask(held);
+    asking = answer.then(() => undefined, () => undefined).finally(() => { asking = undefined; });
+    return answer;
+  };
+  return {
+    alone,
+    enter: (by) => alone(async (now) => {
+      const at = await st.workflow.enterStep({ ...ref, ...by, mine: now });
+      // A CLAIM ITS TIMER DID NOT KEEP (the process was frozen) may be adopted from one moment to the next: renewed before a body
+      // starts under it, or lost. A claim that was kept is younger, and costs nothing here.
+      if (at.canceled || at.taken || at.moved || !at.step || at.step.ageMs < ttlMs / 2) return at;
+      const renewed = await st.workflow.renewStep({ ...ref, mine: now });
+      if (renewed === undefined) return { ...at, moved: true };
+      held = renewed;
+      return at;
+    }),
+    stop: async () => { clearInterval(timer); while (asking) await asking; return held; },
+  };
+}
+interface KeptClaim {
+  alone<T>(ask: (mine: unknown) => Promise<T>): Promise<T>;
+  /** The step's entry once more, while it is claimed: the row, the cancel, the call on the run, and whether the claim is still this one. */
+  enter(by: By | undefined): Promise<StepAt>;
+  /** Ends it, and answers the claim's start as it stands now. */
+  stop(): Promise<unknown>;
+}
+/** The claim a side-effect step's body runs under, by the context made for that one step: `retry` asks for it before each new attempt. */
+const CLAIMS = new WeakMap<StepCtx, KeptClaim>();
+
+/** Why a step's next body may not start, as the error its call ends with; nothing when it may. */
+function refusalOf(ctx: StepCtx, ref: StepRef, stepId: string, why: 'canceled' | 'taken' | 'moved' | undefined, reason?: unknown): unknown {
+  if (why === 'canceled') return new RunCanceledError(ref.runId, reason ?? 'signal');
+  if (why === 'taken') return callOf(ctx)!.takenOver();
+  // The run is still this call's, its claim on the step is not (a person answered for it, or a caller that holds no run took it).
+  if (why === 'moved') return new StepRetryBlockedError(stepId, { key: ctx.idempotencyKey ?? `${ref.runId}:${ref.stepKey}`, runId: ref.runId, stepId, stepKey: ref.stepKey, state: 'in-flight' });
+  return undefined;
 }
 
 function assertRecoverShape(r: unknown, stepId: string): asserts r is { done: true; output: unknown } | { done: false } {
@@ -502,79 +876,153 @@ function assertRecoverShape(r: unknown, stepId: string): asserts r is { done: tr
 // FAZ-1 — the side-effect path: the claim BEFORE the body, so the effect can never fire without a trace. Protocol
 // details on StepDurability's JSDoc; the claim is the step's own row on the store (`running`, its start on the store's
 // clock), and its adoption one compare-and-set on what the claim saw.
-async function runSideEffectStep(
+async function endSideEffectStep(
   st: WorkflowStore,
-  s: Step,
+  s: Step & { shownId?: string },
   d: StepDurability,
   input: any,
   ctx: StepCtx,
   ref: StepRef,
-): Promise<any> {
+): Promise<Ended> {
   if (ctx.strictSideEffects && typeof d.recover !== 'function') {
     // The critical preset's runtime net (K6): build()-time scanning cannot see a parallel leg's or a
-    // nested child's declaration — this point CAN, because every path funnels through runStep.
+    // nested child's declaration — this point CAN, because every path funnels through endStep.
     throw new Error(
       `@gnldev/workflow: strictSideEffects — step '${s.id}' declares sideEffect without recover(); the crash window must be answered (give recover(), or run without the critical policy).`,
     );
   }
   const ttl = d.claimTtlMs ?? DEFAULT_CLAIM_TTL_MS;
   const key = ctx.idempotencyKey ?? `${ref.runId}:${ref.stepKey}`;
-  const blocked = (state: 'in-flight' | 'unresolved', info: { ageMs?: number; claimTtlMs?: number }) =>
-    new StepRetryBlockedError(s.id, { key, runId: ref.runId, stepId: s.id, stepKey: ref.stepKey, state, ...info });
+  const blocked = (info: { ageMs?: number; claimTtlMs?: number }) =>
+    new StepRetryBlockedError(s.id, { key, runId: ref.runId, stepId: s.id, stepKey: ref.stepKey, state: 'in-flight', ...info });
+  /** THE WAIT for a person's answer: did it happen? The step's own error stays the reason's; a `recover()` that failed is told beside it. */
+  const inDoubt = async (threw: { error: unknown } | undefined, recoverFailed?: { error: unknown }): Promise<WorkflowSuspended> => {
+    const waitId = `outcome:${ref.stepKey}`;
+    // Asked again (the run was started with no answer): the reason keeps what the step said when it happened.
+    const before = threw ? undefined : await st.workflow.readStatus({ runId: ref.runId }).catch(() => undefined);
+    const said = (before?.waits?.find((w) => w.waitId === waitId) ?? (before?.waitId === waitId ? before : undefined))?.reason as Record<string, unknown> | undefined;
+    const { recoverError: _was, ...kept } = said?.kind === 'outcome' ? said : { message: 'An earlier attempt of the step did not report how it ended.' } as Record<string, unknown>;
+    if (threw) await st.calls.stepFailed({ runId: ref.runId, stepId: s.shownId ?? s.id, error: threw.error, working: [], inDoubt: true }).catch(() => undefined);
+    const failed = threw ? failedStep(threw.error, ref.stepKey, s.id) : undefined;
+    return new WorkflowSuspended(waitId, {
+      ...kept, kind: 'outcome', stepId: s.shownId ?? s.id, stepKey: ref.stepKey, idempotencyKey: key,
+      ...(failed ? { message: failed.message, ...(failed.name !== undefined ? { errorName: failed.name } : {}) } : {}),
+      ...(recoverFailed ? { recoverError: failedStep(recoverFailed.error, ref.stepKey, s.id).message } : {}),
+    }, { cause: (threw ?? recoverFailed)?.error });
+  };
+  /** What `recover()` says; `failed` when it threw or answered in no known shape: then nobody knows yet. */
+  const recovered = async (): Promise<{ done: true; output: unknown } | { done: false } | { failed: { error: unknown } }> => {
+    try {
+      const r = await d.recover!(input, { idempotencyKey: key });
+      assertRecoverShape(r, s.id);
+      return r;
+    } catch (error) { return { failed: { error } }; }
+  };
   /** Adopt the claim as seen (atomically — two resumes must not both run), then one last read for a sibling's output. */
-  const adopt = async (seen: SeenClaim, ageMs?: number): Promise<{ landed: { output: unknown } } | { mine: unknown }> => {
-    if (!(await st.workflow.adoptStep({ ...ref, seen }))) throw blocked('in-flight', { ...(ageMs !== undefined ? { ageMs } : {}), claimTtlMs: ttl });
-    const row = await st.workflow.readStep(ref);
-    return row?.output ? { landed: { output: fromStepRecord(row.output.value) } } : { mine: row?.claimStartedAt };
+  const adopt = async (seen: SeenClaim, ageMs?: number): Promise<{ output: unknown } | undefined> => {
+    // The cancel is read with the adoption: `recover()` may have been at work since the step's entry read it.
+    const a = await st.workflow.adoptStep({ ...ref, seen, claimTtlMs: ttl, ...callOf(ctx)?.by });
+    if (a.outcome === 'canceled') throw new RunCanceledError(ref.runId, a.reason ?? 'signal');
+    if (a.outcome === 'taken') throw callOf(ctx)!.takenOver();
+    if (a.outcome !== 'adopted') throw blocked({ ...(ageMs !== undefined ? { ageMs } : {}), claimTtlMs: ttl });
+    return own();
+  };
+  let mine: unknown;
+  let canceled: RunCanceledError | undefined;
+  /**
+   * THE LAST READ BEFORE THE BODY, after the claim was written: its start, and once more the cancel and the call on the run. A process
+   * frozen since its claim finds another call on the run here, and the claim on the row is then that call's: nothing is stamped on it.
+   */
+  const own = async (): Promise<{ output: unknown } | undefined> => {
+    const at = await st.workflow.enterStep({ ...ref, ...callOf(ctx)?.by });
+    if (at.step?.output) return { output: fromStepRecord(at.step.output.value) };
+    if (at.taken && callOf(ctx)) throw at.canceled ? new RunCanceledError(ref.runId, at.canceled.reason ?? 'signal') : callOf(ctx)!.takenOver();
+    if (at.canceled) canceled = new RunCanceledError(ref.runId, at.canceled.reason ?? 'signal'); // the claim is given back below
+    mine = at.step?.claimStartedAt;
+    return undefined;
   };
 
-  let mine: unknown;
-  const c = await st.workflow.claimStep({ ...ref, claimTtlMs: ttl });
+  const call = callOf(ctx);
+  const c = await st.workflow.claimStep({ ...ref, claimTtlMs: ttl, ...call?.by });
   switch (c.outcome) {
-    case 'claimed':
-      mine = (await st.workflow.readStep(ref))?.claimStartedAt;
+    case 'claimed': {
+      const landed = await own();
+      if (landed) return landed;
       break;
+    }
     case 'answered':
-      return fromStepRecord(c.output); // completed between the cache check and here
+      return { output: fromStepRecord(c.output) }; // completed between the cache check and here
     case 'released': {
       // A clean suspend: re-running on resume is the step's documented contract (suspendWorkflow) — adopt and run.
-      const a = await adopt(c.seen);
-      if ('landed' in a) return a.landed.output;
-      mine = a.mine;
+      const landed = await adopt(c.seen);
+      if (landed) return landed;
       break;
     }
     case 'in-flight':
-      throw blocked('in-flight', { ageMs: c.ageMs, claimTtlMs: ttl });
+      throw blocked({ ageMs: c.ageMs, claimTtlMs: ttl });
+    case 'canceled':
+      throw new RunCanceledError(ref.runId, c.reason ?? 'signal');
+    case 'taken':
+      throw call!.takenOver();
     case 'unresolved': {
-      // THE CRASH WINDOW: a stale claim (process death) or a stamped `failed` attempt — the effect
-      // May or may not have fired. Ask the external system first; never guess.
-      if (!d.recover) throw blocked('unresolved', { ageMs: c.ageMs, claimTtlMs: ttl });
-      const r = await d.recover(input, { idempotencyKey: key });
-      assertRecoverShape(r, s.id);
-      if (r.done) return recordStepOutput(st, ref, r.output);
+      // IN DOUBT: a stale claim (process death) or a stamped `failed` attempt — the effect may or may not have happened.
+      // Ask the external system first, then a person; never guess.
+      if (!d.recover) throw await inDoubt(undefined);
+      const r = await recovered();
+      if ('failed' in r) throw await inDoubt(undefined, r.failed);
+      if (r.done) return { output: await recordStepOutput(st, ref, r.output) };
       // The effect never landed → adopt the claim and execute; a sibling resume's recover({done:true}) writes the
       // OUTPUT without touching the claim, which the read after the adoption sees.
-      const a = await adopt(c.seen, c.ageMs);
-      if ('landed' in a) return a.landed.output;
-      mine = a.mine;
+      const landed = await adopt(c.seen, c.ageMs);
+      if (landed) return landed;
       break;
     }
     default:
       throw new RunNotFoundError(ref.runId);
   }
+  const claim = keepClaim(st, ref, ttl, mine);
+  if (claim) CLAIMS.set(ctx, claim);
   try {
-    return await recordStepOutput(st, ref, await runStepBody(s, input, ctx));
-  } catch (e) {
-    // Stamp what we KNOW onto the claim so the resume needn't wait out the TTL: a clean suspend is
-    // safe to re-run; a throw means "not in flight, effect uncertain". On THIS claim only — a takeover in between
-    // wins, and a stamp failure must never mask the step's own error.
+    let r: Ended = canceled !== undefined ? { error: canceled, effect: 'did-not-happen' } : await endBody(s, input, ctx);
+    if ('output' in r) {
+      try { return { output: await recordStepOutput(st, ref, r.output) }; } catch (error) { r = { error: legible(error) }; } // the body ran: what it did is not on record
+    }
+    const { error, effect: told } = r;
+    // WHAT IS KNOWN of the effect now that the body has thrown. `released`: safe to run again: the body threw to wait and be run
+    // again, or the step, or `recover()`, says nothing happened. `failed`: nobody knows. WHATEVER ELSE A BODY THROWS IS A DOUBT,
+    // a busy run or a step held elsewhere too: the body had started, and may have paid before it met them. (Only the claim above
+    // says that this body did not start.)
+    let release = r.waits === true || told === 'did-not-happen';
+    let doubt: { recoverFailed?: { error: unknown } } | undefined;
+    const ending = endingOf(error, ref.runId);
+    // (A cancel, or this attempt's right to run ended, inside the body: nothing is asked now, and the claim stays in doubt.)
+    if (!release && ending !== 'canceled' && ending !== 'no-right') {
+      const at = typeof told === 'object' ? { failed: told.recoverFailed } : d.recover ? await recovered() : { failed: undefined };
+      if ('failed' in at) doubt = at.failed ? { recoverFailed: at.failed } : {};
+      else if (at.done) return { output: await recordStepOutput(st, ref, at.output) };
+      else release = true;
+    }
+    // On THIS claim only — a takeover in between wins, and a stamp failure must never mask the step's own error.
     try {
-      if (mine !== undefined) await st.workflow.stampStep({ ...ref, stamp: e instanceof WorkflowSuspended ? 'released' : 'failed', mine });
+      const held = await claim?.stop();
+      if (held !== undefined) await st.workflow.stampStep({ ...ref, stamp: release ? 'released' : 'failed', mine: held });
     } catch {
       /* the step's own error wins */
     }
-    throw e;
+    return doubt ? { error: await inDoubt({ error }, doubt.recoverFailed) } : r;
+  } finally {
+    void claim?.stop();
   }
+}
+
+/**
+ * The step says it itself, on the error it threw (never on a `cause`: that one speaks for something the step called), and it is the
+ * step's OWN word: made in this attempt of its body. One made anywhere else (a module constant, an error rebuilt by its name, one made
+ * where the async context was lost) says nothing of this attempt, whatever the body did: the effect is in doubt, and somebody is asked.
+ */
+function didNotRun(e: unknown, body: BodyScope): boolean {
+  if ((e as { name?: unknown } | null | undefined)?.name !== 'StepDidNotRunError') return false;
+  return (e as Record<symbol, unknown>)[MADE_IN] === body;
 }
 
 // ── Which journal keys a step use writes ──────────────────────────────────────────
@@ -826,7 +1274,14 @@ export class Workflow<I = any, O = any> {
     return this.extend<NO>(mapStep);
   }
 
-  /** Parallel steps (all receive the same input; output is `{ [stepId]: output }`). Each sub-step is journaled separately. */
+  /**
+   * Parallel steps (all receive the same input; output is `{ [stepId]: output }`). Each sub-step is journaled separately.
+   *
+   * The step ends when the LAST of them has stopped; none is cut off because another failed or waits. Then the run gets one
+   * verdict, whatever order they ended in: canceled, else failed when one failed (the first in written order is thrown,
+   * `failedStepsOf` lists all), else suspended on every wait (`WorkflowRunStatus.waits`), else it goes on. A step that failed
+   * is logged at once. Until then the run reads `running`: starting it again beside its own steps is refused.
+   */
   parallel(steps: Step<O, any>[], id?: string): Workflow<I, Record<string, any>> {
     // Legs share one journal namespace AND one output record keyed by leg id — a repeated id would
     // collide in both.
@@ -840,17 +1295,17 @@ export class Workflow<I = any, O = any> {
     assertDistinctKeys(legClaims());
     const composite: Step<O, Record<string, any>> = {
       id: pid,
-      run: async (input, ctx) => {
-        const entries = await Promise.all(
+      run: ownBody(async (input, ctx) => {
+        const outs = await endTogether(storeOf(ctx.journal, 'a parallel step'), ctx,
           // Journal each leg under THIS parallel, for the same reason as branch above: the legs are
           // the caller's steps and may appear in more than one parallel. The returned record is still
           // keyed by the leg's own id, so the output shape does not change.
           // FAZ-1: carry the leg's durability — rebuilding the step as a bare {id, run} silently
           // dropped the claim protocol for a leg the user EXPLICITLY marked sideEffect (heyet blokeri).
-          steps.map(async (s) => [s.id, await runStep({ id: `${pid}/${s.id}`, run: s.run, ...(s.durability ? { durability: s.durability } : {}) }, input, ctx)] as const),
+          steps.map((s) => ({ id: s.id, end: () => endStep({ id: `${pid}/${s.id}`, run: s.run, shownId: s.id, ...(s.durability ? { durability: s.durability } : {}) }, input, ctx) })),
         );
-        return Object.fromEntries(entries);
-      },
+        return 'output' in outs ? { output: Object.fromEntries(steps.map((s, i) => [s.id, outs.output[i]])) } : outs;
+      }),
     };
     BODIES.set(composite.run, { kind: 'composite', id: pid, claims: () => legClaims().flat() });
     return this.extend<Record<string, any>>(composite);
@@ -861,13 +1316,13 @@ export class Workflow<I = any, O = any> {
     const bid = id ?? `branch#${this.steps.length}(${ifStep.id}|${elseStep.id})`;
     const composite: Step<O, NO> = {
       id: bid,
-      run: async (input, ctx) => {
+      run: ownBody(async (input, ctx) => {
         // Scope the chosen arm under this branch. The arms are the caller's own steps, so reusing one
         // step object in two branches would otherwise put both under its own id and replay the first.
         const arm = cond(input) ? ifStep : elseStep;
         // FAZ-1: same durability carry as parallel above — an arm marked sideEffect keeps its claim.
-        return runStep({ id: `${bid}/${arm.id}`, run: arm.run, ...(arm.durability ? { durability: arm.durability } : {}) }, input, ctx);
-      },
+        return endStep({ id: `${bid}/${arm.id}`, run: arm.run, shownId: arm.id, ...(arm.durability ? { durability: arm.durability } : {}) }, input, ctx);
+      }),
     };
     // Only one arm runs per input, so the arms are not checked against each other — only against the
     // rest of the workflow.
@@ -889,14 +1344,16 @@ export class Workflow<I = any, O = any> {
     const fid = id ?? `foreach#${this.steps.length}`;
     const composite: Step<O, OT[]> = {
       id: fid,
-      run: async (input, ctx) => {
+      run: ownBody(async (input, ctx) => {
         const list = typeof itemsOf === 'function' ? (itemsOf as (i: O) => IT[])(input) : itemsOf;
         const out: OT[] = [];
         for (let i = 0; i < list.length; i++) {
-          out.push(await runStep({ id: `${fid}[${i}]`, run: (it, c) => run(it, i, c) }, list[i], ctx));
+          const r = await endStep({ id: `${fid}[${i}]`, run: (it, c) => run(it, i, c) }, list[i], ctx);
+          if (!('output' in r)) return r;
+          out.push(r.output);
         }
-        return out;
-      },
+        return { output: out };
+      }),
     };
     BODIES.set(composite.run, { kind: 'composite', id: fid, claims: () => [{ key: fid, kind: 'foreach', from: `the items of foreach '${fid}'`, fix: `give foreach '${fid}' another id`, owner: fid }] });
     return this.extend<OT[]>(composite);
@@ -916,14 +1373,16 @@ export class Workflow<I = any, O = any> {
     const max = opts.maxIters ?? 100;
     const composite: Step<O, O> = {
       id,
-      run: async (input, ctx) => {
+      run: ownBody(async (input, ctx) => {
         let cur = input;
         for (let iter = 0; iter < max; iter++) {
-          cur = await runStep({ id: `${id}#${iter}`, run: (inp, c) => run(inp, iter, c) }, cur, ctx);
-          if (!cond(cur, iter)) return cur;
+          const r = await endStep({ id: `${id}#${iter}`, run: (inp, c) => run(inp, iter, c) }, cur, ctx);
+          if (!('output' in r)) return r;
+          cur = r.output;
+          if (!cond(cur, iter)) return { output: cur };
         }
-        throw new LoopExhaustedError(id, max);
-      },
+        return { error: new LoopExhaustedError(id, max) };
+      }),
     };
     BODIES.set(composite.run, { kind: 'composite', id, claims: () => [{ key: id, kind: 'loop', from: `the rounds of loop '${id}'`, fix: `give loop '${id}' another id`, owner: id }] });
     return this.extend<O>(composite);
@@ -957,30 +1416,52 @@ export class Workflow<I = any, O = any> {
   }
 
   /** Run the workflow durably. Calling again with the same runId = resume (completed steps don't re-run).
-   * Note: if it contains a suspending step (sleep/waitFor), use `runResumable` (run() throws the suspend). */
+   * A step that waits (sleep/waitFor/waitForResume) suspends the run as in `runResumable`: the wait is recorded, and `run()`,
+   * which returns only the output, throws it (`WorkflowSuspended`). The run has not failed.
+   * A canceled run (`cancelWorkflowRun`, or any cancel of the run) is honoured at every step boundary, as in
+   * `runResumable`: the step that would run next does not, the status is `canceled`, and `run()` throws
+   * `RunCanceledError` (its reason the cancel's). A run canceled BEFORE the call is not accepted: `RunCanceledError`, with
+   * nothing written. A workflow nested under another run (`asStep`) leaves the cancel
+   * to that run's own boundaries, as `runResumable` does. */
   async run(input: I, entry: WorkflowEntryCtx): Promise<O> {
+    // A workflow NESTED in another run (`asStep`) is a step of that run: its cancel, its waits and its ending are that run's.
+    if (entry.keyPrefix !== undefined) {
+      const r = await bodies().run({}, () => this.endNested(input, entry));
+      if ('output' in r) return r.output;
+      throw tellFailed(r.error, entry.runId, r.steps);
+    }
     // The input rides along so the journal can tell a run started again with other input (a journal without `beginRun` ignores it).
     const lease = await beginRunOn(entry.journal, entry.runId, { ...ownEntry(entry), ...entryInput(entry, input) });
-    const ctx = withIdentity(entry);
+    const seen: AttemptSeen = { known: 'open', written: false };
     return underLease(lease, entry, async () => {
-      let cur: any = input;
       try {
-        for (const s of this.steps) {
-          await lease?.live();
-          cur = await runStep(s, cur, ctx);
+        const r = await this.attempt(input, withIdentity(entry), {}, lease, seen, callerEnds(entry));
+        switch (r.status) {
+          case 'completed': return r.output;
+          case 'canceled': throw new RunCanceledError(entry.runId, r.reason);
+          case 'suspended': throw new WorkflowSuspended(r.waitId ?? r.stepId, r.reason, { ...(r.waits ? { waits: r.waits } : {}), ...(r.cause !== undefined ? { cause: r.cause } : {}) });
+          default: throw new Error(`@gnldev/workflow: a run with no step limit was paused at '${r.stepId}'.`);
         }
       } catch (e) {
-        await failedOn(entry, e);
-        throw e;
+        throw await failedOn(entry, e, lease, seen);
       }
-      // The run's ending, as `runResumable`'s: the status `completed` and the run's outcome with its counts, in one
-      // transaction (best-effort: the output returned is the source of truth). A workflow nested under another run's
-      // id (`asStep`) is a step of that run, not its ending.
-      if (entry.keyPrefix === undefined) {
-        try { await storeOf(entry.journal, 'run').workflow.completeRun({ runId: entry.runId, callerEnds: callerEnds(entry) }); } catch { /* the run's own result stands */ }
+    }, seen).catch((e: unknown) => { throw leaving(entry, e, seen); });
+  }
+
+  /** The steps of this workflow as steps of the run it is nested in (`asStep`), and how the first that did not finish ended. @internal */
+  async endNested(input: I, entry: WorkflowEntryCtx): Promise<Ended<O>> {
+    const lease = await beginRunOn(entry.journal, entry.runId, { ...ownEntry(entry), nested: true });
+    return underLease(lease, entry, async () => {
+      const ctx = withIdentity(entry);
+      let cur: any = input;
+      for (const s of this.steps) {
+        await lease?.live();
+        const r = await endStep(s, cur, ctx);
+        if (!('output' in r)) return r;
+        cur = r.output;
       }
-      return cur as O;
-    });
+      return { output: cur as O };
+    }, { known: 'open', written: false });
   }
 
   /**
@@ -989,8 +1470,12 @@ export class Workflow<I = any, O = any> {
    * resume → completed steps replay, the suspended step is re-evaluated (continues if the event
    * arrived / time elapsed / a resume payload was delivered). Evented + scheduled.
    *
+   * A run canceled BEFORE the call is not accepted: `RunCanceledError` (code `run_canceled`), nothing written. One canceled
+   * while the call executes it answers `{status:'canceled'}`.
+   *
    * Step-through debug: if `opts.maxSteps` is given, only the FIRST maxSteps steps (position-based)
-   * run; if a step remains, it returns `{status:'paused', stepId}`. To continue, call again with the
+   * run; if a step remains, it returns `{status:'paused', stepId}`, which is also the run's status until it is called again. A
+   * run that had already completed returns its result, and one still waiting at a later step returns `suspended`. To continue, call again with the
    * same runId and maxSteps+1: earlier steps REPLAY from the journal (don't re-run), only the next
    * step actually runs.
    *
@@ -1024,16 +1509,16 @@ export class Workflow<I = any, O = any> {
     } = {},
   ): Promise<WorkflowResult<O>> {
     refuseUnknownNames('runResumable', opts, RUN_RESUMABLE_NAMES);
-    const lease = await beginRunOn(entry.journal, entry.runId, { ...ownEntry(entry), ...entryInput(entry, input), resuming: opts.resume !== undefined });
-    const seen: { known: WorkflowKnownBefore } = { known: 'open' };
+    const lease = await beginRunOn(entry.journal, entry.runId, { ...ownEntry(entry), ...entryInput(entry, input), ...(entry.keyPrefix !== undefined ? { nested: true } : {}), resuming: opts.resume !== undefined, ...(opts.resume && entry.keyPrefix === undefined ? { answers: opts.resume } : {}) });
+    const seen: AttemptSeen = { known: 'open', written: false };
     return underLease(lease, entry, async () => {
       try {
-        return await this.attempt(input, withIdentity(entry), opts, lease, seen, callerEnds(entry));
+        const { cause: _own, ...r } = await this.attempt(input, withIdentity(entry), opts, lease, seen, callerEnds(entry)) as WorkflowResult<O> & { cause?: unknown };
+        return r as WorkflowResult<O>;
       } catch (e) {
-        await failedOn(entry, e);
-        throw e;
+        throw await failedOn(entry, e, lease, seen);
       }
-    }, () => seen.known);
+    }, seen).catch((e: unknown) => { throw leaving(entry, e, seen); });
   }
 
   /** One attempt of `runResumable`, after its entry. */
@@ -1042,25 +1527,43 @@ export class Workflow<I = any, O = any> {
     ctx: StepCtx,
     opts: { maxSteps?: number; resume?: Record<string, unknown>; signal?: AbortSignal; workflowName?: string },
     lease: WorkflowRunLease | undefined,
-    seen?: { known: WorkflowKnownBefore },
+    seen: AttemptSeen,
     endedByCaller = false,
-  ): Promise<WorkflowResult<O>> {
+  ): Promise<Attempted<O>> {
     const limit = opts.maxSteps ?? Infinity;
     const st = storeOf(ctx.journal, 'runResumable');
     const runId = ctx.runId;
-    const name = opts.workflowName !== undefined ? { workflowName: opts.workflowName } : {};
+    const by: By = lease?.by ? { by: lease.by } : {};
+    const name = { ...(opts.workflowName !== undefined ? { workflowName: opts.workflowName } : {}), ...by }; // said with every status write
+    const takenOver = (cause?: unknown): Error => lease?.takenOver?.(cause) ?? new Error(`@gnldev/workflow: another call took run '${runId}' over.`);
     // Deliver typed resume payloads FIRST (last write wins — before consumption an operator may overwrite a
     // wrong payload with a corrected one; after consumption the step's recorded output wins anyway).
     for (const [waitId, payload] of Object.entries(opts.resume ?? {})) {
       if ((await st.workflow.putResumePayload({ runId, waitKey: waitId, payload })) === 'no-run') throw new RunNotFoundError(runId);
     }
     // Engine-injected ctx capabilities (spread-safe: asStep's `{...ctx, keyPrefix}` propagates them).
+    if (opts.signal) ENGINE_SIGNALS.add(opts.signal);
+    // What each wait's step read when it asked for its answer: one that comes after that, while other steps still work, is
+    // found by the suspend itself (below), so it is never left lying until somebody starts the run again.
+    const asked = new Map<string, { payload: unknown } | null>();
     const ctx2: StepCtx = {
       ...ctx,
       ...(opts.signal ? { signal: opts.signal } : {}),
-      resumeData: async <T,>(waitId: string) => (await st.workflow.readResumePayload({ runId, waitKey: waitId }))?.payload as T | undefined,
+      resumeData: async <T,>(waitId: string) => {
+        const r = await st.workflow.readResumePayload({ runId, waitKey: waitId });
+        asked.set(waitId, r ? { payload: copyOf(r.payload) } : null); // the step has the other one, and may write to it
+        return r?.payload as T | undefined;
+      },
+      ...(lease?.by ? { [CALL]: { runId, by, takenOver } satisfies CallHere } : {}),
+    };
+    /** The run's cancel at this boundary; undefined for a run that had completed first (it replays its recorded result). */
+    const canceledAt = async (stepId: string): Promise<{ status: 'canceled'; stepId: string; reason?: unknown } | undefined> => {
+      const at = await runOf(runId, () => st.workflow.cancelAtBoundary({ runId, stepId, ...name }));
+      if (!('ended' in at)) seen.written = true;
+      return 'ended' in at ? undefined : { status: 'canceled', stepId, reason: at.reason };
     };
     let cur: any = input;
+    let completedBefore = false;
     for (let i = 0; i < this.steps.length; i++) {
       // P0.4 cancel — checked at EVERY step boundary: the run's cancel flag (cross-process; one point read per step,
       // whichever door canceled it) and the in-process signal. The flag wins even if the signal is quiet (another
@@ -1071,38 +1574,101 @@ export class Workflow<I = any, O = any> {
       // process releasing it, its time up — @gnldev/durable `ExecutionRevokedError`) is not a cancel: the
       // run is continued by whoever holds it now, or retried. The attempt stops here, nothing written.
       if (opts.signal?.aborted && revokedNotCanceled(opts.signal.reason)) throw opts.signal.reason;
-      const flag = await st.cancel.readCancelFlag({ runId });
-      // The flag was there when the call began: the run was canceled before it (B89; this read is made anyway).
-      if (i === 0 && flag !== undefined && seen) seen.known = 'canceled';
-      if (flag !== undefined || opts.signal?.aborted) {
-        const { reason } = await runOf(runId, () => st.workflow.cancelAtBoundary({ runId, stepId: this.steps[i]!.id, ...name }));
-        return { status: 'canceled', stepId: this.steps[i]!.id, reason };
-      }
-      if (i >= limit) return { status: 'paused', stepId: this.steps[i]!.id, partial: cur };
-      const s = this.steps[i]!;
-      try {
-        cur = await runStep(s, cur, ctx2);
-      } catch (e) {
-        if (e instanceof WorkflowSuspended) {
-          // THE SUSPEND: one write on the store (the status, the step, the wait); its failure is thrown.
-          await runOf(runId, () => st.workflow.suspendRun({ runId, stepId: s.id, waitKey: e.waitId, ...(e.reason !== undefined ? { reason: e.reason } : {}), ...name }));
-          return { status: 'suspended', stepId: s.id, waitId: e.waitId, reason: e.reason };
+      // A run that had already COMPLETED is never rewritten by a cancel (a flag written after its ending, a signal):
+      // the store answers `ended` and writes nothing, and the run replays its recorded result.
+      const flag = completedBefore ? undefined : await st.cancel.readCancelFlag({ runId });
+      if (!completedBefore && (flag !== undefined || opts.signal?.aborted)) {
+        const at = await runOf(runId, () => st.workflow.cancelAtBoundary({ runId, stepId: this.steps[i]!.id, ...name }));
+        if ('ended' in at) completedBefore = true;
+        else {
+          // The flag was there before any step: canceled since the call's entry, which refuses an earlier cancel (B89; this read is made anyway).
+          seen.written = true;
+          if (i === 0 && flag !== undefined) seen.known = 'canceled';
+          return { status: 'canceled', stepId: this.steps[i]!.id, reason: at.reason };
         }
+      }
+      // THE STEP LIMIT: recorded (`paused`, the next step), and the answer is what the record says. A run that had completed
+      // replays its recorded result, and one that waits at a step this call did not go past is still suspended there.
+      if (i >= limit && !completedBefore) {
+        const stepId = this.steps[i]!.id;
+        const at = ctx.keyPrefix !== undefined ? 'paused' as const
+          : (await runOf(runId, () => st.workflow.pauseRun({ runId, stepId, passed: this.steps.slice(0, i).map((x) => x.id), ...name }))).outcome;
+        switch (at) {
+          case 'paused': seen.written = ctx.keyPrefix === undefined; return { status: 'paused', stepId, partial: cur };
+          case 'canceled': return { status: 'canceled', stepId, reason: ((await runOf(runId, () => st.workflow.cancelAtBoundary({ runId, stepId, ...name }))) as { reason?: unknown }).reason };
+          case 'suspended': {
+            const s = await st.workflow.readStatus({ runId });
+            return { status: 'suspended', stepId: s?.stepId ?? stepId, ...(s?.waitId !== undefined ? { waitId: s.waitId } : {}), ...(s?.reason !== undefined ? { reason: s.reason } : {}) };
+          }
+          case 'taken': throw takenOver();
+          case 'completed': completedBefore = true;
+        }
+      }
+      const s = this.steps[i]!;
+      for (let replayed = false, rounds = 0; ;) {
+        const r = await endStep(s, cur, ctx2);
+        if ('output' in r) { cur = r.output; break; }
+        const e = r.error;
+        const ending = endingOf(e, runId);
+        if (ending === 'waits') {
+          const w = e as WorkflowSuspended;
+          const answer = { status: 'suspended' as const, stepId: s.id, waitId: w.waitId, reason: w.reason, ...(w.waits.length > 1 ? { waits: w.waits } : {}), ...(w.cause !== undefined ? { cause: w.cause } : {}) };
+          // THE SUSPEND: one write on the store (the status, the step, every wait); its failure is thrown.
+          const at = await runOf(runId, () => st.workflow.suspendRun({
+            runId, stepId: s.id, waitKey: w.waitId, ...(w.reason !== undefined ? { reason: w.reason } : {}), ...name,
+            waits: w.waits.map((x) => {
+              const why = x.reason as { kind?: unknown; stepKey?: unknown } | null | undefined;
+              return { waitKey: x.waitId, ...(x.reason !== undefined ? { reason: x.reason } : {}), ...(rounds < ANSWERED_ROUNDS && asked.has(x.waitId) ? { asked: asked.get(x.waitId)! } : {}), ...(rounds < ANSWERED_ROUNDS && why?.kind === 'outcome' && typeof why.stepKey === 'string' ? { stepKey: why.stepKey } : {}) };
+            }),
+          }));
+          if (!('outcome' in at)) { seen.written = true; return answer; }
+          // Answered while other steps still worked: the finished steps replay, and the step that waited goes on with the answer.
+          if (at.outcome === 'answered') { asked.clear(); rounds++; continue; }
+          if (at.outcome === 'canceled') { const c = await canceledAt(s.id); if (c) return c; }
+          if (at.outcome === 'taken') throw takenOver();
+          // Another call completed the run: the step's recorded output is there now. One that still waits says so, nothing written.
+          completedBefore = true;
+          if (replayed) return answer;
+          replayed = true;
+          continue;
+        }
+        // The run's own cancel, met inside the step (a leg, a nested workflow's step, a new attempt): this boundary answers it. A
+        // step that failed as the cancel landed ends the same: a canceled run is canceled, not failed.
+        if (!completedBefore && (ending === 'canceled' || (ending === 'failed' && ((opts.signal?.aborted && !revokedNotCanceled(opts.signal.reason)) || (await st.cancel.readCancelFlag({ runId })) !== undefined)))) {
+          const c = await canceledAt(s.id);
+          if (c) return c;
+        }
+        if (r.steps) seen.failed = { error: e, steps: r.steps };
         throw e;
       }
     }
-    // The status `completed` — best-effort: the WorkflowResult returned is the source of truth.
-    try { await st.workflow.completeRun({ runId, ...name, callerEnds: endedByCaller }); } catch { /* the run's own result stands */ }
+    // The status `completed` — best-effort. A cancel that landed during the last step is the run's ending (the store
+    // keeps `canceled`): the result says so, as at any other boundary; the finished step stays recorded.
+    // A caller that ends the run itself (`callerEnds`) writes the status with that ending, and finds such a cancel there.
+    const canceled = endedByCaller ? undefined : await endingAfterLastStep(st, runId, seen, () => st.workflow.completeRun({ runId, ...name }));
+    if (canceled) return { status: 'canceled', ...canceled };
     return { status: 'completed', output: cur as O };
   }
 }
 
+/**
+ * How often one step of one call goes on with an answer that came while the run worked. After that the run waits like any other, its
+ * answers kept: a step that never ends asking does not keep a call busy for ever.
+ */
+const ANSWERED_ROUNDS = 100;
+/** What a step was given, as it was given. */
+const copyOf = (v: unknown): unknown => { try { return structuredClone(v); } catch { return v; } };
+
+/** An attempt's result, with the error behind a wait (a side-effect step's own), which only `run()` hands on. */
+type Attempted<O> = Exclude<WorkflowResult<O>, { status: 'suspended' }> | (Extract<WorkflowResult<O>, { status: 'suspended' }> & { cause?: unknown });
+
 export type WorkflowResult<O = any> =
   | { status: 'completed'; output: O }
-  | { status: 'suspended'; stepId: string; waitId?: string; reason?: unknown }
+  /** `waits`: every wait, when steps that ran together wait (`waitId` and `reason` are the first in written order). */
+  | { status: 'suspended'; stepId: string; waitId?: string; reason?: unknown; waits?: readonly WorkflowWait[] }
   /** Step-through: the maxSteps limit was reached — `stepId` is the NEXT (not yet run) step; `partial` is the output up to that point. */
   | { status: 'paused'; stepId: string; partial: unknown }
-  /** P0.4: the run was canceled (the run's cancel flag or opts.signal) — `stepId` is the step that would have run next. Terminal: resuming returns `canceled` again. */
+  /** P0.4: the run was canceled (the run's cancel flag or opts.signal) — `stepId` is the step that would have run next. Terminal: calling the run again is refused (`RunCanceledError`). */
   | { status: 'canceled'; stepId?: string; reason?: unknown };
 
 /**
@@ -1114,36 +1680,39 @@ Object.defineProperty(Workflow.prototype, Symbol.for('@gnldev/workflow.stepRecor
 
 /** Signal that lets a step suspend the workflow (thrown by sleep/waitFor). */
 export class WorkflowSuspended extends Error {
-  constructor(public readonly waitId: string, public readonly reason?: unknown) {
-    super(`workflow suspended: ${waitId}`);
+  /** Everything the run waits for: one wait, or, when steps that ran together wait, one for each, in written order. */
+  readonly waits: readonly WorkflowWait[];
+  constructor(public readonly waitId: string, public readonly reason?: unknown, more: { waits?: readonly WorkflowWait[]; cause?: unknown } = {}) {
+    super(`workflow suspended: ${more.waits && more.waits.length > 1 ? more.waits.map((w) => w.waitId).join(', ') : waitId}`, more.cause === undefined ? undefined : { cause: more.cause });
     this.name = 'WorkflowSuspended';
+    this.waits = more.waits?.length ? more.waits : [{ waitId, ...(reason !== undefined ? { reason } : {}) }];
   }
 }
+/** One thing a run waits for. */
+export interface WorkflowWait { readonly waitId: string; readonly reason?: unknown }
 
 /**
- * A step's body, with the one error that is not the step failing read as what it is. An agent run inside the
+ * The one error of a step's body that is not the step failing, read as what it is. An agent run inside the
  * step that waits on a call's OUTCOME QUESTION (@gnldev/durable `OutcomeUnknownError`: "did this call's
  * effect happen?" — a person answers it) is a run waiting on a person, as one suspended on an approval is:
  * the workflow SUSPENDS on it, and the step runs again when the workflow is resumed (the agent's run
  * continues from the answer, it does not run the call again). The engine carries the question; the step
  * author does not have to. By name, one `cause` deep: this package does not depend on @gnldev/durable.
+ * A SIDE-EFFECT step does not wait so: its body may have paid before it ran the agent, and running it again would pay again. The
+ * question is then the step's own (`endSideEffectStep`); the agent's call is asked about on the agent's own run.
  */
-async function runStepBody(s: Step, input: any, ctx: StepCtx): Promise<any> {
-  try {
-    return await s.run(input, ctx);
-  } catch (e) {
-    for (let x = e as { name?: unknown; message?: unknown; detail?: unknown; cause?: unknown } | null | undefined, i = 0; x && typeof x === 'object' && i < 2; x = x.cause as typeof x, i++) {
-      if (x.name === 'OutcomeUnknownError') {
-        const detail = (x.detail ?? {}) as { key?: unknown; toolCallId?: unknown; toolName?: unknown };
-        throw new WorkflowSuspended(`outcome:${String(detail.key ?? s.id)}`, {
-          kind: 'outcome', message: typeof x.message === 'string' ? x.message : undefined,
-          ...(detail.key !== undefined ? { key: detail.key } : {}), ...(detail.toolCallId !== undefined ? { toolCallId: detail.toolCallId } : {}),
-          ...(detail.toolName !== undefined ? { toolName: detail.toolName } : {}),
-        });
-      }
+function outcomeWaitOf(e: unknown, stepId: string): WorkflowSuspended | undefined {
+  for (let x = e as { name?: unknown; message?: unknown; detail?: unknown; cause?: unknown } | null | undefined, i = 0; x && typeof x === 'object' && i < 2; x = x.cause as typeof x, i++) {
+    if (x.name === 'OutcomeUnknownError') {
+      const detail = (x.detail ?? {}) as { key?: unknown; toolCallId?: unknown; toolName?: unknown };
+      return new WorkflowSuspended(`outcome:${String(detail.key ?? stepId)}`, {
+        kind: 'outcome', message: typeof x.message === 'string' ? x.message : undefined,
+        ...(detail.key !== undefined ? { key: detail.key } : {}), ...(detail.toolCallId !== undefined ? { toolCallId: detail.toolCallId } : {}),
+        ...(detail.toolName !== undefined ? { toolName: detail.toolName } : {}),
+      });
     }
-    throw e;
   }
+  return undefined;
 }
 
 /** Suspend the workflow from a running step. Caught by `runResumable`; the step is retried on resume. */
@@ -1224,17 +1793,28 @@ export function waitForResume<T = unknown>(
 /** One workflow run's status, as the store keeps it on the run's row. */
 export interface WorkflowRunStatus {
   runId: string;
-  /** `forked`: a run `forkWorkflowRun` made, not run yet. */
-  status: 'suspended' | 'completed' | 'canceled' | 'forked';
-  /** Suspended: the step waiting. Canceled: the step that would have run next. */
+  /**
+   * `failed`: a step's error ended the run (the error is on the run's own record); running it again with the same runId is a
+   * new attempt, and the status leaves `failed` at its entry. `paused`: a call stopped at its `maxSteps`; calling the run
+   * again goes on, and the status leaves `paused` at that call's entry (the run's own row reads `suspended` while paused).
+   * `forked`: a run `forkWorkflowRun` made, not run yet.
+   */
+  status: 'suspended' | 'paused' | 'completed' | 'failed' | 'canceled' | 'forked';
+  /** Suspended: the step waiting. Paused and canceled: the step that would have run next. */
   stepId?: string;
   /** Suspended: the waitId to address in `runResumable({ resume: { [waitId]: … } })`. */
   waitId?: string;
   reason?: unknown;
+  /** Suspended on more than one wait: all of them, ordered by `waitId` (`waitId` and `reason` are the first of these). */
+  waits?: readonly (WorkflowWait & { readonly stepId?: string })[];
+  /** Failed: the error the run ended with. */
+  error?: { readonly name?: string; readonly message: string };
+  /** Failed: every step that failed, in the order the workflow writes them. */
+  failedSteps?: readonly FailedStep[];
   /** FLOW-08: the workflow's registered name (from `runResumable`'s opts), when the caller provided one. */
   workflowName?: string;
   /** A fork: the run and the step it was forked from. */
-  forkedFrom?: { runId: string; fromStepId: string };
+  forkedFrom?: { runId: string; fromStepId?: string };
   /** The run's last activity, on the store's clock (ms). */
   updatedAt: number;
   /**
@@ -1249,7 +1829,7 @@ function asRunStatus(r: StoredRunStatus): WorkflowRunStatus {
   return {
     runId: r.runId, status: r.status,
     ...(r.stepId !== undefined ? { stepId: r.stepId } : {}), ...(r.waitId !== undefined ? { waitId: r.waitId } : {}),
-    ...(r.reason !== undefined ? { reason: r.reason } : {}), ...(r.workflowName !== undefined ? { workflowName: r.workflowName } : {}),
+    ...(r.reason !== undefined ? { reason: r.reason } : {}), ...(r.waits ? { waits: r.waits } : {}), ...(r.error ? { error: r.error } : {}), ...(r.failedSteps ? { failedSteps: r.failedSteps } : {}), ...(r.workflowName !== undefined ? { workflowName: r.workflowName } : {}),
     ...(r.forkedFrom !== undefined ? { forkedFrom: r.forkedFrom } : {}),
     updatedAt: r.updatedAt, suspendSeq: r.suspendSeq,
   };
@@ -1342,12 +1922,15 @@ export function forkedStepKeys(rests: Iterable<string>, stepIds: readonly string
 }
 
 /**
- * Durably cancels a workflow run: the run's cancel (its flag, checked by `runResumable` before EVERY step — reaches
- * runs in-flight on OTHER workers at their next step boundary — the cancel of every run it delegated to, and the
- * run's ending), and its status `canceled`. Terminal: a canceled run refuses to resume forever after. Never deletes
- * recorded steps — they stay replayable/inspectable. Returns `false` (no-op) if the run had already COMPLETED
- * (nothing left to cancel); `true` otherwise (canceling an already-canceled run is `true` again). A run that does not
- * exist, or is not a workflow run, is refused with `RunNotFoundError`, nothing written.
+ * Durably cancels a workflow run: the run's cancel (its flag, checked by `run` and `runResumable` before EVERY step —
+ * reaches runs in-flight on OTHER workers at their next step boundary — the cancel of every run it delegated to, and
+ * the run's ending), and its status `canceled`. A run executing before its first suspend (no status yet) is canceled
+ * the same way. Terminal: a canceled run refuses to resume forever after. Never deletes recorded steps — they stay
+ * replayable/inspectable. Returns `false` (no-op, nothing written) if the run had already ENDED and nobody runs it —
+ * completed, or failed with nothing left open under it (a failed run run again is `running` again, and is canceled; one that left
+ * a run that waits, a question or a step in doubt is canceled for good, its error kept); `true` otherwise (canceling an
+ * already-canceled run is `true` again). A run that does not exist, or is not a workflow run, is refused with
+ * `RunNotFoundError`, nothing written.
  */
 export async function cancelWorkflowRun(
   journal: JournalLike,
@@ -1356,10 +1939,28 @@ export async function cancelWorkflowRun(
 ): Promise<boolean> {
   refuseUnknownNames('cancelWorkflowRun', opts, CANCEL_WORKFLOW_RUN_OPTS_NAMES);
   const st = storeOf(journal, 'cancelWorkflowRun');
-  return runOf(runId, () => st.workflow.cancelRun({ runId, ...(opts.reason !== undefined ? { reason: opts.reason } : {}) }));
+  const i = { runId, ...(opts.reason !== undefined ? { reason: opts.reason } : {}) };
+  if (await runOf(runId, () => st.workflow.cancelRun(i))) return true;
+  // A run recorded `failed` that a call works on again: the cancel lands, or its next step would start after it. (A completed run, or
+  // one canceled already, is answered `false` as before.)
+  return (await st.workflow.readStatus({ runId }))?.status !== 'canceled' && (await st.calls.working({ journal, runId }))
+    && (await st.cancel.cancelRun({ ...i, working: true })).outcome === 'canceled';
 }
 
-/** Reads one run's status (undefined: the run has none — not a workflow run, or still mid-flight without a suspend). */
+/**
+ * LETS A RUN GO THAT NOBODY WORKS ON: a person's word, for a store that cannot answer whether another process lives (no liveness: a
+ * custom store, or one opened with it off). There a call whose process died stays on its run and every later call is refused as
+ * busy, because running the steps twice is worse than waiting. Make sure first that no process works on the run. `true`: let go,
+ * and the next call goes on. `false`, nothing written: no call is on the run, or it is known to be at work.
+ */
+export async function releaseWorkflowRun(journal: JournalLike, runId: string): Promise<boolean> {
+  return storeOf(journal, 'releaseWorkflowRun').calls.release({ journal, runId });
+}
+
+/**
+ * Reads one run's status. Undefined: the run has none — not a workflow run, or one that is executing: its first attempt before
+ * any suspend, or a failed or paused run called again (its own row reads `running` meanwhile).
+ */
 export async function getWorkflowRunStatus(journal: JournalLike, runId: string): Promise<WorkflowRunStatus | undefined> {
   const r = await storeOf(journal, 'getWorkflowRunStatus').workflow.readStatus({ runId });
   return r === undefined ? undefined : asRunStatus(r);
@@ -1400,12 +2001,35 @@ export function waitFor<O = any>(
 // ── Declarative retry-policy ("try N times → fallback") — common workflow retry-config semantics ──────────────
 
 export interface RetryPolicy<I = any, O = any> {
-  /** Total attempt count (including the first run, >=1). */
+  /** Attempts per start of the run (the first one included, >=1). */
   attempts: number;
   /** Wait between attempts: a fixed ms value or a function computed from the attempt index (1-based). */
   backoffMs?: number | ((attempt: number) => number);
   /** Step to run when all attempts are exhausted (journaled under its own key). If omitted, throws RetryExhaustedError. */
   fallback?: Step<I, O>;
+}
+
+/**
+ * An error that says the work IS BEING DONE, or may have been done, somewhere else: a side-effect claim that lives or is not
+ * resolved (`StepRetryBlockedError`), a run or a tool call another call executes (`RunBusyError`), a tool call whose effect is
+ * not known (`OutcomeUnknownError`, `SideEffectRetryBlockedError`). It says nothing about whether this attempt failed, so a
+ * retry spends no attempt on it and never lets the fallback stand in for it: the fallback would do the work a second time.
+ * By name, one `cause` deep, as `outcomeWaitOf` reads the outcome question.
+ */
+const HELD_OR_IN_DOUBT = new Set(['StepRetryBlockedError', 'RunBusyError', 'OutcomeUnknownError', 'SideEffectRetryBlockedError']);
+function heldOrInDoubt(e: unknown): boolean {
+  for (let x = e as { name?: unknown; cause?: unknown } | null | undefined, i = 0; x && typeof x === 'object' && i < 2; x = x.cause as typeof x, i++) {
+    if (typeof x.name === 'string' && HELD_OR_IN_DOUBT.has(x.name)) return true;
+  }
+  return false;
+}
+/** A wait between two attempts; an abort of the run's signal ends it early. */
+function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+    const timer = setTimeout(done, ms);
+    if (signal?.aborted) done(); else signal?.addEventListener('abort', done, { once: true });
+  });
 }
 
 /** All attempts exhausted with no fallback — the last error is in `cause`. */
@@ -1436,26 +2060,20 @@ export class LoopExhaustedError extends Error {
   }
 }
 
-// ── Retry counter ──
-// THE COUNTER is the retried step's row's `attempts`, read with the step and added to by one atomic add after each
-// failed attempt (two workers cannot read the same value and overwrite each other; increments accumulate).
-async function readAttempts(st: WorkflowStore, ref: StepRef): Promise<number> {
-  return (await st.workflow.readStep(ref))?.attempts ?? 0;
-}
-
 /**
  * Wraps a step with a retry-policy — drop-in: carries the same `id`, used everywhere in
  * `then/branch/parallel` just like an unwrapped step; a SUCCESSFUL output is still journaled
  * under the step's own key.
  *
  * Determinism/durable notes:
- * **The attempt counter lives in the journal** (`<runId>:wf:<id>:attempts`) → doesn't start over
- *   on crash-resume; the "total N attempts" guarantee is kept independent of process deaths. A step
- *   that was already exhausted in a previous run goes straight to the fallback (if any) on resume —
- *   it does NOT retry N more times.
- * **Suspension (WorkflowSuspended) is not an error** — it propagates outward as-is without consuming
- *   an attempt (sleep/waitFor work correctly inside retry too).
- * **The fallback is journaled separately** (`runStep(policy.fallback)`): if the fallback runs and
+ * **`attempts` are counted per START of the run**, on the step's own row, one atomic add after each failed attempt. A crash, a
+ *   wait, a pause or a handover to another process does not start them over. A FAILED run that is started again gives every
+ *   step without an output its attempts back, whoever starts it: a person, the scheduler, a queue. So a scheduled workflow
+ *   tries at most `attempts` x the trigger's `maxAttempts` times.
+ * **A wait is not an error** (`WorkflowSuspended`), nor is a step held by another attempt, or one whose effect is not known:
+ *   they pass outward as they are, spend no attempt and never lead to the fallback.
+ * **A fallback that has begun stays the way**: a later start goes on with it, never back to the step it stands in for.
+ * **The fallback is journaled separately** (`endStep(policy.fallback)`): if the fallback runs and
  *   then crashes, it does NOT re-run on resume. The step being retried must be idempotent if it has
  *   side effects, or use a durable tool internally (the INSIDE of an attempt is not journaled — only
  *   the counter and the final output are).
@@ -1468,50 +2086,93 @@ export function retry<I = any, O = any>(s: Step<I, O>, policy: RetryPolicy<I, O>
     // write-ahead claim under retry (the claim then covers the whole attempt sequence: one claim,
     // N in-process attempts, and a crash mid-sequence still resolves through recover/blocked).
     ...(s.durability ? { durability: s.durability as StepDurability } : {}),
-    run: async (input, ctx) => {
+    run: ownBody(async (input, ctx): Promise<Ended<O>> => {
       const st = storeOf(ctx.journal, 'a retried workflow step');
       const ref: StepRef = { runId: ctx.runId, stepKey: stepKeyOf(ctx.keyPrefix, s.id) };
-      let used = await readAttempts(st, ref); // resume: consumed attempts are counted
+      /** Said of whatever ends this once every attempt so far is known to have done nothing: then it is no doubt about the effect. */
+      const nothingDone = s.durability?.sideEffect ? { effect: 'did-not-happen' as const } : {};
+      const by = callOf(ctx)?.by;
+      const claim = CLAIMS.get(ctx);
+      /**
+       * MAY THE NEXT BODY START? Asked before the first attempt and after every wait between two: the process may have been frozen, and
+       * the run gone on in another. One read tells the cancel, the call on the run, and whether the step's claim is still this one's.
+       */
+      const enter = async (): Promise<StepRow | undefined> => {
+        const at = claim ? await claim.enter(by) : await st.workflow.enterStep({ ...ref, ...by });
+        if (at.step?.output) return at.step; // answered meanwhile (a person's verdict): that is the step's output
+        const no = refusalOf(ctx, ref, s.id, at.canceled ? 'canceled' : at.taken && by ? 'taken' : at.moved ? 'moved' : undefined, at.canceled?.reason);
+        if (no !== undefined) throw no;
+        return at.step;
+      };
+      /** A write between two attempts: refused, with nothing written, to a call that has lost the run or the claim. */
+      const write = async <T>(ask: (mine: { mine?: unknown }) => Promise<T | AttemptRefusal>): Promise<T> => {
+        const r = claim ? await claim.alone((mine) => ask({ mine })) : await ask({});
+        if (typeof r !== 'object' || r === null) return r as T;
+        const no = r as AttemptRefusal;
+        throw refusalOf(ctx, ref, s.id, no.outcome, no.outcome === 'canceled' ? no.reason : undefined);
+      };
+      let row: StepRow | undefined;
+      try { row = await enter(); } catch (error) { return { error, ...nothingDone }; }
+      if (row?.output) return { output: fromStepRecord(row.output.value) as O };
+      let used = row?.attempts ?? 0; // resume: consumed attempts are counted
       let lastErr: unknown;
-      while (used < policy.attempts) {
-        try {
-          return await runStepBody(s, input, ctx);
-        } catch (e) {
-          if (e instanceof WorkflowSuspended) throw e; // suspension does NOT consume an attempt
-          lastErr = e;
-          used += 1;
-          await st.workflow.countAttempt(ref);
-          // FAZ-1: a sideEffect step's throw leaves the effect UNCERTAIN — the exact ambiguity the
-          // crash-window state machine refuses to guess about. An in-process re-fire must clear the
-          // SAME bar: consult recover between attempts ({done:true} → that IS the step's output,
-          // journaled by the caller; {done:false} → certified not-landed, the next attempt may fire).
-          // Without recover there is no honest way to re-run a non-idempotent body — the error
-          // propagates (the claim's `failed` stamp then routes the cross-process resume through the
-          // same recover/blocked discipline).
-          if (s.durability?.sideEffect) {
-            if (!s.durability.recover) throw e;
-            const idempotencyKey = ctx.idempotencyKey ?? `${ctx.runId}:${ref.stepKey}`;
-            const r = await s.durability.recover(input, { idempotencyKey });
-            assertRecoverShape(r, s.id);
-            if (r.done) return r.output as O;
-          }
-          if (used < policy.attempts && policy.backoffMs != null) {
-            const ms = typeof policy.backoffMs === 'function' ? policy.backoffMs(used) : policy.backoffMs;
-            if (ms > 0) await new Promise((r) => setTimeout(r, ms));
-          }
+      const effect = s.durability?.sideEffect ? s.durability : undefined;
+      // A FALLBACK THAT BEGAN IS THE WAY: it may have done the work, so nothing goes back to the step it stands in for.
+      const fallbackBegan = policy.fallback !== undefined && row?.fallbackStepKey !== undefined;
+      while (!fallbackBegan && used < policy.attempts) {
+        const r = await endBody(s, input, ctx);
+        if ('output' in r) return r;
+        const e = r.error;
+        if (e instanceof WorkflowSuspended) return r; // suspension does NOT consume an attempt
+        if (e !== undefined && e === abortedAs(ctx)) return r; // the run's signal stopped it before the body: no attempt was made
+        // A canceled run (this one, or one the step drives) never runs again: no attempt can change the answer, so none is
+        // spent on it and the fallback does not stand in for it.
+        if ((e as { name?: unknown } | null)?.name === 'RunCanceledError') return r;
+        if (heldOrInDoubt(e)) return r; // being done elsewhere, or perhaps done: no attempt spent, no fallback
+        // A sideEffect step's throw leaves the effect UNKNOWN. It runs again only when the step says it did nothing, or
+        // `recover()` says so ({done:true} IS the step's output, journaled by the caller). Otherwise the answer goes to the
+        // claim around this retry, which asks a person: no attempt is spent, and no fallback runs.
+        if (effect && r.effect !== 'did-not-happen') {
+          if (!effect.recover || r.effect !== undefined) return r;
+          let answer: { done: true; output: unknown } | { done: false };
+          try {
+            const said = await effect.recover(input, { idempotencyKey: ctx.idempotencyKey ?? `${ctx.runId}:${ref.stepKey}` });
+            assertRecoverShape(said, s.id);
+            answer = said;
+          } catch (error) { return { ...r, effect: { recoverFailed: { error: legible(error) } } }; }
+          if (answer.done) return { output: answer.output as O };
         }
+        lastErr = e;
+        try {
+          used = await write((mine) => st.workflow.countAttempt({ ...ref, ...by, ...mine }));
+          if (used >= policy.attempts) break;
+          if (policy.backoffMs != null) {
+            const ms = typeof policy.backoffMs === 'function' ? policy.backoffMs(used) : policy.backoffMs;
+            if (ms > 0) await pause(ms, ctx.signal);
+          }
+          // Each new attempt is a new start of the step: a cancel that landed since stops it here, as at a step boundary.
+          stopWhenAborted(ctx);
+          const now = await enter();
+          if (now?.output) return { output: fromStepRecord(now.output.value) as O };
+        } catch (error) { return { error, ...nothingDone }; }
       }
+      // Every attempt ended with the effect known not to have happened, so whatever ends this from here is no doubt about it.
       if (policy.fallback) {
-        const out = (await runStep(policy.fallback, input, ctx)) as O;
-        // The fallback's output is written under the RETRIED step's id (this wrapper carries `s.id`), so the output
-        // cannot say which of the two produced it: THE FALLBACK MARKER on the retried step's row names the fallback's
-        // stored key beside the counter. Written after the fallback, so a crash in between leaves no claim of a
-        // substitution that never ran; the repeat on resume writes the same value.
-        await st.workflow.markFallback({ ...ref, fallbackStepKey: stepKeyOf(ctx.keyPrefix, policy.fallback.id) });
-        return out;
+        // THE FALLBACK MARKER on the retried step's row names the fallback's stored key beside the counter: the output below is
+        // written under the RETRIED step's id (this wrapper carries `s.id`), so it cannot say which of the two produced it. Written
+        // BEFORE the fallback runs: once it has begun, a start of the failed run goes on with it and never back to the step.
+        try {
+          if (!fallbackBegan) {
+            stopWhenAborted(ctx);
+            const fallbackStepKey = stepKeyOf(ctx.keyPrefix, policy.fallback.id);
+            await write((mine) => st.workflow.markFallback({ ...ref, ...by, ...mine, fallbackStepKey }));
+          }
+        } catch (error) { return { error, ...nothingDone }; }
+        const r = await endStep(policy.fallback, input, ctx);
+        return 'output' in r ? r : { ...r, ...nothingDone };
       }
-      throw new RetryExhaustedError(s.id, policy.attempts, lastErr);
-    },
+      return { error: new RetryExhaustedError(s.id, policy.attempts, lastErr), ...nothingDone };
+    }),
   };
   // The counter, the marker and the fallback's own record are written by the body, under `s.id` — the
   // id this retry was created with, whatever a renamed copy is later called. So the way to a second
@@ -1548,7 +2209,10 @@ export function workflow<I = any>(): Workflow<I, I> {
 export function asStep<I = any, O = any>(id: string, wf: Workflow<I, O>): Step<I, O> {
   const nested: Step<I, O> = {
     id,
-    run: (input, ctx) => wf.run(input as I, { ...ctx, keyPrefix: `${ctx.keyPrefix ?? ''}${id}:` }),
+    run: ownBody(async (input: I, ctx) => {
+      const inner = { ...ctx, keyPrefix: `${ctx.keyPrefix ?? ''}${id}:` };
+      return typeof wf.endNested === 'function' ? wf.endNested(input, inner) : { output: await wf.run(input, inner) };
+    }),
   };
   BODIES.set(nested.run, {
     kind: 'asStep',

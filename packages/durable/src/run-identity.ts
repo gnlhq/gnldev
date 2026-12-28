@@ -22,6 +22,10 @@
  *
  * No HTTP here: the engine answers `allow | deny | missing`, and each door maps that to its own wire.
  */
+import { bindOwnLiveness } from './process-liveness.js';
+import { enterAsCall, takenOver, takeRunAsCall, type WorkflowCall } from './workflow-call.js';
+import type { ByCall, RunCall } from './store/admission/types.js';
+import type { FailedStep } from './store/steps/types.js';
 import { createHash } from 'node:crypto';
 import { sweptRunRefusal, type RunTombstone } from './run-tombstone.js';
 import { isBookkeepingRest, isRunRecordRest, isComposedRunId, admitRunId, ENGINE_MINT, withMintOf, isDerivedRunId, callOfRunId } from './run-id-grammar.js';
@@ -29,6 +33,7 @@ import { isVersionedRecord, type Journal, type JournalBatch } from './journal.js
 import { argsHash, contentFingerprint } from './hash.js';
 import { seatedExecutor } from './start-seat.js';
 import { scopeOf } from './store-scope.js';
+import { RunCanceledError } from './cancel.js';
 import { startedByOfId } from './store/admission/rules.js';
 import type { AdmitDetails, Admitted, RunLimitColumns, StartedBy, ThreadAccess } from './store/admission/types.js';
 import { warnSameIdDifferentContent, workflowRunKind } from './run-input-warning.js';
@@ -501,6 +506,8 @@ export interface EngineAdmission {
   readonly mint?: unknown;
   /** The run read as missing before this call: THE run-id gate and the erasure fence of a birth are asked first. */
   readonly newRun: boolean;
+  /** A workflow run's: the call that executes it from this entry (workflow-call.ts). */
+  readonly call?: RunCall;
 }
 
 /**
@@ -519,15 +526,21 @@ export async function admitIn(journal: object, a: EngineAdmission): Promise<Admi
   // A TASK names its launcher's call (`task:<parent>:<toolCallId>`): the store refuses its birth under a condemned launcher
   // run or call (THE TASK'S ADMISSION, store/admission), in the birth's own transaction.
   const parentCallId = startedBy === 'task' && a.parentRunId !== undefined ? callOfRunId(a.runId, 'task', a.parentRunId) : undefined;
-  return s.store.admission.admit({
+  const admitted = await s.store.admission.admit({
     ...s.at, runId: a.runId, caller: callerOf(a.caller), kind: a.kind, startedBy,
     ...(a.entityName !== undefined ? { entityName: a.entityName } : {}), ...(a.parentRunId !== undefined ? { parentRunId: a.parentRunId } : {}),
     ...(parentCallId !== undefined ? { parentCallId } : {}),
     ...(a.requestRootId !== undefined ? { requestRootId: a.requestRootId } : {}),
     ...(a.threadId !== undefined ? { threadId: a.threadId, ...(a.threadAccess ? { threadAccess: a.threadAccess } : {}) } : {}),
     ...(a.details ? { details: a.details } : {}), ...(a.writesOutcome === false ? { writesOutcome: false } : {}),
-    ...(a.again ? { tombstonePolicy: 'ignore' as const } : {}), ...seatedExecutor(s, a.runId),
+    ...(a.again ? { tombstonePolicy: 'ignore' as const } : {}), ...(a.call ? { call: a.call } : {}), ...seatedExecutor(s, a.runId),
   });
+  // A CANCELED RUN IS NEVER ENTERED AGAIN: the admission wrote nothing (`final`), and every door gets the one refusal, a
+  // workflow's too. A completed workflow run is `final` as well: it is entered, and answers its recorded result.
+  if (admitted.outcome === 'final' && admitted.status !== 'completed') {
+    throw new RunCanceledError(a.runId, (await s.store.reads.agentRunCanceled({ ...s.at, runId: a.runId }))?.reason);
+  }
+  return admitted;
 }
 
 /**
@@ -661,8 +674,9 @@ export interface RunBirth {
  * new run (the write the entry already makes), or to compare with the record of one started earlier. A call that
  * brings no input is neither fingerprinted nor compared (K-7b B36); a resume that brings input is (B77), so
  * `resuming` is not read.
+ * `nested`: the entry of a workflow nested in this run (@gnldev/workflow `asStep`): a part of a run already accepted, never a start of it.
  */
-export type BeginRunCtx = { identity?: Caller | RunIdentity; from?: string; input?: unknown; resuming?: boolean };
+export type BeginRunCtx = { identity?: Caller | RunIdentity; from?: string; input?: unknown; resuming?: boolean; nested?: boolean; /** The answers this call brings to the run's waits: kept when another call executes the run (workflow-call.ts). */ answers?: Readonly<Record<string, unknown>> };
 
 /**
  * A workflow call's input fingerprint, or none: a call without input brings no content (B36), and an
@@ -725,7 +739,9 @@ export function workflowResumeChanged(owner: RunOwner, input: unknown): boolean 
 
 /**
  * What is certain about a workflow run when it is called again with other input (K-7b B75/B82/B86/B88/B89), from
- * reads the engine makes anyway: `'canceled'` — its cancel flag was there when the call began; `'open'` — the
+ * reads the engine makes anyway: `'canceled'` — its cancel flag was there at the call's first step boundary, so no step
+ * ran: a cancel that landed between the call's entry and that boundary (one canceled before the call is refused at its
+ * entry, `RunCanceledError`, and nothing is said about its input); `'open'` — the
  * engine's own workflow, nothing more certain; `'called'` — a workflow whose step records the engine does not own
  * (anything but the engine's own workflow): it receives the input and decides itself.
  */
@@ -753,8 +769,18 @@ export interface RunLease {
   readonly acting: Caller;
   /** Throws `RunErasedError` when the run was deleted since it began. */
   live(): Promise<void>;
-  /** After the attempt's last write: a run deleted meanwhile has that write taken back, and this throws `RunErasedError`. */
-  settle(): Promise<void>;
+  /** Runs the attempt as part of this call, the one that executes the run. */
+  within<T>(work: () => Promise<T>): Promise<T>;
+  /** The call this attempt is, for the run's own writes; `takenOver`: what it throws once another call has the run. */
+  readonly by?: ByCall;
+  takenOver(cause?: unknown): Error;
+  /** `written`: the run's ending, wait or pause was written by this attempt. After the attempt's last write: a run deleted meanwhile has that write taken back, and this throws `RunErasedError`. */
+  settle(written?: boolean): Promise<void>;
+  /**
+   * THE RUN FAILED with `error`, thrown by this attempt (whether it was recorded): recorded by the rule of every run kind (outcome.ts `failRunOnStore`), so not
+   * while another call works on the run, and not for an error that is not the run's failure.
+   */
+  fail(error: unknown, failedSteps?: readonly FailedStep[]): Promise<boolean | 'taken'>;
   /**
    * After the call has settled, told what it did: present only when this call brought other input than the run's
    * recorded one, and then it says so (the "same id, different input" warning). Advice: it never throws.
@@ -778,20 +804,32 @@ export async function beginRunIn(journal: Journal, runId: string, ctx?: BeginRun
   // one the agent door makes (`admitRun`).
   let acting: Caller;
   let changed = false;
+  let executing: WorkflowCall | undefined;
   if (ctx?.from !== undefined) acting = await inheritRunOwner(journal as RawJournal, ctx.from, runId, birth);
   else {
-    // A record opened ahead of this run (a trigger's fire) is admitted by this start: the run has begun.
-    const admitted = await admitRun(journal as RawJournal, runId, ctx?.identity ? callerOf(ctx.identity) : UNKNOWN, birth, { startsBirth: true });
+    // A record opened ahead of this run (a trigger's fire) is admitted by this start: the run has begun. A workflow NESTED
+    // in it (`nested`) starts nothing: its run was accepted, and a cancel since is answered by that run's own boundaries.
+    // ONE CALL EXECUTES THE RUN (a nested workflow is part of the call that executes its run): another one is refused as busy.
+    const enter = (call?: RunCall) => admitRun(journal as RawJournal, runId, ctx?.identity ? callerOf(ctx.identity) : UNKNOWN, birth, { startsBirth: ctx?.nested !== true, ...(call ? { call } : {}) });
+    const admitted = ctx?.nested === true ? await enter() : await enterAsCall(journal, runId, ctx?.answers, async (c) => { const entered = await enter(c); return { held: entered.held === true, entered }; }).then((x) => { executing = x.call; return x.entered; });
     acting = admitted.acting;
     changed = workflowInputChanged(admitted.owner, fingerprint);
   }
   const live = () => assertNotErased(journal, runId, erasure);
-  await live();
+  try { await live(); } catch (e) { await executing?.leave(false); throw e; }
+  // (A workflow NESTED in the run is a step of it, not a call of its own.)
+  const own = ctx?.nested === true ? undefined : (await import('./outcome.js')).callOnRun(journal, runId, executing?.by);
   return {
     acting,
     live,
+    within: (work) => (executing ? executing.within(work) : work()),
+    ...(executing?.by ? { by: executing.by } : {}),
+    takenOver: (cause) => takenOver(runId, cause),
+    fail: async (error, failedSteps) => (await own?.fail(error, failedSteps)) ?? false,
     ...(changed ? { ended: (known: 'canceled' | 'open') => warnWorkflowInputChanged(journal, runId, known) } : {}),
-    settle: async () => {
+    settle: async (written = false) => {
+      own?.leave();
+      await executing?.leave(written);
       if (!(await runErasedSince(journal, runId, erasure))) return;
       // Read here, not imported: the deletion plan sits above the journals that hand out this lease.
       const { settleErasedRun } = await import('./model.js');
@@ -916,7 +954,7 @@ export async function admitRun(
   birth?: Record<string, unknown>,
   /**
    * The run's thread (its owner rule is the admission's, §8 "admit a run": one transaction with the run's row) and
-   * whether the run writes its `outcome` (false for a registry-run workflow, PL58a). With a thread, a run that
+   * whether the run writes its write-ahead `outcome` (default true: every door records `running`). With a thread, a run that
    * exists is entered through the admission too, so the thread's owner rule is applied on every entry, as today.
    * `wfInputHash` (B8): a workflow START's input fingerprint, decided inside the admission (filled where none is
    * stored, else compared: another one refuses the whole entry with `RunInputMismatchError`).
@@ -927,9 +965,15 @@ export async function admitRun(
    * exists as a record opened ahead of its work (a fire, a fork, a queued job: never admitted, no outcome) is ADMITTED
    * by this start — a workflow through the store's workflow begin, any other kind through the admission (its row
    * admitted, its kind set, its write-ahead `running`); an admitted run is entered as it is, with no write.
+   * `call` (a workflow run's entry): the call that executes the run from here, written with the entry's own write, or alone where
+   * the entry makes none; `held` says whether it was (not on a run with a final ending: it only replays).
    */
-  opts: { threadId?: string; writesOutcome?: boolean; enters?: boolean; wfInputHash?: string; startsBirth?: boolean } = {},
-): Promise<{ acting: Caller; owner: RunOwner; attemptEpoch?: number }> {
+  opts: { threadId?: string; writesOutcome?: boolean; enters?: boolean; wfInputHash?: string; startsBirth?: boolean; call?: RunCall } = {},
+): Promise<{ acting: Caller; owner: RunOwner; attemptEpoch?: number; held?: boolean }> {
+  // THE RUN'S HOLD NAMES THIS PROCESS, whichever door the run comes in by (process-liveness.ts `bindOwnLiveness`): bound before the
+  // run's row is written, so the first run of a process is seen held by every other one, as the later ones are. A network started
+  // directly and a batch's first item had no `host` row, and a sweep in another process deleted the run at work.
+  await bindOwnLiveness(journal);
   const owner = await runOwnerOf(journal, runId);
   if (owner.state === 'unreadable') throw owner.error;
   // THE TOMBSTONE is read ONCE at a birth, by the admission below in its own transaction (THE TOMBSTONE CHECK, the
@@ -949,7 +993,17 @@ export async function admitRun(
   // A START OF A RUN CARRIED FROM 0.18 (attempt 0: the upgrade gave it no attempt of this version) is entered through the
   // admission, so it holds an attempt its ending is fenced by, as a run born by this version does (a stand-alone
   // workflow's `failed` included). The owner read already holds it (`RunOwner.carried`): no read of its own.
-  const enters = opts.enters === true || (opts.startsBirth === true && owner.state === 'owned' && owner.carried === true);
+  // A START OF A FAILED RUN (its recorded outcome `failed`: an ending that may be entered again on purpose) is a NEW
+  // ATTEMPT, entered through the admission as the agent door enters one: `attempt_epoch + 1`, `running` again in the
+  // same statement, an owed ending settled — so the run never reads as ended while it executes. The outcome rides on
+  // the owner read already made; a healthy start or a resume of a waiting run is entered as it is, with no write.
+  // A START OF A PAUSED WORKFLOW RUN (`paused`: its last call stopped at its step limit) goes on, so it is entered the same way
+  // and reads `running` from here.
+  // A START OF A CANCELED RUN is put to the admission too, which decides it under the row's lock (`entersFinal`) and writes
+  // nothing: a door that read no cancel of its own (a network's) ran it again. A completed run is never one of them (a flag
+  // written after its ending is stray: its records answer).
+  const canceled = owner.state === 'owned' && owner.outcome !== 'completed' && (owner.canceled === true || owner.outcome === 'canceled');
+  const enters = opts.enters === true || (opts.startsBirth === true && owner.state === 'owned' && (owner.carried === true || canceled || owner.paused === true || (owner.admitted === true && owner.outcome === 'failed')));
   if (birth && (owner.state === 'missing' || threadId !== undefined || enters || (startsRecord && as?.kind !== 'workflow'))) {
     // ONE admission (§8): the run's row and its thread's owner in one transaction. Two births racing for one id: the
     // insert has one winner, and the loser is held to it (a caller who may not act on its run is refused).
@@ -957,16 +1011,17 @@ export async function admitRun(
     const a = await admitIn(journal, {
       runId, caller: acting, kind: as?.kind ?? 'other', ...(as?.name ? { entityName: as.name } : {}), ...(parent ? { parentRunId: parent } : {}),
       ...(threadId !== undefined ? { threadId } : {}), ...(opts.writesOutcome === false ? { writesOutcome: false } : {}),
-      details: { ...(owner.state === 'missing' ? detailsOfBirth(record) : {}), ...(opts.wfInputHash !== undefined ? { wfInputHash: opts.wfInputHash } : {}) }, mint, newRun: owner.state === 'missing',
+      details: { ...(owner.state === 'missing' ? detailsOfBirth(record) : {}), ...(opts.wfInputHash !== undefined ? { wfInputHash: opts.wfInputHash } : {}) }, mint, newRun: owner.state === 'missing', ...(opts.call ? { call: opts.call } : {}),
     });
+    const held = opts.call !== undefined && a.outcome !== 'final';
     // `attemptEpoch`: the attempt this admission gave the run, what its ending is fenced by.
-    if (owner.state !== 'missing') return { acting, owner, attemptEpoch: a.attemptEpoch };
+    if (owner.state !== 'missing') return { acting, owner, attemptEpoch: a.attemptEpoch, held };
     const born: RunOwner = { state: 'owned', owner: a.acting, kind: 'other', recorded: true };
-    return { acting: actingCaller(born, caller)!, owner: born, attemptEpoch: a.attemptEpoch };
+    return { acting: actingCaller(born, caller)!, owner: born, attemptEpoch: a.attemptEpoch, held };
   }
   if (startsRecord) {
     const s = await scopeOf(journal, 'admitRun');
     await s.store.workflow.beginRun({ ...s.at, runId, caller: acting });
   }
-  return { acting, owner };
+  return { acting, owner, ...(opts.call ? { held: await takeRunAsCall(journal as unknown as Journal, runId, opts.call) } : {}) };
 }

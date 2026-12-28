@@ -4,12 +4,19 @@
 
 ## What happened
 
-The run hit one of the ceilings in its `limits` — the step budget, the token budget, the wall-clock
-budget, or the cost budget — and stopped there. Whatever had already completed is in the journal; the
-run did not fail, it was cut off.
+The run met one of its ceilings and stopped before it had an answer. The run is recorded `failed`;
+every step that had finished is in its record.
 
-`detail` says which ceiling and what the run had spent when it met it, so the answer to "raise it to
-what?" is in the body rather than in a guess.
+`detail.kind` says which ceiling, `detail.limit` its value and `detail.value` what the run had used:
+
+| `detail.kind` | The ceiling | Where it is set |
+|---|---|---|
+| `maxTokens`, `maxCostUsd`, `maxToolCalls` | tokens, money, tool calls | `limits` |
+| `maxSteps` | model steps | an agent's `maxSteps` (default 12), `createAgentTool({ maxSteps })` (default 8), `runDurable({ maxSteps })` (default 12) |
+
+`maxSteps` is met only when it cut the work: at the last allowed step the model still asked for tools.
+A run whose last allowed step is its answer completes. A `stopWhen` you pass to `runDurable` or
+`streamDurable` is your own stop, not a ceiling: that run completes with `finishReason: 'tool-calls'`.
 
 ## Why
 
@@ -26,6 +33,11 @@ transient condition — the same request under the same limits meets the same ce
 is intact and continuable. Raise the limit and re-drive the **same runId**: the journal replays every
 completed step and execution picks up where it stopped. You are not paying for the first half twice.
 
+**Who can raise it.** A ceiling is recorded with the run, and a request may only tighten it: `gnl.run`,
+REST and the other doors meet the same ceiling again, with no new model call. So does raising an
+agent's `maxSteps` in the code: that changes the runs begun from then on. The host raises it for a run
+that exists, by naming the new value to the engine.
+
 ## What to do
 
 **Look at what it spent before deciding it was wrong.**
@@ -34,11 +46,15 @@ completed step and execution picks up where it stopped. You are not paying for t
 gnl run <runId>          # the timeline, and where it stopped
 ```
 
-**If the ceiling was too low for legitimate work**, raise that field and re-drive the same runId:
+**If the ceiling was too low for legitimate work**, raise it for this run and continue it:
 
-```jsonc
-{ "runId": "<the same id>", "limits": { "maxSteps": 40 } }
+```ts
+await resumeRun(runId, { journal, model, tools, caller: STAFF, maxSteps: 40 });             // detail.kind 'maxSteps'
+await resumeRun(runId, { journal, model, tools, caller: STAFF, limits: { maxTokens: 200_000 } }); // the others
 ```
+
+`limits` replaces the run's whole set of limits: name the ones it should keep. From a terminal, raise the agent's
+`maxSteps` (or `limits`) in `gnl.config.ts` and run `gnl resume <runId> --agent <name>`.
 
 **If the ceiling was right and the agent is looping**, raising it buys a longer loop at a higher
 price. Read the timeline for the same tool being called with the same arguments — that pattern has
@@ -46,4 +62,4 @@ its own error (`tool_loop_detected`) when the framework can see it, and this one
 it cannot. Fix the prompt or the tool description instead.
 
 **If this is happening across many runs**, the deployment's defaults are the thing to change, not
-each request: set `limits` once when constructing the API rather than per call.
+each request: set the agent's `maxSteps`, and `limits` once when constructing the API rather than per call.

@@ -201,8 +201,10 @@ export interface ScenarioRun {
   failed: number;
   /** Plays stopped at a call the scenario holds no result for, and not settled by what they did. */
   undetermined: number;
-  /** Plays the model could not be asked for — in no count above. */
+  /** Plays that did not finish (the model could not be asked, or its answer broke off) — in no count above. */
   errored: number;
+  /** What the first play that did not finish ended with. */
+  error?: string;
   /** Right answers among the plays that ran, an undetermined one counted wrong (95% Wilson). */
   passRate: Interval;
   /** How the first play that fell short did, and the calls it stopped at. */
@@ -212,7 +214,7 @@ export interface ScenarioRun {
 
 export interface RunScenariosResult {
   scenarios: ScenarioRun[];
-  /** Scenarios whose every play that ran did what a right answer does. */
+  /** Scenarios whose every play did what a right answer does. One with a play that did not finish is not among them. */
   allPassed: number;
   inputTokens: number;
   outputTokens: number;
@@ -267,20 +269,21 @@ export async function runScenarios(opts: RunScenariosOptions): Promise<RunScenar
   const scenarios = opts.scenarios.map((s, i): ScenarioRun => {
     let passed = 0, failed = 0, undetermined = 0, errored = 0;
     let failures: string[] = [];
+    let error: string | undefined;
     const pending = new Map<string, { toolName: string; args: unknown }>();
     for (const o of done.outcomes.slice(i * trials, (i + 1) * trials)) {
-      if (!o.ok) { errored++; continue; }
+      if (!o.ok) { errored++; error ??= o.error; continue; }
       const v = o.value.verdict;
       if (v.verdict === 'pass') passed++;
       else if (v.verdict === 'fail') { failed++; if (!failures.length) failures = v.failures; }
       else undetermined++;
       if (o.value.stopped) pending.set(`${o.value.stopped.toolName}:${argsHash(o.value.stopped.args)}`, o.value.stopped);
     }
-    return { id: s.id, title: s.title, passed, failed, undetermined, errored, passRate: wilson(passed, passed + failed + undetermined), failures, pending: [...pending.values()] };
+    return { id: s.id, title: s.title, passed, failed, undetermined, errored, ...(error !== undefined ? { error } : {}), passRate: wilson(passed, passed + failed + undetermined), failures, pending: [...pending.values()] };
   });
   const costUsd = price ? (inputTokens / 1e6) * price.inputPer1M + (outputTokens / 1e6) * price.outputPer1M : 0;
   return {
-    scenarios, allPassed: scenarios.filter((x) => x.passed > 0 && x.failed === 0 && x.undetermined === 0).length,
+    scenarios, allPassed: scenarios.filter((x) => x.passed > 0 && x.failed === 0 && x.undetermined === 0 && x.errored === 0).length,
     inputTokens, outputTokens, costUsd, priced: !!price,
   };
 }

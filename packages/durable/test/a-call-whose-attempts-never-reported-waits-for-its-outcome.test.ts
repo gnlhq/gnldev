@@ -26,6 +26,7 @@ import { argsHash } from '../src/hash.js';
 import { callIdOf } from '../src/call-row.js';
 import { execRowOf } from './fixtures/exec-store.js';
 import { textOf } from './detached/models.js';
+import { mysqlStores, mongoStores } from './real-backends.js';
 
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
 // Each test's executor stops with it: on a shared store (Postgres) another test's sweep would continue
@@ -327,5 +328,31 @@ describe.each(STORES)('a call at its retry ceiling whose attempts never reported
     const entry = (await (journal as unknown as { readRun(id: string): Promise<{ key: string; value: any }[]> }).readRun(runId)).find((e) => e.key.endsWith(`:tool:${call!.toolCallId}`));
     expect(entry?.value.declaredBy).toEqual({ by: 'ops', at: expect.any(Number), note: 'seen in the ledger' });
     expect(p.executions).toBe(0);
+  });
+});
+
+// The call the run waits for may be answered by the duplicate policy instead (another execution of it found the same work done).
+const EVERY_STORE: typeof STORES = [...STORES, ...[...mysqlStores(' (real)'), ...mongoStores(' (real)')].map(([name, make]) => [name.toLowerCase(), async () => { const s = await make(); perTest.push(() => s.close()); return s as unknown as Storage; }] as (typeof STORES)[number])];
+describe.each(EVERY_STORE)('a run parked on a call that then ends skipped — %s', (_name, make) => {
+  it('wakes and goes on: the model is told the work was already done, the body never runs', async () => {
+    const storage = await make();
+    const runId = `r-skip-${unique()}`;
+    const d = processD();
+    await callAtCeiling(storage.runs as unknown as Journal, runId);
+    const p = provider();
+    // The tool is not asked again in this test (a long first wait): only the call's record moves the run.
+    const { journal, state } = await startRun(storage, runId, effectTool(p, 'recover'), d, 60_000);
+    await until('its execution record is parked on the call', async () => (await execRowOf(journal, runId))?.execStatus === 'parked');
+
+    const sc = await scopeOf(journal, 'skip');
+    const call = (await sc.store.toolCalls.readCall({ ...sc.at, callId: storeCallId(runId) } as never))!;
+    const attemptEpoch = (await sc.store.endings.readCompletion({ ...sc.at, runId } as never))!.attemptEpoch;
+    const result = { __gnl_skipped: true, notice: 'NOT executed: o-1 was already done' };
+    expect(await sc.store.toolCalls.decideCall({ ...sc.at, runId, attemptEpoch, call: callFacts(runId), state: 'skipped', result, over: { state: call.state, claimEpoch: call.claimEpoch } } as never)).toMatchObject({ outcome: 'decided' });
+
+    await until('the run continues and completes', async () => (await state()).last?.state === 'completed');
+    expect((await state()).text).toContain('NOT executed: o-1 was already done');
+    expect(p.executions).toBe(0);
+    expect(await sc.store.toolCalls.readCall({ ...sc.at, callId: storeCallId(runId) } as never)).toMatchObject({ state: 'skipped' });
   });
 });

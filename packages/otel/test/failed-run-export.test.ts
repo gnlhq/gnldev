@@ -9,7 +9,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import { SpanStatusCode } from '@opentelemetry/api';
 import { exportRun } from '../src/index.js';
-import { InMemoryStorage, runDurable } from '@gnldev/durable';
+import { z } from 'zod';
+import { cancelAgentRun, InMemoryJournal, InMemoryStorage, runDurable } from '@gnldev/durable';
 import { seedModelStep } from '../../durable/test/store-seed.js';
 
 // ONE copy of durable: the journal this file makes, the helper that seeds it and the code under test that reads it
@@ -171,5 +172,41 @@ describe('redacting the one free-text value a span carries', () => {
     const root = await rootWith('wrong-type', { redact: (() => undefined) as any });
     expect(String(root.attributes['gnl.error'] ?? '')).not.toContain(PII);
     expect(root.status.code).toBe(SpanStatusCode.ERROR);
+  });
+});
+
+describe('the root span is the run\'s ending, not what one call in it did', () => {
+  const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
+  /** Calls `t` once, then answers. */
+  const model = (fails?: Error): any => ({
+    specificationVersion: 'v2', provider: 'm', modelId: 'm', supportedUrls: {},
+    doGenerate: async (o: any) => {
+      if (fails) throw fails;
+      return o.prompt.some((m: any) => m.role === 'tool')
+        ? { content: [{ type: 'text', text: 'done' }], finishReason: 'stop', usage, warnings: [] }
+        : { content: [{ type: 'tool-call', toolCallId: 'c', toolName: 't', input: '{}' }], finishReason: 'tool-calls', usage, warnings: [] };
+    },
+  });
+  const boom = async (): Promise<string> => { throw new Error('down'); };
+  const approve = { guard: () => ({ action: 'require-approval', reason: 'a person' }) };
+  const { OK, ERROR, UNSET } = SpanStatusCode;
+  it.each<[string, { fails?: Error; tool?: object; more?: object; then?: (j: any) => Promise<unknown> }, number, Record<string, unknown>, number[]]>([
+    ['completed', {}, OK, { 'gnl.status': 'completed' }, [UNSET]],
+    ['completed, a failed call the model answered around', { tool: { idempotent: true, execute: boom } }, OK, { 'gnl.status': 'completed' }, [ERROR]],
+    ['failed', { fails: new Error('no model') }, ERROR, { 'gnl.status': 'failed', 'gnl.error': 'no model' }, []],
+    ['waits for an approval', { more: approve }, UNSET, { 'gnl.status': 'suspended' }, [UNSET]],
+    ['canceled while it waited', { more: approve, then: (j) => cancelAgentRun(j, 'r', { reason: 'no' }) }, UNSET, { 'gnl.status': 'canceled' }, [UNSET]],
+    ['waits for a person to say whether a call\'s effect happened', { tool: { sideEffect: true, execute: boom } }, UNSET, { 'gnl.status': 'running', 'gnl.waiting_for': 'outcome' }, [ERROR]],
+  ])('%s', async (_what, o, code, attributes, tools) => {
+    const journal = new InMemoryJournal() as any;
+    const t = { description: 't', inputSchema: z.object({}), execute: async () => 'ok', ...o.tool };
+    await runDurable({ runId: 'r', journal, model: model(o.fails), tools: { t }, prompt: 'p', stopWhen: ({ steps }: any) => steps.length >= 4, ...o.more } as any).catch(() => undefined);
+    await o.then?.(journal);
+    const { exporter } = await exportRun(journal, 'r');
+    const spans = (exporter as any).getFinishedSpans() as any[];
+    const root = spans.find((s) => !s.parentSpanId && !s.parentSpanContext);
+    expect(root.status.code).toBe(code);
+    expect(Object.fromEntries(Object.entries(root.attributes).filter(([k]) => ['gnl.status', 'gnl.error', 'gnl.waiting_for'].includes(k)))).toEqual(attributes);
+    expect(spans.filter((s) => s.name === 'tool.execute').map((s) => s.status.code)).toEqual(tools);
   });
 });

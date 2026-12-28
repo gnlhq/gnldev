@@ -45,7 +45,7 @@ const agent: AgentConfig = {
 | `withCacheBreakpoints` / `cacheBreakpoints` | Anthropic: cache marks on the system message and the last message (within its limit of 4). OpenAI: your `promptCacheKey`. Other providers: untouched | — | no — the provider is sent the same tokens |
 | `maskOldToolOutputs` | Tool output older than `keepLast` steps is replaced, for that step only, by a one-line note. The journal keeps the full output | — | possibly — replay it first |
 | `replayAgent` | An agent's latest runs replayed under one candidate, summed up: divergence rate, skipped calls, reordering, cost ratio (none made up when a model is unpriced) | the candidate | it measures it |
-| `saveExperiment`, `listExperiments`, `renderReport` | Each replay kept (run ids, calls and numbers — no conversation text) and a Markdown report: where the money goes, findings, replays tried, and a recommendation | — | — |
+| `saveExperiment`, `listExperiments`, `renderReport` | Each replay kept (run ids, calls and numbers — no conversation text) and a Markdown report: where the money goes, findings, replays tried, and a recommendation. A candidate is recommended only when its newest replay did the same work on every run: a run it gave no answer to (a time-out, a model error) counts against it and is named | — | — |
 | `compareOnSuite` | Two models on the same scenarios — `@gnldev/experiment`'s `DEFAULT_SUITE` by default: 26 a tool-using agent does (refunds, lookups, multi-step work, plain conversation, tricky arguments), each with fake tools and an expectation a program checks, no judge model. What the candidate costs as a share of the baseline, and the scenarios it does worse on | the models compared | it measures it |
 
 ## In Studio

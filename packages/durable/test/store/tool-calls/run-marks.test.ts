@@ -104,23 +104,27 @@ eachLeg('tool calls: the loop chain', (leg, it) => {
 
 eachLeg('tool calls: delete the cross-run window', (leg, it) => {
   // 0.18: today's `journal.deletePrefix('xrun:')` (durable/README.md:360): cross-run-release.test.ts, cross-run-org-key.test.ts (per organization).
-  it('every `org` row of the bound organization goes, of all seven kinds, with its late reports, in batches; other scopes and organizations stay', () => withFreshStore(leg, async (s) => {
+  it('every `org` row of the bound organization goes, of all seven kinds, with the late reports of the window (`idem`), in batches; other scopes and organizations stay', () => withFreshStore(leg, async (s) => {
     const kinds: ClaimKind[] = ['idem', 'dup', 'xid', 'sem', 'declined', 'dup_nudge', 'taint_nudge'];
     for (const [i, k] of kinds.entries()) {
       await seedClaim(s, O, k, 'org', '', 'charge', i + 1);
       await seedClaim(s, 'org-b', k, 'org', '', 'charge', i + 1);
     }
     await seedClaim(s, O, 'idem', 'request', 'r1', 'charge', 50);
+    await seedClaim(s, O, 'idem', 'thread', 'th', 'charge', 53);
     await seedClaim(s, O, 'dup', 'thread', 'th', 'charge', 51);
     await seedClaim(s, O, 'dup', 'run', 'r1', 'charge', 52);
     await admitRun(s, O, 'r1');
+    // Late reports are a window's only (`idem`): one of each window seeded here, the cross-run one among them.
+    expect(await countRows(s, 'tool_call_late_reports', { org_id: O, scope_kind: 'org' })).toBe(1);
+    expect(await countRows(s, 'call_claims', { org_id: O, scope_kind: 'org' })).toBe(7);
     expect(await s.toolCalls.deleteCrossRunWindow({ orgId: O, batchSize: 3 })).toEqual({ deleted: 7, batches: 3 });
     expect(await countRows(s, 'call_claims', { org_id: O, scope_kind: 'org' })).toBe(0);
     expect(await countRows(s, 'tool_call_late_reports', { org_id: O, scope_kind: 'org' })).toBe(0);
-    expect(await countRows(s, 'call_claims', { org_id: O })).toBe(3);
-    expect(await countRows(s, 'tool_call_late_reports', { org_id: O })).toBe(3);
+    expect(await countRows(s, 'call_claims', { org_id: O })).toBe(4);
+    expect(await countRows(s, 'tool_call_late_reports', { org_id: O })).toBe(2);
     expect(await countRows(s, 'call_claims', { org_id: 'org-b' })).toBe(7);
-    expect(await countRows(s, 'tool_call_late_reports', { org_id: 'org-b' })).toBe(7);
+    expect(await countRows(s, 'tool_call_late_reports', { org_id: 'org-b' })).toBe(1);
     expect(await s.toolCalls.deleteCrossRunWindow({ orgId: O })).toEqual({ deleted: 0, batches: 1 });
   }));
 });

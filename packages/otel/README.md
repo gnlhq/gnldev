@@ -26,6 +26,8 @@ const { traceId, spans } = await exportRun(journal, 'order-123', {
 - `exportRun(journal, runId, opts?) → { traceId, spans, exporter }`
   - `opts`: `exporter?` (ready-made SpanExporter) · `endpoint?` (OTLP-HTTP, set up lazily) · `serviceName?` · `pricing?` · `modelId?` · `redact?`
 
+The root span says how the **run** ended, by the status every run list reads (`gnl.status`): `completed` is OK, `failed` is ERROR, and `running`, `suspended`, `canceled` and `pending` are UNSET. A tool call that failed keeps ERROR on its own span and does not change the root's: the model may have answered around it. A run that waits for a person to say whether a call's effect happened reads `running`, with `gnl.waiting_for: 'outcome'`.
+
 ### `redact` — the one free-text value a span carries
 
 Spans from this package hold model ids, finish reasons, token counts and tool statuses; prompts, responses and tool results are never read. The single exception is a **failed run's error message**, which travels as `gnl.error` and as the root span's status message.

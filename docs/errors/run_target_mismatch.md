@@ -8,6 +8,9 @@ A `runId` was sent to a different target than the one it was started for: agent 
 agent `b`, workflow `x`'s to workflow `y`, or a workflow's, network's or batch item's runId to an
 agent. `detail.startedFor` and `detail.requested` name both, as `{ kind, name }`.
 
+Following a workflow's, a network's or a batch item's run (`gnl.follow`, `GET /runs/:id/events`) answers it too: only an
+agent's run writes events. Read such a run with `GET /runs/:id`; the runs of a network's members can be followed.
+
 ## Why
 
 A run's journal belongs to the target that started it: its model steps, its tool results, its

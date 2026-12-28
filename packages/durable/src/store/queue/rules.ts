@@ -5,7 +5,7 @@ import { ownedName } from '../../contract/owned-name.js';
 import { StoreValueError } from '../errors.js';
 import type { KeyRing } from '../keys.js';
 import { gateId } from '../values.js';
-import type { JobEnding, JobOwnerKind, JobStatus, KeepPlace } from './types.js';
+import type { BatchItemOutcome, JobEnding, JobOwnerKind, JobStatus, KeepPlace } from './types.js';
 
 /** `:b`, `:c`, `:slot_tries` (§5 THE TAKE; TC14, TC5; CHOSEN BY THE WRITER). */
 export const LANES_PER_READ = 100;
@@ -103,6 +103,11 @@ export const inDoubtText = (attempts: number): string =>
 // ── batches ─────────────────────────────────────────────────────────────────────────────────────────
 
 export const BATCH_DIGEST_TAG = 'batch';
+/** Every outcome a batch item's row takes: one list for the store's gate and the report's summary, complete by its type. */
+const OUTCOME_NAMES: Readonly<Record<BatchItemOutcome, true>> = {
+  done: true, replayed: true, skipped: true, denied: true, suspended: true, failed: true, 'not-run': true, 'in-doubt': true, canceled: true,
+};
+export const BATCH_ITEM_OUTCOMES = Object.keys(OUTCOME_NAMES) as readonly BatchItemOutcome[];
 const plainBatchDigest = (batchId: string): Buffer => createHash('sha256').update(batchId, 'utf8').digest();
 /** Every digest a batch tombstone of this id may carry under `orgId`: the plain one and the keyed one under every key. */
 export const batchDigestsOf = (keys: KeyRing, orgId: string, batchId: string): Buffer[] =>

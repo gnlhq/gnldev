@@ -6,8 +6,7 @@
 //
 // Measured (`.impl/t6-x7-measure.log`, X7A lines): nested outcome question -> `input-required` with the approval
 // sentence; approving its id runs nothing (effect stays 1, run state and pendingWork unchanged). The direct call
-// (the run's own tool in doubt) is a JSON-RPC error `-32603` with `data.code: 'outcome_unknown'`: no task, no
-// approve affordance (green today).
+// (the run's own tool in doubt) is the same task: `input-required`, from message/send and tasks/get alike.
 //
 // In-process (real createA2AServer over InMemoryStorage, scripted model): the claim is about the shape of the task
 // and the effect count, not about a process boundary.
@@ -119,10 +118,18 @@ describe('A2A: an outcome question is not presented as an approval', () => {
     expect(w.effects, 'pay answered "it ran" and never ran again; ship ran once').toEqual({ pay: 1, ship: 1 });
   });
 
-  it('DIRECT (green today): the run\'s own call in doubt is a JSON-RPC error `outcome_unknown`, no task, no approve affordance, effect stays 1', async () => {
-    const { w, first } = await started('direct');
-    expect(first.body.result, 'no task is handed back to approve').toBeUndefined();
-    expect(first.body.error?.data?.code).toBe('outcome_unknown');
+  it('DIRECT: the run\'s own call in doubt is the same `input-required` task from message/send and tasks/get, with the question and no approve affordance, and its effect stays 1', async () => {
+    const { w, serve, first } = await started('direct');
+    expect(first.body.error).toBeUndefined();
+    const task = first.body.result;
+    expect(task.status.state).toBe('input-required');
+    expect(textOf(first.body)).toMatch(/^Outcome question for pay: did its effect happen\?.*gnl pending/);
+    expect(textOf(first.body)).not.toMatch(/approval/i);
+    expect(entriesOf(first.body)).toEqual([expect.objectContaining({ toolName: 'pay', outcome: { key: expect.any(String) } })]);
+    expect(entriesOf(first.body).every(isOutcomeEntry)).toBe(true);
+    const got = (await rpc(serve, 'tasks/get', { id: task.id })).body.result;
+    const undated = (t: any) => ({ ...t, status: { ...t.status, timestamp: undefined } });
+    expect(undated(got)).toEqual(undated(task));
     expect(w.effects.pay).toBe(1);
   });
 });

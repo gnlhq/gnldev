@@ -10,7 +10,8 @@
 // (the feed's upsert), `moveRunCountIn` (a status change's count) and `takeHoldIn` ("a hold's id and start time").
 import { randomUUID } from 'node:crypto';
 import { RunBusyError, runBusyMessage, ThreadOwnerMismatchError } from '../../errors.js';
-import { refuseOtherInput } from './rules.js';
+import { RunHeldError } from '../errors.js';
+import { entersFinal, refuseOtherInput, canceledRow } from './rules.js';
 import { decideRunAccess, runOwnerRefusal, type RunKind } from '../../run-identity.js';
 import type { Caller } from '../../identity-types.js';
 import { RunOwnerDeletedError, RunParentEndedError, ThreadNotLiveError } from '../errors.js';
@@ -73,7 +74,8 @@ export async function moveRunCountIn(tx: SqlTx, orgId: string, runId: string, fr
  * A PARENT WAITS WITH ITS CHILD (owner, 19 Dec 2026): a delegated run (`DELEGATED`: a sub-agent's, a workflow tool's,
  * a network step's) whose status enters `suspended` adds one to its parent's `waiting_children` and `suspended_count`;
  * one that leaves it (answered, canceled, timed out, ended, deleted) takes that one off. So the status keeps its one
- * source (`suspended_count`, R5) and a parent reads `suspended` while any run down its chain waits on a person. Exact
+ * source (`suspended_count`, R5) and a parent THAT HAS NOT ENDED reads `suspended` while any run down its chain waits on a
+ * person; one that has ended reads its ending, leaves its own parent's wait, and keeps the number (`waiting_children`). Exact
  * under concurrency: each move is a relative write on the parent's row, read and written under its exclusive lock in
  * the transaction that moves the child's status (its caller holds the child's row), so two children moving at once
  * serialize on the parent; never below 0 (a −1 on a parent of no counted child writes nothing); never stuck, as every
@@ -82,7 +84,7 @@ export async function moveRunCountIn(tx: SqlTx, orgId: string, runId: string, fr
  * whose status changes, stopping at the first that does not. Only a parent in the child's own organization is moved
  * (the key holds it). An ending's recount (`suspended_count` from the calls) adds `waiting_children` back.
  */
-async function carryWaitIn(tx: SqlTx, orgId: string, runId: string, was: boolean, is: boolean, lineage?: RunLineage): Promise<void> {
+export async function carryWaitIn(tx: SqlTx, orgId: string, runId: string, was: boolean, is: boolean, lineage?: RunLineage): Promise<void> {
   if (was === is) return;
   const d = tx.dialect;
   const t = d.table('runs');
@@ -105,9 +107,11 @@ async function carryWaitIn(tx: SqlTx, orgId: string, runId: string, was: boolean
   const admitted = p.admitted_at !== null && p.admitted_at !== undefined;
   const from = deriveStatus(outcome, n, admitted);
   const to = deriveStatus(outcome, is ? n + 1 : n - 1, admitted);
-  if (from === to) return;
-  if ((from === 'suspended') !== (to === 'suspended')) await relistIn(tx, orgId, parent, to === 'suspended');
-  await moveRunCountIn(tx, orgId, parent, from, to);
+  if (from !== to) {
+    if ((from === 'suspended') !== (to === 'suspended')) await relistIn(tx, orgId, parent, to === 'suspended');
+    await moveRunCountIn(tx, orgId, parent, from, to);
+  }
+  // The feed on every move: its summary says how many delegated runs wait, which a status that stays does not tell.
   await recordRunChangeIn(tx, orgId, parent);
 }
 
@@ -170,13 +174,13 @@ async function releaseLockIn(tx: SqlTx, orgId: string, runId: string, token: str
 
 // ── the rows ─────────────────────────────────────────────────────────────────────────────────────
 
-const RUN_COLS = ['admitted_at', 'owner_kind', 'subject_id', 'kind', 'outcome', 'status', 'canceled_at', 'attempt_epoch', 'thread_id', 'exec_status', 'holder_hold_id'];
+const RUN_COLS = ['admitted_at', 'owner_kind', 'subject_id', 'kind', 'outcome', 'status', 'canceled_at', 'attempt_epoch', 'thread_id', 'exec_status', 'holder_process_id', 'holder_hold_id', 'wf_status'];
 
-interface RunRow { admitted: boolean; ownerKind: string; subjectId: string | null; kind: string | null; outcome: string | null; status: RunStatus; canceled: boolean; epoch: number; execStatus: string | null; holdId: string | null }
+interface RunRow { admitted: boolean; ownerKind: string; subjectId: string | null; kind: string | null; outcome: string | null; status: RunStatus; canceled: boolean; epoch: number; execStatus: string | null; processId: string | null; holdId: string | null; wfStatus: string | null }
 const runRowOf = (d: SqlDialect, r: Row): RunRow => ({
   admitted: r.admitted_at !== null && r.admitted_at !== undefined, ownerKind: d.readText(r.owner_kind)!, subjectId: d.readText(r.subject_id),
-  kind: d.readText(r.kind), outcome: d.readText(r.outcome), status: d.readText(r.status) as RunStatus, canceled: r.canceled_at !== null && r.canceled_at !== undefined,
-  epoch: d.readInt(r.attempt_epoch)!, execStatus: d.readText(r.exec_status), holdId: d.readText(r.holder_hold_id),
+  kind: d.readText(r.kind), outcome: d.readText(r.outcome), status: d.readText(r.status) as RunStatus, canceled: canceledRow(r.canceled_at, d.readText(r.outcome)),
+  epoch: d.readInt(r.attempt_epoch)!, execStatus: d.readText(r.exec_status), processId: d.readText(r.holder_process_id), holdId: d.readText(r.holder_hold_id), wfStatus: d.readText(r.wf_status),
 });
 
 /** The executor's record back to "none" (`no`: the place of a bound false), in an UPDATE's SET; `exec_status` last, MySQL assigning left to right. */
@@ -240,7 +244,9 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
     if ((await insert()) === 'inserted') return;
     const params: unknown[] = [];
     const sets = names.map((c) => { if (cols[c] === STORE_NOW) return `${d.id(c)} = COALESCE(${d.id(c)}, ${d.storeNow})`; params.push(cols[c] === undefined ? null : typeof cols[c] === 'boolean' ? d.bindBool(cols[c] as boolean) : typeof cols[c] === 'bigint' ? d.bindInt(cols[c] as bigint) : cols[c]); return `${d.id(c)} = COALESCE(${d.id(c)}, $${params.length})`; });
-    await tx.query(`UPDATE ${t('run_details')} SET ${sets.join(', ')} WHERE org_id = $${params.length + 1} AND run_id = $${params.length + 2}`, [...params, orgId, runId]);
+    const u = await tx.query(`UPDATE ${t('run_details')} SET ${sets.join(', ')} WHERE org_id = $${params.length + 1} AND run_id = $${params.length + 2}`, [...params, orgId, runId]);
+    // The row was there and is not: a retention pass deleted it as an orphan (cancel/sql.ts `deleteOrphansIn`) while this waited.
+    if (u.rowCount === 0) await insert();
   }
 
   function detailCols(p: AdmitPlan, insertsRun: boolean): Record<string, unknown> {
@@ -306,10 +312,13 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
         const subjectId = p.caller.kind === 'user' ? p.caller.id : undefined;
         const marks = await readOwnerMarksIn(tx, orgId, subjectId);
         refuseMarked(orgId, marks, subjectId);
-        // (3) a delegated child: the parent's row, shared, first; a parent with a final ending refuses (W2).
+        // (3) a delegated child: the parent's row, shared, first; a parent with a final ending refuses (W2). A parent with no
+        // row may have been deleted (a sweep, an erasure) under the execution that starts this child: asked at its birth.
+        let parentGone = false;
         if (p.parentRunId !== null && DELEGATED.has(p.startedBy)) {
           const parent = await lockedRead(tx, { table: 'runs', key: { org_id: orgId, run_id: p.parentRunId }, mode: 'shared', columns: ['canceled_at', 'outcome'] });
-          if (parent && ((parent.canceled_at !== null && parent.canceled_at !== undefined) || d.readText(parent.outcome) === 'completed')) throw new RunParentEndedError(p.runId, p.parentRunId);
+          if (parent && (canceledRow(parent.canceled_at, d.readText(parent.outcome)) || d.readText(parent.outcome) === 'completed')) throw new RunParentEndedError(p.runId, p.parentRunId);
+          parentGone = !parent;
         }
         // (3') A TASK'S ADMISSION (PL56e; plan A4 "record a background call's task spec and start the task"): the launcher's
         // `runs` row shared, then its `tool_calls` row share-locked to commit while `task_condemned_at` is read; a condemned
@@ -334,16 +343,18 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
           const row = r ? runRowOf(d, r) : undefined;
           const tomb = tombstoneAnswer(p.runId, tombs, row !== undefined, p.again);
           if (!row) {
+            // A CHILD IS NEVER BORN UNDER A DELETED PARENT: its parent's own tombstone refuses it, as it refuses the parent.
+            if (parentGone) tombstoneAnswer(p.parentRunId!, await tombstoneCheckIn(tx, keys, orgId, p.parentRunId!, marks.organization?.adoptedRoot ?? false), false, false);
             if (tomb.deleteOwn) {
               const digests = runDigestsOf(keys, orgId, p.runId);
               for (const g of digests) tx.locks.note('run_tombstones', [orgId, g.toString('hex')], 'exclusive');
               await tx.query(`DELETE FROM ${t('run_tombstones')} WHERE org_id = $1 AND run_digest IN (${digests.map((_, i) => `$${i + 2}`).join(', ')}) AND kind = 'swept'`, [orgId, ...digests.map((g) => d.bindBytes(g))]);
             }
-            const won = await firstWinsInsert(tx, { table: 'runs', key: runKey, values: newRunValues(tx, {
+            const won = await firstWinsInsert(tx, { table: 'runs', key: runKey, values: { ...newRunValues(tx, {
               kind: p.kind, startedBy: p.startedBy, entityName: p.entityName, parentRunId: p.parentRunId, parentCallId: p.parentCallId,
               requestRootId: p.requestRootId ?? p.runId, familyRootId: p.familyRootId ?? p.runId, caller: p.caller, threadId: p.threadId,
               outcome: p.writesOutcome ? 'running' : null, admitted: true, epoch: 1, executor: p.executor,
-            }) });
+            }), ...(p.call && !p.executor ? { holder_process_id: p.call.processId ?? null, holder_hold_id: p.call.holdId } : {}) } });
             if (won === 'existed') continue; // another admission won: entered as the run it made
             let acting = p.caller;
             if (p.threadId !== null) {
@@ -368,22 +379,27 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
           // The run exists: it acts for its recorded owner; a caller who may not act on it is refused.
           const owner = ownerOfRow(orgId, row.ownerKind, row.subjectId);
           if (decideRunAccess({ state: 'owned', owner, kind: 'other', recorded: true }, p.caller) === 'deny') throw runOwnerRefusal(p.runId, owner, p.caller);
-          // A workflow run with a final ending is entered without a write of the run (W12). The caller's lock taken
+          // A run with a final ending (`entersFinal`: a workflow run's, a canceled network run's, or a cancel flag over an outcome that does not say `canceled`) is entered without a write of the run (W12). The caller's lock taken
           // at (1) is given back in this transaction (ruling (b), decision 13): today's entry takes the lock, replays
           // the ended run and releases the lock in its `finally` (`registry.ts` runWorkflow), so after the entry
           // the lock is free; it never stays until its life ends.
-          if (p.kind === 'workflow' && row.admitted && (row.canceled || row.outcome === 'completed')) {
+          if (entersFinal(p.kind, row)) {
             await fingerprintIn(tx, orgId, p);
             if (p.lock) await releaseLockIn(tx, orgId, p.runId, p.lock.token);
             return { outcome: 'final', acting: owner, attemptEpoch: row.epoch, status: row.status };
           }
+          // A WORKFLOW RUN ANOTHER CALL EXECUTES is not entered: nothing is written (the caller asks whether that call lives).
+          if (p.call && row.execStatus === null && row.holdId !== null && row.holdId !== p.call.over) throw new RunHeldError(p.runId, { ...(row.processId !== null ? { processId: row.processId } : {}), holdId: row.holdId });
           // The write-ahead `running` of this attempt (today's `runStarted`): its time, its attempt's start, no error.
           // THE FINAL ENDING stays whole: a recorded `canceled` or `completed` is never replaced (the entry of a finished
           // run replays it). Each CASE reads `outcome`, which is the same ending before and after the first assignment
           // alike (MySQL assigns left to right), so every column agrees.
+          // WHAT THE PREVIOUS ENDING LEFT GOES WITH IT: a run that is `running` again has not ended (`ended_at`: retention would
+          // take the executing run as an ended one), and its next ending has its own completion notice to deliver. What was
+          // counted stays (`counted_*`: a run counts once, a later ending moves it), and so do its scores' and steps' records.
           const keep = (col: string, v: string) => `${col} = CASE WHEN outcome IN ('canceled', 'completed') THEN ${col} ELSE ${v} END`;
           const outcomeSet = p.writesOutcome
-            ? `, ${keep('outcome', "'running'")}, ${keep('outcome_at', d.storeNow)}, ${keep('outcome_attempt', d.storeNow)}, ${keep('outcome_error', 'NULL')}`
+            ? `, ${keep('outcome', "'running'")}, ${keep('outcome_at', d.storeNow)}, ${keep('outcome_attempt', d.storeNow)}, ${keep('outcome_error', 'NULL')}${row.admitted ? `, ${keep('ended_at', 'NULL')}, ${keep('completion_delivered_at', 'NULL')}` : ''}`
             : '';
           const params: unknown[] = [orgId, p.runId, d.bindInt(row.epoch)];
           let extra = '';
@@ -398,6 +414,11 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
           }
           // A FAILED RUN RUNS AGAIN while its ending is still owed (executing.ts): nothing is owed any more. Its holder's own attempt
           // keeps the record, `running` again; another caller's drops it, or a sweep would close, or continue, a run that caller works on.
+          // A FAILED OR PAUSED WORKFLOW RUN RUNS AGAIN: its status goes, and reads as a run's first attempt does while it executes:
+          // none until it waits or ends. The pause's 1 comes off the suspension (`waiting_children` is not its part).
+          const again = p.writesOutcome && (row.wfStatus === 'failed' || row.wfStatus === 'paused');
+          if (again) extra += ', wf_status = NULL, wf_step_id = NULL';
+          if (again && row.wfStatus === 'paused') extra += ', suspended_count = CASE WHEN suspended_count > waiting_children THEN suspended_count - 1 ELSE suspended_count END';
           const own = p.writesOutcome && !row.canceled && row.outcome === 'failed' ? executingHere(row.holdId) : undefined;
           if (own) own.ranAgain = true;
           const owed = p.writesOutcome && row.execStatus === 'ending' && !row.canceled && row.outcome === 'failed';
@@ -419,9 +440,19 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
             extra += free('holder_process_id', p.executor.processId) + free('holder_hold_id', p.executor.holdId) + free('events_from_seq', d.bindInt(p.executor.eventsFromSeq))
               + `, exec_at = CASE WHEN exec_status IS NULL THEN ${d.storeNow} ELSE exec_at END, exec_status = COALESCE(exec_status, 'running')`;
           }
+          if (p.call && !p.executor && row.execStatus === null) {
+            params.push(p.call.processId ?? null, p.call.holdId);
+            extra += `, holder_process_id = $${params.length - 1}, holder_hold_id = $${params.length}`;
+          }
           tx.locks.note('runs', [orgId, p.runId], 'exclusive');
           const u = await tx.query(`UPDATE ${t('runs')} SET attempt_epoch = attempt_epoch + 1, last_activity_at = ${d.storeNow}${outcomeSet}${extra} WHERE org_id = $1 AND run_id = $2 AND attempt_epoch = $3`, params);
           if (u.rowCount !== 1) throw new TypeError('@gnldev/durable: the run row changed under its lock');
+          // A FAILED WORKFLOW RUN STARTED AGAIN gives its unfinished steps their attempts back (`retry`), whoever starts it. Only here:
+          // a run a crash, a wait or a pause left has not failed. A step whose fallback began keeps its count: the fallback stays the way.
+          if (row.kind === 'workflow' && row.outcome === 'failed' && p.writesOutcome && !row.canceled) {
+            tx.locks.note('steps', [orgId, 'run', p.runId], 'exclusive');
+            await tx.query(`UPDATE ${t('steps')} SET attempts = 0 WHERE org_id = $1 AND owner_kind = 'run' AND owner_id = $2 AND ${d.id('kind')} = 'workflow' AND payload IS NULL AND fallback_step_key IS NULL AND attempts > 0`, [orgId, p.runId]);
+          }
           if (p.threadId !== null) await threadStep(tx, orgId, p, owner);
           await upsertDetails(tx, orgId, p.runId, detailCols(p, false));
           await fingerprintIn(tx, orgId, p);
@@ -433,6 +464,8 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
             }
           }
           const status = await statusIn(tx, orgId, p.runId);
+          // A failed run entered again over an open question of its own waits again, and its question is listed again.
+          if ((row.status === 'suspended') !== (status === 'suspended')) await relistIn(tx, orgId, p.runId, status === 'suspended');
           await moveRunCountIn(tx, orgId, p.runId, row.status, status);
           await recordRunChangeIn(tx, orgId, p.runId);
           return { outcome: row.admitted ? 'entered' : 'admitted', acting: owner, attemptEpoch: row.epoch + 1, status, priorOutcome: row.outcome, ...(tomb.passedRoot ? { ranAgain: 'passed' as const } : {}) };
@@ -557,7 +590,7 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
 
     async readOwnerRow(orgId, runId): Promise<OwnerRow | undefined> {
       const r = await engine.query(
-        `SELECT r.owner_kind, r.subject_id, r.thread_id, r.kind, r.entity_name, r.parent_run_id, r.owner_recorded, r.wf_status, r.admitted_at, r.attempt_epoch, `
+        `SELECT r.owner_kind, r.subject_id, r.thread_id, r.kind, r.entity_name, r.parent_run_id, r.owner_recorded, r.wf_status, r.admitted_at, r.attempt_epoch, r.outcome, r.canceled_at, `
         + `x.org_id AS has_details, x.actor, x.starter, x.origin, ${d.jsonRead('input', 'x')}, ${d.jsonRead('memory_layout', 'x')}, x.input_hash, x.input_hash_form, x.wf_input_hash, x.work_key, x.work_scope, x.work_scope_kind, ${d.exactTimeRead('x.input_at')} AS input_at, `
         + LIMIT_COLUMNS.map(([c]) => (c === 'side_effect_duplicates' ? d.jsonRead(c, 'x') : `x.${d.id(c)}`)).join(', ') + ' '
         + `FROM ${t('runs')} r LEFT JOIN ${t('run_details')} x ON x.org_id = r.org_id AND x.run_id = r.run_id WHERE r.org_id = $1 AND r.run_id = $2`,
@@ -583,7 +616,7 @@ export function sqlAdmission(engine: SqlEngine, keys: KeyRing): AdmissionImpl {
       const memoryLayout = readJson(x.memory_layout);
       return {
         ...(Object.keys(limits).length ? { limits } : {}), ...(memoryLayout !== undefined && memoryLayout !== null ? { memoryLayout } : {}),
-        admitted: x.admitted_at !== null && x.admitted_at !== undefined, carried: d.readInt(x.attempt_epoch) === 0, ownerKind: txt('owner_kind')!, subjectId: txt('subject_id'), threadId: txt('thread_id'), kind: txt('kind') as RunKind | null, entityName: txt('entity_name'),
+        admitted: x.admitted_at !== null && x.admitted_at !== undefined, carried: d.readInt(x.attempt_epoch) === 0, outcome: txt('outcome'), canceled: canceledRow(x.canceled_at, txt('outcome')), ownerKind: txt('owner_kind')!, subjectId: txt('subject_id'), threadId: txt('thread_id'), kind: txt('kind') as RunKind | null, entityName: txt('entity_name'),
         parentRunId: txt('parent_run_id'), frozen, workKey: txt('work_key'), workScope: txt('work_scope'), workScopeKind: txt('work_scope_kind'),
         inputHashForm: txt('input_hash_form'), inputAtMs: inputAt ? displayMillis(inputAt) : null,
       };

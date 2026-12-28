@@ -70,7 +70,7 @@ export interface Form {
   priced: boolean;
   /** Mean tokens (input + output) of one run of the scenario set — what "cheapest" is measured in when a model is unpriced. */
   tokens: number;
-  /** Scenario runs the model could not be asked for — left out of the pass rate. */
+  /** Scenario runs that did not finish (the model could not be asked) — left out of the pass rate; a form with any is never `best`. */
   errored: number;
 }
 
@@ -81,7 +81,8 @@ export interface BestFormResult {
   /**
    * The cheapest form at or above `target` — by cost when every form is priced, by tokens otherwise.
    * Absent when no form passed a single scenario run: there is nothing to choose between, and naming the
-   * cheapest of forms that all fail "best" would read as a recommendation.
+   * cheapest of forms that all fail "best" would read as a recommendation. Absent too when every form had runs that
+   * did not finish (`errored`): none was measured in full.
    */
   best?: Form;
   target: number;
@@ -136,11 +137,15 @@ export async function bestForm(opts: BestFormOptions): Promise<BestFormResult> {
   // An unpriced model costs 0 in every form, which would make the first form found the "cheapest".
   const price = forms.every((f) => f.priced) ? (f: Form) => f.costUsd : (f: Form) => f.tokens;
   forms.sort((a, b) => b.passRate.value - a.passRate.value || price(a) - price(b));
-  const target = opts.target ?? forms[0]!.passRate.value;
+  // A form is judged on every scenario or not at all: one with runs that did not finish is listed (`errored`) and never
+  // the best, however well the runs that did finish went.
+  const whole = forms.filter((f) => f.errored === 0);
+  const target = opts.target ?? (whole[0] ?? forms[0]!).passRate.value;
+  if (whole.length === 0) return { forms, shares: shapley(names, values), target };
   // Nothing passed: no best — unless a target was asked for, which no form reached (below).
-  if (forms[0]!.passRate.value === 0 && !(opts.target! > 0)) return { forms, shares: shapley(names, values), target };
-  const reaching = forms.filter((f) => f.passRate.value >= target);
-  if (reaching.length === 0) throw new RangeError(`@gnldev/lab: bestForm: no form reached the target pass rate ${target}; the best was ${forms[0]!.passRate.value}`);
+  if (whole[0]!.passRate.value === 0 && !(opts.target! > 0)) return { forms, shares: shapley(names, values), target };
+  const reaching = whole.filter((f) => f.passRate.value >= target);
+  if (reaching.length === 0) throw new RangeError(`@gnldev/lab: bestForm: no form reached the target pass rate ${target}; the best was ${whole[0]!.passRate.value}`);
   const best = reaching.reduce((a, b) => (price(b) < price(a) ? b : a));
   return { forms, shares: shapley(names, values), best, target };
 }

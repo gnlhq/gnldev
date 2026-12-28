@@ -9,7 +9,8 @@ and this answer does not say which. Nothing was written and nothing ran.
 
 Every door gives these same bytes for both cases: the REST routes (`/agents/:name/run`, `/stream`,
 `/resume`, `/runs/:id`, `/runs/:id/events`, `/runs/:id/cancel`, `/workflows/:name/run`,
-`/workflows/runs/:id/cancel`), the chat and AG-UI routes and surfaces. The A2A door says the same thing in
+`/workflows/runs/:id/cancel`), the chat and AG-UI routes and surfaces. In code, reading
+`gnl.follow(runId)` of a run that does not exist fails with `RunNotFoundError`, which carries the same `code`. The A2A door says the same thing in
 its own protocol ("Task not found").
 
 ```json

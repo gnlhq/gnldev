@@ -105,7 +105,9 @@ const PATHS: readonly Path[] = [
     prepare: async (s, o) => { const c = await holding(s, o); await s.toolCalls.endCall({ orgId: o, runId: RUN, holder: c.holder!, ending: { state: 'succeeded', result: 1 } }); return c; },
     call: (s, o, c) => s.toolCalls.claimCompensation({ orgId: o, runId: RUN, callId: c.holder!.callId, processId: 'p1', providerKey: `${RUN}:comp:t1` }) },
   { name: 'the deletion of the cross-run window (one batch)', op: 'toolCalls.deleteCrossRunWindow', atLeast: 3, answer: { deleted: 2, batches: 1 },
-    prepare: async (s, o) => { const c = await admitted(s, o); await seedClaim(s, o, 'idem', 'org', '', 'charge', 1); await seedClaim(s, o, 'xid', 'org', '', 'charge', 2); return c; },
+    prepare: async (s, o) => { const c = await admitted(s, o); await seedClaim(s, o, 'idem', 'org', '', 'charge', 1); await seedClaim(s, o, 'xid', 'org', '', 'charge', 2);
+      // The window's late report is there to go with it (the state below counts it).
+      expect(await countRows(s, 'tool_call_late_reports', { org_id: o })).toBe(1); return c; },
     call: (s, o) => s.toolCalls.deleteCrossRunWindow({ orgId: o, batchSize: 10 }) },
   { name: 'the loop chain at a tool outcome', op: 'toolCalls.recordLoopChain', atLeast: 2, answer: { repeats: 1, lastTool: 'charge' }, prepare: (s, o) => admitted(s, o),
     call: (s, o) => s.toolCalls.recordLoopChain({ orgId: o, runId: RUN, toolName: 'charge', argsHash: hash(7), status: 'succeeded' }) },

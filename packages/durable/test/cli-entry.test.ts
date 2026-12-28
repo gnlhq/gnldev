@@ -7,7 +7,9 @@
 // Driven as a SUBPROCESS. Coverage cannot see subprocess work, so these lines still report 0% in a
 // coverage run; that is a property of the tool (docs-mcp/test/cli.test.ts has the same shape).
 import { describe, it, expect, beforeAll } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 
@@ -84,4 +86,38 @@ describe('gnl chat entry point', () => {
     }
   });
 
+  // The provider is a server of the test's own, reached as any other one: by the SDK's base URL.
+  it.each([
+    ["an answer cut at the model's output limit is printed, and that it was cut", { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }, true],
+    ['an answer the model ended by itself is printed alone', { status: 'completed', incomplete_details: null }, false],
+  ] as const)('%s', async (_what, ending, cut) => {
+    const answer = {
+      id: 'resp_1', object: 'response', created_at: 0, model: 'm', error: null, ...ending,
+      output: [{ type: 'message', id: 'msg_1', role: 'assistant', status: ending.status, content: [{ type: 'output_text', text: 'HALF an ans', annotations: [] }] }],
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+    };
+    const provider = createServer((req, res) => { req.resume(); req.on('end', () => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(answer)); }); });
+    await new Promise<void>((r) => { provider.listen(0, '127.0.0.1', r); });
+    const child = spawn('node', [CLI, '--provider', 'openai', '--model', 'm'], {
+      env: { ...process.env, OPENAI_API_KEY: 'test', OPENAI_BASE_URL: `http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1` },
+    });
+    try {
+      let out = '';
+      child.stdin.write('hi\n');
+      // The turn is over when the prompt is back: its whole output has been printed by then.
+      await new Promise<void>((done, fail) => {
+        const read = (d: Buffer) => { out += String(d); if (out.split('› ').length > 2) done(); };
+        child.stdout.on('data', read);
+        child.stderr.on('data', read);
+        child.on('exit', (code) => fail(new Error(`gnl chat exited ${code}: ${out}`)));
+      });
+      expect(out).toContain('HALF an ans');
+      if (cut) expect(out).toMatch(/cut at the model's output limit/);
+      else expect(out).not.toMatch(/output limit/);
+    } finally {
+      child.removeAllListeners('exit');
+      child.kill();
+      await new Promise((r) => { provider.close(r); provider.closeAllConnections(); });
+    }
+  });
 });

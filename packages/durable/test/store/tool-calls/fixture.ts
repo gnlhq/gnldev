@@ -111,7 +111,7 @@ export async function ageSide(s: Store, orgId: string, byMs: number): Promise<vo
 
 export type ClaimKind ='idem' | 'dup' | 'xid' | 'sem' | 'declined' | 'dup_nudge' | 'taint_nudge';
 
-/** A `call_claims` row (A4b's writer), every NOT NULL column named, and one late report keyed by it. */
+/** A `call_claims` row (A4b's writer), every NOT NULL column named; a window's (`idem`) with one late report keyed by it (only a window's claim has them). */
 export async function seedClaim(s: Store, orgId: string, kind: ClaimKind, scopeKind: 'request' | 'run' | 'thread' | 'subject' | 'org', scopeId: string, tool: string, key: number): Promise<void> {
   const keyHash = Buffer.alloc(32, key);
   const state = kind === 'idem' ? 'succeeded' : ['dup', 'xid', 'sem'].includes(kind) ? 'succeeded' : kind;
@@ -123,7 +123,7 @@ export async function seedClaim(s: Store, orgId: string, kind: ClaimKind, scopeK
       org_id: orgId, kind, scope_kind: scopeKind, scope_id: scopeId, tool_name: tool, key_hash: mongoBytes(keyHash), state, at: new Date(), committed: true, nudged: false,
       not_started: false, digest_alg: 'hmac-sha256', owner_kind: owner, windowed_call: windowed, rev: mongoLong('rev', 1),
     });
-    await mongo(s).coll('tool_call_late_reports').insertOne({
+    if (kind === 'idem') await mongo(s).coll('tool_call_late_reports').insertOne({
       org_id: orgId, report_id: `r-${orgId}-${kind}-${scopeKind}-${key}`, outcome: 'succeeded', reported_at: new Date(), claim_kind: kind, scope_kind: scopeKind, scope_id: scopeId,
       claim_tool_name: tool, claim_key_hash: mongoBytes(keyHash),
     });
@@ -134,6 +134,7 @@ export async function seedClaim(s: Store, orgId: string, kind: ClaimKind, scopeK
     `INSERT INTO ${d.table('call_claims')} (org_id, ${d.id('kind')}, scope_kind, scope_id, tool_name, key_hash, state, ${d.id('at')}, ${d.id('committed')}, nudged, not_started, digest_alg, owner_kind, windowed_call, rev) VALUES ($1, $2, $3, $4, $5, $6, $7, ${d.storeNow}, $8, $9, $10, 'hmac-sha256', $11, $12, 1)`,
     [orgId, kind, scopeKind, scopeId, tool, d.bindBytes(keyHash), state, d.bindBool(true), d.bindBool(false), d.bindBool(false), owner, windowed === null ? null : d.bindBool(windowed)],
   );
+  if (kind !== 'idem') return;
   await e.query(
     `INSERT INTO ${d.table('tool_call_late_reports')} (org_id, report_id, outcome, reported_at, claim_kind, scope_kind, scope_id, claim_tool_name, claim_key_hash) VALUES ($1, $2, 'succeeded', ${d.storeNow}, $3, $4, $5, $6, $7)`,
     [orgId, `r-${orgId}-${kind}-${scopeKind}-${key}`, kind, scopeKind, scopeId, tool, d.bindBytes(keyHash)],

@@ -130,7 +130,7 @@ describe.each(CELLS)('B5-S2 the run\'s ending and the executor — %s', (cell) =
     let dies!: (e: Error) => void;
     const hangs = new Promise<void>((_, rej) => { dies = rej; });
     hangs.catch(() => undefined);
-    const p = process_(journal, 'P', () => launchOf(journal, runId, model), async () => { entered = true; await hangs; });
+    const p = process_(journal, 'P', () => launchOf(journal, runId, model), async (n) => { delivered.push({ by: 'P', id: n.id }); entered = true; await hangs; });
     const d = process_(other, 'D', () => launchOf(journal, runId, model), async (n) => { delivered.push({ by: 'D', id: n.id }); });
     await p.runs.start({ runId, launch: launchOf(journal, runId, model) });
     expect(await until(() => entered, WAIT), 'P ended the run and reached the delivery').toBe(true);
@@ -139,12 +139,16 @@ describe.each(CELLS)('B5-S2 the run\'s ending and the executor — %s', (cell) =
     // A killed process's holds go with it; the one store object of an in-memory cell keeps P's hold registry in this process, so end P's hold as its death would.
     { const sc = await scopeOf(journal, 'test'); for (const r of await sc.store.reads.readExecutions({ via: sc.at.via })) if (r.runId === runId && r.holderProcessId === p.id) releaseHold(r.holderHoldId, journal); }
     expect(await d.runs.sweep(), 'D takes the dead holder\'s run').toBeGreaterThanOrEqual(1);
-    expect(await until(() => delivered.length >= 1, WAIT), 'the notification was delivered by the other process').toBe(true);
+    expect(await until(() => delivered.length >= 2, WAIT), 'the notification was delivered by the other process').toBe(true);
     dies(new Error('P is gone')); // let P's dangling hook end (a killed process has none)
     await sleep(100);
-    expect(delivered.length, 'delivered by D once, not lost and not repeated by its next look').toBe(1);
+    expect(delivered.map((n) => n.by), 'delivered by D once, not lost and not repeated by its next look').toEqual(['P', 'D']);
     await d.runs.sweep();
-    expect(delivered.length).toBe(1);
+    expect(delivered).toHaveLength(2);
+    // The id names the run and WHEN it ended (UTC, six digits of a second): the same whoever delivers that ending.
+    expect(delivered[0]!.id.slice(0, `/${runId}@`.length)).toBe(`/${runId}@`);
+    expect(delivered[0]!.id.slice(`/${runId}@`.length)).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/);
+    expect(delivered[1]!.id).toBe(delivered[0]!.id);
     expect(c.models, 'closing the run asked no model again').toBe(1);
     expect(await outcomeOf(storage, runId)).toBe('completed');
     expect((await d.runs.pending()).filter((x) => x.runId === runId), 'nothing of it is left to do').toEqual([]);

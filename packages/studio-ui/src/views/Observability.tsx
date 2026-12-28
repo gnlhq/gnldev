@@ -7,6 +7,7 @@ import {
 } from 'recharts';
 import { useMetrics, useMetricsRuns, type MetricsRun, type MetricsDayEntry, useSemanticGuard } from '../api';
 import { Spinner, StatusBadge, Empty, ErrorBox, PageHeader, useStatusLabel } from '../components';
+import { RUN_STATES, lookOf } from '../states';
 import { Stagger, StaggerItem, Reveal } from '../motion';
 import { currentLocale } from '../i18n/locale';
 
@@ -53,11 +54,6 @@ function downloadText(filename: string, text: string, mime: string): void {
   URL.revokeObjectURL(url);
 }
 
-// Status colors from theme tokens (semantic, same exact mapping as StatusBadge).
-const STATUS_COLOR: Record<string, string> = {
-  completed: 'hsl(var(--success))',
-  suspended: 'hsl(var(--warning))',
-};
 // Single-series time series: lime primary (run count — volume), green secondary (cost).
 const PRIMARY = 'hsl(var(--brand))';
 const SECONDARY = 'hsl(var(--success))';
@@ -161,7 +157,7 @@ export function buildScoreTrend(byDay: MetricsDayEntry[]): { scorers: string[]; 
 }
 
 export function Observability() {
-  const { t } = useTranslation('observability');
+  const { t, i18n } = useTranslation('observability');
   const statusLabel = useStatusLabel();
   const metrics = useMetrics();
   // `null` = no limit: percentiles (p50/p95/p99), the chart series and the CSV export are only
@@ -185,9 +181,15 @@ export function Observability() {
   const series = useMemo(() => buildSeries(rows), [rows]);
   const scoreTrend = useMemo(() => buildScoreTrend(metrics.data?.byDay ?? []), [metrics.data]);
 
-  const barData = useMemo(
-    () => Object.entries(metrics.data?.byStatus ?? {}).map(([status, count]) => ({ status, count })),
+  // The run states of this Studio, then any a newer server counts: none is dropped from the cards or the chart.
+  const runStates = useMemo(
+    () => [...RUN_STATES, ...Object.keys(metrics.data?.byStatus ?? {}).filter((s) => !(RUN_STATES as string[]).includes(s))],
     [metrics.data],
+  );
+  const barData = useMemo(
+    () => runStates.map((status) => ({ status, label: statusLabel(status), count: metrics.data?.byStatus[status] ?? 0 })).filter((d) => d.count > 0),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `statusLabel` changes with the language alone
+    [metrics.data, runStates, i18n.language],
   );
 
   const filtered = useMemo(
@@ -282,13 +284,14 @@ export function Observability() {
           {/* precision@suspend — semantic v2's data gate: the human outcome of each question. Absent
               on an older server (additive), and the rate stays hidden until a decision exists — a
               ratio is never invented out of zero. */}
-          {semGuard.data.precision && (semGuard.data.precision.approved + semGuard.data.precision.denied + semGuard.data.precision.pending) > 0 && (
+          {semGuard.data.precision && (semGuard.data.precision.approved + semGuard.data.precision.denied + semGuard.data.precision.pending + (semGuard.data.precision.notDecided ?? 0)) > 0 && (
             <p className="mb-2 text-xs">
               {t('semanticPrecision', {
                 denied: semGuard.data.precision.denied,
                 approved: semGuard.data.precision.approved,
                 pending: semGuard.data.precision.pending,
               })}
+              {(semGuard.data.precision.notDecided ?? 0) > 0 && <> {t('semanticPrecisionNotDecided', { count: semGuard.data.precision.notDecided })}</>}
               {semGuard.data.precision.rate !== null && (
                 <span className="ml-1 rounded bg-success/15 px-1.5 py-0.5 text-[11px]">
                   {t('semanticPrecisionRate', { pct: Math.round(semGuard.data.precision.rate * 100) })}
@@ -337,10 +340,8 @@ export function Observability() {
       </div>
       <Stagger className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
         <StaggerItem><Card label={t('totalRuns')} value={String(metrics.data?.total ?? 0)} /></StaggerItem>
-        <StaggerItem><Card label={statusLabel('completed')} value={String(metrics.data?.byStatus.completed ?? 0)} /></StaggerItem>
-        <StaggerItem><Card label={statusLabel('suspended')} value={String(metrics.data?.byStatus.suspended ?? 0)} /></StaggerItem>
-        {/* Failures were countable but never counted — the one number an operator scans this strip for. */}
-        <StaggerItem><Card label={statusLabel('failed')} value={String(metrics.data?.byStatus.failed ?? 0)} /></StaggerItem>
+        {/* One card for each state, so the cards add up to the total. */}
+        {runStates.map((s) => <StaggerItem key={s}><Card label={statusLabel(s)} value={String(metrics.data?.byStatus[s] ?? 0)} /></StaggerItem>)}
         <StaggerItem><Card label={t('cost')} value={`$${(metrics.data?.costUsd ?? 0).toFixed(4)}`} /></StaggerItem>
         <StaggerItem><Card label={t('tokens')} value={(metrics.data?.tokens ?? 0).toLocaleString(currentLocale())} /></StaggerItem>
         <StaggerItem><Card label={t('durationP95')} value={fmtMs(p95)} hint={t('durationHint', { p50: fmtMs(p50), p99: fmtMs(p99) })} /></StaggerItem>
@@ -383,11 +384,11 @@ export function Observability() {
             <ResponsiveContainer>
               <BarChart data={barData}>
                 <CartesianGrid vertical={false} stroke="hsl(var(--border))" strokeOpacity={0.5} />
-                <XAxis dataKey="status" tick={TICK} stroke="hsl(var(--border))" tickLine={false} />
+                <XAxis dataKey="label" interval={0} tick={barData.length > 4 ? { ...TICK, fontSize: 9 } : TICK} stroke="hsl(var(--border))" tickLine={false} />
                 <YAxis allowDecimals={false} tick={TICK} stroke="transparent" width={28} />
                 <Tooltip contentStyle={TOOLTIP_STYLE} cursor={{ fill: 'hsl(var(--muted) / 0.4)' }} />
                 <Bar dataKey="count" name="run" radius={[4, 4, 0, 0]} maxBarSize={36}>
-                  {barData.map((d) => <Cell key={d.status} fill={STATUS_COLOR[d.status] ?? PRIMARY} />)}
+                  {barData.map((d) => <Cell key={d.status} fill={lookOf(d.status).fill} stroke={lookOf(d.status).stroke} />)}
                 </Bar>
               </BarChart>
             </ResponsiveContainer>
@@ -446,12 +447,7 @@ export function Observability() {
           />
           <select aria-label={t('statusFilterAriaLabel')} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="rounded-md border border-input bg-background px-2 py-1 text-xs">
             <option value="all">{statusLabel('all')}</option>
-            <option value="running">{statusLabel('running')}</option>
-            <option value="completed">{statusLabel('completed')}</option>
-            <option value="suspended">{statusLabel('suspended')}</option>
-            <option value="failed">{statusLabel('failed')}</option>
-            <option value="canceled">{statusLabel('canceled')}</option>
-            <option value="pending">{statusLabel('pending')}</option>
+            {RUN_STATES.map((s) => <option key={s} value={s}>{statusLabel(s)}</option>)}
           </select>
           <button
             type="button"

@@ -86,7 +86,7 @@ describe.each(STORES)('late reports and erasure (%s)', (_n, make) => {
     expect(await c.end(task, c.b, { state: 'succeeded', result: 'by B' }), 'setup: B settles the call').toMatchObject({ outcome: 'written' });
     expect((await c.row())?.state, 'setup: the task has its call').toBe('succeeded');
     // The parent's deletion takes the parent and its task with it, before A's report lands.
-    await purgeRun(journal as any, parent);
+    await purgeRun(journal as any, parent, undefined, { allowUnfinished: true });
     expect(await c.row(), "the task's call went with its parent").toBeUndefined();
     expect(await c.end(task, c.a, { state: 'succeeded', result: 'secret by A' }), 'the report finds no run to be kept for').toEqual({ outcome: 'no-run' });
     expect(await c.lateReports()).toEqual([]);
@@ -117,7 +117,7 @@ describe.each(STORES)('late reports and erasure (%s)', (_n, make) => {
     expect(await end(held[1]!, { state: 'succeeded', result: 'by B', argsHash: key.digest }), 'setup: B settles the call').toMatchObject({ outcome: 'written' });
     expect(await end(held[0]!, { state: 'succeeded', result: 'secret by A', argsHash: key.digest })).toMatchObject({ outcome: 'late', reportId: expect.any(String) });
     expect(await reports(), 'setup: the late report is kept beside the record').toEqual(['secret by A']);
-    await purgeRun(journal as any, request);
+    await purgeRun(journal as any, request, undefined, { allowUnfinished: true });
     expect(await windowOnStore(journal, key), "the request's window record is gone").toBeUndefined();
     expect(await reports()).toEqual([]);
   });

@@ -4,45 +4,30 @@
 
 ## What happened
 
-A workflow step declared `sideEffect: true` could not be resumed safely. Its `detail.state` says which
-of the two cases you are in:
-
-- `in-flight` — the step's write-ahead claim is still live (younger than its TTL). Another worker may
-  be running it right now.
-- `unresolved` — the step died inside the **crash window**. The claim is stale or the record is
-  `failed`, and the effect may or may not have fired.
+A workflow step declared `sideEffect: true` is held by another live attempt (`detail.state` is `in-flight`): its write-ahead
+claim is younger than its life. Another worker may be running it right now, or one whose process died a moment ago. Nothing
+ran and nothing was written, and the run has not failed.
 
 ## Why
 
-This is [`side_effect_retry_blocked`](./side_effect_retry_blocked.md) for workflows, and the reasoning
-is identical: a resume that re-runs a side-effecting step is indistinguishable from doing the work
-twice, and the journal alone cannot tell which side of the effect the crash landed on.
+This is [`side_effect_retry_blocked`](./side_effect_retry_blocked.md) for workflows: running the step beside its other attempt
+would do its work twice.
 
-A step *without* `sideEffect: true` never reaches this — it has no claim key and resumes by replay,
-exactly as before.
+A step *without* `sideEffect: true` never reaches this. It has no claim, and may run more than once.
 
 ## What to do
 
-**`in-flight`** — wait. The claim expires at `detail.claimTtlMs`; `detail.ageMs` says how far along it
-is. If the holder really is gone, the TTL releases it without anyone deleting anything.
+Wait, and call the run again. The claim expires at `detail.claimTtlMs`; `detail.ageMs` says how far along it is. An attempt that is
+still at work renews its claim, so a claim that expires belonged to one that is gone. The scheduler and a queue wait by
+themselves and spend no attempt.
 
-**`unresolved`** — resolve the crash window, in one of three ways:
+**When the claim has expired, or the step threw,** nobody can say whether its effect happened. That is not this error: the
+step's `recover()` is asked, and with none the run is `suspended` with `reason.kind` `outcome` until you answer:
 
-1. **Give the step a `recover()` hook.** It is asked first, on exactly this path: consult the external
-   system and answer `{ done: true, output }` or `{ done: false }`. This is the only option that
-   scales, because it answers automatically the next hundred times too.
+```ts
+await resolveWorkflowStep(journal, { runId, stepKey: reason.stepKey }, { kind: 'landed', output: <the real output> })
+await resolveWorkflowStep(journal, { runId, stepKey: reason.stepKey }, { kind: 'never-fired' })
+```
 
-2. **Decide by hand, then record the answer the resume will read.** The effect landed:
-   ```
-   await resolveWorkflowStep(journal, err.detail, { kind: 'landed', output: <the real output> })
-   ```
-   The effect never fired:
-   ```
-   await resolveWorkflowStep(journal, err.detail, { kind: 'never-fired' })
-   ```
-   The first makes the resume replay the step; the second makes it take the claim over and re-run.
-   `resolveWorkflowStep` (from `@gnldev/workflow`) finds the step by `detail.runId` and `detail.stepKey`; it
-   answers `true` when it wrote and `false`, writing nothing, when the step is no longer unresolved.
-
-3. **Make the step repeatable** so the question stops mattering — an idempotency key the downstream
-   system honours, and then drop `sideEffect: true`.
+Give the step a `recover()` and it answers itself the next time. See
+[Side-effect steps](../../packages/workflow/README.md#side-effect-steps-the-crash-window-closed).

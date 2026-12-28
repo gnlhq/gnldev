@@ -47,6 +47,11 @@ export interface RunErrorEvent extends BaseAguiEvent {
   type: EventType.RUN_ERROR;
   message: string;
   code?: string;
+  /** Beside AG-UI's own fields, what the server's error says of asking again: the run it ended, how (`'same-runId'`), and when. */
+  runId?: string;
+  retry?: string;
+  retryAfter?: number;
+  resumable?: boolean;
 }
 
 export interface TextMessageStartEvent extends BaseAguiEvent {

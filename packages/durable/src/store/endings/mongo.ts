@@ -1,12 +1,12 @@
 // The endings domain's MongoDB implementation (plan A5b; the same rules as sql.ts, the same lock record). There is no
 // SKIP LOCKED: a takeover that meets a concurrent writer of the row meets a write conflict, and the transaction helper
 // runs it again. Every filter ANDs each condition as its own clause.
-import { readMongoTime, readMongoWhole, mongoLong, literal, type MongoEngine, type MongoTx } from '../mongo-engine.js';
+import { mongoTime, readMongoTime, readMongoWhole, mongoLong, literal, type MongoEngine, type MongoTx } from '../mongo-engine.js';
 import { displayMillis } from '../time.js';
 import { FinalEventTakenError, appendRunEventInMongo } from '../sql-helpers.js';
 import { NO_EXECUTOR, recordRunChangeInMongo } from '../admission/mongo.js';
-import { endedAs } from '../admission/rules.js';
-import { endingLevel1InMongo, stepRunIn, writeOutcomeInMongo } from '../steps/mongo.js';
+import { endedAs, canceledRow } from '../admission/rules.js';
+import { endingLevel1InMongo, leaveCallInMongo, stepRunIn, workflowEndedInMongo, writeOutcomeInMongo } from '../steps/mongo.js';
 import { advanceThreadInMongo, appendHalfInMongo, lockLiveThreadInMongo } from '../messages/mongo.js';
 import type { KeyRing } from '../keys.js';
 import { endingTailInMongo, finalEndingInMongo } from './package-mongo.js';
@@ -45,15 +45,23 @@ export function mongoEndings(engine: MongoEngine, keys: KeyRing): EndingsImpl {
         if (user?.stored || produced.stored) await advanceThreadInMongo(q, orgId, th.threadId, n, th.taintHashes !== undefined ? { taintHashes: th.taintHashes } : {});
         messages = { ...(user ? { user } : {}), produced };
       }
-      const wrote = await writeOutcomeInMongo(q, orgId, p.runId, { status: 'completed', ...(p.attemptStart ? { attemptStart: p.attemptStart } : {}) }, { ended_at: '$$NOW' });
+      // A COMPLETED RUN'S ANSWER IS NEVER WRITTEN AGAIN: a call that asks a completed run again, with other output processors, or the
+      // second of two calls that reached its end, is answered `completed` and changes nothing of its row, its output, its counts.
+      if (run.outcome === 'completed') {
+        if (p.by && run.holdId === p.by.holdId) await leaveCallInMongo(q, orgId, p.runId, p.by.holdId);
+        const ending = { voidedQuestions: 0, canceledCalls: [], releasedClaims: [], canceledWaits: 0, suspended: run.suspended, appliedOutcomes: [], reaskedOutcomes: [] };
+        return { outcome: 'completed', owed: run.execStatus === 'ending', ending, ...(messages ? { messages } : {}) };
+      }
+      const wrote = await writeOutcomeInMongo(q, orgId, p.runId, { status: 'completed', ...(p.by ? { by: p.by } : {}), ...(p.attemptStart ? { attemptStart: p.attemptStart } : {}) }, { ended_at: '$$NOW' });
       if (!wrote) return { outcome: 'yielded' };
       // THE RUN'S OUTPUT (I:27): the run's own child row, after the run's row and before the package's claims.
       if (p.output) {
         q.locks.note('run_details', [orgId, p.runId], 'exclusive');
         await q.coll('run_details').updateOne({ org_id: orgId, run_id: p.runId, ...(p.output.processed ? {} : { output: { $type: 'string' } }) }, { $set: { output: p.output.text } }, ses(q));
       }
+      const from = await workflowEndedInMongo(q, orgId, p.runId, run, 'completed');
       const ending = await finalEndingInMongo(q, keys, orgId, p.runId, p.sides);
-      const tail = await endingTailInMongo(q, orgId, p.runId, 'completed', run.status);
+      const tail = await endingTailInMongo(q, orgId, p.runId, 'completed', from);
       return { outcome: 'completed', owed: tail.owed, ending, ...(messages ? { messages } : {}) };
     }),
 
@@ -62,16 +70,17 @@ export function mongoEndings(engine: MongoEngine, keys: KeyRing): EndingsImpl {
       if (!x) return undefined;
       return {
         execStatus: x.exec_status ?? null, holderProcessId: x.holder_process_id ?? null, holderHoldId: x.holder_hold_id ?? null, attemptEpoch: readMongoWhole(x.attempt_epoch)!,
-        outcome: x.outcome ?? null, owedAtMs: ms(x.completion_owed_at), deliveredAtMs: ms(x.completion_delivered_at),
+        outcome: x.outcome ?? null, canceled: canceledRow(x.canceled_at, x.outcome), owedAtMs: ms(x.completion_owed_at), deliveredAtMs: ms(x.completion_delivered_at), endedAt: readMongoTime(x.ended_at) ?? null,
         eventsFromSeq: readMongoWhole(x.events_from_seq) ?? null, parkedReason: x.parked_reason ?? null, awaitsCallId: x.awaits_call_id ?? null,
         awaitsPerson: x.awaits_person === true, awaitsWoken: x.awaits_woken === true, awaitsAsks: readMongoWhole(x.awaits_asks) ?? null, awaitsNextAtMs: ms(x.awaits_next_at),
         lastHolder: x.exec_last_holder ?? null, entityName: x.entity_name ?? null, startedBy: x.started_by ?? null,
       };
     },
 
-    finish: (orgId, runId, holdId, delivered, final) => tx('endings.finishEnding', async (q) => {
+    finish: (orgId, runId, holdId, delivered, final, endedAt) => tx('endings.finishEnding', async (q) => {
       if (!(await stepRunIn(q, orgId, runId, 'exclusive'))) return 'no-run' as const;
-      if (delivered) await q.coll('runs').updateOne({ org_id: orgId, run_id: runId }, [{ $set: { completion_delivered_at: '$$NOW' } }], ses(q));
+      // (3a) The mark is about ONE ENDING (sql.ts): it lands while the document still holds the one that was delivered.
+      if (delivered) await q.coll('runs').updateOne({ org_id: orgId, run_id: runId, ...(endedAt ? { ended_at: mongoTime(endedAt) } : { outcome: { $ne: 'running' } }) }, [{ $set: { completion_delivered_at: '$$NOW' } }], ses(q));
       const u = await q.coll('runs').updateOne({ $and: [{ org_id: orgId }, { run_id: runId }, { exec_status: 'ending' }, { holder_hold_id: holdId }] }, { $set: NO_EXECUTOR }, ses(q));
       if (u.matchedCount !== 1) return 'not-holder' as const;
       // THE FINAL EVENT, in the clear's transaction: a follower that reads the record gone finds it (FinalEventInput).
@@ -109,7 +118,7 @@ export function mongoEndings(engine: MongoEngine, keys: KeyRing): EndingsImpl {
 
     takeOver: (orgId, p: TakeOverEndingPlan) => tx('endings.takeOverEnding', async (q): Promise<TakeOverEndingAnswer> => {
       q.locks.note('runs', [orgId, p.runId], 'exclusive');
-      const x = (await q.coll('runs').findOne({ org_id: orgId, run_id: p.runId }, { ...ses(q), projection: { outcome: 1 } })) as Doc | null;
+      const x = (await q.coll('runs').findOne({ org_id: orgId, run_id: p.runId }, { ...ses(q), projection: { outcome: 1, ended_at: 1 } })) as Doc | null;
       if (!x) return { outcome: 'lost' };
       const ended = endedAs(x.outcome ?? null);
       const seen = { $and: [{ org_id: orgId }, { run_id: p.runId }, { attempt_epoch: lng(p.seenEpoch) }, { exec_status: 'ending' }, ...(p.dead === null ? [{ holder_hold_id: null }, { holder_process_id: null }] : [{ holder_process_id: p.dead }])] };
@@ -125,7 +134,7 @@ export function mongoEndings(engine: MongoEngine, keys: KeyRing): EndingsImpl {
       } }], ses(q));
       if (u.matchedCount !== 1) return { outcome: 'lost' };
       await recordRunChangeInMongo(q, orgId, p.runId);
-      return { outcome: 'taken', attemptEpoch: p.seenEpoch + 1, ended };
+      return { outcome: 'taken', attemptEpoch: p.seenEpoch + 1, ended, endedAt: readMongoTime(x.ended_at) ?? null };
     }),
   };
 }

@@ -135,7 +135,7 @@ readinessProbe: { httpGet: { path: /ready,  port: 3000 } }
 - `reasoning-start {id}` · `reasoning-delta {id,text}` · `reasoning-end {id}` — the model's reasoning text, when it returns any
 - `tool-input-start {toolCallId,toolName}` · `tool-input-delta {toolCallId,delta}` · `tool-input-end {toolCallId}` — the model writing a call's arguments, before `tool-call`
 - `step-start {}` · `step-finish {finishReason,usage}` · `source {sourceType,id,url,title}` · `file {mediaType,base64}`
-- `interrupt {interrupts[]}` (when the stream ends; each `{toolCallId,toolName,args,reason?}`) · `error {error,code?,…}` (terminal) · `done {runId,finishReason,usage}`
+- `interrupt {interrupts[]}` (when the stream ends; each `{toolCallId,toolName,args,reason?}`) · `error {error,code?,…}` (terminal: the last event of a run that failed or was canceled, sent once) · `done {runId,finishReason,usage}`
 - `raw {type}` — a part this list does not know: its type only, never its payload
 
 A suspended tool, a limit stop and a blocked call are never a `tool-result`: they arrive as `interrupt` or `error`. The run's id is in the `X-Gnl-Run-Id` response header from the first byte. Approvals go to `/stream` as well as `/resume` (same `runId` + `approvals`). The same schema is also used in the `@gnldev/studio` playground → [`@gnldev/client`](../client) connects to both ends.

@@ -1,6 +1,7 @@
 // The conversation-and-memory domain's own refusals (plan A11). Their published names are mapped in phase B; the
 // store layer keeps them here, beside the domain. A purge refused for a run in flight is today's
 // `ThreadRunsInFlightError` (`durable/src/errors.ts`), thrown as it is.
+import { StoreValueError } from '../errors.js';
 
 /** A write on a thread that is not `live` (C3, MB5): gone, being built, or being purged; nothing written. */
 export class ThreadMissingError extends Error {
@@ -99,4 +100,14 @@ export class VectorDimensionMismatch extends Error {
   constructor(readonly held: number, readonly got: number) {
     super(`@gnldev/durable: a ${got}-dimension vector cannot be written to a vector store that holds ${held}-dimension vectors. Nothing was written.`);
   }
+}
+
+/**
+ * THE OBSERVED MARK STAYS BELOW THE THREAD'S NEXT NUMBER (§3b.4; `gnl_threads_ck4` on the SQL stores, two fields no MongoDB
+ * validator compares): an observation cannot cover a message the thread does not hold. The one check of every store, under the
+ * thread's lock, for a commit whose counters stand (one that lost them answers `moved`).
+ */
+export function refuseObservedPastEnd(th: { readonly nextSeq: number; readonly omObserveSeq: number; readonly omObservedSeq: number }, p: { readonly n: number; readonly fromSeq: number; readonly toSeq: number }): void {
+  if (th.omObserveSeq !== p.n || th.omObservedSeq !== p.fromSeq - 1 || p.toSeq < th.nextSeq) return;
+  throw new StoreValueError('toSeq', `is ${p.toSeq}, past the thread's last message (${th.nextSeq - 1})`);
 }

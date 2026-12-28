@@ -23,6 +23,7 @@ import { stepKeyHash } from '../steps/rules.js';
 import { builderLateKey, type BuilderSpend, type MemoryImpl } from './ops.js';
 import { payloadJson, payloadParse, jsonText, lockThreadIn, parse } from './sql.js';
 import type { MessageRead } from './types.js';
+import { canceledRow } from '../admission/rules.js';
 
 type BuildersImpl = Pick<MemoryImpl, 'builderLimit' | 'builderStored' | 'builderClaim' | 'builderAnswer' | 'vecMemoRead' | 'vecMemoWrite' | 'recallCandidates' | 'messageSpan'>;
 
@@ -107,10 +108,10 @@ export function sqlBuilders(engine: SqlEngine, _keys: KeyRing): BuildersImpl {
   return {
     async builderLimit(orgId, runId) {
       // THE LIMIT CHECK (MB20): plain reads of the run's limits and its request's totals, the "before" test of a run's step.
-      const r = await engine.query(`SELECT r.canceled_at, r.request_root_id, x.run_id AS detail, x.max_cost_usd, x.max_tokens FROM ${t('runs')} r LEFT JOIN ${t('run_details')} x ON x.org_id = r.org_id AND x.run_id = r.run_id WHERE r.org_id = $1 AND r.run_id = $2`, [orgId, runId]);
+      const r = await engine.query(`SELECT r.canceled_at, r.outcome, r.request_root_id, x.run_id AS detail, x.max_cost_usd, x.max_tokens FROM ${t('runs')} r LEFT JOIN ${t('run_details')} x ON x.org_id = r.org_id AND x.run_id = r.run_id WHERE r.org_id = $1 AND r.run_id = $2`, [orgId, runId]);
       const x = r.rows[0];
       if (!x || x.detail === null || x.detail === undefined) return 'no-run';
-      if (x.canceled_at !== null && x.canceled_at !== undefined) return 'canceled';
+      if (canceledRow(x.canceled_at, d.readText(x.outcome))) return 'canceled';
       const maxTokens = d.readInt(x.max_tokens);
       const maxCost = d.readMoney(x.max_cost_usd);
       if (maxTokens === null && maxCost === null) return 'ok';
@@ -129,8 +130,8 @@ export function sqlBuilders(engine: SqlEngine, _keys: KeyRing): BuildersImpl {
 
     builderClaim: (orgId, p) => tx(`memory.claimBuilderStep`, async (q) => {
       if (p.trigger !== null) {
-        const run = await lockedRead(q, { table: 'runs', key: { org_id: orgId, run_id: p.trigger }, mode: 'shared', columns: ['canceled_at'] });
-        if (!run || (run.canceled_at !== null && run.canceled_at !== undefined)) return { outcome: 'canceled' as const };
+        const run = await lockedRead(q, { table: 'runs', key: { org_id: orgId, run_id: p.trigger }, mode: 'shared', columns: ['canceled_at', 'outcome'] });
+        if (!run || canceledRow(run.canceled_at, d.readText(run.outcome))) return { outcome: 'canceled' as const };
       }
       const th = await liveAt(q, orgId, p);
       if (!th) return { outcome: 'moved' as const };

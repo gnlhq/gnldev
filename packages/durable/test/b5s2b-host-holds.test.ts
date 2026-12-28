@@ -149,10 +149,10 @@ for (const leg of LEGS) describe(`b5s2b host holds on ${leg.name}`, () => {
     await take('', 'r-keep', 'p1');
     await take('acme', 'r-acme', 'p1');
     expect((await hostRows(s)).length).toBe(4);
-    await s.cancel.purgeRun({ orgId: '', runId: 'r-root' });
+    await s.cancel.purgeRun({ orgId: '', runId: 'r-root', allowUnfinished: true });
     expect((await hostRows(s)).filter((r) => r.run === 'r-root'), 'the purged run left a host row').toEqual([]);
     expect((await hostRows(s)).map((r) => `${r.org}/${r.run}`).sort(), 'another run\'s rows were touched').toEqual(['/r-keep', 'acme/r-acme']);
-    await s.cancel.purgeRun({ orgId: 'acme', runId: 'r-acme' });
+    await s.cancel.purgeRun({ orgId: 'acme', runId: 'r-acme', allowUnfinished: true });
     expect((await hostRows(s)).map((r) => `${r.org}/${r.run}`), 'the organization\'s purged run left a host row').toEqual(['/r-keep']);
   }));
 });

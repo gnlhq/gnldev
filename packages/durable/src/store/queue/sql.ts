@@ -5,8 +5,8 @@
 import type { Caller } from '../../contract/identity.js';
 import type { KeyRing } from '../keys.js';
 import { moveRunCountIn, newRunValues, recordRunChangeIn, takeHoldIn } from '../admission/sql.js';
-import { startedByOfId } from '../admission/rules.js';
-import { sqlCancel } from '../cancel/sql.js';
+import { canceledRow, startedByOfId } from '../admission/rules.js';
+import { cancelInsideIn, sqlCancel } from '../cancel/sql.js';
 import { removeItemRunPath } from '../cancel/paths.js';
 import { readOwnerMarksIn, tombstoneCheckIn } from '../owners/sql.js';
 import { firstWinsInsert, lockedRead } from '../sql-helpers.js';
@@ -200,6 +200,10 @@ export function queueTxOf(q: SqlTx, keys: KeyRing): QueueTx {
       await recordRunChangeIn(q, orgId, runId);
       return won === 'inserted' ? 'born' : 'existed';
     },
+    async runCanceled(orgId, runId) {
+      const r = await q.query(`SELECT 1 AS x FROM ${t('runs')} WHERE org_id = $1 AND run_id = $2 AND (outcome = 'canceled' OR (canceled_at IS NOT NULL AND (outcome IS NULL OR outcome <> 'completed')))`, [orgId, runId]);
+      return r.rows.length > 0;
+    },
     async lastJobOfRun(orgId, runId) {
       const r = await q.query(`SELECT status, last_error FROM ${t('jobs')} WHERE org_id = $1 AND run_id = $2 ORDER BY CASE WHEN finished_at IS NULL THEN 1 ELSE 0 END, finished_at DESC, seq DESC LIMIT 1`, [orgId, runId]);
       const x = r.rows[0];
@@ -211,8 +215,8 @@ export function queueTxOf(q: SqlTx, keys: KeyRing): QueueTx {
     },
     async endRun(orgId, runId, ending) {
       const run = once('runs', [orgId, runId])
-        ? await lockedRead(q, { table: 'runs', key: { org_id: orgId, run_id: runId }, mode: 'exclusive', columns: ['run_id'] })
-        : (await q.query(`SELECT run_id FROM ${t('runs')} WHERE org_id = $1 AND run_id = $2`, [orgId, runId])).rows[0];
+        ? await lockedRead(q, { table: 'runs', key: { org_id: orgId, run_id: runId }, mode: 'exclusive', columns: ['run_id', 'outcome', 'canceled_at'] })
+        : (await q.query(`SELECT run_id, outcome, canceled_at FROM ${t('runs')} WHERE org_id = $1 AND run_id = $2`, [orgId, runId])).rows[0];
       if (!run) return;
       // A NEW statement after the row's lock (D5): another unfinished job of the run keeps the flag.
       const other = await q.query(`SELECT 1 AS x FROM ${t('jobs')} WHERE org_id = $1 AND run_id = $2 AND status IN ${LIVE_SQL} LIMIT 1`, [orgId, runId]);
@@ -221,7 +225,14 @@ export function queueTxOf(q: SqlTx, keys: KeyRing): QueueTx {
       // (a live or moved last job) leaves it `pending` with its `ended_at` (F9).
       const ended = ending ? '' : `, ended_at = CASE WHEN admitted_at IS NULL AND ended_at IS NULL THEN ${d.storeNow} ELSE ended_at END`;
       await q.query(`UPDATE ${t('runs')} SET held_by_owner = ${d.boolParam('$3')}${ended} WHERE org_id = $1 AND run_id = $2`, [orgId, runId, d.bindBool(false)]);
-      if (!(ending && (await endPendingIn(q, orgId, runId, ending)))) await recordRunChangeIn(q, orgId, runId);
+      if (ending && (await endPendingIn(q, orgId, runId, ending))) return;
+      // THE JOB IS CANCELED AND ITS RUN HAD STARTED (an attempt of it failed, or was cut off): the run is canceled with it, by the
+      // cancel's own writes in this transaction, so no late code of its handler, and nobody else, runs it again. A failed run
+      // keeps that ending under the flag; a completed one, or one canceled already, is not touched.
+      const outcome = d.readText(run.outcome);
+      if (ending?.status === 'canceled' && ending.reason === undefined && outcome !== 'completed' && !canceledRow(run.canceled_at, outcome)
+        && (await cancelInsideIn(q, keys, orgId, runId, { kind: 'job_canceled' }, 'caller'))) return;
+      await recordRunChangeIn(q, orgId, runId);
     },
     takeLease: (orgId, runId, take) => takeHoldIn(q, orgId, { runId, kind: 'lease' }, take),
     async dropLease(orgId, runId, token, reclaim) {

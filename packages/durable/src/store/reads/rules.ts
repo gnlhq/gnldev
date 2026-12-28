@@ -3,6 +3,7 @@
 import { StoreValueError } from '../errors.js';
 import { displayMillis, exactTime, isExactTime, type ExactTime, type TimeFamily } from '../time.js';
 import type { ReadRunStatus, RunSummaryRead } from './types.js';
+import { STEP_CLAIM_TTL_MS } from '../tool-calls/doubt.js';
 
 /** A run's row as every list reads it (the page's `run_details.work_key` joined by key). */
 export interface RunRow {
@@ -20,6 +21,10 @@ export interface RunRow {
   /** `runs.family_root_id`: the run itself unless it was forked or handed over from another. */
   readonly familyRootId: string | null;
   readonly workKey: string | null;
+  /** `suspended_count` less `waiting_children`: what the run itself waits for. Not in the summary. */
+  readonly ownWaits: number;
+  /** `runs.waiting_children`: the delegated runs directly under it that wait. */
+  readonly waitingChildren: number;
   readonly createdAt: ExactTime;
 }
 
@@ -32,6 +37,7 @@ export function summaryOf(r: RunRow): RunSummaryRead {
     ...(r.subjectId !== null ? { resourceId: r.subjectId } : {}),
     ...(r.workKey !== null ? { workKey: r.workKey } : {}),
     ...(r.parentRunId !== null ? { parentRunId: r.parentRunId } : {}),
+    ...(r.waitingChildren > 0 ? { waitingChildren: r.waitingChildren } : {}),
     createdAt: displayMillis(r.createdAt),
   };
 }
@@ -166,3 +172,31 @@ export function cmpExact(a: ExactTime, b: ExactTime): number {
 export function byteOrder(a: string, b: string): number {
   return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
 }
+
+// ── the workflow steps in doubt ──────────────────────────────────────────────────────────────────────
+
+/** A workflow step's claim whose effect nobody has told (tool-calls/doubt.ts), with its run. */
+export interface DoubtfulStep {
+  readonly runId: string;
+  readonly status: ReadRunStatus;
+  readonly workflow: string | null;
+  readonly parentRunId: string | null;
+  readonly stepKey: string;
+  readonly state: 'running' | 'failed';
+  readonly attempts: number;
+  readonly claimedAt: number;
+  /** Its claim is still inside its life: a body may be at work, nothing is asked yet. */
+  readonly inFlight: boolean;
+  /** What the step's error said, when the run waits for this answer (a wait `outcome:<step key>` holds it). */
+  readonly message?: string;
+}
+
+/** The wait a workflow keeps for a step in doubt. */
+export const OUTCOME_WAIT = 'outcome:';
+
+export function doubtfulStep(x: Omit<DoubtfulStep, 'inFlight' | 'message'> & { readonly claimTtlMs: number | null; readonly nowMs: number }, waits: ReadonlyMap<string, unknown>): DoubtfulStep {
+  const { claimTtlMs, nowMs, ...rest } = x;
+  const message = (waits.get(JSON.stringify([x.runId, OUTCOME_WAIT + x.stepKey])) as { message?: unknown } | null | undefined)?.message;
+  return { ...rest, inFlight: x.state === 'running' && nowMs - x.claimedAt < (claimTtlMs ?? STEP_CLAIM_TTL_MS), ...(typeof message === 'string' ? { message } : {}) };
+}
+export const byClaim = (a: DoubtfulStep, b: DoubtfulStep): number => a.claimedAt - b.claimedAt || (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : a.stepKey < b.stepKey ? -1 : 1);

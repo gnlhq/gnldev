@@ -16,6 +16,11 @@ export const LEGACY_PREFIX = 'gnl_legacy018_';
 export const CLASHING_TABLES = [
   'gnl_runs', 'gnl_threads', 'gnl_messages', 'gnl_message_batches', 'gnl_observations', 'gnl_vectors', 'gnl_working_memory', 'gnl_cache', 'gnl_counters',
 ] as const;
+/**
+ * Those of the `core` package: a store that records its format holds them (the record goes in after them), so no 0.18
+ * process ever makes one there.
+ */
+export const CORE_CLASHING_TABLES: readonly string[] = ['gnl_runs', 'gnl_threads', 'gnl_counters'];
 export type ClashingTable = (typeof CLASHING_TABLES)[number];
 
 /** The longest identifier Postgres keeps whole (it cuts a longer one silently, which could make two names one). */
@@ -28,13 +33,24 @@ export function legacyName(name: string): string {
   return out;
 }
 
+/**
+ * The prefix of a table SET ASIDE: rows a 0.18 process wrote after the upgrade, in a table of its own under a clashing
+ * name (stray.ts). Not the legacy prefix, whose tables an upgrade moves and then drops: these are kept.
+ */
+export const KEPT_PREFIX = 'gnl_kept018_';
+
 /** A name that already carries the legacy prefix. */
 export const isLegacyName = (name: string): boolean => name.startsWith(LEGACY_PREFIX);
 
 /**
  * THE UPGRADE'S STEP NAMES (plan A15, PL79l, PL79m), in the order they run. Each is one row of
  * `schema_migrations` when it ends. B18 publishes them as `UPGRADE_STEPS`.
- *  - `legacy-rename`: the nine 0.18 tables, their indexes and constraints moved out of the way (R0).
+ *  - `legacy-rename`: the nine 0.18 tables, their indexes and constraints moved out of the way (R0). Reported again, not
+ *    recorded again, when it sets aside a table a 0.18 process wrote after the upgrade, or drops an index one left (stray.ts).
+ *  - `format-2`: a store in format 1 (0.19's) brought to format 2: twelve tables' value lists, and the runs' status with
+ *    what was counted by it (format-2.ts, format-2-runs.ts). On the raw connection (the store refuses format 1 at open), after the rename and before the build;
+ *    a store with no 0.18 table runs it alone. On a store that does not record format 1 (a 0.18 store, built in format 2
+ *    by this upgrade) it records that the build made format 2.
  *  - `legacy-debt-notes`: today's `__upgrade_due__:<step>` notes as `blocked` steps (D:5608).
  *  - `legacy-counters`: the developer's counters and the `suggstats` counters into `counters` (PL77a, PL78b, PL78c).
  *  - `legacy-tombstones`: today's run tombstones into `run_tombstones`, as stored (before the runs: their insert reads them).
@@ -87,7 +103,7 @@ export const isLegacyName = (name: string): boolean => name.startsWith(LEGACY_PR
  *  - `legacy-drop`: the renamed tables dropped, last, once every row of them was placed.
  */
 export const STORE_UPGRADE_STEPS = [
-  'legacy-rename', 'legacy-debt-notes', 'legacy-counters', 'legacy-tombstones', 'legacy-runs', 'legacy-windows', 'legacy-sides', 'legacy-executions', 'legacy-questions',
+  'legacy-rename', 'format-2', 'legacy-debt-notes', 'legacy-counters', 'legacy-tombstones', 'legacy-runs', 'legacy-windows', 'legacy-sides', 'legacy-executions', 'legacy-questions',
   'legacy-request-totals', 'legacy-threads', 'legacy-vectors', 'legacy-working-memory', 'legacy-cache',
   'legacy-jobs', 'legacy-triggers', 'legacy-events', 'legacy-metrics', 'legacy-organizations', 'legacy-budget', 'legacy-pricing', 'legacy-policy', 'legacy-agents', 'legacy-mcp-pins', 'legacy-idem-ledger', 'legacy-suggestions', 'legacy-staff', 'legacy-journal-delete', 'legacy-drop',
 ] as const;

@@ -8,7 +8,7 @@
 // Every operation takes `via` (the store, a handle or a view) and reads its organization from that object's BOUND
 // PORT, as every domain does (landing.ts); a write refuses a port bound to a person.
 import type { RunCostOptions } from '../../contract/store-shapes.js';
-import type { HoldTake } from '../admission/types.js';
+import type { ByCall, HoldTake } from '../admission/types.js';
 import type { Scoped } from '../owners/types.js';
 import type { FinalEventInput } from '../tool-calls/types.js';
 import type { ExactTime } from '../time.js';
@@ -217,7 +217,12 @@ export interface SettleExecutionInput extends Scoped {
 export interface ReleaseExecInput extends Scoped { readonly runId: string; readonly attemptEpoch: number; readonly processId: string }
 
 /** Today's failed outcome record's error fields (`messageOf`, `errorNameOf`). */
+/** One step that failed in a workflow run: the id its author gave it, its stored key, its error. */
+export interface FailedStep { readonly stepId: string; readonly stepKey: string; readonly name?: string; readonly message: string }
+
 export interface OutcomeError {
+  /** A workflow run's: every step that failed, when steps that ran together failed (or the one that did). */
+  readonly failedSteps?: readonly FailedStep[];
   readonly error: string;
   readonly errorName?: string;
   readonly errorCode?: string;
@@ -248,8 +253,10 @@ export interface FailRunInput extends Scoped {
   readonly attemptStart?: ExactTime;
   /** The caller's lock token, when its preset took the lock: its row is deleted (level 1). */
   readonly lockToken?: string;
+  /** The call that failed the workflow run. `taken`: another one took the run over from it, nothing written. */
+  readonly by?: ByCall;
 }
-export type FailRunAnswer = { readonly outcome: 'failed' | 'yielded' | 'stale' | 'no-run' };
+export type FailRunAnswer = { readonly outcome: 'failed' | 'yielded' | 'stale' | 'no-run' | 'taken' };
 
 /** "resume a failed run" (§8). */
 export interface ResumeFailedInput extends Scoped {

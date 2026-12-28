@@ -9,7 +9,7 @@ import { loadConfig } from '../config.js';
 import type { GnlDevConfig } from '../config.js';
 import { getJournal } from '../journal-util.js';
 import { loadDurable, projectDirOf } from '../runtime.js';
-import { resolveAgentForResume, stepCountIs } from '../agent-resolve.js';
+import { resolveAgentForResume } from '../agent-resolve.js';
 import { bold, colorStatus } from '../ansi.js';
 
 export interface ResumeResultView {
@@ -17,6 +17,8 @@ export interface ResumeResultView {
   agent: string;
   status: 'completed' | 'suspended';
   text?: string;
+  /** Why the model stopped: `'length'` is a text cut at its output limit. */
+  finishReason?: string;
   interrupts: Interrupt[];
 }
 
@@ -35,7 +37,9 @@ export async function resumeRunCore(
   const journal = getJournal(config, d);
   const { model, tools, guard, maxSteps } = await resolveAgentForResume(d, agentCfg, runId, journal);
   // The terminal's operator is staff: the one who may answer an approve question (and says so, instead of being read as nobody).
-  const result = await d.resumeRun(runId, { journal, model: model as any, tools, guard, stopWhen: stepCountIs(maxSteps), approvals: opts.approvals, caller: d.STAFF,
+  const result = await d.resumeRun(runId, { journal, model: model as any, tools, guard, approvals: opts.approvals, caller: d.STAFF,
+    // The config's own bound, as its limits below: raised there, a run its step bound stopped continues here.
+    ...(maxSteps !== undefined ? { maxSteps } : {}),
     // The deployment's own limits, as every run of it gets them: the semantic layer's embedder is a closure the journal cannot freeze, so a
     // resume that read only the frozen limits ran without it and an approval could not be checked against a twin in other words (K-12).
     ...(config.limits ? { limits: config.limits as never } : {}) });
@@ -44,6 +48,7 @@ export async function resumeRunCore(
     agent: agentName,
     status: result.interrupts.length > 0 ? 'suspended' : 'completed',
     text: (result as { text?: string }).text,
+    ...(result.finishReason !== undefined && result.interrupts.length === 0 ? { finishReason: result.finishReason } : {}),
     interrupts: result.interrupts,
   };
 }
@@ -76,6 +81,7 @@ export const resumeCommand: Command = {
     }
     console.log(`${bold(runId)}  →  ${colorStatus(result.status)}  (agent: ${result.agent})`);
     if (result.text) console.log(`  ${result.text}`);
+    if (result.finishReason === 'length') console.log('  (the answer was cut at the model\'s output limit: finish reason length)');
     // An OUTCOME question ("did this call's effect happen?") is not an approval: no `--approve` answers it, a person does in `gnl pending`.
     const approvalsOpen = result.interrupts.filter((i) => !d.isOutcomeQuestion(i));
     const outcomesOpen = result.interrupts.filter((i) => d.isOutcomeQuestion(i));

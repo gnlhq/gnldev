@@ -119,6 +119,21 @@ export async function dropAndList(engine: ServerEngine, url: string, given: read
   } finally { await c.end(); }
 }
 
+/**
+ * One of the file's databases dropped before the file ends, by the URL a test was given for it: for a file that makes
+ * hundreds, each with every table of a store (a MongoDB server holds each collection's and index's file open). A drop that
+ * fails leaves it on the list, so the file's end drops it, or names it. A URL of none of them (a SQLite path) does nothing.
+ */
+export async function dropDatabaseNow(storeUrl: string): Promise<void> {
+  const db = URL.canParse(storeUrl) ? new URL(storeUrl).pathname.slice(1) : '';
+  for (const m of made.values()) {
+    if (!m.dbs.includes(db)) continue;
+    const { left, errors } = await dropAndList(m.engine, m.url, [db], db);
+    if (errors.length || left.includes(db)) throw new Error(`@gnldev/durable tests: ${db} was not dropped: ${errors.map(String).join('; ')}`);
+    m.dbs.splice(m.dbs.indexOf(db), 1);
+  }
+}
+
 /** The file's end: what must run first, then every database dropped, then the check that none of them is left. */
 async function dropThisFilesDatabases(): Promise<void> {
   const problems: string[] = [];

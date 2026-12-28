@@ -7,7 +7,7 @@
 //   S3  cancel() mid-run, same silent stream → `canceled`, told once as `canceled` (cancel ≠ release).
 import { describe, it, expect, afterEach } from 'vitest';
 import pg from 'pg';
-import { DetachedRuns, streamDurable, readRunEvents, postgresLiveness, installProcessLiveness, type Journal, type Launch } from '../src/index.js';
+import { DetachedRuns, streamDurable, readRunEvents, readRunOutcome, claimRunOwner, user, postgresLiveness, installProcessLiveness, type Journal, type Launch } from '../src/index.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { streamingModel, textOf } from './detached/models.js';
 
@@ -43,9 +43,14 @@ const states = (evs: any[]) => evs.filter((e) => e.kind === 'status').map((e) =>
 
 const N = 40;
 /** A launch with no AI SDK in it: on abort it ends SILENTLY; `finish: false` → it never sends a finish part. */
-const rawLaunch = (opts: { finish: boolean; words?: number }) => (runId: string, journal: Journal): Launch => async (signal) => {
-  const r: any = await streamDurable({ journal, runId, model: streamingModel({ words: ['x '], gapMs: 1 }), prompt: 'hi', resourceId: 'alice' } as any);
-  for await (const _ of r.fullStream) { /* the owner record is written */ }
+const rawLaunch = (opts: { finish: boolean; words?: number; open?: boolean }) => (runId: string, journal: Journal): Launch => async (signal) => {
+  if (opts.open) {
+    // The run is born (its owner, its write-ahead `running`) and has NOT ended: a cancel must find a run that still runs.
+    await claimRunOwner(journal as any, runId, user('alice'), { prompt: 'hi' });
+  } else {
+    const r: any = await streamDurable({ journal, runId, model: streamingModel({ words: ['x '], gapMs: 1 }), prompt: 'hi', resourceId: 'alice' } as any);
+    for await (const _ of r.fullStream) { /* the owner record is written; this real run completes in the store */ }
+  }
   const words = opts.words ?? N;
   return {
     steps: Promise.resolve([]),
@@ -123,17 +128,21 @@ describe.skipIf(!PG_URL)('K2 siblings: detached execution ending', () => {
 
   it('S3 cancel() mid-run (silent stream) ends it canceled — a cancel is not a release', { timeout: 60_000 }, async () => {
     await withDb(async (url) => {
-      const launchFor = rawLaunch({ finish: true });
+      // `open`: the store's run has not ended when the cancel comes (a cancel of an ended run changes nothing and answers `{ ended }`).
+      const launchFor = rawLaunch({ finish: true, open: true });
       const runId = 'r-s3';
       const A = await proc('A', url, launchFor);
       await A.runs.start({ runId, launch: launchFor(runId, A.journal) });
       await firstText(A, runId);
+      expect((await readRunOutcome(A.journal, runId))?.status, 'the run has not ended before the cancel').toBe('running');
       expect(await A.runs.cancel({ runId })).toBe('delivered');
       const final = await untilEnded(A.journal, runId, 10_000);
       await sleep(300);
+      const outcome = (await readRunOutcome(A.journal, runId))?.status;
       await stop(A);
       console.log('[K2-S3]', JSON.stringify({ final, notices: notices.filter((n) => n.includes(` ${runId} `)) }));
       expect(final.at(-1)).toBe('canceled');
+      expect(outcome).toBe('canceled');
       expect(notices.filter((n) => n.includes(` ${runId} `))).toEqual([`A ${runId} canceled`]);
     });
   });

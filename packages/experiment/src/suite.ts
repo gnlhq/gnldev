@@ -129,13 +129,20 @@ export interface ScenarioResult {
   id: string;
   category: ScenarioCategory;
   pass: boolean;
-  /** Why it failed, one line each. Empty when it passed or when it could not run (`error`). */
+  /** Why it failed, one line each (a time-out says so). Empty when it passed or when it could not run (`error`). */
   failures: string[];
   /**
    * The model could not be asked (not found, rate-limited, a network error): this scenario says nothing
-   * about the model's quality, so it is left out of `passRate` and of a comparison.
+   * about the model's quality, so it is left out of `passRate` and of a comparison. A model that WAS asked
+   * and did not answer within `timeoutMs` is not an `error`: see `timedOut`.
    */
   error?: string;
+  /**
+   * The model was asked and had not answered when the suite's own deadline (`timeoutMs`) passed. That is
+   * a result, not a failure to ask: the scenario counts as run and failed in `passRate`, and `failures`
+   * says `no answer within … ms`.
+   */
+  timedOut?: boolean;
   calls: Array<{ toolName: string; args: unknown }>;
   text: string;
   costUsd: number;
@@ -148,10 +155,15 @@ export interface ScenarioResult {
 export interface SuiteResult {
   modelId: string;
   results: ScenarioResult[];
-  /** Passed over the scenarios that ran (an `error` is not a failure of the model). NaN when none ran. */
+  /**
+   * Passed over the scenarios that ran. A scenario that timed out ran and failed; an `error` (the model
+   * could not be asked) did not run and is left out. NaN when none ran.
+   */
   passRate: number;
-  /** Scenarios that could not run. */
+  /** Scenarios that could not run (`error`). Time-outs are not counted here: see `timedOut`. */
   errored: number;
+  /** Scenarios that hit the deadline; they count in `passRate` as failed. */
+  timedOut: number;
   costUsd: number;
 }
 
@@ -168,7 +180,8 @@ export interface RunSuiteOptions {
   /**
    * Longest a scenario may take, in ms (default 120000). A provider that never answers would otherwise
    * hold the run forever — measured: a NIM request that never returned held a run for three hours. A
-   * scenario past it is an `error`, not a quality failure.
+   * scenario past it is `timedOut` and failed: the model was asked and did not answer in time, which is
+   * a result (a slow model must not read as a better one), unlike an `error`.
    */
   timeoutMs?: number;
 }
@@ -227,6 +240,7 @@ async function runOne(s: Scenario, model: LanguageModel, pricing: Record<string,
   });
   let text = '';
   let error: string | undefined;
+  let timedOut = false;
   const signal = AbortSignal.timeout(timeoutMs);
   try {
     const r = await generateText({ model: wrapped, system: s.system, prompt: s.prompt, tools, stopWhen: stepCountIs(maxSteps), abortSignal: signal } as any);
@@ -234,7 +248,8 @@ async function runOne(s: Scenario, model: LanguageModel, pricing: Record<string,
   } catch (e) {
     // Only OUR deadline is reported as one. A gateway that gives up first (measured: NIM closed a
     // request at ~60 s with a message containing 'timeout') is a model-call failure with its own words.
-    error = signal.aborted ? `no answer within ${timeoutMs} ms` : `model call failed: ${(e as Error)?.message ?? String(e)}`;
+    if (signal.aborted) timedOut = true;
+    else error = `model call failed: ${(e as Error)?.message ?? String(e)}`;
   }
   let costUsd = 0, inputTokens = 0, outputTokens = 0, priced = true;
   for (const v of seen) {
@@ -242,8 +257,8 @@ async function runOne(s: Scenario, model: LanguageModel, pricing: Record<string,
     if (!u) continue;
     costUsd += u.costUsd; inputTokens += u.inputTokens; outputTokens += u.outputTokens; priced &&= u.priced;
   }
-  const failures = error ? [] : checkScenario(s, calls, text);
-  return { id: s.id, category: s.category, pass: !error && failures.length === 0, failures, ...(error ? { error } : {}), calls, text, costUsd, priced, inputTokens, outputTokens, steps: seen.length };
+  const failures = error ? [] : timedOut ? [`no answer within ${timeoutMs} ms`] : checkScenario(s, calls, text);
+  return { id: s.id, category: s.category, pass: !error && !timedOut && failures.length === 0, failures, ...(error ? { error } : {}), ...(timedOut ? { timedOut } : {}), calls, text, costUsd, priced, inputTokens, outputTokens, steps: seen.length };
 }
 
 /** Runs every scenario with `model` (its tools are the store's fakes, so nothing real happens) and checks each. */
@@ -266,6 +281,7 @@ export async function runSuite(opts: RunSuiteOptions): Promise<SuiteResult> {
     results,
     passRate: ran.length ? ran.filter((r) => r.pass).length / ran.length : NaN,
     errored: results.length - ran.length,
+    timedOut: results.filter((r) => r.timedOut).length,
     costUsd: results.reduce((a, r) => a + r.costUsd, 0),
   };
 }
