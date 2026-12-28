@@ -3,7 +3,7 @@
 // document's `fence`.
 import { literal, mongoLong, readMongoWhole, type MongoTx } from '../mongo-engine.js';
 import { mongoLockedRead } from '../sql-helpers.js';
-import { deriveStatus } from '../admission/rules.js';
+import { deriveStatus, canceledRow } from '../admission/rules.js';
 import type { KeyRing } from '../keys.js';
 import { closeQuestionsIn, deleteSlotIn, flipSeatIn, leaveSuspendedIn, wakeParkedOnCallIn, type RunState } from '../tool-calls/mongo.js';
 import { notRunSidesInMongo, successSidesInMongo } from '../tool-calls/side-mongo.js';
@@ -26,7 +26,7 @@ export async function outcomeRunInMongo(tx: MongoTx, orgId: string, runId: strin
   if (!r) return undefined;
   const outcome = r.outcome ?? null;
   const suspended = readMongoWhole(r.suspended_count)!;
-  const canceled = r.canceled_at !== null && r.canceled_at !== undefined;
+  const canceled = canceledRow(r.canceled_at, outcome);
   return {
     epoch: readMongoWhole(r.attempt_epoch)!, final: canceled || outcome === 'completed', canceled, compensated: r.compensated_at !== null && r.compensated_at !== undefined, nextOrd: readMongoWhole(r.next_ord)!, suspended, outcome, admitted: r.admitted_at !== null && r.admitted_at !== undefined, status: deriveStatus(outcome, suspended, r.admitted_at !== null && r.admitted_at !== undefined),
     owner: { ownerKind: r.owner_kind, subjectId: r.subject_id ?? null },

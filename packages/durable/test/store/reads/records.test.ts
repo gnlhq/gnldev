@@ -25,14 +25,16 @@ async function workflowRun(s: Store, orgId: string, runId: string, person: strin
 
 eachLeg('reads (A14b): a run\'s own records', (leg, it) => {
   it('every run read answers only through the run\'s organization and, through a person, only the person\'s run', () => withFreshStore(leg, async (s) => {
-    // org-a: r1 (ann), r2 (bob); org-b: r1 (bob). Same ids in both organizations.
+    // org-a: r1, r3 (ann), r2 (bob); org-b: r1, r3 (bob). Same ids in both organizations.
     const e1 = await runOf(s, A, 'r1', 'ann');
     await runOf(s, A, 'r2', 'bob');
     const eb = await runOf(s, B, 'r1', 'bob');
     for (const [o, e, who] of [[A, e1, 'ann'], [B, eb, 'bob']] as const) {
       expect(await s.messages.freezeInput({ orgId: o, runId: 'r1', attemptEpoch: e, freeze: { input: { messages: [{ role: 'user', content: who }] } } })).toBe('frozen');
       expect((await s.steps.failRun({ orgId: o, runId: 'r1', attemptEpoch: e, error: { error: `boom-${who}` } })).outcome).toBe('failed');
-      await s.cancel.cancelRun({ orgId: o, runId: 'r1', reason: `stop-${who}` });
+      // The cancel is another run's, still running (a run that has ended is not canceled).
+      await runOf(s, o, 'r3', who);
+      expect(await s.cancel.cancelRun({ orgId: o, runId: 'r3', reason: `stop-${who}` })).toMatchObject({ outcome: 'canceled', flagged: true });
     }
     await workflowRun(s, A, 'wf-order-1', 'ann');
     await workflowRun(s, B, 'wf-order-1', 'bob', false);
@@ -46,7 +48,7 @@ eachLeg('reads (A14b): a run\'s own records', (leg, it) => {
       expect(await r.isRealRun({ via, runId: 'r1' })).toBe(who !== undefined);
       expect(await r.isRunRecorded({ via, runId: 'r1' })).toBe(who !== undefined);
       expect((await r.readRunOutcome({ via, runId: 'r1' }))?.error).toBe(who ? `boom-${who}` : undefined);
-      expect((await r.agentRunCanceled({ via, runId: 'r1' }))?.reason).toBe(who ? `stop-${who}` : undefined);
+      expect((await r.agentRunCanceled({ via, runId: 'r3' }))?.reason).toBe(who ? `stop-${who}` : undefined);
     };
     await own(va, 'ann');
     await own(personView(va, 'ann'), 'ann');

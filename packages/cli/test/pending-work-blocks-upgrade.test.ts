@@ -16,7 +16,7 @@ import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
 // The store, the seeding helpers and the commands all run on ONE copy of the package (the source): two copies do not share a store's port.
 import * as durable from '../../durable/src/index.js';
-import { toJournal, runDurable, endDrain } from '../../durable/src/index.js';
+import { toJournal, runDurable, endDrain, registerUpgradeSteps } from '../../durable/src/index.js';
 import { SqliteStorage } from '../../durable/src/sqlite-storage.js';
 import { seedModelStep, seedRunningCall } from '../../durable/test/store-seed.js';
 
@@ -125,14 +125,21 @@ describe('gnl pending', () => {
   });
 });
 
+/** A step that must not run beside the earlier version's processes: work in hand holds it back (the exit-2 case). */
+const heldStep = () => [
+  { name: 'held/first', description: 'already done', pending: async () => false, plan: async () => ({}), run: async () => ({}) },
+  { name: 'held/cleanup', description: 'waits for the earlier version', requires: ['held/first'], afterOlderGone: true, pending: async () => true, plan: async () => ({}), run: async () => ({}) },
+] as never;
+
 describe('gnl upgrade', () => {
-  it('refuses to run its steps while a call is in doubt (exit 2), and runs them once it is decided', async () => {
+  it('holds back a step that waits for the earlier version while a call is in doubt (exit 2), and runs them once it is decided', async () => {
     const storage = new SqliteStorage(join(dir, 'runs.db'));
     await storage.init();
     await seedInDoubt(storage, 'r-up');
+    registerUpgradeSteps(storage, [heldStep]);
     const ran = vi.spyOn(storage, 'upgrade');
     loadConfig.mockResolvedValue({ storage, agents: { shop: { model: callsTool('charge'), tools: { charge: chargeTool() } } } });
-    await upgradeCommand.run({ argv: [] });
+    await upgradeCommand.run({ argv: ['--only', 'held/cleanup'] });
     expect(plain()).toMatch(/in doubt/i);
     expect(ran.mock.calls.filter(([o]) => !(o as { dryRun?: boolean } | undefined)?.dryRun)).toHaveLength(0);
     expect(process.exitCode).toBe(2);

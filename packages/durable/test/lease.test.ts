@@ -132,7 +132,7 @@ describe('reading it', () => {
     await seedRun(j, NAME);
     expect(await readLease(j, NAME), 'a run of the same id is not a lease').toBeUndefined();
     expect(await acquireLease(j, NAME, 'A', 60_000), 'a run of the same id does not block the lease').toBe(true);
-    await purgeRun(j as never, NAME);
+    await purgeRun(j as never, NAME, undefined, { allowUnfinished: true });
     expect((await readLease(j, NAME))?.owner, 'purging the run of the same id deleted the lease').toBe('A');
     expect(await acquireLease(j, NAME, 'B', 60_000)).toBe(false);
   });

@@ -65,7 +65,17 @@ export async function evalCore(opts: { files: string[]; evals: typeof Evals; jou
         ...(spec.concurrency ? { concurrency: spec.concurrency } : {}),
         ...(opts.journal ? { journal: opts.journal as never, scope: `${spec.dataset.id}:${opts.invocation}` } : {}),
       });
-      const { failures } = spec.thresholds ? opts.evals.checkEvalThresholds(result, spec.thresholds) : { failures: [] };
+      // Always checked, thresholds or not: a case that did not finish fails the suite either way. `{}`,
+      // not undefined: an older @gnldev/evals installed in the project reads its thresholds with
+      // Object.entries.
+      const { failures } = opts.evals.checkEvalThresholds(result, spec.thresholds ?? {});
+      // The exit code must not depend on which @gnldev/evals the project has installed: an unfinished
+      // case is read from the result here too, and listed once when the library already listed it.
+      for (const c of result.cases) {
+        if (c.error !== undefined && !failures.some((f) => f.rule === 'case-error' && f.caseId === c.caseId)) {
+          failures.push({ scorer: '*', rule: 'case-error', caseId: c.caseId, reason: c.error });
+        }
+      }
       outcomes.push({ file, datasetId: spec.dataset.id, result, thresholds: spec.thresholds, failures });
     } catch (e) {
       outcomes.push({ file, datasetId: spec.dataset.id, failures: [], error: (e as Error).message });

@@ -2,6 +2,7 @@
 // Framework-agnostic core. For React hooks: `@gnldev/client/react`.
 import { parseSSEStream } from './sse.js';
 import type { AgentMeta, JournalEntry, RunInput, RunResult, RunSummary, StreamEvent, StreamHandlers } from './types.js';
+import { isRetryable, runErrorOf, type GnlFailure } from './failure.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { TOKEN_FROM_OPTS_NAMES, GNL_CLIENT_NAMES, LIST_RUNS_NAMES } from './option-names.js';
 
@@ -96,22 +97,27 @@ function identityOf(input: RunInput): string | undefined {
  * Thrown rather than yielded: a stream that will never carry a token has not "ended", it failed, and
  * `for await` cannot express that difference on its own.
  */
-export class GnlHttpError extends Error {
+export class GnlHttpError extends Error implements GnlFailure {
   constructor(
     message: string,
     readonly status: number,
     readonly code?: string,
     readonly detail?: unknown,
     readonly retryAfter?: number,
+    /** The run the refusal is about, when the server named it. */
+    readonly runId?: string,
   ) {
     super(message);
     this.name = 'GnlHttpError';
   }
 
+  /** The same request may succeed if it is sent again unchanged (see `GnlFailure`). */
+  get retryable(): boolean { return isRetryable(this.code, this.retryAfter); }
+
   /** Builds one from a failed Response, tolerating a body that is not JSON. */
   static async from(res: Response): Promise<GnlHttpError> {
     const raw = await res.text().catch(() => '');
-    let body: { error?: string; code?: string; detail?: unknown } = {};
+    let body: { error?: string; code?: string; detail?: unknown; runId?: string } = {};
     try { body = raw ? JSON.parse(raw) : {}; } catch { /* not JSON: the text below is what there is */ }
     const ra = Number(res.headers.get('retry-after'));
     return new GnlHttpError(
@@ -121,10 +127,41 @@ export class GnlHttpError extends Error {
       res.status,
       body.code,
       body.detail,
-      Number.isFinite(ra) && ra >= 0 ? ra : undefined,
+      // An absent header is null, and Number(null) is 0: only a header that is there names a wait.
+      res.headers.get('retry-after') !== null && Number.isFinite(ra) && ra >= 0 ? ra : undefined,
+      body.runId ?? res.headers.get('X-Gnl-Run-Id') ?? undefined,
     );
   }
 }
+
+/**
+ * A stream whose connection closed cleanly before the server said how the run ended.
+ *
+ * Every stream the server writes ends on one of three events: `done`, `error` or `interrupt`. A body
+ * that ends without any of them was cut — by a proxy timeout, a server restart, a load balancer — and
+ * the parser cannot tell that from a finished answer on its own: the reader just reports `done`. It
+ * used to end the loop like a finished answer: nothing thrown, `streamTo` returned `{runId}`, and a
+ * chat UI kept the half sentence as the assistant's reply with no error to show.
+ *
+ * Thrown, like a refusal (see `GnlHttpError`), because there is no server event to yield: the server
+ * never said anything about the ending. The run itself is durable and may still be going or finished;
+ * streaming the same `runId` again replays what it journaled and carries on from there.
+ */
+export class GnlStreamIncompleteError extends Error implements GnlFailure {
+  readonly code = 'stream_incomplete' as const;
+  /** The run is durable: asked again under its id it goes on, or answers what it ended with. */
+  get retryable(): boolean { return this.runId !== undefined; }
+  constructor(readonly runId: string | undefined) {
+    super(
+      `@gnldev/client: the stream closed before the run's ending (no done, error or interrupt event)` +
+        (runId ? `; stream run ${runId} again to read how it ended` : ''),
+    );
+    this.name = 'GnlStreamIncompleteError';
+  }
+}
+
+/** The events that end a stream; see GnlStreamIncompleteError. */
+const ENDING_EVENTS = new Set(['done', 'error', 'interrupt']);
 
 async function asRunResult(res: Response, runId?: string): Promise<RunResult> {
   const body = (await res.json().catch(() => ({}))) as Partial<RunResult> & { error?: string };
@@ -146,7 +183,7 @@ async function asRunResult(res: Response, runId?: string): Promise<RunResult> {
     interrupts: body.interrupts ?? [],
     error: body.error ?? `HTTP ${res.status}`,
     status: res.status,
-    ...(Number.isFinite(ra) && ra >= 0 ? { retryAfter: ra } : {}),
+    ...(res.headers.get('retry-after') !== null && Number.isFinite(ra) && ra >= 0 ? { retryAfter: ra } : {}),
   } as RunResult;
 }
 
@@ -333,9 +370,18 @@ export class GnlClient {
     if (scope !== undefined && seen && !this.seenEvents.has(scope)) this.seenEvents.set(scope, seen);
     const place = { step: -1, n: new Map<string, number>() };
     let suspended = false;
+    let ended = false;
     for await (const raw of parseSSEStream(res.body)) {
       const ev = raw as StreamEvent;
       if (ev.event === 'interrupt') suspended = true;
+      // An ending is a COMPLETE frame (the parser yields nothing else) whose data parsed: every ending the
+      // server writes carries a JSON object (`{runId}`, `{error}`, `{interrupts}`).
+      if (ENDING_EVENTS.has(ev.event) && typeof ev.data === 'object' && ev.data !== null) ended = true;
+      // Which run failed, on the event itself: the caller may have named the work, or nothing.
+      if (ev.event === 'error' && ev.data && typeof ev.data === 'object' && (ev.data as { runId?: string }).runId === undefined) {
+        const id = runId ?? res.headers.get('X-Gnl-Run-Id') ?? undefined;
+        if (id !== undefined) (ev.data as { runId?: string }).runId = id;
+      }
       const key = replayKey(ev, place);
       if (key !== undefined && seen) {
         if (seen.has(key)) continue;
@@ -343,6 +389,9 @@ export class GnlClient {
       }
       yield ev;
     }
+    // A CUT STREAM IS NOT AN ANSWER (see GnlStreamIncompleteError). Thrown before the forgetting below:
+    // the run may be streamed again, and what this side already handed out must not be handed out twice.
+    if (!ended) throw new GnlStreamIncompleteError(runId ?? res.headers.get('X-Gnl-Run-Id') ?? undefined);
     // A run that finished without waiting for anyone will not be streamed again: forget it.
     if (scope !== undefined && !suspended) this.seenEvents.delete(scope);
   }
@@ -350,11 +399,16 @@ export class GnlClient {
   /**
    * Consume the stream with handler callbacks (convenience). Returns the runId the run landed on —
    * which, when the caller named WORK, is only knowable from the stream's own `done` event: the
-   * engine derived the id and the caller never held it.
+   * engine derived the id and the caller never held it — and why the model stopped (`'length'`: the answer was cut).
+   *
+   * A server `error` event goes to `onError` and the call still returns. A failure with no server event
+   * behind it throws, as `stream()` does: a refusal (`GnlHttpError`) and a stream that closed before
+   * the run's ending (`GnlStreamIncompleteError`).
    */
-  async streamTo(name: string, input: RunInput, handlers: StreamHandlers, signal?: AbortSignal): Promise<{ runId: string }> {
+  async streamTo(name: string, input: RunInput, handlers: StreamHandlers, signal?: AbortSignal): Promise<{ runId: string; finishReason?: string }> {
     const local = identityOf(input);
     let runId = local ?? '';
+    let finishReason: string | undefined;
     for await (const ev of this.stream(name, local === undefined ? input : { ...input, runId: local }, signal)) {
       // The engine's own answer, whatever the caller sent — on the derived path it is the first time
       // this side sees the id at all.
@@ -375,9 +429,10 @@ export class GnlClient {
           handlers.onInterrupt?.((ev.data as any).interrupts);
           break;
         case 'error':
-          handlers.onError?.((ev.data as any).error);
+          handlers.onError?.((ev.data as any).error, runErrorOf(ev.data as Partial<RunResult>, local));
           break;
         case 'done':
+          finishReason = (ev.data as { finishReason?: string } | undefined)?.finishReason;
           handlers.onDone?.(ev.data as any);
           break;
         case 'reasoning-delta':
@@ -389,7 +444,7 @@ export class GnlClient {
           break;
       }
     }
-    return { runId };
+    return { runId, ...(finishReason !== undefined ? { finishReason } : {}) };
   }
 
   /** All run summaries (GET /runs). `topLevel`: requests only, not the sub-agents they started. */
@@ -406,6 +461,7 @@ export class GnlClient {
 }
 
 export { parseSSEStream } from './sse.js';
+export { GnlRunError, type GnlFailure } from './failure.js';
 export {
   applyStreamEvent,
   applyRunResult,

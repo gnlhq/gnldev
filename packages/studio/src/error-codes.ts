@@ -44,6 +44,11 @@ export const STUDIO_ERROR_CODES = {
    */
   threadRunsInFlight: 'thread_runs_in_flight',
   /**
+   * 409 — `DELETE /runs/:id` named a run that has not ended, or one with such a run under it. Nothing was deleted; the
+   * answer names each in `runs`. Send it again with `?allowUnfinished=true` to delete them as they are.
+   */
+  runNotEnded: 'run_not_ended',
+  /**
    * 500 — the reader the host gave Studio has no store behind it (a wrapper, a copy, a hand-made journal), so a read
    * that only the store answers (metrics, a run's live events) is refused by name (`StorePortMissingError`).
    */
@@ -68,6 +73,7 @@ export const STUDIO_ERROR_STATUS: Record<string, number> = {
   run_not_a_run: 409,
   user_runs_in_flight: 409,
   thread_runs_in_flight: 409,
+  run_not_ended: 409,
   store_port_missing: 500,
   organization_not_found: 404,
 };

@@ -3,8 +3,9 @@ import { Link } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { Check, X, ExternalLink, Inbox } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { useApprovals, api, errMessage, ApiError } from '../api';
+import { useApprovals, useCapabilities, useStepsInDoubt, api, errMessage, ApiError } from '../api';
 import { Btn, Spinner, EmptyState, ErrorBox, Badge, JsonBlock, PageHeader } from '../components';
+import { StepsInDoubt } from '../steps-in-doubt';
 import { toast } from '../ui';
 // i18n init side effect: so useTranslation still works if this view is rendered directly
 // (without App) (see src/i18n/index.ts) — main.tsx already does this, this re-guarantees it here.
@@ -28,6 +29,8 @@ function ageOf(ts: number, now: number): string {
 export function Approvals() {
   const { t } = useTranslation('approvals');
   const approvals = useApprovals();
+  const doubt = useStepsInDoubt();
+  const caps = useCapabilities();
   const qc = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -55,6 +58,7 @@ export function Approvals() {
   if (approvals.isLoading) return <Spinner />;
   if (approvals.error) return <ErrorBox error={approvals.error} />;
   const items = approvals.data?.items ?? [];
+  const steps = doubt.data?.items ?? [];
   // K2: the staleness decision's BOTH ends come from the server side — suspendedAt is a journal
   // timestamp, so the baseline is the server's clock (a skewed client must not mint stale badges).
   const nowBase = approvals.data?.serverNow ?? Date.now();
@@ -66,7 +70,7 @@ export function Approvals() {
       <PageHeader
         title={t('pendingLabel')}
         description={t('description')}
-        meta={<Badge tone="warning">{items.length}</Badge>}
+        meta={<Badge tone="warning">{items.length + steps.length}</Badge>}
       />
       <div className="space-y-3 p-5">
         {/* Approve/Deny both call the SAME resume endpoint and are equally terminal — there is no
@@ -76,7 +80,8 @@ export function Approvals() {
             is a one-line, non-blocking disclosure instead of a per-click confirmation. */}
         {items.length > 0 && <p className="text-xs text-muted-foreground">{t('decisionNotice')}</p>}
 
-        {items.length === 0 && <EmptyState icon={Inbox} title={t('emptyTitle')} description={t('emptyDescription')} />}
+        <StepsInDoubt items={steps} canAnswer={!!caps.data?.workflowRunCancel} />
+        {items.length === 0 && steps.length === 0 && <EmptyState icon={Inbox} title={t('emptyTitle')} description={t('emptyDescription')} />}
 
         <div className="space-y-2">
           {items.map((it) => {

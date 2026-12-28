@@ -8,6 +8,7 @@
 // The waker does NOT know how to rebuild a workflow instance — it has no `workflows: {}` registry.
 // `resume(runId, status)` is host-supplied and closes over whatever registry (e.g. `createGnl` /
 // a plain `Workflow` map) actually knows how to call `runResumable` again for that run.
+import { attemptEndOf } from '@gnldev/durable/contract';
 import { randomUUID } from 'node:crypto';
 import { createPollLoop } from '@gnldev/durable';
 import type { PollLoop } from '@gnldev/durable/contract';
@@ -22,7 +23,10 @@ import { CREATE_WORKFLOW_WAKER_NAMES } from './option-names.js';
  * it, however it ends. The hold names this process (as a run's lock does): a holder that never gives it back (its
  * process died inside `resume()`) is passed as soon as its process is judged dead, and the run is woken again; a live
  * holder keeps it whatever its age. This life decides only when the store has no process liveness to ask. A suspend
- * point is marked woken only after a `resume()` that returned.
+ * point is marked woken only after a `resume()` that returned. A `resume()` that threw without ending the run (the host was
+ * not ready, the store could not be reached) is asked again on a later tick; one whose step's error ENDED the run (status
+ * `failed`) is not: the run left its suspend point, and only a caller runs it again. Give a step that may fail for a moment
+ * `retry`.
  */
 const WAKE_HOLD_TTL_MS = 60_000;
 
@@ -74,13 +78,13 @@ export interface WorkflowWakerOptions {
 }
 
 export interface WorkflowWakerTickResult {
-  /** Runs whose `resume()` was called (this waker held their wake lock for it). */
+  /** Runs whose `resume()` was called (this waker held their wake lock for it) and was let into the run. */
   resumed: number;
   /** Due waits whose run had moved on by the time this waker held it (woken by another, resumed, canceled). */
   skipped: number;
-  /** Due runs another waker is resuming right now (it holds their wake lock): tried again on a later tick. */
+  /** Due runs another waker is resuming right now (it holds their wake lock), or another call executes: tried again on a later tick. */
   busy: number;
-  /** `resume()` calls that threw (swallowed — see `onError`). Included in `resumed` (the call WAS made). */
+  /** `resume()` calls that threw (swallowed — see `onError`), the run's own failure among them. Included in `resumed` (the call WAS made). */
   errored: number;
 }
 
@@ -140,6 +144,17 @@ export function createWorkflowWaker(opts: WorkflowWakerOptions): WorkflowWaker {
           await store.woken(d.orgId, d.runId, d.waitKey, d.suspendSeq);
           failStreak.delete(streakKey);
         } catch (err) {
+          // The run was canceled: it is never resumed, so this suspend point is over and no later tick asks it again.
+          if ((err as { name?: unknown; runId?: unknown } | null)?.name === 'RunCanceledError' && (err as { runId?: unknown }).runId === d.runId) {
+            await store.woken(d.orgId, d.runId, d.waitKey, d.suspendSeq);
+            failStreak.delete(streakKey);
+            continue;
+          }
+          // Not this resume's to report: another call executes the run (tried again on a later tick), or the run waits again
+          // (`Workflow.run` throws the wait it recorded).
+          const end = attemptEndOf(err, d.runId);
+          if (end === 'deferred') { out.resumed--; out.busy++; continue; }
+          if (end === 'waits') { failStreak.delete(streakKey); continue; }
           out.errored++;
           if (onError) {
             onError(d.runId, err);

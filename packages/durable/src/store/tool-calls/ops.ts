@@ -15,7 +15,7 @@ import type { HeldSide, SideKey, SuccessSide } from './side-types.js';
 import type { WindowImpl } from './window-paths.js';
 import { windowOps } from './window-ops.js';
 import type {
-  AnswerAnswer, AskAnswer, CompClaimAnswer, CountersRead, DecideCallAnswer, ReleasePassAnswer, CompensationRow, JudgePair, JudgeStamp, AskInput, AppendEventInput, FinalEventInput, CallFacts, CallRow, RunCallRow, QuestionKind, QuestionRow, ClaimAnswer, EndAnswer, EndCallInput, GiveBackAnswer, Holder, LateReport, LoopChain, LoopChainInput,
+  AnswerAnswer, AskAnswer, CompClaimAnswer, CountersRead, DecideCallAnswer, DecideCallInput, ReleasePassAnswer, CompensationRow, JudgePair, JudgeStamp, AskInput, AppendEventInput, FinalEventInput, CallFacts, CallRow, RunCallRow, QuestionKind, QuestionRow, ClaimAnswer, EndAnswer, EndCallInput, GiveBackAnswer, Holder, LateReport, LoopChain, LoopChainInput,
   RecordTaintInput, RenewAnswer, RunAnswer, RunTaintRow, SeatAnswer, SettleCallAnswer, SettleCallDueInput, SettleCallInput, SettledEventAnswer, SlotAnswer, TaintAnswer, ThreadTaintRow, ToolCallsOps,
 } from './types.js';
 
@@ -30,7 +30,7 @@ export interface GatedFacts extends Omit<CallFacts, 'argsHash' | 'requestRootId'
 export interface ToolCallsImpl extends SideImpl, WindowImpl {
   appendRunEvent(orgId: string, runId: string, seq: number, payload: string): Promise<'appended' | 'lost'>;
   takeSeat(orgId: string, i: { runId: string; attemptEpoch: number; call: GatedFacts; maxToolCalls: number; placeholderRoot: boolean; passToken: string | null }): Promise<SeatAnswer>;
-  decideCall(orgId: string, i: { runId: string; attemptEpoch: number; call: GatedFacts; state: 'denied' | 'reflected'; result: string; over?: { state: string; claimEpoch: number } }): Promise<DecideCallAnswer>;
+  decideCall(orgId: string, i: { runId: string; attemptEpoch: number; call: GatedFacts; state: DecideCallInput['state']; result: string; over?: { state: string; claimEpoch: number } }): Promise<DecideCallAnswer>;
   concludeDead(orgId: string, i: { callId: string; claimEpoch: number; holdId: string; renewedAt: ExactTime | null }): Promise<'marked' | 'unchanged'>;
   markNotRun(orgId: string, i: { callId: string; claimEpoch: number }): Promise<'marked' | 'unchanged'>;
   releasePass(orgId: string, i: { runId: string; callId: string; passToken: string }): Promise<ReleasePassAnswer>;
@@ -137,7 +137,7 @@ const LONG = Number.MAX_SAFE_INTEGER;
  * The fence is unchanged: the statement compares it with the run row's own `attempt_epoch`.
  */
 const RUN_EPOCH_MIN = 0;
-const STATES: ReadonlySet<string> = new Set(['running', 'succeeded', 'failed', 'denied', 'reflected', 'refused', 'suspended', 'given_back', 'canceled']);
+const STATES: ReadonlySet<string> = new Set(['running', 'succeeded', 'failed', 'denied', 'skipped', 'reflected', 'refused', 'suspended', 'given_back', 'canceled']);
 const ENDINGS: ReadonlySet<string> = new Set(['succeeded', 'failed', 'denied', 'reflected', 'refused']);
 const SOURCES: ReadonlySet<string> = new Set(['tool', 'processor', 'inherited']);
 
@@ -195,7 +195,7 @@ export function toolCallsOps(store: () => Store, impl: ToolCallsImpl): ToolCalls
     async decideCall(i) {
       const { orgId } = at(i, 'decideCall', true);
       const runId = gate('runId', i.runId);
-      if (i.state !== 'denied' && i.state !== 'reflected') throw new StoreValueError('state', `must be denied or reflected, got ${String(i.state)}`);
+      if (i.state !== 'denied' && i.state !== 'skipped' && i.state !== 'reflected') throw new StoreValueError('state', `must be denied, skipped or reflected, got ${String(i.state)}`);
       if (i.over && !STATES.has(i.over.state)) throw new StoreValueError('over.state', `is not a call state: ${String(i.over.state)}`);
       return impl.decideCall(orgId, {
         runId, attemptEpoch: whole('attemptEpoch', i.attemptEpoch, RUN_EPOCH_MIN), call: gateFacts(runId, i.call), state: i.state, result: payloadText(i.result),

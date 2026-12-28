@@ -4,13 +4,14 @@
 // 2) a step WITHOUT sideEffect never writes a claim key (byte-parity with today's path).
 // 3) ctx.idempotencyKey is engine-injected and equals the step's journal key (both paths).
 // 4) a THROWN attempt stamps the claim `failed` → the resume skips the TTL wait and, without
-//    `recover`, refuses with StepRetryBlockedError('unresolved') instead of re-firing the effect.
+//    `recover`, the run WAITS for a person's answer (suspended, reason kind 'outcome') instead of re-firing the effect.
 // 5) recover {done:true} journals the recovered output and the body does NOT re-run.
 // 6) recover {done:false} adopts the claim and the body runs for real.
 // 7) a LIVE claim (fresh, no output) → StepRetryBlockedError('in-flight') — concurrent worker guard.
-// 8) a STALE claim (process death: no failed stamp, age > ttl) without recover → 'unresolved'.
-// 9) a malformed recover return is rejected loudly (shape discipline).
+// 8) a STALE claim (process death: no failed stamp, age > ttl) without recover → the run waits for an answer.
+// 9) a malformed recover return is never taken for an output: nobody knows, the run waits and says what recover answered.
 // 10) a clean suspend stamps `released` → the resume re-runs the step (suspend contract intact).
+// Doubt is a wait, not an error: `run()` throws WorkflowSuspended, `runResumable()` answers suspended, the run is not failed.
 import { describe, it, expect, vi } from 'vitest';
 import {
   workflow,
@@ -18,8 +19,10 @@ import {
   retry,
   suspendWorkflow,
   StepRetryBlockedError,
+  WorkflowSuspended,
   type StepCtx,
 } from '../src/index.js';
+import { RunBusyError } from '../../durable/src/index.js';
 import { storeJournal, sqliteJournal, stepRowOf, outputOf, claimAsOtherWorker, ageClaim, landOutput } from './fixtures/store-journal.js';
 
 const casJournal = storeJournal;
@@ -73,7 +76,7 @@ describe('FAZ-1 side-effect write-ahead claim', () => {
     expect(seen.fx).toBe('r3:wf:fx');
   });
 
-  it("a thrown attempt stamps `failed` → resume without recover refuses ('unresolved'), effect NOT re-fired", async () => {
+  it("a thrown attempt stamps `failed` → without recover the run WAITS for an answer ('outcome'), effect NOT re-fired", async () => {
     const journal = casJournal();
     let fired = 0;
     let explode = true;
@@ -88,13 +91,13 @@ describe('FAZ-1 side-effect write-ahead claim', () => {
         { sideEffect: true, claimTtlMs: 60_000 }, // ttl deliberately LONG: the failed stamp must bypass it
       ),
     );
-    await expect(wf.run(10, ctxOf(journal, 'r4'))).rejects.toThrow('provider timeout');
+    const first = await wf.runResumable(10, ctxOf(journal, 'r4'));
+    expect(first).toMatchObject({ status: 'suspended', waitId: 'outcome:wf:charge', reason: { kind: 'outcome', stepId: 'charge', message: expect.stringContaining('provider timeout') } });
     expect((await stepRowOf(journal, 'r4', 'charge'))?.state).toBe('failed');
 
     explode = false; // even though a retry would now succeed, the engine must not guess
-    await expect(wf.run(10, ctxOf(journal, 'r4'))).rejects.toSatisfy(
-      (e: unknown) => e instanceof StepRetryBlockedError && e.detail.state === 'unresolved',
-    );
+    await expect(wf.run(10, ctxOf(journal, 'r4'))).rejects.toBeInstanceOf(WorkflowSuspended);
+    expect(await wf.runResumable(10, ctxOf(journal, 'r4'))).toMatchObject({ status: 'suspended', reason: { kind: 'outcome' } });
     expect(fired).toBe(1);
   });
 
@@ -118,10 +121,11 @@ describe('FAZ-1 side-effect write-ahead claim', () => {
         },
       ),
     );
-    await expect(wf.run(10, ctxOf(journal, 'r5'))).rejects.toThrow('crash after the effect');
+    // recover() is asked at once: the effect landed, its output is the step's
     const out = await wf.run(10, ctxOf(journal, 'r5'));
     expect(out).toEqual({ charged: 10, via: 'recover' });
     expect(recoverKey).toBe('r5:wf:charge');
+    expect(await wf.run(10, ctxOf(journal, 'r5'))).toEqual({ charged: 10, via: 'recover' }); // replayed
     expect(fired).toBe(1); // the body never re-ran
     expect(await outputOf(journal, 'r5', 'charge')).toEqual({ output: { charged: 10, via: 'recover' } }); // journaled → replays forever
   });
@@ -160,7 +164,7 @@ describe('FAZ-1 side-effect write-ahead claim', () => {
     );
   });
 
-  it("a stale claim (process death — no stamp, age > ttl) without recover → 'unresolved'", async () => {
+  it("a stale claim (process death — no stamp, age > ttl) without recover → the run waits for an answer", async () => {
     const journal = casJournal();
     await claimAsOtherWorker(journal, 'r8', 'charge', 100);
     await ageClaim(journal, 'r8', 'charge', 10_000); // the worker died mid-flight
@@ -168,13 +172,11 @@ describe('FAZ-1 side-effect write-ahead claim', () => {
     const wf = workflow<number>().then(
       step('charge', async (n) => (fired++, { charged: n }), { sideEffect: true, claimTtlMs: 100 }),
     );
-    await expect(wf.run(10, ctxOf(journal, 'r8'))).rejects.toSatisfy(
-      (e: unknown) => e instanceof StepRetryBlockedError && e.detail.state === 'unresolved',
-    );
+    expect(await wf.runResumable(10, ctxOf(journal, 'r8'))).toMatchObject({ status: 'suspended', waitId: 'outcome:wf:charge', reason: { kind: 'outcome', stepId: 'charge' } });
     expect(fired).toBe(0); // the engine never guessed
   });
 
-  it('a malformed recover return is rejected loudly (shape discipline)', async () => {
+  it('a malformed recover return is never taken for an output: the run waits and says what recover answered (shape discipline)', async () => {
     const journal = casJournal();
     await claimAsOtherWorker(journal, 'r9', 'charge', 100);
     await ageClaim(journal, 'r9', 'charge', 10_000);
@@ -185,7 +187,9 @@ describe('FAZ-1 side-effect write-ahead claim', () => {
         recover: async () => ({ ok: true } as any), // neither {done:true,output} nor {done:false}
       }),
     );
-    await expect(wf.run(10, ctxOf(journal, 'r9'))).rejects.toThrow(/recover\('charge'\) must return/);
+    const got = await wf.runResumable(10, ctxOf(journal, 'r9'));
+    expect(got).toMatchObject({ status: 'suspended', reason: { kind: 'outcome', stepId: 'charge', recoverError: expect.stringMatching(/recover\('charge'\) must return/) } });
+    expect(await outputOf(journal, 'r9', 'charge')).toBeUndefined();
   });
 
   it('a clean suspend stamps `released` → the resume re-runs the step (suspend contract intact)', async () => {
@@ -237,7 +241,7 @@ describe('FAZ-1 panel fixes', () => {
     expect(fired).toBe(2);
   });
 
-  it('retry+sideEffect WITHOUT recover: the first throw propagates — no blind in-process re-fire', async () => {
+  it('retry+sideEffect WITHOUT recover: the run waits for an answer — no attempt spent, no blind in-process re-fire', async () => {
     const journal = casJournal();
     let fired = 0;
     const wf = workflow<number>().then(
@@ -246,8 +250,9 @@ describe('FAZ-1 panel fixes', () => {
         { attempts: 3 },
       ),
     );
-    await expect(wf.run(1, ctxOf(journal, 'r12'))).rejects.toThrow('timeout');
+    expect(await wf.runResumable(1, ctxOf(journal, 'r12'))).toMatchObject({ status: 'suspended', reason: { kind: 'outcome', message: expect.stringContaining('timeout') } });
     expect(fired).toBe(1); // attempts 2-3 never fired: no honest way to re-run a non-idempotent body blind
+    expect((await stepRowOf(journal, 'r12', 'charge'))?.attempts ?? 0).toBe(0); // a doubt spends no attempt
   });
 
   it('retry+sideEffect WITH recover: attempts consult recover — done:false re-fires, done:true returns the found output', async () => {
@@ -269,21 +274,24 @@ describe('FAZ-1 panel fixes', () => {
     expect(await outputOf(journal, 'r13', 'charge')).toEqual({ output: { charged: 'found-downstream' } }); // journaled → replays
   });
 
-  it('two CONCURRENT executions: the effect fires ONCE, the loser gets in-flight', async () => {
+  it('two CONCURRENT executions: the effect fires ONCE, the second call is refused as busy', async () => {
     const journal = casJournal();
     let fired = 0;
+    let entered!: () => void; const inside = new Promise<void>((r) => { entered = r; });
+    let open!: () => void; const gate = new Promise<void>((r) => { open = r; });
     const wf = workflow<number>().then(
       step(
         'charge',
-        async (n) => { fired++; await new Promise((r) => setTimeout(r, 10)); return { charged: n }; },
+        async (n) => { fired++; entered(); await gate; return { charged: n }; },
         { sideEffect: true, claimTtlMs: 60_000 },
       ),
     );
-    const results = await Promise.allSettled([wf.run(7, ctxOf(journal, 'r14')), wf.run(7, ctxOf(journal, 'r14'))]);
-    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
-    const loser = results.find((r) => r.status === 'rejected') as PromiseRejectedResult;
-    expect(loser.reason).toBeInstanceOf(StepRetryBlockedError);
-    expect((loser.reason as StepRetryBlockedError).detail.state).toBe('in-flight');
+    const first = wf.run(7, ctxOf(journal, 'r14'));
+    await inside;
+    const loser = await wf.run(7, ctxOf(journal, 'r14')).then(() => undefined, (e: unknown) => e);
+    expect(loser).toBeInstanceOf(RunBusyError);
+    open();
+    expect(await first).toEqual({ charged: 7 });
     expect(fired).toBe(1);
   });
 
@@ -299,8 +307,9 @@ describe('FAZ-1 panel fixes', () => {
         { sideEffect: true, recover: async () => ({ done: false }) },
       ),
     );
+    // recover() says it did not happen: an ordinary failure, the claim stamped `released` for the next start
     await expect(wf.run(3, ctxOf(journal, 'r15'))).rejects.toThrow('boom');
-    expect((await stepRowOf(journal, 'r15', 'charge'))?.state).toBe('failed');
+    expect((await stepRowOf(journal, 'r15', 'charge'))?.state).toBe('released');
     explode = false;
     expect(await wf.run(3, ctxOf(journal, 'r15'))).toEqual({ charged: 3 });
     expect(fired).toBe(2);

@@ -10,7 +10,7 @@ import { firstWinsInsert, lockedRead, render } from '../sql-helpers.js';
 import type { Row, SqlDialect, SqlEngine, SqlTx } from '../sql-dialect/dialect.js';
 import { STORE_NOW, isExactTime } from '../time.js';
 import type { KeyRing } from '../keys.js';
-import { deriveStatus } from '../admission/rules.js';
+import { deriveStatus, canceledRow } from '../admission/rules.js';
 import { moveRunCountIn, recordRunChangeIn } from '../admission/sql.js';
 import type { RunStatus } from '../admission/types.js';
 import { tombstoneCheckIn } from '../owners/sql.js';
@@ -172,7 +172,7 @@ export function sqlWindow(engine: SqlEngine, keys: KeyRing): WindowImpl {
             if (!r) return undefined;
             const outcome = d.readText(r.outcome);
             const suspended = d.readInt(r.suspended_count)!;
-            const canceled = r.canceled_at !== null && r.canceled_at !== undefined;
+            const canceled = canceledRow(r.canceled_at, outcome);
             return {
               epoch: d.readInt(r.attempt_epoch)!, requestRootId: d.readText(r.request_root_id) ?? runId, final: canceled || outcome === 'completed', nextOrd: d.readInt(r.next_ord)!,
               suspended, outcome, admitted: r.admitted_at !== null && r.admitted_at !== undefined, status: deriveStatus(outcome, suspended, r.admitted_at !== null && r.admitted_at !== undefined) as RunStatus, owner: { ownerKind: d.readText(r.owner_kind)!, subjectId: d.readText(r.subject_id) },

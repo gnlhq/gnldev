@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { InMemoryJournal, toJournal, withOrg } from '@gnldev/durable';
 import { BACKEND, BASE_URL, newStorage, scopeUrl } from '../../../durable/test/_v/backends.mjs';
-import { workflow, step, sleep, waitFor, getWorkflowRunStatus, type JournalLike } from '@gnldev/workflow';
+import { workflow, step, sleep, waitFor, retry, getWorkflowRunStatus, type JournalLike } from '@gnldev/workflow';
 import { createWorkflowWaker } from '../../src/index.js';
 
 const PG_URL = BASE_URL;
@@ -28,7 +28,9 @@ const uid = () => `k3-${Date.now().toString(36)}-${Math.random().toString(36).sl
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe.each(STORES)('k3 waker — %s', (name, make) => {
-  it('R1-a1: a post-sleep step that throws ONCE is retried by a later tick and the run completes', async () => {
+  // A step that fails after a wait ENDS its run `failed`, as a failure before any wait does: no waker runs it again.
+  // `retry` around the step is how a step is given another attempt; calling the run again is how the run is.
+  it('R1-a1: a post-sleep step that throws ends the run failed; no later tick runs it again, and a call by the host does', async () => {
     const journal = await make();
     const runId = uid();
     let afterCalls = 0;
@@ -42,8 +44,28 @@ describe.each(STORES)('k3 waker — %s', (name, make) => {
     for (let i = 0; i < 5; i++) { ticks.push(await waker.tick(Date.now() + 60_000)); await pause(5); }
     const st = await getWorkflowRunStatus(journal, runId);
     console.log('[k3 R1-a1]', name, JSON.stringify({ ticks, afterCalls, status: st?.status }));
-    expect(st?.status).toBe('completed');
+    expect(st?.status).toBe('failed');
+    expect(afterCalls).toBe(1);
+    expect(ticks.map((t) => t.resumed)).toEqual([1, 0, 0, 0, 0]);
+    expect(await wf.runResumable({}, { runId, journal })).toEqual({ status: 'completed', output: { done: true } });
     expect(afterCalls).toBe(2);
+  });
+
+  it('R1-a1, `retry`: a post-sleep step wrapped in `retry` that throws once completes within the wake', async () => {
+    const journal = await make();
+    const runId = uid();
+    let afterCalls = 0;
+    const wf = workflow<Record<string, never>>()
+      .then(sleep('wake', Date.now() + 400))
+      .then(retry(step('after', async () => { afterCalls++; if (afterCalls === 1) throw new Error('transient'); return { done: true }; }), { attempts: 2 }) as never);
+    await wf.runResumable({}, { runId, journal });
+    await pause(450);
+    const waker = createWorkflowWaker({ journal, onError: () => {}, resume: (id) => wf.runResumable({}, { runId: id, journal }) });
+    const ticks = [];
+    for (let i = 0; i < 3; i++) ticks.push(await waker.tick(Date.now() + 60_000));
+    expect((await getWorkflowRunStatus(journal, runId))?.status).toBe('completed');
+    expect(afterCalls).toBe(2);
+    expect(ticks.map((t) => t.resumed)).toEqual([1, 0, 0]);
   });
 
   it('R1-a2: a host resume() that throws once before touching the run is retried (same waker, and a fresh one)', async () => {
@@ -66,7 +88,7 @@ describe.each(STORES)('k3 waker — %s', (name, make) => {
     expect(st?.status).toBe('completed');
   });
 
-  it('S1 (evented, wakeEvented): the step after a met waitFor throws once — a later tick retries it', async () => {
+  it('S1 (evented, wakeEvented): the step after a met waitFor throws: the run is failed, no later tick runs it again', async () => {
     const journal = await make();
     const runId = uid();
     let ready = false;
@@ -82,10 +104,11 @@ describe.each(STORES)('k3 waker — %s', (name, make) => {
     for (let i = 0; i < 5; i++) { ticks.push(await waker.tick(Date.now() + 60_000)); await pause(5); }
     const st = await getWorkflowRunStatus(journal, runId);
     console.log('[k3 S1]', name, JSON.stringify({ ticks, afterCalls, status: st?.status }));
-    expect(st?.status).toBe('completed');
+    expect(st?.status).toBe('failed');
+    expect(afterCalls).toBe(1);
   });
 
-  it('S2 (organization partition): a woken org run whose step throws once is retried', async () => {
+  it('S2 (organization partition): a woken org run whose step throws is failed, and no later tick runs it again', async () => {
     const root = await make();
     const org = withOrg(root as never, 'acme') as unknown as JournalLike;
     const runId = uid();
@@ -100,7 +123,8 @@ describe.each(STORES)('k3 waker — %s', (name, make) => {
     for (let i = 0; i < 5; i++) { ticks.push(await waker.tick(Date.now() + 60_000)); await pause(5); }
     const st = await getWorkflowRunStatus(org, runId);
     console.log('[k3 S2]', name, JSON.stringify({ ticks, afterCalls, status: st?.status }));
-    expect(st?.status).toBe('completed');
+    expect(st?.status).toBe('failed');
+    expect(afterCalls).toBe(1);
   });
 
   it('S6 (promise): two wakers ticking the same due run at once — the post-sleep step runs exactly once', async () => {
@@ -130,11 +154,13 @@ describe.skipIf(!PG_URL)(`k3 waker — SIGKILL after the wake was taken (real ${
     let out = '';
     let err = '';
     child.stderr.on('data', (d) => { err += d; });
+    const exited = new Promise((r) => child.on('exit', (code, sig) => r({ code, sig })));
     await new Promise<void>((resolve, reject) => {
       const t = setTimeout(() => reject(new Error(`child never reached IN_AFTER; out=${out} err=${err}`)), 20_000);
       child.stdout.on('data', (d) => { out += d; if (out.includes('IN_AFTER')) { clearTimeout(t); resolve(); } });
+      // A child that ended before IN_AFTER (its first call did not suspend the run, or it failed) says so at once.
+      void exited.then((x) => { if (!out.includes('IN_AFTER')) { clearTimeout(t); reject(new Error(`child ended before IN_AFTER: ${JSON.stringify(x)}; out=${out} err=${err}`)); } });
     });
-    const exited = new Promise((r) => child.on('exit', (code, sig) => r({ code, sig })));
     child.kill('SIGKILL');
     await exited;
 
@@ -150,7 +176,7 @@ describe.skipIf(!PG_URL)(`k3 waker — SIGKILL after the wake was taken (real ${
     const ticks = [];
     // A dead holder is judged dead after the liveness reconnect grace (5 s), or its lock's TTL.
     const t0 = Date.now();
-    for (let i = 0; i < 40 && (await getWorkflowRunStatus(journal as never, runId))?.status !== 'completed'; i++) { ticks.push(await waker.tick(Date.now() + 60_000)); await pause(250); }
+    for (let i = 0; i < 40 && (await getWorkflowRunStatus(journal as never, runId))?.status !== 'completed'; i++) { ticks.push(await waker.tick(Date.now() + 2 * 3_600_000)); await pause(250); } // beyond the child's far sleep (k3-a1-child.mjs FAR_MS)
     const after = await getWorkflowRunStatus(journal as never, runId);
     console.log('[k3 R1-b]', JSON.stringify({ ms: Date.now() - t0, ticks: ticks.length, afterCalls, after: after?.status }));
     expect(after?.status).toBe('completed');

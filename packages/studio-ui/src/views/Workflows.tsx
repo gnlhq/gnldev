@@ -5,16 +5,22 @@ import { ReactFlow, Background, Controls, MiniMap, type Node, type Edge } from '
 import dagre from '@dagrejs/dagre';
 import { Play, RotateCw, History, X, Ban, Plus, Pencil, Trash2, GripVertical, Code2, Cpu, Copy, ArrowRight, GitFork, Columns2, Inbox, ChevronLeft } from 'lucide-react';
 import {
-  useWorkflows, useWorkflowRuns, useWorkflowRunsRegistry, useCapabilities, useAgents, runWorkflowStream, api, errMessage, useWorkflowRunState, ApiError,
-  type WorkflowMeta, type WorkflowRunResult, type WorkflowRunSummary, type WorkflowRunRegistryItem, type WorkflowDef, type WorkflowStepDef,
+  useWorkflows, useWorkflowRuns, useWorkflowRunsRegistry, useStepsInDoubt, useCapabilities, useAgents, runWorkflowStream, api, errMessage, useWorkflowRunState, ApiError,
+  type WorkflowMeta, type WorkflowRunResult, type WorkflowRunSummary, type WorkflowRunRegistryItem, type WorkflowDef, type WorkflowStepDef, type WorkflowRunState,
 } from '../api';
 import { Btn, Spinner, Badge, StatusBadge, EmptyState, ErrorBox, JsonBlock, cn, useStatusLabel } from '../components';
 import { ConfirmDialog, toast } from '../ui';
 import { currentLocale } from '../i18n/locale';
+import { kindOf, lookOf, type StateKind } from '../states';
+import { StepsInDoubt } from '../steps-in-doubt';
 import { diffWorkflowSteps } from './workflow-diff';
 import { readLocalJson, writeLocal } from '../storage';
 
 type Status = 'idle' | 'running' | 'done' | 'suspended' | 'failed' | 'cancelled';
+/** The step a run stands at, by the run's kind: `undefined` leaves it as it is. */
+const STEP_OF_KIND: Record<StateKind, Status | undefined> = {
+  running: 'running', waiting: 'suspended', failed: 'failed', canceled: 'cancelled', pending: undefined, completed: undefined, replaced: undefined, uncertain: undefined,
+};
 interface StepState { status: Status; output?: unknown; ts?: number; ms?: number; error?: string }
 interface GNode { id: string; label: string; kind: string; statusKey: string } // statusKey = stepId in the journal
 
@@ -160,6 +166,8 @@ export function Workflows() {
   // D3-A: badge count on the sidebar toggle — fetched at this level (not just inside the inbox panel)
   // so it's visible while browsing the workflow list, same "needs attention" spirit as Approvals' badge.
   const suspendedRuns = useWorkflowRunsRegistry('suspended');
+  const doubt = useStepsInDoubt();
+  const attention = registryItems(suspendedRuns.data).length + (doubt.data?.items.length ?? 0);
   // Tracks whether WorkflowDetail has a run in flight — switching the selected workflow (remount via
   // `key={selWf.name}`) or opening the inbox unmounts WorkflowDetail, whose cleanup effect aborts the
   // stream. Surfaced from the child so navigation can be guarded instead of silently killing the run.
@@ -248,7 +256,7 @@ export function Workflows() {
           <button type="button" onClick={() => setShowInbox(true)} disabled={running} title={running ? t('runningGuardTitle') : undefined}
             className="inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-border px-2 py-1 text-xs font-medium text-muted-foreground transition-colors enabled:hover:bg-muted enabled:hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40">
             <Inbox size={13} /> {t('inboxToggleLabel')}
-            {registryItems(suspendedRuns.data).length > 0 && <Badge tone="warning">{registryItems(suspendedRuns.data).length}</Badge>}
+            {attention > 0 && <Badge tone="warning">{attention}</Badge>}
           </button>
         </div>
         <div className="flex-1 overflow-auto p-1.5">
@@ -293,6 +301,7 @@ export function Workflows() {
             key={selWf.name}
             wf={selWf}
             canRun={!!caps.data?.workflowExec}
+            canCancel={!!caps.data?.workflowRunCancel}
             canManage={canManage}
             onEdit={() => startEdit(selWf)}
             onRunningChange={setRunning}
@@ -395,8 +404,8 @@ function savePreset(wf: string, input: string): string[] {
   return next;
 }
 
-function WorkflowDetail({ wf, canRun, canManage, onEdit, onRunningChange, onBack }: {
-  wf: WorkflowMeta; canRun: boolean; canManage: boolean; onEdit: () => void;
+function WorkflowDetail({ wf, canRun, canCancel, canManage, onEdit, onRunningChange, onBack }: {
+  wf: WorkflowMeta; canRun: boolean; canCancel: boolean; canManage: boolean; onEdit: () => void;
   /** Reports run-in-flight status up to the parent so it can guard navigation that would abort it. */
   onRunningChange?: (running: boolean) => void;
   /** Mobile-only: returns to the workflow list (see Workflows' top-level master-detail layout). */
@@ -416,6 +425,9 @@ function WorkflowDetail({ wf, canRun, canManage, onEdit, onRunningChange, onBack
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<Record<string, StepState>>({});
   const [result, setResult] = useState<WorkflowRunResult | null>(null);
+  // The state read from the store (a run opened from the history, or one refused because it was canceled) and why.
+  const [opened, setOpened] = useState<{ status: string; note?: string } | null>(null);
+  const statusLabel = useStatusLabel();
   const [err, setErr] = useState<string | null>(null);
   const [picked, setPicked] = useState<GNode | null>(null);
   const [lastRunId, setLastRunId] = useState<string | null>(null);
@@ -456,7 +468,7 @@ function WorkflowDetail({ wf, canRun, canManage, onEdit, onRunningChange, onBack
     const dry = next?.dry ?? dryMode;
     const rid = next?.runId ?? `${dry ? 'dry-' : ''}wf-${wf.name}-${Date.now()}`;
     const count = next?.count ?? (stepMode ? 1 : undefined);
-    setLastRunId(rid); setErr(null); setPicked(null); setBusy(true);
+    setLastRunId(rid); setErr(null); setOpened(null); setPicked(null); setBusy(true);
     try {
       const r = await api.runWorkflow(wf.name, {
         input: parsed, runId: rid,
@@ -467,7 +479,8 @@ function WorkflowDetail({ wf, canRun, canManage, onEdit, onRunningChange, onBack
       // Step states: steps whose output landed in the journal are done; when paused, the next step is amber.
       const st: Record<string, StepState> = Object.fromEntries(order.map((id) => [id, { status: 'idle' as Status }]));
       for (const sp of r.steps) if (sp.output !== undefined) st[sp.id] = { status: 'done', output: sp.output };
-      if (r.paused && r.stepId) st[r.stepId] = { status: 'suspended' };
+      if ((r.paused || r.suspended) && r.stepId) st[r.stepId] = { status: 'suspended' };
+      if (r.canceled && r.stepId) st[r.stepId] = { status: 'cancelled' };
       setStatus(st);
       setPausedInfo(r.paused && r.stepId ? { runId: rid, next: (count ?? 0) + 1, stepId: r.stepId, dry } : null);
       if (!r.paused && !dry) qc.invalidateQueries({ queryKey: ['wf-runs', wf.name] }); // dry-run leaves no trace
@@ -479,14 +492,19 @@ function WorkflowDetail({ wf, canRun, canManage, onEdit, onRunningChange, onBack
     }
   }
 
+  /** Every step drawn as running gets the state its run ended with. */
+  const stopRunning = (to: StepState) => setStatus((s) => { const c = { ...s }; for (const k of order) if (c[k]?.status === 'running') c[k] = to; return c; });
+
   async function run(runId?: string) {
     let parsed: unknown = {};
-    try { parsed = input.trim() ? JSON.parse(input) : {}; } catch { setErr(t('invalidJsonInput')); return; }
-    setPresets(savePreset(wf.name, input.trim() || '{}')); // successful parse → remember as a preset
+    // A run from the history started again with an empty box brings NO input: `{}` would be another input than the run's own.
+    const noInput = runId !== undefined && opened !== null && !input.trim();
+    try { parsed = noInput ? undefined : input.trim() ? JSON.parse(input) : {}; } catch { setErr(t('invalidJsonInput')); return; }
+    if (!noInput) setPresets(savePreset(wf.name, input.trim() || '{}')); // successful parse → remember as a preset
     const rid = runId ?? `wf-${wf.name}-${Date.now()}`;
     setLastRunId(rid);
     setAttempt((a) => (runId ? a + 1 : 1)); // resume/retry use the same runId → attempt count increases
-    setErr(null); setResult(null); setPicked(null); setBusy(true);
+    setErr(null); setResult(null); setOpened(null); setPicked(null); setBusy(true);
     setStatus(Object.fromEntries(order.map((id) => [id, { status: 'idle' as Status }])));
     if (order[0]) setStep(order[0], { status: 'running' });
     lastTs.current = Date.now();
@@ -499,20 +517,25 @@ function WorkflowDetail({ wf, canRun, canManage, onEdit, onRunningChange, onBack
           setStep(ev.data.stepId, { status: 'done', output: ev.data.output, ts: ev.data.ts, ms, error: undefined });
           const i = order.indexOf(ev.data.stepId);
           if (i >= 0 && order[i + 1]) setStep(order[i + 1], { status: 'running' });
-        } else if (ev.type === 'suspended') {
+        } else if (ev.type === 'suspended' || ev.type === 'paused') {
           setResult(ev.data); if (ev.data.stepId) setStep(ev.data.stepId, { status: 'suspended' });
+        } else if (ev.type === 'canceled') {
+          // The steps already done stay done; the one that was next did not run, and nothing after it does.
+          setResult(ev.data); stopRunning({ status: 'cancelled' });
         } else if (ev.type === 'done') {
           setResult(ev.data); order.forEach((id) => setStep(id, { status: 'done' }));
+        } else if (ev.type === 'error' && ev.data.code === 'run_canceled') {
+          setOpened({ status: 'canceled', note: ev.data.error }); stopRunning({ status: 'cancelled' });
         } else if (ev.type === 'error') {
           setErr(ev.data.error);
           // mark the step that errored: whichever step was "running" becomes failed + gets the error message.
-          setStatus((s) => { const c = { ...s }; for (const k of order) if (c[k]?.status === 'running') c[k] = { status: 'failed', error: ev.data.error }; return c; });
+          stopRunning({ status: 'failed', error: ev.data.error });
         }
       }, ac.signal);
     } catch (e) {
       if (ac.signal.aborted) {
         setErr(t('cancelledNote'));
-        setStatus((s) => { const c = { ...s }; for (const k of order) if (c[k]?.status === 'running') c[k] = { status: 'cancelled' }; return c; });
+        stopRunning({ status: 'cancelled' });
       } else { setErr(String(e)); }
     } finally {
       abortRef.current = null;
@@ -522,22 +545,52 @@ function WorkflowDetail({ wf, canRun, canManage, onEdit, onRunningChange, onBack
   }
 
   async function openRun(runId: string) {
-    setBusy(true); setErr(null); setResult(null); setPicked(null);
+    setBusy(true); setErr(null); setResult(null); setOpened(null); setPicked(null); setPausedInfo(null);
     try {
       const st = await api.workflowRun(runId);
       const next: Record<string, StepState> = {};
       for (const id of order) next[id] = { status: 'idle' };
       for (const s of st.steps) next[s.stepId] = { status: 'done', output: s.output };
       if (st.suspended && (st.suspend as any)?.stepId) next[(st.suspend as any).stepId] = { status: 'suspended' };
+      // The step the run stands at, in the colour of how it stands; one that is recorded keeps its output.
+      const at = st.status !== undefined && st.stepId !== undefined && next[st.stepId]?.status === 'idle' ? STEP_OF_KIND[kindOf(st.status) ?? 'uncertain'] : undefined;
+      if (at) next[st.stepId!] = { status: at };
       setStatus(next);
+      if (st.status !== undefined) {
+        const note = st.error ?? (st.reason === undefined ? undefined : typeof st.reason === 'string' ? st.reason : JSON.stringify(st.reason));
+        setOpened({ status: st.status, ...(note ? { note } : {}) });
+      }
       setLastRunId(runId); setAttempt(0);
     } catch (e) { setErr(String(e)); } finally { setBusy(false); }
   }
 
-  const failed = !!err && !!lastRunId && !result?.suspended;
+  // How the run on the canvas stands: as the store says for one opened from the history, else as its call answered.
+  // `completed` is what is left only when the call named no other ending.
+  const runState = opened?.status ?? (!result ? undefined : result.canceled ? 'canceled' : result.suspended ? 'suspended' : result.paused ? 'paused' : 'completed');
+  // A FAILED RUN HAS TWO WAYS ON: start it again, or, when it left something open, cancel it for good. What it left (a run that
+  // waits, a step in doubt) is the store's to say, so it is asked once the run on the canvas is known to have failed or to wait.
+  const failed = !!lastRunId && !busy && (opened ? opened.status === 'failed' : !!err && !result?.suspended);
+  const [left, setLeft] = useState<{ runId: string; leftOpen: boolean; inDoubt: NonNullable<WorkflowRunState['inDoubt']> } | null>(null);
+  const [forGood, setForGood] = useState(false);
+  const readLeft = async (runId: string) => {
+    const st = await api.workflowRun(runId).catch(() => undefined);
+    if (st) setLeft({ runId, leftOpen: st.leftOpen === true, inDoubt: st.inDoubt ?? [] });
+  };
+  const settled = !busy && !!lastRunId && (failed || runState !== undefined);
+  useEffect(() => { setLeft(null); if (settled) void readLeft(lastRunId!); }, [settled, lastRunId, attempt]);
+  const doubtful = left?.runId === lastRunId ? left?.inDoubt ?? [] : [];
+  const cancelForGood = async () => {
+    try {
+      const r = await api.cancelWorkflowRun(lastRunId!);
+      toast.success(r.cancelled ? t('inboxCancelSuccess', { runId: lastRunId }) : t('inboxCancelNoop', { runId: lastRunId }));
+      await openRun(lastRunId!);
+      qc.invalidateQueries({ queryKey: ['wf-runs', wf.name] });
+    } catch (e) { toast.error(t('inboxActionFailed', { error: errMessage(e) })); }
+  };
+  const runNote = opened?.note ?? (result?.canceled && result.reason !== undefined ? (typeof result.reason === 'string' ? result.reason : JSON.stringify(result.reason)) : undefined);
 
   return (
-    <div className="flex flex-1 flex-col">
+    <div className="flex h-full flex-1 flex-col">
       <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2">
         {/* Mobile-only back arrow: below md the list/detail panels are master-detail (see Workflows'
             top-level layout, same pattern as Tools/Inspector) — this is the only way back to the
@@ -591,9 +644,14 @@ function WorkflowDetail({ wf, canRun, canManage, onEdit, onRunningChange, onBack
             <RotateCw size={13} /> Resume
           </Btn>
         )}
-        {failed && canRun && !busy && (
-          <Btn size="xs" variant="outline" onClick={() => run(lastRunId!)} title={t('retryTitle')}>
-            <RotateCw size={13} /> Retry
+        {failed && canRun && (
+          <Btn size="xs" variant="outline" onClick={() => run(lastRunId!)} title={t(doubtful.length ? 'startAgainDoubtTitle' : 'startAgainTitle')}>
+            <RotateCw size={13} /> {t('startAgainLabel')}
+          </Btn>
+        )}
+        {failed && canCancel && left?.runId === lastRunId && left?.leftOpen && (
+          <Btn size="xs" variant="deny" onClick={() => setForGood(true)} title={t('cancelForGoodTitle')}>
+            <Ban size={13} /> {t('cancelForGoodLabel')}
           </Btn>
         )}
         {/* Run status, not a data tag → the pill-shaped StatusBadge (components.tsx), same visual
@@ -608,7 +666,9 @@ function WorkflowDetail({ wf, canRun, canManage, onEdit, onRunningChange, onBack
         {result?.suspended && <Badge tone="warning">{t('suspendedAtBadge', { stepId: result.stepId })}</Badge>}
         {pausedInfo && <Badge tone="info">{t('pausedAtBadge', { stepId: pausedInfo.stepId })}</Badge>}
         {result?.dryRun && <Badge tone="warning">dry-run</Badge>}
-        {result && !result.suspended && <Badge tone="success">{t('completedBadge')}</Badge>}
+        {/* A wait of the run just started has its own badge above, with the step; every other state is said here. */}
+        {runState && !result?.suspended && !pausedInfo && <Badge tone={lookOf(runState).tone}>{statusLabel(runState)}</Badge>}
+        {runState && runNote && <span className="max-w-xs truncate text-xs text-muted-foreground" title={runNote}>{runNote}</span>}
         {err && <span className="text-xs text-destructive">{err}</span>}
         <HistMenu
           runs={runs.data ?? []}
@@ -650,6 +710,17 @@ function WorkflowDetail({ wf, canRun, canManage, onEdit, onRunningChange, onBack
           ))}
         </div>
       )}
+
+      {doubtful.length > 0 && <div className="border-b border-border px-4 py-2"><StepsInDoubt items={doubtful} canAnswer={canCancel} showRun={false} onAnswered={() => void readLeft(lastRunId!)} /></div>}
+      <ConfirmDialog
+        open={forGood}
+        onOpenChange={setForGood}
+        title={t('cancelForGoodLabel')}
+        description={t('cancelForGoodDescription', { runId: lastRunId })}
+        confirmLabel={t('cancelForGoodLabel')}
+        destructive
+        onConfirm={() => { void cancelForGood(); }}
+      />
 
       {diffPair && <WorkflowRunDiff a={diffPair.a} b={diffPair.b} onClose={() => setDiffPair(null)} />}
 
@@ -848,6 +919,7 @@ function SuspendedRunsInbox({ workflows, canResume, canCancel, onClose }: {
   const { t } = useTranslation('workflows');
   const qc = useQueryClient();
   const registry = useWorkflowRunsRegistry('suspended');
+  const doubt = useStepsInDoubt().data?.items ?? [];
   const [busy, setBusy] = useState<string | null>(null);
   const [cancelTarget, setCancelTarget] = useState<string | null>(null);
 
@@ -876,7 +948,7 @@ function SuspendedRunsInbox({ workflows, canResume, canCancel, onClose }: {
       <div className="flex items-center gap-2 border-b border-border px-4 py-2">
         <Inbox size={14} className="text-muted-foreground" />
         <span className="text-sm font-semibold">{t('inboxHeading')}</span>
-        <Badge tone="warning">{items.length}</Badge>
+        <Badge tone="warning">{items.length + doubt.length}</Badge>
         <div className="ml-auto">
           <Btn size="xs" variant="outline" onClick={onClose}>{t('inboxCloseAction')}</Btn>
         </div>
@@ -892,7 +964,8 @@ function SuspendedRunsInbox({ workflows, canResume, canCancel, onClose }: {
       />
       <div className="flex-1 overflow-auto p-4">
         {registry.isLoading && <Spinner />}
-        {!registry.isLoading && items.length === 0 && (
+        {doubt.length > 0 && <div className="mb-3"><StepsInDoubt items={doubt} canAnswer={canCancel} /></div>}
+        {!registry.isLoading && items.length === 0 && doubt.length === 0 && (
           <EmptyState icon={Inbox} title={t('inboxEmptyTitle')} description={t('inboxEmptyDescription')} />
         )}
         <div className="space-y-2">
@@ -1171,8 +1244,7 @@ function Row({ k, children }: { k: string; children: React.ReactNode }) {
 // the real StatusBadge's use for the run-level indicator above, a different, higher-level concept).
 function NodeStatusBadge({ s }: { s: Status }) {
   const label = useStatusLabel();
-  const tone = s === 'done' ? 'success' : s === 'running' ? 'info' : s === 'suspended' ? 'warning' : s === 'failed' ? 'destructive' : 'muted';
-  return <Badge tone={tone as any}>{label(s)}</Badge>;
+  return <Badge tone={lookOf(s).tone}>{label(s)}</Badge>;
 }
 
 /**
@@ -1243,6 +1315,7 @@ function HistMenu({ runs, active, onOpen, onDiff }: {
   onDiff?: (runId: string) => void;
 }) {
   const { t } = useTranslation('workflows');
+  const statusLabel = useStatusLabel();
   const [open, setOpen] = useState(false);
   if (runs.length === 0) return null;
   return (
@@ -1255,7 +1328,7 @@ function HistMenu({ runs, active, onOpen, onDiff }: {
               <button type="button" onClick={() => { onOpen(h.runId); setOpen(false); }}
                 className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-sm px-1 py-1.5 text-left text-xs hover:bg-muted">
                 <span className="flex min-w-0 items-center gap-1.5">
-                  <Badge tone={h.suspended ? 'warning' : 'success'}>{h.suspended ? 'susp' : 'ok'}</Badge>
+                  <Badge tone={lookOf(h.status).tone}>{statusLabel(h.status)}</Badge>
                   <span className="truncate font-mono">{h.runId}</span>
                 </span>
                 <span className="shrink-0 text-muted-foreground">{h.startedAt ? new Date(h.startedAt).toLocaleTimeString(currentLocale()) : t('stepsCountLabel', { count: h.steps })}</span>

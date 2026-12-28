@@ -16,6 +16,8 @@ import * as EngineErrors from './errors.js';
 import { RunCanceledError } from './cancel.js';
 import { RunErasedError } from './erasure-fence.js';
 import * as LimitErrors from './limits.js';
+import type { RunOutcomeRecord } from './journal.js';
+import { ProcessorTripwire, ProcessorRetry, RetryExhaustedByProcessorError } from './processor.js';
 
 /** The schema version every event this module writes carries. */
 export const RUN_EVENT_VERSION = 1;
@@ -26,8 +28,10 @@ export const RUN_EVENT_VERSION = 1;
  * (origin + path, no query) and a short masked excerpt of its body — the clue a bare "Not Found" lacks.
  * `stack`: the error's own stack, bounded (STACK_LINES), so the error a caller catches points at the line
  * that threw — rebuilt from the event, it used to point at this file. Never a provider's other headers.
+ * The message and the stack are masked (`maskSecrets`), as the body is: the event leaves the process.
+ * `processor`: the processor that refused the run (a `ProcessorTripwire`'s and its kin's own field).
  */
-export interface ErrorData { message: string; name?: string; code?: string; detail?: unknown; statusCode?: number; retryAfter?: string; url?: string; responseBody?: string; upstreamModel?: string; upstreamProvider?: string; stack?: string }
+export interface ErrorData { message: string; name?: string; code?: string; detail?: unknown; processor?: string; statusCode?: number; retryAfter?: string; url?: string; responseBody?: string; upstreamModel?: string; upstreamProvider?: string; stack?: string }
 
 /** How much of a stack an event keeps: the frames that say where, not an unbounded trace. */
 const STACK_LINES = 12;
@@ -35,7 +39,7 @@ const STACK_CHARS = 2500;
 function boundedStack(stack: unknown): string | undefined {
   if (typeof stack !== 'string' || stack === '') return undefined;
   const cut = stack.split('\n').slice(0, STACK_LINES + 1).join('\n');
-  return cut.length > STACK_CHARS ? cut.slice(0, STACK_CHARS) : cut;
+  return EngineErrors.maskSecrets(cut.length > STACK_CHARS ? cut.slice(0, STACK_CHARS) : cut);
 }
 
 export function errorData(e: unknown): ErrorData {
@@ -47,10 +51,11 @@ export function errorData(e: unknown): ErrorData {
   const responseBody = typeof x?.statusCode === 'number' ? EngineErrors.safeUpstreamBody(x.responseBody) : undefined;
   const stack = boundedStack(x?.stack);
   return {
-    message: String(x?.message ?? e),
+    message: EngineErrors.maskSecrets(String(x?.message ?? e)),
     ...(typeof x?.name === 'string' && x.name !== 'Error' ? { name: x.name } : {}),
     ...(typeof x?.code === 'string' ? { code: x.code } : {}),
     ...(x?.detail !== undefined ? { detail: plain(x.detail) } : {}),
+    ...(typeof (x as { processor?: unknown } | null)?.processor === 'string' ? { processor: (x as { processor: string }).processor } : {}),
     ...(typeof x?.statusCode === 'number' ? { statusCode: x.statusCode } : {}),
     ...(typeof retryAfter === 'string' ? { retryAfter } : {}),
     ...(url !== undefined ? { url } : {}),
@@ -64,7 +69,7 @@ export function errorData(e: unknown): ErrorData {
 
 /** The engine's own error classes, by name: an error read back from the log is an instance of its class again. */
 const ERROR_CLASSES = new Map<string, { prototype: Error }>(
-  ([...Object.values(EngineErrors), RunCanceledError, RunErasedError, ...Object.values(LimitErrors)] as unknown[])
+  ([...Object.values(EngineErrors), RunCanceledError, RunErasedError, ProcessorTripwire, ProcessorRetry, RetryExhaustedByProcessorError, ...Object.values(LimitErrors)] as unknown[])
     .filter((v): v is { prototype: Error; name: string } => typeof v === 'function' && (v as { prototype?: unknown }).prototype instanceof Error)
     .map((c) => [c.name, c]),
 );
@@ -81,12 +86,28 @@ export function errorOf(e: ErrorData | undefined): Error {
   if (e?.name) err.name = e.name;
   if (e?.code) err.code = e.code;
   if (e?.detail !== undefined) err.detail = e.detail;
+  if (e?.processor !== undefined) Object.assign(err, { processor: e.processor });
   if (e?.statusCode !== undefined) Object.assign(err, { statusCode: e.statusCode, ...(e.retryAfter !== undefined ? { responseHeaders: { 'retry-after': e.retryAfter } } : {}), ...(e.url !== undefined ? { url: e.url } : {}), ...(e.responseBody !== undefined ? { responseBody: e.responseBody } : {}) });
   if (e?.upstreamModel !== undefined) Object.defineProperty(err, 'upstreamModel', { value: e.upstreamModel, writable: true, configurable: true });
   if (e?.upstreamProvider !== undefined) Object.defineProperty(err, 'upstreamProvider', { value: e.upstreamProvider, writable: true, configurable: true });
   // The original's stack, when the event kept one: the frame that threw, not `errorOf`.
   if (e?.stack) Object.defineProperty(err, 'stack', { value: e.stack, writable: true, configurable: true });
   return err;
+}
+
+/** A run's recorded failure (`readRunOutcome`) in an event's form: what the record keeps of the error it failed with. @internal */
+export function failureDataOf(o: RunOutcomeRecord): ErrorData {
+  return {
+    message: o.error ?? 'the run failed',
+    ...(o.errorName ? { name: o.errorName } : {}), ...(o.errorCode ? { code: o.errorCode } : {}), ...(o.errorStatus !== undefined ? { statusCode: o.errorStatus } : {}),
+    ...(o.errorUrl ? { url: o.errorUrl } : {}), ...(o.errorBody ? { responseBody: o.errorBody } : {}),
+    ...(o.errorModel ? { upstreamModel: o.errorModel } : {}), ...(o.errorProvider ? { upstreamProvider: o.errorProvider } : {}),
+  };
+}
+
+/** A run's recorded failure as the error its caller got: what a door that only reads the run answers with (`endAnswerOf`, `publicEndingOf`). */
+export function recordedFailure(o: RunOutcomeRecord): Error {
+  return EngineErrors.asRunFailure(errorOf(failureDataOf(o)));
 }
 
 const plain = (v: unknown): any => (v === undefined ? undefined : JSON.parse(JSON.stringify(v, (_k, x) => (x instanceof Error ? errorData(x) : x instanceof Uint8Array ? undefined : x)) ?? 'null'));

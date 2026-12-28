@@ -26,9 +26,16 @@ eachLeg('workflow: rules', (leg, it) => {
     expect(await s.workflow.forkFromStudio({ orgId: O, sourceRunId: 'agent', workflowName: 'wf', keptStepIds: ['a'], topLevelStepIds: ORDER, newRunId: 'f2' })).toEqual({ outcome: 'not-found' });
     for (const id of ['f1', 'f2']) expect(await countRows(s, 'runs', { org_id: O, run_id: id })).toBe(0);
     expect(await rowOf(s, 'runs', { org_id: O, run_id: 'agent' }, { canceled_at: 'time' })).toEqual({ canceled_at: null });
-    // A workflow run with none of today's records (no status, step, wait or fingerprint) is refused as absent.
+    // A Studio fork that kept no step and has not run is a workflow run with a status (`forked`): it is canceled as one.
+    expect(await s.workflow.forkFromStudio({ orgId: O, sourceRunId: 'src', workflowName: 'wf', keptStepIds: [], topLevelStepIds: ORDER, newRunId: 'ahead' })).toMatchObject({ outcome: 'forked', newRunId: 'ahead' });
+    expect(await wfCols(s, O, 'ahead')).toMatchObject({ wf_status: 'forked', outcome: null, canceled_by: null });
+    expect(await s.workflow.cancelRun({ orgId: O, runId: 'ahead' })).toBe(true);
+    expect(await wfCols(s, O, 'ahead')).toMatchObject({ wf_status: 'canceled', outcome: 'canceled', canceled_by: 'caller' });
+    // An ADMITTED workflow run with none of those records is a run executing its first step (before its first suspend):
+    // it is canceled (fix 8d4faf96/fb0df464; this line pinned RunNotFoundError before).
     await wfRun(s, O, 'bare');
-    await expect(s.workflow.cancelRun({ orgId: O, runId: 'bare' })).rejects.toBeInstanceOf(RunNotFoundError);
+    expect(await s.workflow.cancelRun({ orgId: O, runId: 'bare' })).toBe(true);
+    expect(await wfCols(s, O, 'bare')).toMatchObject({ wf_status: 'canceled', outcome: 'canceled', canceled_by: 'caller' });
   }));
 
   it('THE CANCEL AND ITS ENDING (W34): the workflow cancel ends an open run, reaches its delegated child, and a second cancel overwrites the reason', () => withFreshStore(leg, async (s) => {
@@ -96,7 +103,7 @@ eachLeg('workflow: rules', (leg, it) => {
     await expect(s.admission.admit({ orgId: O, runId: 'w9', caller: { kind: 'user', id: 'ann' } as never, kind: 'workflow', startedBy: 'direct', writesOutcome: false, details: { wfInputHash: 'cc'.repeat(32) } })).resolves.toBeTruthy();
   }));
 
-  it('THE FORK\'S STATUS LAST: copied rows before the step, the marker with its own attempts, `forked` with its step; Studio\'s door writes no status', () => withFreshStore(leg, async (s) => {
+  it('THE FORK\'S STATUS LAST: copied rows before the step, the marker with its own attempts, `forked` with its step, by both doors', () => withFreshStore(leg, async (s) => {
     await wfWithSteps(s, O, 'src', 3);
     await s.workflow.countAttempt({ orgId: O, runId: 'src', stepKey: 'wf:a' });
     await s.workflow.countAttempt({ orgId: O, runId: 'src', stepKey: 'wf:b' });
@@ -111,28 +118,29 @@ eachLeg('workflow: rules', (leg, it) => {
     await expect(s.workflow.forkRun({ orgId: O, sourceRunId: 'src', fromStepId: 'c', topLevelStepIds: ORDER, dstRunId: 'f' })).rejects.toThrow(/already holds workflow state/);
     const st = await s.workflow.forkFromStudio({ orgId: O, sourceRunId: 'src', workflowName: 'wf', keptStepIds: ['a'], topLevelStepIds: ORDER, newRunId: 'g' });
     expect(st).toEqual({ outcome: 'forked', newRunId: 'g', copied: 2 });
-    expect(await s.workflow.readStatus({ orgId: O, runId: 'g' })).toBeUndefined();
+    expect(await s.workflow.readStatus({ orgId: O, runId: 'g' })).toMatchObject({ status: 'forked', forkedFrom: { runId: 'src', fromStepId: 'b' } });
     expect(await rowOf(s, 'runs', { org_id: O, run_id: 'g' }, { kind: 'text', entity_name: 'text', started_by: 'text' })).toEqual({ kind: 'workflow', entity_name: 'wf', started_by: 'fork' });
   }));
 
   it('RESOLVE A STEP BY HAND (PL72e): each verdict lands on an unresolved step; every guard miss writes nothing', () => withFreshStore(leg, async (s) => {
     await wfRun(s, O, 'w');
     const key = (k: string) => ({ orgId: O, runId: 'w', stepKey: `wf:${k}` });
-    const claim = async (k: string) => { expect((await s.workflow.claimStep({ ...key(k), claimTtlMs: 60_000 })).outcome).toBe('claimed'); return (await s.workflow.readStep(key(k)))!; };
+    const claim = async (k: string, ttl = 60_000) => { expect((await s.workflow.claimStep({ ...key(k), claimTtlMs: ttl })).outcome).toBe('claimed'); return (await s.workflow.readStep(key(k)))!; };
     // failed → landed; an old running claim → never fired; a nested step by its prefixed key.
     const f = await claim('f');
     expect(await s.workflow.stampStep({ ...key('f'), stamp: 'failed', mine: f.claimStartedAt })).toBe(true);
     expect(await s.workflow.resolveStep({ ...key('f'), claimTtlMs: 60_000, verdict: { kind: 'landed', output: { done: true } } })).toBe(true);
     expect(await s.workflow.readStep(key('f'))).toMatchObject({ state: 'succeeded', output: { value: { done: true } } });
-    await claim('n:inner');
+    // the row's OWN claim life decides whether its body may still run, not the caller's `claimTtlMs`: a life of 1 ms is over
+    await claim('n:inner', 1);
     await new Promise((r) => setTimeout(r, 20));
-    expect(await s.workflow.resolveStep({ ...key('n:inner'), claimTtlMs: 1, verdict: { kind: 'never-fired' } })).toBe(true);
+    expect(await s.workflow.resolveStep({ ...key('n:inner'), claimTtlMs: 60_000, verdict: { kind: 'never-fired' } })).toBe(true);
     expect((await s.workflow.readStep(key('n:inner')))?.state).toBe('released');
-    // Misses: answered, released (adopted), in flight, gone.
+    // Misses: answered, released (adopted), in flight (a caller's short ttl does not shorten the row's life), gone.
     expect(await s.workflow.resolveStep({ ...key('f'), claimTtlMs: 60_000, verdict: { kind: 'never-fired' } })).toBe(false);
     expect(await s.workflow.resolveStep({ ...key('n:inner'), claimTtlMs: 1, verdict: { kind: 'landed', output: 1 } })).toBe(false);
     await claim('live');
-    expect(await s.workflow.resolveStep({ ...key('live'), claimTtlMs: 60_000, verdict: { kind: 'never-fired' } })).toBe(false);
+    expect(await s.workflow.resolveStep({ ...key('live'), claimTtlMs: 1, verdict: { kind: 'never-fired' } })).toBe(false);
     expect(await s.workflow.resolveStep({ ...key('gone'), claimTtlMs: 1, verdict: { kind: 'never-fired' } })).toBe(false);
     expect(await countRows(s, 'run_changes', { org_id: O, run_id: 'w' })).toBe(1);
   }));

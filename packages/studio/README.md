@@ -116,6 +116,7 @@ UI at `/` and the same API under **`/api`**. Every path in this README is relati
 | `memory` / `memoryFactory` | the Memory/Threads view |
 | `workflows`, `workflowInputs`, `workflowStore`, `compileWorkflow` | the Workflows views |
 | `scorers`, `datasets` | the Scorers and Evals views |
+| `evalGate: { datasetId, minAvg? }` | a suite that must pass before an agent version is promoted: every average at or above `minAvg` (0 to 1, default 0.5) and every case finished, the rule of `@gnldev/evals`' `checkEvalThresholds`. Otherwise 412, with `aggregate`, `minAvg` and the cases that did not finish in `unfinished` (`caseId`, `reason`). Your `datasets.run` returns the cases with their `error`, as `evalDataset` does |
 | `mcp`, `a2a`, `queue`, `cache`, `vectors` | the MCP, Networks, Jobs, Cache and Knowledge views |
 | `events` | the **Dead-letter** view — quarantined `@gnldev/events` deliveries (see below) |
 | `org` | multi-organization mode |

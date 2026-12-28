@@ -168,10 +168,11 @@ await runDurable({ runId: 'o1', journal, model, tools, guard, prompt: 'Charge 50
     package: `@gnldev/durable`,
     install: `import { workflow, step } from '@gnldev/workflow';
 import { createGnl } from '@gnldev/durable';`,
-    apis: [`workflow() / step(id, run) — defines a workflow with sequential steps`, `createGnl(config).runWorkflow(name, input, { runId }) — runs it durably`, `WorkflowLike — structural interface with build()/run()/optional runResumable()`, `listWorkflows() — introspects the registered workflow's step list`],
+    apis: [`workflow() / step(id, run) — defines a workflow with sequential steps`, `createGnl(config).runWorkflow(name, input, { runId }) — runs it durably`, `WorkflowLike — structural interface with build()/run()/optional runResumable()`, `listWorkflows() — introspects the registered workflow's step list`, `step(id, run, { sideEffect: true, recover }) — a step that charges or sends: when it threw or was cut off, recover() is asked, else the run is suspended (reason.kind 'outcome') until resolveWorkflowStep(journal, { runId, stepKey }, { kind: 'landed', output } | { kind: 'never-fired' })`, `parallel — one verdict when the last step has stopped: failed when one failed (failedSteps lists all), else suspended on every wait`, `a second call on a run another call executes is refused with RunBusyError (run_busy); an answer it brought is kept`, `cancelWorkflowRun(journal, runId) — cancels it for good; a failed run that left something open too, its error kept`, `stepsInDoubt(journal, { runId? }) / resolveStepInDoubt(journal, step, verdict) — side-effect steps whose effect nobody knows, listed whatever the run reads; { kind: 'landed', output } or { kind: 'never-fired' } (gnl pending and Studio ask the same)`],
     example: `const myWorkflow = workflow<{ email: string }>()
   .then(step('onboard:create-account', async (input) => ({ ...input, accountId: 'acc_1' })))
-  .then(step('onboard:send-welcome', async (input) => ({ ...input, welcomed: true })));
+  // sends something: marked, so it never runs twice unasked (an unmarked step may, after a crash or a new start)
+  .then(step('onboard:send-welcome', async (input) => ({ ...input, welcomed: true }), { sideEffect: true }));
 
 const gnl = createGnl({ storage, agents: {}, workflows: { onboard: myWorkflow } });
 const res = await gnl.runWorkflow('onboard', input, { runId: 'wf-1' });`,
@@ -343,9 +344,12 @@ import { evalDataset } from '@gnldev/evals';`,
     tier: `core`,
     package: `@gnldev/durable`,
     install: `import { sweepRuns } from '@gnldev/durable';`,
-    apis: [`sweepRuns(journal, { olderThanMs, keepSuspended? }) — bulk-deletes old runs`, `SweepResult — { scanned, purged, keptSuspended, keptNoTs, deletedEntries }`, `purgeRun — the single-run deletion helper used internally by sweepRuns`],
+    apis: [`sweepRuns(journal, { olderThanMs, keepSuspended?, keepUnfinished?, suspendedTtlMs? }) — bulk-deletes old ENDED runs`, `SweepResult — { scanned, purged, keptSuspended, waitingRuns, moreWaiting?, keptUnfinished, unfinishedRuns, moreUnfinished?, failedTrees?, moreFailed?, keptNoTs, deletedEntries }`, `previewSweepRuns — what sweepRuns with the same options would delete, nothing written`],
     example: `const result = await sweepRuns(journal, { olderThanMs: 30 * 86_400_000 }); // 30 days
-// Suspended (awaiting approval) runs are kept via keepSuspended (default true)
+// Suspended (awaiting approval) runs are kept via keepSuspended (default true) and named in result.waitingRuns with what
+// each waits for, those with a call or a step whose effect is not known first
+// Runs with no recorded ending (still "running", worker perhaps dead) are kept via keepUnfinished (default true) and
+// named in result.unfinishedRuns: cancel or resume them, or pass keepUnfinished: false to delete them by age
 
 // Studio: POST /retention/sweep { "olderThanMs": 2592000000 }`,
   },
@@ -357,7 +361,7 @@ import { evalDataset } from '@gnldev/evals';`,
     tier: `core`,
     package: `@gnldev/durable`,
     install: `import { purgeRun, purgeThread } from '@gnldev/durable';`,
-    apis: [`purgeRun(journal, runId) — permanently deletes ALL trace of a run (the only exception to append-only)`, `purgeThread(journal, threadId, { memory?, vectors?, allowInFlight? }) — deletes a thread WITH ITS RUNS (and, given them, its memory-store half and observation vectors); refuses while a run on it is in flight`, `sweepRuns — bulk purgeRun based on retention policy`],
+    apis: [`purgeRun(journal, runId, undefined, { allowUnfinished? }) — permanently deletes ALL trace of a run (the only exception to append-only); refuses a run that has not ended (PurgeUnfinishedRunError) without allowUnfinished: true`, `unfinishedRuns(journal, runId) — the runs of its tree that have not ended`, `purgeThread(journal, threadId, { memory?, vectors?, allowInFlight? }) — deletes a thread WITH ITS RUNS (and, given them, its memory-store half and observation vectors); refuses while a run on it is in flight`, `sweepRuns — bulk deletion of old ended runs by retention policy`],
     example: `const removed = await purgeRun(journal, 'run-123');
 // Removed: number of journal keys deleted
 
@@ -559,7 +563,8 @@ try {
     apis: [
       `RunLimits.maxTokens / maxCostUsd / maxToolCalls — per-run ceilings via RunOptions.limits; inherited by sub-agents as-is`,
       `RunLimits.loopDetection — { maxRepeats, onRepeat: 'block' | 'reflect' }`,
-      `RunLimitExceededError — detail { kind, value, limit }; kind 'maxTokens' | 'maxCostUsd' | 'maxToolCalls'`,
+      `RunLimitExceededError — detail { kind, value, limit }; kind 'maxTokens' | 'maxCostUsd' | 'maxToolCalls' | 'maxSteps' (the agent's own maxSteps, default 12: it stopped while the model still asked for tools)`,
+      `resumeRun(runId, { ..., maxSteps }) or { limits } — continues such a run under the raised ceiling; gnl.run can only tighten one`,
       `maxCostUsd needs a priced model: a model absent from the pricing table counts as $0, and the ceiling says so (strict throws, otherwise it warns once)`,
       `Distinct from @gnldev/server budget-quota (org-level BudgetExceededError, HTTP 402); RunLimits is entirely per-run`,
     ],

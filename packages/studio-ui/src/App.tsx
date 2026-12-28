@@ -332,12 +332,15 @@ function AppShell({ onLogout }: { onLogout?: () => void }) {
   const approvalsForBadge = useQuery({
     queryKey: ['approvals'], queryFn: api.approvals, refetchInterval: 5000, enabled: !!caps.data?.approvals,
   });
+  const doubtForBadge = useQuery({
+    queryKey: ['steps-in-doubt'], queryFn: () => api.stepsInDoubt(), refetchInterval: 5000, enabled: !!caps.data?.approvals, retry: false,
+  });
   const jobsForBadge = useQuery({
     queryKey: ['jobs'], queryFn: api.jobs, refetchInterval: 3000, enabled: !!caps.data?.queue,
   });
   const failedJobsCount = jobsForBadge.data?.filter((j) => j.status === 'failed').length ?? 0;
   const navBadges: Partial<Record<string, NavBadge>> = {
-    '/approvals': { count: approvalsForBadge.data?.items.length ?? 0, toneKey: 'pendingApprovalsBadge', tone: 'warning' },
+    '/approvals': { count: (approvalsForBadge.data?.items.length ?? 0) + (doubtForBadge.data?.items?.length ?? 0), toneKey: 'pendingApprovalsBadge', tone: 'warning' },
     '/jobs': { count: failedJobsCount, toneKey: 'failedJobsBadge', tone: 'destructive' },
   };
 

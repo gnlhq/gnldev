@@ -9,7 +9,7 @@ import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ChevronLeft, ChevronDown, ChevronRight, BrainCircuit, Ghost } from 'lucide-react';
 import { useMemoryContext, useThreadMessages, type Capabilities, type MemoryContextRecord, type MemoryContextResponse, type MetricsRun, type RecalledMessageRef, type RunSummary } from '../api';
-import { StatusBadge, Empty, Btn, cn } from '../components';
+import { StatusBadge, WaitingBeside, Empty, Btn, cn } from '../components';
 
 /** Role tone for provenance refs — the SAME mapping the Inspector's chat bubbles use. */
 const REF_ROLE_TONE: Record<string, string> = { user: 'text-info', assistant: 'text-success', tool: 'text-warning', system: 'text-muted-foreground' };
@@ -232,7 +232,7 @@ function TurnRow({ index, run, metric, onOpenRun, threadId, threadMessages }: {
         <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
           {metric ? `$${metric.costUsd.toFixed(4)}` : '—'}
         </span>
-        <span className="shrink-0"><StatusBadge status={run.status} /></span>
+        <span className="flex shrink-0 items-center gap-1.5"><WaitingBeside n={run.waitingChildren} /><StatusBadge status={run.status} /></span>
       </div>
       <button
         type="button"

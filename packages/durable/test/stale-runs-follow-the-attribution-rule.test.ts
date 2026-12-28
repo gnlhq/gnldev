@@ -36,7 +36,7 @@ it.each(STORES)('%s: an outcome-only run, a run with only its birth and a run wi
   for (const runId of ['never', 'early', 'steps']) await age(s.store, s.at.orgId ?? '', runId, 60_000, ['last_activity_at', 'created_at', 'ended_at']);
   const listed = (await j.listRuns({ limit: 100 })).items.map((r: any) => r.runId).sort();
   expect(listed, 'the three runs existed').toEqual(['early', 'never', 'steps']);
-  const res = await sweepRuns(j, { olderThanMs: 1_000, keepSuspended: false });
+  const res = await sweepRuns(j, { olderThanMs: 1_000, keepSuspended: false, keepUnfinished: false });
   expect(res.purged.sort()).toEqual(['early', 'never', 'steps']);
   expect((await j.listRuns({ limit: 100 })).items).toEqual([]);
 });

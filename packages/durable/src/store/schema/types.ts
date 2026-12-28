@@ -2,8 +2,11 @@
 import type { ExactTime } from '../time.js';
 import type { StorePackage } from './ddl.js';
 
-/** The store format this version writes and reads (the fact `schema_version`, a number). */
-export const STORE_FORMAT = 1;
+/**
+ * The store format this version writes and reads (the fact `schema_version`, a number). Format 1 was 0.19's; format 2
+ * widens and adds value lists (store/upgrade/format-2.ts, the upgrade's step `format-2`).
+ */
+export const STORE_FORMAT = 2;
 
 /** `fact_key`'s own limit (§7b P9-21: 255, not the default 191, so `legacy_digest_rows:<org_id>` always fits). */
 export const FACT_KEY_LIMIT = 255;
@@ -51,6 +54,11 @@ export interface DebtNote {
 export interface StepEnd {
   readonly step: string;
   readonly outcome: 'done' | 'failed';
+  /**
+   * The step ran again after it was done (the repair of `format-2`): its `done` row moves too, one more attempt, and an
+   * end with no `detail` keeps the row's. Without it a `done` row is left as it is.
+   */
+  readonly again?: boolean;
   /** The failure's reason (kept in `last_error` after a later success). */
   readonly error?: string;
   readonly detail?: string;
@@ -59,7 +67,7 @@ export interface StepEnd {
   readonly packageVersion?: string;
 }
 
-/** What a step's end did to its row: the transition, or `unchanged` for a step already `done`. */
+/** What a step's end did to its row: the transition, or `unchanged` for a step already `done` (unless it ran `again`). */
 export type StepTransition =
   | { readonly kind: 'inserted'; readonly to: 'done' | 'failed' }
   | { readonly kind: 'moved'; readonly from: StepState; readonly to: 'done' | 'failed' }

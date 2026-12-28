@@ -342,7 +342,7 @@ const server = createServer(async (req, res) => {
       const b = await body(req);
       if (b.kind === 'subject') await eraseSubject(storage, b.subject);
       else if (b.kind === 'thread') await purgeThread(asReaderJournal(journal), b.threadId, { allowInFlight: true, memory: storage.memory });
-      else await purgeRun(asReaderJournal(journal) as any, b.runId);
+      else await purgeRun(asReaderJournal(journal) as any, b.runId, undefined, { allowUnfinished: true });
       return json(res, 200, {});
     }
     if (req.method === 'GET' && url.pathname === '/keys') {

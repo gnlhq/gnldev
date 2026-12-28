@@ -7,7 +7,7 @@ import { payloadOrAbsent, payloadTextOrNull } from '../values.js';
 export const RUN_EVENT_VERSION = 1;
 
 /** The states that ANSWER a call for good (a late success over one of them is a late report). */
-export const ANSWERS: ReadonlySet<CallState> = new Set(['succeeded', 'denied', 'reflected', 'refused']);
+export const ANSWERS: ReadonlySet<CallState> = new Set(['succeeded', 'denied', 'skipped', 'reflected', 'refused']);
 
 /**
  * WHETHER A CALL HAS RUN, for a person's answer (today's `hasRunProbe`, `run.ts:1035-1057`): an answer record, or a
@@ -22,7 +22,7 @@ export const callHasRun = (row: Pick<CallRow, 'state' | 'holdId' | 'liveByAge'> 
 export const NOT_APPROVAL_KINDS = ['outcome', 'nested'] as const;
 
 /** The states whose fact writes the call's own lists (`resolved_call_ids`, `resolved_by`; §8 "end a tool call" (iii)). */
-export const LISTED: ReadonlySet<CallState> = new Set(['succeeded', 'denied', 'reflected', 'refused']);
+export const LISTED: ReadonlySet<CallState> = new Set(['succeeded', 'denied', 'skipped', 'reflected', 'refused']);
 
 /**
  * THE COUNT (ruling PF3; today `recordToolOutcome`, `limits.ts:1366`): a success that is not a delegation, or a failure

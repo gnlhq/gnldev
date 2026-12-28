@@ -3,8 +3,9 @@
 // The question a change has to answer before it is applied: on the work this agent actually did, how
 // often would the candidate have done different work (a divergence), skipped a call, or done the calls
 // in another order — and what would it have cost? Each run is a replayCounterfactual: no tool executes.
-// A run that could not be replayed (no recorded input, a model error, a timeout) is listed apart and
-// counts toward nothing.
+// A run that could not be replayed (no recorded input, a model error, a timeout) is listed apart in
+// `errors`: it is in none of the sums, and one the candidate gave no answer to keeps `renderReport` from
+// recommending the candidate.
 import { refuseUnknownNames } from '@gnldev/options';
 import { REPLAY_AGENT_NAMES } from './option-names.js';
 import { readerOf, replayCounterfactual, type CounterfactualOptions, type CounterfactualResult } from '@gnldev/experiment';

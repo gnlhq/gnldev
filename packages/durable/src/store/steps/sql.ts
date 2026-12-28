@@ -14,16 +14,16 @@
 // The in-transaction parts later slices call inside their own transactions are exported: `writeOutcomeIn` ("write a
 // run's outcome", R5's six rules as one statement) and `endingLevel1In` (THE ENDING PACKAGE's level 1 rows of this
 // slice: the caller's lock row; THE EXECUTOR'S RECORD OUTLIVES THE ENDING attaches there).
-import { FinalEventTakenError, appendRunEventIn, firstWinsInsert, lockedRead } from '../sql-helpers.js';
+import { FinalEventTakenError, appendRunEventIn, firstWinsInsert, lockedRead, whileRunIs } from '../sql-helpers.js';
 import type { Row, SqlDialect, SqlEngine, SqlTx } from '../sql-dialect/dialect.js';
 import { later } from '../sql-dialect/dialect.js';
 import { STORE_NOW, displayMillis, type ExactTime } from '../time.js';
 import { moveRunCountIn, recordRunChangeIn, takeHoldIn } from '../admission/sql.js';
-import { DELEGATED, deriveStatus } from '../admission/rules.js';
+import { DELEGATED, deriveStatus, canceledRow } from '../admission/rules.js';
 import { endingTailIn } from '../endings/package-sql.js';
 import { relistIn } from '../tool-calls/sql.js';
 import { declaredForHeldAttempt } from './rules.js';
-import type { RunStatus, StartedBy } from '../admission/types.js';
+import type { ByCall, RunStatus, StartedBy } from '../admission/types.js';
 import type { KeyRing } from '../keys.js';
 import { payloadOrAbsent, payloadText, type Money } from '../values.js';
 import type { AnswerPlan, ClaimPlan, FailPlan, GatedSpend, ResumePlan, StepsImpl, SuspendPlan, TakeOverPlan } from './ops.js';
@@ -43,22 +43,42 @@ export function atMs(d: SqlDialect, p: string): string {
   return d.plusMs(`TIMESTAMP('1970-01-01 00:00:00.000000')`, p);
 }
 
+/**
+ * The holder columns of `runs` in an UPDATE that ends the call `by` executing a workflow run (admission `ByCall`): emptied where they
+ * name that call, and no detached executor's record (`exec_status`) owns them. Nothing without `by`. The hold
+ * last: MySQL assigns left to right, and both CASEs test it.
+ */
+export function callOver(by: ByCall | undefined, bind: (v: unknown) => string): string[] {
+  if (by === undefined) return [];
+  const mine = bind(by.holdId);
+  return (['holder_process_id', 'holder_hold_id'] as const).map((col) => `${col} = CASE WHEN exec_status IS NULL AND holder_hold_id = ${mine} THEN NULL ELSE ${col} END`);
+}
+
+/** Takes the call `holdId` off a workflow run's row, where it is the one there. */
+export async function leaveCallIn(tx: SqlTx, orgId: string, runId: string, holdId: string): Promise<boolean> {
+  tx.locks.note('runs', [orgId, runId], 'exclusive');
+  return (await tx.query(`UPDATE ${tx.dialect.table('runs')} SET holder_process_id = NULL, holder_hold_id = NULL WHERE org_id = $1 AND run_id = $2 AND exec_status IS NULL AND holder_hold_id = $3`, [orgId, runId, holdId])).rowCount === 1;
+}
+
 // ── the run's row ─────────────────────────────────────────────────────────────────────────────────
 
 export interface StepRun {
   epoch: number; final: boolean; canceled: boolean; outcome: string | null; suspended: number; admitted: boolean; status: RunStatus; nextOrd: number; root: string;
-  execStatus: string | null; holderProcessId: string | null; suspendSeq: number; startedBy: StartedBy; parentRunId: string | null; awaitsCallId: string | null; awaitsAsks: number | null;
+  execStatus: string | null; holderProcessId: string | null; holdId: string | null; suspendSeq: number; startedBy: StartedBy; parentRunId: string | null; awaitsCallId: string | null; awaitsAsks: number | null;
+  /** A workflow run (`kind`), and its workflow status as stored. */
+  workflow: boolean; wfStatus: string | null;
 }
-const RUN_COLS = ['attempt_epoch', 'canceled_at', 'outcome', 'suspended_count', 'admitted_at', 'next_ord', 'request_root_id', 'exec_status', 'holder_process_id', 'suspend_seq', 'started_by', 'parent_run_id', 'awaits_call_id', 'awaits_asks'];
+const RUN_COLS = ['attempt_epoch', 'canceled_at', 'outcome', 'suspended_count', 'admitted_at', 'next_ord', 'request_root_id', 'exec_status', 'holder_process_id', 'holder_hold_id', 'suspend_seq', 'started_by', 'parent_run_id', 'awaits_call_id', 'awaits_asks', 'wf_status'];
 function runOf(d: SqlDialect, r: Row): StepRun {
   const outcome = d.readText(r.outcome);
   const suspended = d.readInt(r.suspended_count)!;
-  const canceled = r.canceled_at !== null && r.canceled_at !== undefined;
+  const canceled = canceledRow(r.canceled_at, outcome);
   const admitted = r.admitted_at !== null && r.admitted_at !== undefined;
   return {
     epoch: d.readInt(r.attempt_epoch)!, final: canceled || outcome === 'completed', canceled, outcome, suspended, admitted, status: deriveStatus(outcome, suspended, admitted), nextOrd: d.readInt(r.next_ord)!,
-    root: d.readText(r.request_root_id)!, execStatus: d.readText(r.exec_status), holderProcessId: d.readText(r.holder_process_id), suspendSeq: d.readInt(r.suspend_seq)!,
+    root: d.readText(r.request_root_id)!, execStatus: d.readText(r.exec_status), holderProcessId: d.readText(r.holder_process_id), holdId: d.readText(r.holder_hold_id), suspendSeq: d.readInt(r.suspend_seq)!,
     startedBy: d.readText(r.started_by) as StartedBy, parentRunId: d.readText(r.parent_run_id), awaitsCallId: d.readText(r.awaits_call_id), awaitsAsks: d.readInt(r.awaits_asks),
+    workflow: d.readText(r.kind) === 'workflow', wfStatus: d.readText(r.wf_status),
   };
 }
 /**
@@ -66,26 +86,57 @@ function runOf(d: SqlDialect, r: Row): StepRun {
  * point (`wf_status = 'suspended'`, the wait's `suspend_seq` the run's) counts 1 while it is `waiting`. The transaction
  * that writes such a wait adds it (`by` 1); the one that takes it out of `waiting` (the run going on past it, a cancel,
  * the waker's mark) takes it off (`by` −n). The count never goes below 0; the status count moved and LD8's `listed` with
- * it. The caller holds the run's row exclusive.
+ * it. The caller holds the run's row exclusive. The status the counts hold the run under after it, when it moved the count.
  */
-export async function moveWorkflowSuspensionIn(tx: SqlTx, orgId: string, runId: string, by: number): Promise<void> {
-  if (by === 0) return;
+export async function moveWorkflowSuspensionIn(tx: SqlTx, orgId: string, runId: string, by: number): Promise<RunStatus | undefined> {
+  if (by === 0) return undefined;
   const d = tx.dialect;
   const r = await tx.query(`SELECT outcome, suspended_count, waiting_children, admitted_at FROM ${d.table('runs')} WHERE org_id = $1 AND run_id = $2`, [orgId, runId]);
   const x = r.rows[0];
-  if (!x) return;
+  if (!x) return undefined;
   const outcome = d.readText(x.outcome);
   const n = d.readInt(x.suspended_count)!;
   const admitted = x.admitted_at !== null && x.admitted_at !== undefined;
   // Never below the waiting children's part (admission/sql.ts `carryWaitIn`): the workflow's own waits are the rest.
   const next = Math.max(d.readInt(x.waiting_children)!, n + by);
-  if (next === n) return;
+  if (next === n) return undefined;
   tx.locks.note('runs', [orgId, runId], 'exclusive');
   await tx.query(`UPDATE ${d.table('runs')} SET suspended_count = $3 WHERE org_id = $1 AND run_id = $2`, [orgId, runId, d.bindInt(next)]);
   const from = deriveStatus(outcome, n, admitted);
   const to = deriveStatus(outcome, next, admitted);
   await moveRunCountIn(tx, orgId, runId, from, to);
   if ((from === 'suspended') !== (to === 'suspended')) await relistIn(tx, orgId, runId, to === 'suspended');
+  return to;
+}
+
+/**
+ * A WORKFLOW RUN LEAVES THE POINT IT STOPPED AT because it ended there (a cancel, a failure): the wait of point `suspendSeq`,
+ * still `waiting`, set `to` and taken off the run's suspension; a pause, which has no wait, taken off it. What `moveWorkflowSuspensionIn` answers; undefined for a
+ * run at no point. The caller holds the run's row exclusive and writes the new `wf_status`.
+ */
+export async function leaveWorkflowPointIn(tx: SqlTx, orgId: string, runId: string, at: { readonly wfStatus: string | null; readonly suspendSeq: number }, to: 'canceled' | 'woken'): Promise<RunStatus | undefined> {
+  if (at.wfStatus === 'paused') return moveWorkflowSuspensionIn(tx, orgId, runId, -1);
+  if (at.wfStatus !== 'suspended') return undefined;
+  const d = tx.dialect;
+  tx.locks.note('run_waits', [orgId, runId], 'exclusive');
+  const left = (await tx.query(`UPDATE ${d.table('run_waits')} SET state = $3 WHERE org_id = $1 AND run_id = $2 AND suspend_seq = $4 AND state = 'waiting'`, [orgId, runId, to, d.bindInt(at.suspendSeq)])).rowCount;
+  return moveWorkflowSuspensionIn(tx, orgId, runId, -left);
+}
+
+/**
+ * A WORKFLOW RUN'S OWN STATUS WITH ITS ENDING, whichever door ran it: the point it was at is left (its wait `woken`, so no
+ * waker runs the ended run again) and `wf_status` says the ending, in the ending's transaction, after its outcome was written:
+ * the status and the outcome never disagree. The status the counts hold the run under still, its own before the ending (the tail's `from`). A run of
+ * another kind is not touched.
+ */
+export async function workflowEndedIn(tx: SqlTx, orgId: string, runId: string, run: StepRun, ended: 'completed' | 'failed'): Promise<RunStatus> {
+  if (!run.workflow) return run.status;
+  // The outcome is written: the run reads its ending whatever the point it leaves counted, so the status count has not moved.
+  await leaveWorkflowPointIn(tx, orgId, runId, run, 'woken');
+  const d = tx.dialect;
+  tx.locks.note('runs', [orgId, runId], 'exclusive');
+  await tx.query(`UPDATE ${d.table('runs')} SET wf_status = $3, wf_step_id = NULL WHERE org_id = $1 AND run_id = $2`, [orgId, runId, ended]);
+  return run.status;
 }
 
 /**
@@ -101,10 +152,13 @@ export async function callSettledIn(tx: SqlTx, orgId: string, runId: string, too
   const state = d.readText(x.state);
   return SETTLED_CALL.has(String(state)) || declaredForHeldAttempt(x.declared_not_done, d.readInt(x.declared_not_done_attempts), d.readInt(x.attempt));
 }
-const SETTLED_CALL = new Set(['succeeded', 'denied', 'reflected', 'refused']);
+const SETTLED_CALL = new Set(['succeeded', 'denied', 'skipped', 'reflected', 'refused']);
+
+/** Whether another call took the workflow run over from the one that writes (`ByCall`). A detached executor's record says nothing of it. */
+export const takenFrom = (run: StepRun, by: ByCall | undefined): boolean => by !== undefined && run.workflow && run.execStatus === null && run.holdId !== by.holdId;
 
 export async function stepRunIn(tx: SqlTx, orgId: string, runId: string, mode: 'shared' | 'exclusive'): Promise<StepRun | undefined> {
-  const r = await lockedRead(tx, { table: 'runs', key: { org_id: orgId, run_id: runId }, mode, columns: RUN_COLS });
+  const r = await lockedRead(tx, { table: 'runs', key: { org_id: orgId, run_id: runId }, mode, columns: [...RUN_COLS, tx.dialect.id('kind')] });
   return r ? runOf(tx.dialect, r) : undefined;
 }
 
@@ -120,7 +174,7 @@ export async function stepRunIn(tx: SqlTx, orgId: string, runId: string, mode: '
  * True when it matched (the outcome written).
  */
 export async function writeOutcomeIn(
-  tx: SqlTx, orgId: string, runId: string, w: Omit<OutcomeWrite, 'attemptStart'> & { attemptStart?: ExactTime | 'now' }, extraSet?: (bind: (v: unknown) => string) => string,
+  tx: SqlTx, orgId: string, runId: string, w: Omit<OutcomeWrite, 'attemptStart'> & { attemptStart?: ExactTime | 'now'; by?: ByCall }, extraSet?: (bind: (v: unknown) => string) => string,
 ): Promise<boolean> {
   const d = tx.dialect;
   const params: unknown[] = [orgId, runId, w.status, w.status === 'failed' && w.error ? payloadText(outcomeErrorValue(w.error)) : null];
@@ -128,7 +182,9 @@ export async function writeOutcomeIn(
   let attempt = 'NULL';
   if (w.attemptStart === 'now') attempt = d.storeNow;
   else if (w.attemptStart) attempt = d.exactTimeBind(bind(d.bindTime(w.attemptStart)));
-  const extra = extraSet ? extraSet(bind) : '';
+  // The call that executed a workflow run is over with its ending (admission `RunCall`); a detached executor's record is the ending package's.
+  const over = w.status === 'running' ? '' : callOver(w.by, bind).map((x) => `, ${x}`).join('');
+  const extra = `${over}${extraSet ? extraSet(bind) : ''}`;
   const cond: string[] = [];
   if (w.fillOnly) cond.push('1 = 0');
   else {
@@ -600,10 +656,11 @@ export function sqlSteps(engine: SqlEngine, _keys: KeyRing): StepsImpl {
       if (run.epoch !== p.attemptEpoch) throw new Rollback({ outcome: 'stale' as const });
       // THE FINAL ENDING: a recorded `completed` or `canceled` is never replaced; the fail yields to it.
       if (run.final) return { outcome: 'yielded' as const };
-      const wrote = await writeOutcomeIn(q, orgId, p.runId, { status: 'failed', error: p.error, ...(p.attemptStart ? { attemptStart: p.attemptStart } : {}) }, () => `, ended_at = ${d.storeNow}`);
+      if (takenFrom(run, p.by)) throw new Rollback({ outcome: 'taken' as const });
+      const wrote = await writeOutcomeIn(q, orgId, p.runId, { status: 'failed', error: p.error, ...(p.by ? { by: p.by } : {}), ...(p.attemptStart ? { attemptStart: p.attemptStart } : {}) }, () => `, ended_at = ${d.storeNow}`);
       if (!wrote) return { outcome: 'yielded' as const };
       // THE ENDING PACKAGE at level 1 (A5b): the executor's record outlives the ending, the counts, the status, the feed.
-      await endingTailIn(q, orgId, p.runId, 'failed', run.status);
+      await endingTailIn(q, orgId, p.runId, 'failed', await workflowEndedIn(q, orgId, p.runId, run, 'failed'));
       return { outcome: 'failed' as const };
     }),
 
@@ -622,14 +679,14 @@ export function sqlSteps(engine: SqlEngine, _keys: KeyRing): StepsImpl {
         const a = await q.query(`SELECT canceled_at, outcome, started_by, parent_run_id FROM ${t('runs')} WHERE org_id = $1 AND run_id = $2`, [orgId, up.parent]);
         const x = a.rows[0];
         if (!x) break;
-        if ((x.canceled_at !== null && x.canceled_at !== undefined) || d.readText(x.outcome) === 'completed') throw new Rollback({ outcome: 'ended' as const });
+        if (canceledRow(x.canceled_at, d.readText(x.outcome)) || d.readText(x.outcome) === 'completed') throw new Rollback({ outcome: 'ended' as const });
         up = { startedBy: d.readText(x.started_by) as StartedBy, parent: d.readText(x.parent_run_id) };
       }
       // A new attempt (J1) and the new holder, `ended_at` cleared, the attempt's start stamped (as a takeover restamps it).
       const h = p.holder;
       const hp: unknown[] = h ? [h.processId, h.holdId] : [];
       await q.query(
-        `UPDATE ${t('runs')} SET attempt_epoch = attempt_epoch + 1, ended_at = NULL, outcome_attempt = ${d.storeNow}, last_activity_at = ${d.storeNow}`
+        `UPDATE ${t('runs')} SET attempt_epoch = attempt_epoch + 1, ended_at = NULL, outcome_attempt = ${d.storeNow}, last_activity_at = ${d.storeNow}, wf_status = CASE WHEN wf_status = 'failed' THEN NULL ELSE wf_status END`
         + `${h ? `, holder_process_id = $3, holder_hold_id = $4, exec_status = 'running', exec_at = ${d.storeNow}` : ''} WHERE org_id = $1 AND run_id = $2`,
         [orgId, p.runId, ...hp],
       );
@@ -638,7 +695,9 @@ export function sqlSteps(engine: SqlEngine, _keys: KeyRing): StepsImpl {
       // Then `running` by R5, as today's `runStarted` of the new attempt; a rule that yields (an ending in the same
       // instant, rule 6) leaves the outcome as it stands, as today's yield does, and the attempt goes on.
       const wrote = await writeOutcomeIn(q, orgId, p.runId, { status: 'running', attemptStart });
-      await moveRunCountIn(q, orgId, p.runId, run.status, deriveStatus(wrote ? 'running' : run.outcome, run.suspended, run.admitted));
+      const now = deriveStatus(wrote ? 'running' : run.outcome, run.suspended, run.admitted);
+      if ((run.status === 'suspended') !== (now === 'suspended')) await relistIn(q, orgId, p.runId, now === 'suspended');
+      await moveRunCountIn(q, orgId, p.runId, run.status, now);
       await recordRunChangeIn(q, orgId, p.runId);
       return { outcome: 'resumed' as const, attemptEpoch: run.epoch + 1, attemptStart };
     }),
@@ -651,14 +710,14 @@ export function sqlSteps(engine: SqlEngine, _keys: KeyRing): StepsImpl {
     },
 
     async readRun(orgId, runId) {
-      const s = await engine.query(`SELECT step_key, ${d.jsonRead('payload')}, ${d.exactTimeRead('created_at')} AS created_at, ord FROM ${t('steps')} WHERE org_id = $1 AND owner_kind = 'run' AND owner_id = $2 AND ${d.id('kind')} = 'model' AND ord IS NOT NULL AND payload IS NOT NULL`, [orgId, runId]);
+      const s = await engine.query(`SELECT step_key, ${d.jsonRead('payload')}, ${d.exactTimeRead('created_at')} AS created_at, ord FROM ${t('steps')} WHERE org_id = $1 AND owner_kind = 'run' AND owner_id = $2 AND ${d.id('kind')} = 'model' AND ord IS NOT NULL AND payload IS NOT NULL${whileRunIs(d)}`, [orgId, runId]);
       const cols = [
         'tool_call_id', 'tool_name', 'dedupe', 'state', 'args_hash', 'attempt', 'claim_ttl_ms', 'declared_not_done_attempts', 'side_effect', 'did_not_run', 'delegation', 'ran_by_run_id', 'ran_by_tool_call_id',
         'idempotency_key', 'declared_by', 'declared_note', 'ord', 'source_scope_kind', 'source_scope_id', 'source_tool_name',
       ].map((c) => d.id(c));
       const json = ['result', 'error', 'declared_not_done', 'answers', 'overruled_answer', 'prior_failure', 'resolved_call_ids', 'resolved_by'].map((c) => d.jsonRead(c));
       const times = ['started_at', 'concluded_dead_at', 'declared_at'].map((c) => `${d.exactTimeRead(c)} AS ${d.id(c)}`);
-      const c = await engine.query(`SELECT ${[...cols, ...json, ...times].join(', ')} FROM ${t('tool_calls')} WHERE org_id = $1 AND run_id = $2 AND ord IS NOT NULL`, [orgId, runId]);
+      const c = await engine.query(`SELECT ${[...cols, ...json, ...times].join(', ')} FROM ${t('tool_calls')} WHERE org_id = $1 AND run_id = $2 AND ord IS NOT NULL${whileRunIs(d)}`, [orgId, runId]);
       const ms = (v: unknown) => { const x = d.readTime(v); return x ? displayMillis(x) : null; };
       const j = (v: unknown) => parseJson(d.readText(v));
       // The call's decided-on lists are plain JSON (ids, kinds); its result, error and declaration are opaque payloads.

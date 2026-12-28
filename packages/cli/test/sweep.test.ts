@@ -40,13 +40,14 @@ const rowCounts = async (journal: any, orgs = ['']) => {
 };
 const done = async (s: any, o: string, id: string, ageMs?: number) => { await setRunState(s, o, id, { outcome: 'completed' }); if (ageMs) await age(s, o, id, ageMs, ALL); };
 
-/** Stale done, fresh done, a stale suspended, a stale delegated parent with a fresh child, a held stale run, a ghost stale run. */
+/** Stale done, fresh done, a stale suspended, a stale delegated parent with a stale child, one with a fresh child, a held stale run, a ghost stale run. */
 async function world(journal: any): Promise<void> {
   const s = (await scopeOf(journal, 'world')).store;
   await admitRun(s, '', 'old-1'); await done(s, '', 'old-1', 40 * DAY);
   await admitRun(s, '', 'fresh-1'); await done(s, '', 'fresh-1');
   await admitRun(s, '', 'old-suspended'); await setRunState(s, '', 'old-suspended', { suspendedCount: 1 }); await age(s, '', 'old-suspended', 40 * DAY, ALL);
-  await admitRun(s, '', 'dp'); await child(s, '', 'dp.c', 'dp', 'dp'); await done(s, '', 'dp.c'); await done(s, '', 'dp', 40 * DAY);
+  await admitRun(s, '', 'dp'); await child(s, '', 'dp.c', 'dp', 'dp'); await done(s, '', 'dp.c', 40 * DAY); await done(s, '', 'dp', 40 * DAY);
+  await admitRun(s, '', 'dy'); await child(s, '', 'dy.c', 'dy', 'dy'); await done(s, '', 'dy.c'); await done(s, '', 'dy', 40 * DAY);
   await admitRun(s, '', 'held'); await done(s, '', 'held', 40 * DAY); await setFlag(s, '', 'held', 'held_by_owner', true);
   await admitRun(s, '', 'ghost'); await done(s, '', 'ghost', 40 * DAY); await setFlag(s, '', 'ghost', 'owner_recorded', false);
 }
@@ -66,9 +67,9 @@ describe.each(LEGS)('gnl sweep — %s', (leg) => {
       expect(p1.wouldPurge.map((r) => r.runId), 'preview == the purged list, in the sweep\'s order').toEqual([...real.purged]);
       expect(p1.keptSuspended).toBe(real.keptSuspended);
       expect(p1.scanned).toBe(real.scanned);
-      // The delegated child goes with its stale parent, the old run goes, the fresh, held and ghost runs stay.
+      // The stale delegated child goes with its stale parent, the old run goes; the fresh, held and ghost runs stay, and a stale parent with its fresh child.
       expect(real.purged).toEqual(expect.arrayContaining(['old-1', 'dp', 'dp.c']));
-      for (const kept of ['fresh-1', 'held', 'ghost']) expect(real.purged, kept).not.toContain(kept);
+      for (const kept of ['fresh-1', 'held', 'ghost', 'dy', 'dy.c']) expect(real.purged, kept).not.toContain(kept);
       expect(real.purged.includes('old-suspended')).toBe(!opts.keepSuspended);
       expect(p1.skippedGhosts).toEqual(['ghost']);
       expect((await previewSweepCore(config, Durable, o)).wouldPurge, 'after the sweep the preview is empty').toEqual([]);

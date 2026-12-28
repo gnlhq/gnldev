@@ -42,8 +42,8 @@ export interface CommitSet {
   /** The fire ends: `slot`, `resume_at` NULL, `slot_born = false`, `born_next` NULL; else kept, with `born_next`. */
   readonly endsFire: boolean;
   readonly bornNext?: BornNext;
-  /** The computed status: a `pending` under a pause stays `paused`; `done`/`failed` write `finished_at`. */
-  readonly status: 'pending' | 'done' | 'failed';
+  /** The computed status: a `pending` under a pause stays `paused`; an ending (`done`, `failed`, `canceled`) writes `finished_at`. */
+  readonly status: 'pending' | 'done' | 'failed' | 'canceled';
   readonly deferral: boolean;
   readonly lastError?: string;
   readonly givenUp: boolean;
@@ -83,7 +83,7 @@ export interface SchedulerTx {
   lockRun(orgId: string, runId: string): Promise<FireRun | undefined>;
   readRun(orgId: string, runId: string): Promise<FireRun | undefined>;
   tombstone(orgId: string, runId: string, adoptedRoot: boolean): Promise<TombstoneCheck>;
-  /** "a cancel written inside another transaction" (A6): the flag and THE ENDING PACKAGE; true when this call flagged it. */
+  /** "a cancel written inside another transaction" (A6): the flag and THE ENDING PACKAGE; true when this call flagged it, or ended a run an older version left flagged with no ending. */
   /** The cancel inside (THE ENDING PACKAGE): `cancel_reason = { kind, by }`, `by` the remover (`'erasure'` for a person's erasure, §5 ruling S6); `canceled_by = 'scheduler'`. */
   cancelInside(orgId: string, runId: string, kind: string, by: 'scheduler' | 'erasure', sides: SidesByCall): Promise<boolean>;
   /** `held_by_owner = false` (remove, replace: ended or not), the feed. */
@@ -389,16 +389,16 @@ export async function entryPath(e: SchedulerEngine, ref: TriggerRef, token: stri
 /** The commit's SET for one outcome over the row as locked (`a`, `e` the seen counts). */
 function commitSetOf(o: FireOutcome, r: TriggerRow, seen: TriggerSeen): CommitSet {
   const oneShot = r.definition.kind === 'at';
-  const endStatus = oneShot ? 'done' as const : 'pending' as const;
-  const ends = (lastError?: string, givenUp = false): CommitSet => ({
-    nextRunAt: 'resume', fireCountPlus: 1, attempts: 0, fireEntries: 0, endsFire: true, status: endStatus, deferral: false, givenUp,
+  // A ONE-SHOT ENDS AS ITS FIRE ENDED; a calendar trigger goes on with its next occurrence.
+  const ends = (oneShotEnd: 'done' | 'failed' | 'canceled', lastError?: string, givenUp = false): CommitSet => ({
+    nextRunAt: 'resume', fireCountPlus: 1, attempts: 0, fireEntries: 0, endsFire: true, status: oneShot ? oneShotEnd : 'pending', deferral: false, givenUp,
     ...(lastError !== undefined ? { lastError } : {}),
   });
   switch (o.kind) {
-    case 'completed': return ends();
-    case 'canceled': return ends(canceledText);
-    case 'run-deleted': return ends(runDeletedText);
-    case 'give-up': return ends(givenUpText(r.definition.maxAttempts, seen.attempts), true);
+    case 'completed': return ends('done');
+    case 'canceled': return ends('canceled', canceledText(oneShot));
+    case 'run-deleted': return ends('failed', runDeletedText(oneShot));
+    case 'give-up': return ends('failed', givenUpText(r.definition.maxAttempts, seen.attempts), true);
     case 'retry': {
       const a = seen.attempts + 1;
       if (a >= r.definition.maxAttempts) {
@@ -440,7 +440,7 @@ export async function commitPath(e: SchedulerEngine, ref: TriggerRef, token: str
         if (await cancelBornRun(t, ref.orgId, runId, 'attempts_exhausted', sides, 'end')) canceledRun = runId;
       } else {
         // A fire that ends failed or canceled without starting its run gives the run record its ending.
-        const ending: PendingEnding | undefined = set.status === 'failed' ? { status: 'failed', error: set.lastError ?? 'the fire failed' }
+        const ending: PendingEnding | undefined = o.kind === 'retry' ? { status: 'failed', error: set.lastError ?? 'the fire failed' }
           : o.kind === 'canceled' ? { status: 'canceled' } : undefined;
         await t.endRunHold(ref.orgId, runId, ending);
       }

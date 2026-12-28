@@ -168,7 +168,7 @@ export async function endingTailIn(tx: SqlTx, orgId: string, runId: string, outc
 /**
  * The ending a job (a queued job, a schedule fire, a batch item) gives the run record it opened ahead of its work:
  * `completed` (a job done whose run it never started: the job's run IS its work), `failed` with the job's error text,
- * or `canceled`, with `reason` the cancel flag's reason when the ending names one (the flag's `canceled_at` and
+ * or `canceled` (the outcome alone cancels the run for every reader, admission/rules.ts `canceledRow`), with `reason` the cancel flag's reason when the ending names one (the flag's `canceled_at` and
  * `cancel_reason` written with it, `canceled_by` left NULL: no caller cancelled it).
  */
 export type PendingEnding =

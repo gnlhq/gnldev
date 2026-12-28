@@ -1,6 +1,6 @@
 import { childIdentity, identityOf, requestOf, type RunIdentity } from './run-identity.js';
 import { nestedAgentRunId } from './journal.js';
-import { tool, stepCountIs } from 'ai';
+import { tool } from 'ai';
 import type { Tool } from 'ai';
 import { z } from 'zod';
 import { runDurable } from './run.js';
@@ -15,6 +15,11 @@ import type { RunLimits } from './limits.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { AGENT_TOOL_NAMES, REMOVED_AGENT_TOOL_NAMES, refuseRunLimitNames, AGENT_TOOL_OPTS_NAMES } from './option-names.js';
 import { assertStepBound } from './limit-values.js';
+import { stepBound } from './recorded-protections.js';
+import { finishReasonText } from './sdk-compat.js';
+
+/** The step bound of a sub-agent built with `createAgentTool` when its config names none. */
+const DEFAULT_SUB_AGENT_STEPS = 8;
 
 export interface AgentToolConfig {
   journal: Journal;
@@ -23,6 +28,7 @@ export interface AgentToolConfig {
   tools?: ToolSet;
   system?: string;
   guard?: Guard;
+  /** The sub-agent's step bound (default 8). A sub-agent it stops before its answer reaches the parent's model as a failed call. */
   maxSteps?: number;
   /**
    * TASK W1 fan-out inheritance: the parent's `limits` is passed to the sub-agent AS-IS → the sub-agent
@@ -87,6 +93,8 @@ export interface DelegationResult {
   text: string;
   interrupts: Interrupt[];
   failed?: Array<{ tool: string; kind: 'error' | 'blocked' | 'denied'; message: string }>;
+  /** Why the child's model stopped, when it did not end its answer itself: `'length'` is a text cut at the output limit. Absent for `'stop'`. */
+  finishReason?: string;
 }
 
 /**
@@ -104,12 +112,13 @@ export function outcomeQuestionOf(e: unknown): { toolCallId: string; toolName: s
 }
 
 /**
- * A finished child's outcome, read from its tool outcomes — the agent-as-tool result and a network step
+ * A finished child's outcome, read from its tool outcomes and its last step's finish reason — the agent-as-tool result and a network step
  * both carry it, so a parent and a router branch on the same facts.
  */
-export function childOutcome(steps: readonly unknown[] | undefined): { status: 'completed' | 'failed'; failed?: DelegationResult['failed'] } {
+export function childOutcome(steps: readonly unknown[] | undefined): { status: 'completed' | 'failed'; failed?: DelegationResult['failed']; finishReason?: string } {
   const failed = failedCalls(steps);
-  return { status: failed.length ? 'failed' : 'completed', ...(failed.length ? { failed } : {}) };
+  const finishReason = finishReasonText((steps?.[steps.length - 1] as { finishReason?: unknown } | undefined)?.finishReason);
+  return { status: failed.length ? 'failed' : 'completed', ...(failed.length ? { failed } : {}), ...(finishReason !== undefined && finishReason !== 'stop' ? { finishReason } : {}) };
 }
 
 /** The child's failed calls: per tool, its last outcome — a failure followed by a success of the same tool is not one. */
@@ -250,7 +259,8 @@ export function createAgentTool(
       system: config.system,
       guard: config.guard,
       prompt: task,
-      stopWhen: stepCountIs(config.maxSteps ?? 8),
+      // Named: it replaces the recorded bound of a child that exists, as `limits` below does. The default is only what a child is born with.
+      ...(config.maxSteps !== undefined ? { maxSteps: config.maxSteps } : { stopWhen: stepBound(DEFAULT_SUB_AGENT_STEPS) }),
       limits: config.limits,
       approvals: frame.approvals,
       ...(frame.answerer ? { answerer: frame.answerer } : {}),

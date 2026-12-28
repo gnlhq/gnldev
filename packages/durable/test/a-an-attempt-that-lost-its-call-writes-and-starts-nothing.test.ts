@@ -34,7 +34,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { scopeOf } from '../src/store-scope.js';
 import { seedRun, seedRunningCall, readToolEntry } from './store-seed.js';
 import { birthIfMissing, STAFF } from '../src/run-identity.js';
-import { birthOnWriteView } from '../src/store/views.js';
+import { anotherProcess } from './own-journal.js';
 import type { DurableCtx, Journal } from '../src/journal.js';
 
 const warns: string[] = [];
@@ -93,8 +93,8 @@ async function partitioned(journal: Journal) {
       };
     }
   }
-  const t = journal as any;
-  const j = birthOnWriteView(t, (p) => (p === 'processLiveness' ? { value: undefined } : undefined)) as Journal;
+  // Another process: a second lazy store over the opened one (one database is one store), no liveness of its own.
+  const j = anotherProcess(journal) as unknown as Journal;
   return {
     journal: j,
     run: <T>(f: () => Promise<T>): Promise<T> => worker.run(state, f),

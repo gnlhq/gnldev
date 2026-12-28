@@ -230,7 +230,8 @@ describe('sweepRuns — kimlik amaçlı :input', () => {
     await claimRunOwner(journal, 'wf-yeni', user('u-ayse'), { workflow: 'aylik-rapor' });
 
     // `now` and `olderThanMs` name the horizon: a run is stale when it is older than `horizon`.
-    const res = await sweepRuns(journal, { olderThanMs: HOUR, now: horizon + HOUR });
+    // Rows with no ending of their own: taken by their age only on the caller's word.
+    const res = await sweepRuns(journal, { olderThanMs: HOUR, now: horizon + HOUR, keepUnfinished: false });
     expect([...res.purged].sort()).toEqual(['batch:f-1:F-9', 'net-eski', 'wf-eski']);
     const left = await journal.listRuns();
     expect((Array.isArray(left) ? left : (left as any).items).map((r: any) => r.runId)).toEqual(['wf-yeni']);

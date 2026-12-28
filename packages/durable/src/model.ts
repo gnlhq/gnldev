@@ -35,7 +35,7 @@ import { composeRunId } from './run-id-grammar.js';
 import { nestedAgentRunId, listRunsWhere, asReaderJournal, deferredTaskRunId, deferredContinuationRunId } from './journal.js';
 import type { Journal, JournalReader, RunSummary } from './journal.js';
 import { MEM_LEAVES, OM_VECTOR_SOURCE } from './memory.js';
-import { producedHalfKey, userHalfKey } from './store/messages/types.js';
+import { producedHalfKey, producedRestKey, userHalfKey } from './store/messages/types.js';
 import { threadOwnerKey, threadSeenKey } from './thread-owner.js';
 import { isOrganizationKey } from './organization.js';
 import { ThreadRunsInFlightError } from './errors.js';
@@ -511,7 +511,7 @@ export async function settleErasedRun(
   // lineage is fenced — the erased run's call leaves no record on a window (W35m).
   if (store && ended.length) await store.store.toolCalls.endWindowPass({ ...store.at, ended: ended.map((key) => ({ key, runId, ...(baseline?.lineage?.length ? { lineage: baseline.lineage } : {}) })) });
   if (appends?.memory.retract) {
-    for (const batch of [userHalfKey(runId), producedHalfKey(runId)]) await appends.memory.retract(appends.threadId, batch);
+    for (const batch of [userHalfKey(runId), producedHalfKey(runId), producedRestKey(runId)]) await appends.memory.retract(appends.threadId, batch);
   }
   return true;
 }

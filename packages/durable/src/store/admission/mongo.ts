@@ -8,7 +8,8 @@
 // `outcome` and `suspended_count`, by R5's shared function (rules.ts `mongoStatusExpr`).
 import { randomUUID } from 'node:crypto';
 import { RunBusyError, runBusyMessage } from '../../errors.js';
-import { refuseOtherInput } from './rules.js';
+import { RunHeldError } from '../errors.js';
+import { entersFinal, refuseOtherInput, canceledRow } from './rules.js';
 import { decideRunAccess, runOwnerRefusal, type RunKind } from '../../run-identity.js';
 import type { Caller } from '../../identity-types.js';
 import { RunOwnerDeletedError, RunParentEndedError, ThreadNotLiveError } from '../errors.js';
@@ -72,7 +73,7 @@ export async function moveRunCountInMongo(tx: MongoTx, orgId: string, runId: str
 }
 
 /** A PARENT WAITS WITH ITS CHILD on MongoDB (sql.ts `carryWaitIn`): the parent's document moved by one, `status` in the same write. */
-async function carryWaitInMongo(tx: MongoTx, orgId: string, runId: string, was: boolean, is: boolean, lineage?: RunLineage): Promise<void> {
+export async function carryWaitInMongo(tx: MongoTx, orgId: string, runId: string, was: boolean, is: boolean, lineage?: RunLineage): Promise<void> {
   if (was === is) return;
   let line = lineage;
   if (!line) {
@@ -95,9 +96,11 @@ async function carryWaitInMongo(tx: MongoTx, orgId: string, runId: string, was: 
   const admitted = p.admitted_at !== null && p.admitted_at !== undefined;
   const from = deriveStatus(outcome, n, admitted);
   const to = deriveStatus(outcome, is ? n + 1 : n - 1, admitted);
-  if (from === to) return;
-  if ((from === 'suspended') !== (to === 'suspended')) await relistInMongo(tx, orgId, parent, to === 'suspended');
-  await moveRunCountInMongo(tx, orgId, parent, from, to);
+  if (from !== to) {
+    if ((from === 'suspended') !== (to === 'suspended')) await relistInMongo(tx, orgId, parent, to === 'suspended');
+    await moveRunCountInMongo(tx, orgId, parent, from, to);
+  }
+  // The feed on every move: its summary says how many delegated runs wait, which a status that stays does not tell.
   await recordRunChangeInMongo(tx, orgId, parent);
 }
 
@@ -242,6 +245,7 @@ export function mongoAdmission(engine: MongoEngine, keys: KeyRing): AdmissionImp
         const subjectId = p.caller.kind === 'user' ? p.caller.id : undefined;
         const marks = await readOwnerMarksInMongo(tx, orgId, subjectId);
         refuseMarked(orgId, marks, subjectId);
+        let parentGone = false; // sql.ts: a delegated child whose parent has no row
         if (p.parentRunId !== null && DELEGATED.has(p.startedBy)) {
           // The parent's `fence` WRITTEN (the share lock of a snapshot store, as the task's call document below): a plain
           // read of a snapshot taken before the cancel's STEP 1 commits sees no flag and writes nothing STEP 1 writes, so
@@ -250,7 +254,8 @@ export function mongoAdmission(engine: MongoEngine, keys: KeyRing): AdmissionImp
           const pkey = { org_id: orgId, run_id: p.parentRunId };
           tx.locks.note('runs', Object.values(pkey), 'shared');
           const parent = await c('runs').findOneAndUpdate(pkey, mongoFenceUpdate(), { returnDocument: 'after', ...ses(tx) });
-          if (parent && (parent.canceled_at != null || parent.outcome === 'completed')) throw new RunParentEndedError(p.runId, p.parentRunId);
+          if (parent && (canceledRow(parent.canceled_at, parent.outcome) || parent.outcome === 'completed')) throw new RunParentEndedError(p.runId, p.parentRunId);
+          parentGone = !parent;
         }
         // (3') A TASK'S ADMISSION (PL56e, PL61a): the launcher's run shared; its call document's `fence` written (the share
         // lock of a snapshot store: a condemnation writing the same document conflicts, and one transaction runs again).
@@ -271,16 +276,18 @@ export function mongoAdmission(engine: MongoEngine, keys: KeyRing): AdmissionImp
           const row = (await mongoLockedRead(tx, { table: 'runs', key: runKey, mode: 'exclusive' })) as Doc | null;
           const tomb = tombstoneAnswer(p.runId, await tombstoneCheckInMongo(tx, keys, orgId, p.runId, marks.organization?.adoptedRoot ?? false), row !== null, p.again);
           if (!row) {
+            // A child is never born under a deleted parent (sql.ts): its parent's own tombstone refuses it.
+            if (parentGone) tombstoneAnswer(p.parentRunId!, await tombstoneCheckInMongo(tx, keys, orgId, p.parentRunId!, marks.organization?.adoptedRoot ?? false), false, false);
             if (tomb.deleteOwn) {
               const digests = runDigestsOf(keys, orgId, p.runId);
               for (const g of digests) tx.locks.note('run_tombstones', [orgId, g.toString('hex')], 'exclusive');
               await tx.coll('run_tombstones').deleteMany({ org_id: orgId, run_digest: { $in: digests.map(mongoBytes) }, kind: 'swept' }, ses(tx));
             }
-            const won = await mongoFirstWins(tx, { table: 'runs', key: runKey, values: newRunDoc({
+            const won = await mongoFirstWins(tx, { table: 'runs', key: runKey, values: { ...newRunDoc({
               kind: p.kind, startedBy: p.startedBy, entityName: p.entityName, parentRunId: p.parentRunId, parentCallId: p.parentCallId,
               requestRootId: p.requestRootId ?? p.runId, familyRootId: p.familyRootId ?? p.runId, caller: p.caller, threadId: p.threadId,
               outcome: p.writesOutcome ? 'running' : null, admitted: true, epoch: 1, executor: p.executor,
-            }) });
+            }), ...(p.call && !p.executor ? { holder_process_id: p.call.processId ?? null, holder_hold_id: p.call.holdId } : {}) } });
             if (won === 'existed') continue;
             let acting = p.caller;
             if (p.threadId !== null) {
@@ -302,7 +309,7 @@ export function mongoAdmission(engine: MongoEngine, keys: KeyRing): AdmissionImp
           if (decideRunAccess({ state: 'owned', owner, kind: 'other', recorded: true }, p.caller) === 'deny') throw runOwnerRefusal(p.runId, owner, p.caller);
           const admitted = row.admitted_at != null;
           const epoch = readMongoWhole(row.attempt_epoch)!;
-          if (p.kind === 'workflow' && admitted && (row.canceled_at != null || row.outcome === 'completed')) {
+          if (entersFinal(p.kind, { admitted, canceled: canceledRow(row.canceled_at, row.outcome), outcome: row.outcome ?? null })) {
             await fingerprintIn(tx, orgId, p);
             // The caller's lock is given back, as sql.ts says (ruling (b), decision 13).
             if (p.lock) {
@@ -311,12 +318,16 @@ export function mongoAdmission(engine: MongoEngine, keys: KeyRing): AdmissionImp
             }
             return { outcome: 'final', acting: owner, attemptEpoch: epoch, status: row.status };
           }
+          // A workflow run another call executes is not entered, nothing written (sql.ts).
+          if (p.call && row.exec_status == null && row.holder_hold_id != null && row.holder_hold_id !== p.call.over) throw new RunHeldError(p.runId, { ...(row.holder_process_id != null ? { processId: row.holder_process_id } : {}), holdId: row.holder_hold_id });
           const s: Record<string, unknown> = { attempt_epoch: { $add: ['$attempt_epoch', lng(1)] }, last_activity_at: '$$NOW' };
           if (p.writesOutcome) {
             // The write-ahead `running` of this attempt (today's `runStarted`): its time, its attempt's start, no error. THE FINAL
             // ENDING stays whole: a recorded `canceled` or `completed` is never replaced (the entry of a finished run replays it).
             const keep = (col: string, v: unknown) => ({ $cond: [{ $in: ['$outcome', ['canceled', 'completed']] }, `$${col}`, v] });
-            Object.assign(s, { outcome: keep('outcome', 'running'), outcome_at: keep('outcome_at', '$$NOW'), outcome_attempt: keep('outcome_attempt', '$$NOW'), outcome_error: keep('outcome_error', null) });
+            Object.assign(s, { outcome: keep('outcome', 'running'), outcome_at: keep('outcome_at', '$$NOW'), outcome_attempt: keep('outcome_attempt', '$$NOW'), outcome_error: keep('outcome_error', null),
+              // What the previous ending left goes with it (sql.ts): the run has not ended, and its next ending has its own notice.
+              ended_at: keep('ended_at', null), completion_delivered_at: keep('completion_delivered_at', null) });
           }
           if (!admitted) {
             Object.assign(s, { admitted_at: '$$NOW', ended_at: null, kind: { $ifNull: ['$kind', literal(p.kind)] }, entity_name: { $ifNull: ['$entity_name', literal(p.entityName)] }, thread_id: { $ifNull: ['$thread_id', literal(p.threadId)] } });
@@ -324,19 +335,29 @@ export function mongoAdmission(engine: MongoEngine, keys: KeyRing): AdmissionImp
           }
           // A failed run runs again while its ending is still owed (as sql.ts); a detached start entering a row another caller bore
           // writes its executor's record where the row has none, or in the place of the one that is dropped.
+          // A failed or paused workflow run runs again: its status goes, a pause's 1 off the suspension (sql.ts).
+          if (p.writesOutcome && (row.wf_status === 'failed' || row.wf_status === 'paused')) Object.assign(s, { wf_status: null, wf_step_id: null });
+          if (p.writesOutcome && row.wf_status === 'paused') s.suspended_count = { $cond: [{ $gt: ['$suspended_count', { $ifNull: ['$waiting_children', lng(0)] }] }, { $subtract: ['$suspended_count', lng(1)] }, '$suspended_count'] };
           const own = p.writesOutcome && row.canceled_at == null && row.outcome === 'failed' ? executingHere(row.holder_hold_id ?? null) : undefined;
           if (own) own.ranAgain = true;
           const owed = p.writesOutcome && row.exec_status === 'ending' && row.canceled_at == null && row.outcome === 'failed';
           const mine = p.executor ? { holder_process_id: literal(p.executor.processId), holder_hold_id: literal(p.executor.holdId), events_from_seq: literal(lng(p.executor.eventsFromSeq)), exec_at: '$$NOW', exec_status: literal('running') } : undefined;
           if (owed) Object.assign(s, own ? { completion_owed_at: null, exec_status: literal('running') } : { ...setOf(NO_EXECUTOR), ...mine });
           else if (mine && row.exec_status == null) Object.assign(s, mine);
+          if (p.call && !p.executor && row.exec_status == null) Object.assign(s, { holder_process_id: literal(p.call.processId ?? null), holder_hold_id: literal(p.call.holdId) });
           const u = await tx.coll('runs').updateOne({ ...runKey, attempt_epoch: row.attempt_epoch }, [{ $set: s }, { $set: { status: mongoStatusExpr } }], ses(tx));
           if (u.matchedCount !== 1) throw new TypeError('@gnldev/durable: the run document changed in its transaction');
+          // A failed workflow run started again gives its unfinished steps their attempts back (sql.ts).
+          if (row.kind === 'workflow' && row.outcome === 'failed' && p.writesOutcome && row.canceled_at == null) {
+            tx.locks.note('steps', [orgId, 'run', p.runId], 'exclusive');
+            await tx.coll('steps').updateMany({ $and: [{ org_id: orgId }, { owner_kind: 'run' }, { owner_id: p.runId }, { kind: 'workflow' }, { payload: null }, { fallback_step_key: null }, { attempts: { $gt: lng(0) } }] }, [{ $set: { attempts: literal(lng(0)) } }], ses(tx));
+          }
           if (p.threadId !== null) await threadStep(tx, orgId, p, owner);
           await upsertDetails(tx, orgId, p.runId, detailCols(p, false));
           await fingerprintIn(tx, orgId, p);
           const after = (await tx.coll('runs').findOne(runKey, ses(tx)))!;
           if (!admitted && p.parentRunId === null && after.request_root_id === p.runId) await requestTotals(tx, orgId, p.runId);
+          if ((row.status === 'suspended') !== (after.status === 'suspended')) await relistInMongo(tx, orgId, p.runId, after.status === 'suspended'); // (sql.ts)
           await moveRunCountInMongo(tx, orgId, p.runId, row.status, after.status);
           await recordRunChangeInMongo(tx, orgId, p.runId);
           return { outcome: admitted ? 'entered' : 'admitted', acting: owner, attemptEpoch: epoch + 1, status: after.status, priorOutcome: row.outcome ?? null, ...(tomb.passedRoot ? { ranAgain: 'passed' as const } : {}) };
@@ -452,7 +473,7 @@ export function mongoAdmission(engine: MongoEngine, keys: KeyRing): AdmissionImp
       const limits = x ? limitsOfDoc(x) : {};
       return {
         ...(Object.keys(limits).length ? { limits } : {}), ...(x?.memory_layout != null ? { memoryLayout: x.memory_layout } : {}),
-        admitted: r.admitted_at != null, carried: readMongoWhole(r.attempt_epoch) === 0, ownerKind: r.owner_kind, subjectId: r.subject_id ?? null, threadId: r.thread_id ?? null, kind: r.kind ?? null, entityName: r.entity_name ?? null,
+        admitted: r.admitted_at != null, carried: readMongoWhole(r.attempt_epoch) === 0, outcome: r.outcome ?? null, canceled: canceledRow(r.canceled_at, r.outcome), ownerKind: r.owner_kind, subjectId: r.subject_id ?? null, threadId: r.thread_id ?? null, kind: r.kind ?? null, entityName: r.entity_name ?? null,
         parentRunId: r.parent_run_id ?? null, frozen, workKey: x?.work_key ?? null, workScope: x?.work_scope ?? null, workScopeKind: x?.work_scope_kind ?? null,
         inputHashForm: x?.input_hash_form ?? null, inputAtMs: inputAt ? displayMillis(inputAt) : null,
       };

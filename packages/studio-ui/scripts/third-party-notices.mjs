@@ -98,6 +98,8 @@ const TOOLING = new Set([
 const EMBEDS_OWN_CODE = ['tailwindcss', 'vite'];
 
 for (const dep of Object.keys(rootDeps)) {
+  // This repository's own code is under this package's own LICENSE; only a pure module of it is bundled.
+  if (dep.startsWith('@gnldev/')) continue;
   if (!TOOLING.has(dep) && !EMBEDS_OWN_CODE.includes(dep)) collect(dep, PKG_DIR);
 }
 for (const dep of EMBEDS_OWN_CODE) collect(dep, PKG_DIR, { recurse: false });

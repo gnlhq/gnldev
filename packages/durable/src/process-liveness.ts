@@ -29,7 +29,11 @@
 // What this does NOT decide: a process that is alive and has stopped making progress (a deadlock, an
 // infinite loop) keeps what it holds until it is killed. That is deliberate — such a process may be
 // one instruction away from the effect — and it is surfaced (`pending`), not taken over.
+import type { RunHolders } from './store/cancel/types.js';
 import { randomUUID, createHash } from 'node:crypto';
+import type { FailedStep } from './store/steps/types.js';
+import { outsideBody } from './body-scope.js';
+import { holderIsLive } from './liveness.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { requireNodeSqlite } from './node-sqlite.js';
 import { requireOptionalPeer } from './optional-peer.js';
@@ -40,6 +44,7 @@ import { POSTGRES_LIVENESS_NAMES } from './option-names.js';
 import { isProcessLocal } from './contract/liveness.js';
 import type { ProcessLiveness } from './contract/liveness.js';
 import { scopeOf, type StoreScope } from './store-scope.js';
+import { runsHandleOf, storeIdentityOf } from './bundled-store.js';
 import { isStoreUpgradeRefusal } from './own-store-format.js';
 import { displayMillis } from './store/time.js';
 export { PROCESS_LOCAL, isProcessLocal } from './contract/liveness.js';
@@ -76,8 +81,21 @@ export function processLiveness(): ProcessLiveness | undefined {
 
 const bound = new WeakMap<object, ProcessLiveness>();
 
-/** The store a journal belongs to: the root under an organization's view, the source under a wrapper. @internal */
+/**
+ * The store a journal belongs to, ONE object for one store whatever handle a caller holds (bundled-store.ts `storeIdentityOf`):
+ * what this process holds, stamps and answers for is kept by it. Kept by the handle, a run started through `storage.runs` was not
+ * found by a sweep that asked through a view of it, and was deleted while it executed. An object with no port: the root under
+ * an organization's view, the source under a wrapper. @internal
+ */
 export function storeOf(journal: unknown): object | undefined {
+  const own = storeIdentityOf(journal);
+  if (own) return own;
+  const source = sourceOf(journal);
+  return storeIdentityOf(source) ?? source;
+}
+
+/** The object under a journal's views and wrappers, by the marks they carry. */
+function sourceOf(journal: unknown): object | undefined {
   let cur = journal as Record<symbol, unknown> | null | undefined;
   for (let i = 0; i < 8 && cur; i++) {
     const parent = cur[Symbol.for('@gnldev/durable.orgParent')] as Record<symbol, unknown> | undefined;
@@ -86,6 +104,11 @@ export function storeOf(journal: unknown): object | undefined {
   }
   if (!cur || typeof cur !== 'object') return undefined;
   return (cur[Symbol.for('@gnldev/durable.journalSource')] as object | undefined) ?? cur;
+}
+
+/** What makes the liveness of `journal`'s store (a storage's `runs`): the one the handle leads to, else the store's own. Undefined: it has none. */
+function livenessMakerOf(journal: unknown): { processLiveness(): ProcessLiveness | Promise<ProcessLiveness> } | undefined {
+  return [sourceOf(journal), runsHandleOf(journal)].find((x): x is { processLiveness(): ProcessLiveness } => typeof (x as { processLiveness?: unknown } | undefined)?.processLiveness === 'function');
 }
 
 /**
@@ -201,33 +224,39 @@ export function unbindLiveness(journal: unknown): void {
 //   · the store closing drops its pending give-backs: its session (and this process's liveness in it)
 //     closes with it, so the others read the holder as gone and the records as free — a closing store is
 //     not waited on for writes that the closing itself makes unnecessary, and that a store which is down
-//     would never complete. A store with no liveness (judged by age) frees them at their TTL.
+//     would never complete. A store with no liveness (judged by age) frees them at their TTL;
+//   · one that refuses everybody else until this very write lands (`owed`: a workflow run's call) is kept without that limit, tried
+//     at least every GIVE_BACK_OWED_MS, and waited for by a drain.
 
 const GIVE_BACK_FIRST_MS = 100;
 const GIVE_BACK_MAX_MS = 30_000;
+const GIVE_BACK_OWED_MS = 2_000;
 const GIVE_BACK_MAX = 1024;
-interface GiveBack { store: object | undefined; write: () => Promise<void>; delay: number; timer?: ReturnType<typeof setTimeout> }
+interface GiveBack { store: object | undefined; write: () => Promise<void>; delay: number; longest: number; writing?: true; timer?: ReturnType<typeof setTimeout>; owed?: { readonly settled: Promise<void>; done(): void } }
 const giveBacks = new Map<string, GiveBack>();
 let saidFull = false;
 
 /**
  * Gives back a record this process holds: `write` now, and — when it throws — again in the background
  * until it lands. Never throws (a give-back is the caller's cleanup). `id` is the acquisition's own
- * unique id (its token or hold). @internal
+ * unique id (its token or hold).
+ * `owed`: the record refuses everybody else for as long as this process lives, and nothing but this write frees it (the call on a
+ * workflow run's row): it is always kept (no limit), tried at least every GIVE_BACK_OWED_MS, and a drain waits for it (`owedGiveBacksSettled`). @internal
  */
-export async function giveBack(id: string, journal: unknown, write: () => Promise<void>): Promise<void> {
+export async function giveBack(id: string, journal: unknown, write: () => Promise<void>, how: { readonly owed?: true } = {}): Promise<void> {
   try {
     await write();
   } catch {
     if (giveBacks.has(id)) return;
-    if (giveBacks.size >= GIVE_BACK_MAX) {
+    if (!how.owed && giveBacks.size >= GIVE_BACK_MAX) {
       if (!saidFull) {
         saidFull = true;
         console.warn(`@gnldev/durable: ${GIVE_BACK_MAX} records this process holds could not be given back (the store keeps refusing the write) — more are not retried; they are free when this process stops.`);
       }
       return;
     }
-    const entry: GiveBack = { store: storeOf(journal), write, delay: GIVE_BACK_FIRST_MS };
+    const entry: GiveBack = { store: storeOf(journal), write, delay: GIVE_BACK_FIRST_MS, longest: how.owed ? GIVE_BACK_OWED_MS : GIVE_BACK_MAX_MS };
+    if (how.owed) { let done!: () => void; const settled = new Promise<void>((r) => (done = r)); entry.owed = { settled, done }; }
     giveBacks.set(id, entry);
     retryGiveBack(id, entry);
   }
@@ -235,16 +264,18 @@ export async function giveBack(id: string, journal: unknown, write: () => Promis
 
 function retryGiveBack(id: string, entry: GiveBack): void {
   entry.timer = setTimeout(() => {
+    entry.writing = true;
     entry.write().then(
-      () => { giveBacks.delete(id); },
+      () => { giveBacks.delete(id); entry.owed?.done(); },
       () => {
+        delete entry.writing;
         if (giveBacks.get(id) !== entry) return; // dropped meanwhile (its store closed)
-        entry.delay = Math.min(entry.delay * 2, GIVE_BACK_MAX_MS);
+        entry.delay = Math.min(Math.max(entry.delay * 2, GIVE_BACK_FIRST_MS), waitedFor && entry.owed ? GIVE_BACK_FIRST_MS : entry.longest);
         retryGiveBack(id, entry);
       },
     );
   }, entry.delay);
-  entry.timer.unref?.();
+  if (!(waitedFor && entry.owed)) entry.timer.unref?.();
 }
 
 function dropGiveBacks(store: object): void {
@@ -252,7 +283,31 @@ function dropGiveBacks(store: object): void {
     if (entry.store !== store) continue;
     clearTimeout(entry.timer);
     giveBacks.delete(id);
+    entry.owed?.done();
   }
+}
+
+/** A drain waits for the owed give-backs: they are tried without long pauses, and keep the process up until then. */
+let waitedFor = false;
+/** Resolves once every `owed` give-back has landed (or its store closed). What a drain waits for (drain.ts), until its deadline (`stopWaitingForOwed`). */
+export async function owedGiveBacksSettled(): Promise<void> {
+  waitedFor = true;
+  for (;;) {
+    const owed = [...giveBacks].filter(([, e]) => e.owed !== undefined);
+    if (owed.length === 0) return;
+    for (const [id, entry] of owed) {
+      if (entry.writing) continue; // its next turn is made when this write has answered
+      clearTimeout(entry.timer);
+      entry.delay = 0;
+      retryGiveBack(id, entry);
+    }
+    await Promise.all(owed.map(([, e]) => e.owed!.settled));
+  }
+}
+/** The drain is over: what has not landed is tried on, without keeping the process up. */
+export function stopWaitingForOwed(): void {
+  waitedFor = false;
+  for (const e of giveBacks.values()) if (e.owed) e.timer?.unref?.();
 }
 
 /** How many give-backs this process is still retrying. @internal (tests) */
@@ -284,7 +339,7 @@ async function settleStoreLiveness(
   // A store that answers for its own liveness (a SqliteStorage, a PostgresStorage) is the one place it is
   // chosen: a component handed another one beside it was how a process came to hold two sessions on one
   // store, stamping with one and proving the other — depending on which component attached first.
-  if (opts.given && store && typeof (store as { processLiveness?: unknown }).processLiveness === 'function') {
+  if (opts.given && livenessMakerOf(journal)) {
     throw new LivenessConflictError('the store\'s own', opts.given.id);
   }
   const l = opts.given ?? (store && bound.get(store)) ?? (opts.own ? await opts.own() : undefined) ?? installed;
@@ -317,10 +372,10 @@ async function bindStoreOwn(journal: unknown): Promise<void> {
     if (installed) { bindOne(journal, installed); return; }
     throw refused;
   }
-  const own = (store as { processLiveness?: () => ProcessLiveness | Promise<ProcessLiveness> }).processLiveness;
-  if (typeof own !== 'function' && !installed) return;
+  const maker = livenessMakerOf(journal);
+  if (!maker && !installed) return;
   try {
-    await settleStoreLiveness(journal, typeof own === 'function' ? { own: () => own.call(store) } : {});
+    await settleStoreLiveness(journal, maker ? { own: () => maker.processLiveness() } : {});
   } catch (err) {
     // A store reached through a transaction-mode pooler is NOT one that merely lacks a liveness: judging its
     // claims by their age would run a frozen holder's effect beside it — measured, through PgBouncer in
@@ -584,6 +639,8 @@ export async function sessionBack(l: ProcessLiveness): Promise<boolean> {
 // and its shadow may be reclaimed while it still holds the work; its tool bodies were told to stop by then
 // (`sessionSignal`).
 
+/** A failure a call leaves to the last one that works on its run: the error, and the workflow steps that failed with it. */
+export interface OwedFailure { readonly error: unknown; readonly failedSteps?: readonly FailedStep[] }
 /** What a held unit names: the run it executes (`name`), in the store `journal` belongs to. */
 export interface HandFace {
   /** Any view of the store the unit works in: its store, and its organization scope unless `scope` is given. */
@@ -594,6 +651,8 @@ export interface HandFace {
   what: string;
   /** The organization the run belongs to, when `journal` is not that organization's view. */
   scope?: string;
+  /** The call that holds it, an object of that call only: what tells it from another call on the same run (`lastToLeave`). */
+  call?: object;
 }
 /**
  * A `host` row's life on the store. A host row is judged by its process's liveness, never by its age (see above):
@@ -629,8 +688,44 @@ const scopeOfView = (journal: unknown): string | undefined => {
   return typeof v === 'string' ? v : undefined;
 };
 
-interface HeldEntry { store?: object; unit?: HeldUnit; since?: number }
+interface HeldEntry {
+  store?: object; unit?: HeldUnit; since?: number; call?: object;
+  /** The liveness this process held it under: one the store's processes have judged dead since counts for no work (`heldByAnotherCall`). */
+  proc?: string;
+  /** Gives its share of the shadow back, once; the unit's end does it too. */
+  release?: () => Promise<void>;
+  /** The call works on its run no more: only the run's ending is left to write (`lastToLeave`). */
+  left?: true;
+  /** It was told that it is the last: the run's ending is its to write, and another call that leaves counts on it. */
+  last?: true;
+  /** A failure another call of the run left to the last one to leave (`lastToLeave`). */
+  owed?: OwedFailure;
+}
 const inHand = new Map<Promise<unknown>, HeldEntry>();
+/**
+ * The calls that work on a run through a door that holds no unit: a network's, a workflow's, a batch item's (`workOn`). Known to this
+ * process alone, so they cost no write: ANOTHER process does not see them (outcome.ts says what holds there).
+ */
+const atWork = new Map<Promise<unknown>, HeldEntry>();
+
+/**
+ * Runs `work` as a call that works on run `runId`: the calls of this process that end the run, or leave it, count it
+ * (`lastToLeave`), and every process sees the run held (its `host` row, as an agent run's). `work` is given the call, what the run's
+ * ending is written with (outcome.ts). @internal
+ */
+export function workOn<T>(journal: unknown, runId: string, work: (call: object) => Promise<T>): Promise<T> {
+  const call = {};
+  return holdWhile(() => work(call), { journal, name: runId, what: 'a call works on the run', call });
+}
+
+/** `workOn` for a call that is no one function (a workflow run's lease): `call` works on the run until the answer is called. @internal */
+export function enterWork(journal: unknown, runId: string, call: object, unit: Promise<unknown> = new Promise(() => {})): () => void {
+  const store = storeOf(journal);
+  const scope = scopeOfView(journal);
+  const proc = livenessFor(journal)?.id;
+  atWork.set(unit, { ...(store ? { store } : {}), ...(proc !== undefined ? { proc } : {}), unit: { ...(scope !== undefined ? { scope } : {}), name: runId, what: 'a call works on the run' }, call });
+  return () => { atWork.delete(unit); };
+}
 
 /**
  * A shadow per (store, scope, name) in this process, however many units of that name it holds (a job and
@@ -733,7 +828,7 @@ const ownUnits = new AsyncLocalStorage<ReadonlySet<Promise<unknown>>>();
 /** Runs `fn` as part of `unit`: a wait from inside it (a worker's close, a drain) does not wait for `unit`. @internal */
 export function within<T>(unit: Promise<unknown>, fn: () => T): T {
   const outer = ownUnits.getStore();
-  return ownUnits.run(new Set([...(outer ?? []), unit]), fn);
+  return outsideBody(() => ownUnits.run(new Set([...(outer ?? []), unit]), fn));
 }
 
 /** Runs `fn` as part of no unit — for machinery that outlives the call that started it (timers, loops). @internal */
@@ -792,6 +887,7 @@ export function holdWhile<T>(work: () => Promise<T>, face?: HandFace): Promise<T
   // `pendingWork` never reads "nothing blocks" while a unit already runs (CI, Postgres under load: the
   // background write lost the race to a check made right after the job's handler started).
   let ready: Promise<unknown> = Promise.resolve();
+  let settle: (() => Promise<void>) | undefined;
   if (sh) {
     let slot = slots.get(sh.slot);
     if (!slot) slots.set(sh.slot, (slot = { count: 0, chain: Promise.resolve() }));
@@ -810,7 +906,10 @@ export function holdWhile<T>(work: () => Promise<T>, face?: HandFace): Promise<T
         .then(() => (first && s.refused === undefined ? reclaimDeadShadows(face!.journal).catch(() => undefined) : undefined));
     }
     ready = s.chain.then(() => { if (s.refused !== undefined) throw s.refused; });
-    const settle = (): Promise<void> => {
+    let given = false;
+    settle = (): Promise<void> => {
+      if (given) return s.chain;
+      given = true;
       if (--s.count === 0) {
         s.chain = s.chain.then(() => releaseShadow(face!.journal, sh, s.token)).then(() => { s.token = undefined; }, () => undefined);
         const mine = s.chain;
@@ -820,9 +919,11 @@ export function holdWhile<T>(work: () => Promise<T>, face?: HandFace): Promise<T
     };
     // The unit is held until its shadow is gone too: what awaits it (a caller, a worker's close, a drain)
     // never closes the store under that delete.
-    tracked = begun.then((v) => settle().then(() => v), (e) => settle().then(() => { throw e; }));
+    const end = settle;
+    tracked = begun.then((v) => end().then(() => v), (e) => end().then(() => { throw e; }));
   }
-  const entry: HeldEntry = { ...(store ? { store } : {}), ...(unit ? { unit } : {}), since: Date.now() };
+  const proc = face ? livenessFor(face.journal)?.id : undefined;
+  const entry: HeldEntry = { ...(store ? { store } : {}), ...(proc !== undefined ? { proc } : {}), ...(unit ? { unit } : {}), ...(face?.call ? { call: face.call } : {}), ...(settle ? { release: settle } : {}), since: Date.now() };
   inHand.set(tracked, entry);
   void tracked.finally(() => inHand.delete(tracked)).catch(() => {});
   // A synchronous throw is the work's failure like any other: the unit ends with it.
@@ -833,6 +934,81 @@ export function holdWhile<T>(work: () => Promise<T>, face?: HandFace): Promise<T
 /** Resolves once nothing is held in this process — except the units the caller runs inside (drain.ts). */
 export function heldWorkSettled(): Promise<void> {
   return settledExceptOwn(() => inHand.keys());
+}
+
+/** The calls of this process, other than `call` and the units it runs inside, that work on run `runId` of `journal`'s scope. */
+function otherCallsHere(journal: unknown, runId: string, call: object): HeldEntry[] {
+  const store = storeOf(journal);
+  const scope = scopeOfView(journal);
+  const own = ownUnits.getStore();
+  return [...inHand, ...atWork].filter(([unit, e]) => e.call !== undefined && e.call !== call && (!e.left || e.last) && e.unit?.name === runId && e.unit.scope === scope && e.store === store && !own?.has(unit)).map(([, e]) => e);
+}
+
+/**
+ * Whether a call other than `call` works on run `runId` now: here, by the set, which is exact; in another process, by its
+ * `host` row and its liveness. A holder that cannot be judged counts as alive. A call here that began under a liveness this process no
+ * longer has is judged by that one: read as dead, its run is taken over by others, and it works on it no more.
+ */
+export async function heldByAnotherCall(journal: unknown, runId: string, call: object = {}): Promise<boolean> {
+  const now = livenessFor(journal)?.id;
+  for (const e of otherCallsHere(journal, runId, call)) if (e.proc === undefined || e.proc === now || (await holderAlive(e.proc, journal)) !== false) return true;
+  const scope = scopeOfView(journal);
+  const root = isProcessLocal(journal) ? undefined : await rootScopeOf(journal);
+  if (!root) return false;
+  for (const row of await root.store.admission.listHostHolds({ via: root.at.via })) {
+    if (row.runId === runId && row.orgId === (scope ?? '') && row.processId !== now && (await holderAlive(row.processId, journal)) !== false) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether `call`, which ends, is the last call working on run `runId`: the one that writes how the run ended when nobody goes
+ * on with it (outcome.ts `failRunOnStore`). When another one works on it, `call` says here and in the store that it works on it
+ * no more BEFORE it asks again, so of the calls that leave together at least one is told `last`: in this process exactly one, while
+ * two in two processes may both be told so (each then writes its failure, and the later write stands).
+ *
+ * `failure`: what the run fails with if nobody goes on with it. A call that is not the last hands it to the others in this
+ * process, and the last one is given it back (`owed`). A call of another process is not reached: it only knows that it is the last.
+ * @internal
+ */
+export async function lastToLeave(journal: unknown, runId: string, call: object, failure?: OwedFailure): Promise<{ last: boolean; owed?: OwedFailure }> {
+  const mine = entryOf(call);
+  const answer = (last: boolean) => {
+    if (mine) { if (last) mine.last = true; else delete mine.last; }
+    return { last, ...(mine?.owed ? { owed: mine.owed } : {}) };
+  };
+  if (!(await heldByAnotherCall(journal, runId, call))) return answer(true);
+  if (failure) for (const e of otherCallsHere(journal, runId, call)) e.owed ??= failure;
+  if (mine) { mine.left = true; await mine.release?.(); }
+  const alone = !(await heldByAnotherCall(journal, runId, call));
+  // Asked again, with nothing between the answer and `last` being set: of two calls told here at the same moment, one is.
+  return answer(alone && !otherCallsHere(journal, runId, call).some((e) => e.last));
+}
+
+const entryOf = (call: object): HeldEntry | undefined => [...inHand.values(), ...atWork.values()].find((e) => e.call === call);
+
+/** `call`, told that it is the last, has written what it had to (or could not): the next call that leaves counts on it no more. @internal */
+export function hasLeft(call: object): void {
+  const mine = entryOf(call);
+  if (mine) { mine.left = true; delete mine.last; }
+}
+
+/** The failure another call of the run left to `call` (`lastToLeave`), or undefined. @internal */
+export const owedTo = (call: object): OwedFailure | undefined => entryOf(call)?.owed;
+
+/**
+ * Resolves once no call but `call` works on run `runId`, or when `signal` is aborted. A call of this process is waited for by its own
+ * end; one of another process is asked about again, at most every two seconds. @internal: an execution another call goes on beside.
+ */
+export async function othersLeft(journal: unknown, runId: string, call: object, signal: AbortSignal): Promise<void> {
+  const stopped = new Promise<void>((r) => { if (signal.aborted) r(); else signal.addEventListener('abort', () => r(), { once: true }); });
+  for (let ms = 50; !signal.aborted && (await heldByAnotherCall(journal, runId, call)); ms = Math.min(ms * 2, 2_000)) {
+    const here = new Set(otherCallsHere(journal, runId, call));
+    const units = [...inHand, ...atWork].filter(([, e]) => here.has(e)).map(([u]) => u);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([stopped, ...(units.length ? [Promise.allSettled(units)] : []), new Promise<void>((r) => { timer = setTimeout(r, ms); timer.unref?.(); })]);
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -867,6 +1043,34 @@ export async function heldUnits(journal: unknown): Promise<HeldUnit[]> {
     }
   }
   return [...out.values()];
+}
+
+/**
+ * Which of `runs` a living process holds, by the rule `heldUnits` lists by: this process's own units in the store of
+ * `journal` (its set is exact), and what other processes wrote there, whose process is not known dead. An executor's hold
+ * whose process this store cannot judge says nothing: the run's own times decide. The calls that execute a workflow run hold no unit: they
+ * are read from this process's calls (`atWork`) and off the run's row.
+ *
+ * @internal — a deletion nobody asked for keeps these.
+ */
+export async function heldByLiving(journal: unknown, runs: readonly RunHolders[]): Promise<Set<string>> {
+  // Without a liveness of its own a process that only sweeps could never tell that another one is dead.
+  if (runs.some((r) => r.executor !== undefined || r.call !== undefined || r.host.length)) await bindOwnLiveness(journal).catch(() => undefined);
+  const store = storeOf(journal);
+  const scope = scopeOfView(journal) ?? '';
+  const mine = livenessFor(journal)?.id;
+  const own = new Set([...inHand.values(), ...atWork.values()].flatMap((e) => (e.unit && !e.left && e.store === store && (e.unit.scope ?? '') === scope ? [e.unit.name] : [])));
+  const judged = new Map<string, Promise<boolean | undefined>>();
+  const alive = (p: string): Promise<boolean | undefined> => { let a = judged.get(p); if (!a) judged.set(p, (a = holderAlive(p, journal))); return a; };
+  const out = new Set<string>();
+  for (const r of runs) {
+    let held = own.has(r.runId) || (r.executor !== undefined && (await alive(r.executor)) === true);
+    // The call on a workflow run's row: judged as an entry judges it, so one nobody can answer for is held (a person lets it go).
+    if (!held && r.call) held = (await holderIsLive({ proc: r.call.processId, hold: r.call.holdId }, journal)) !== false;
+    for (const p of r.host) held ||= p !== mine && (await alive(p)) !== false;
+    if (held) out.add(r.runId);
+  }
+  return out;
 }
 
 /**

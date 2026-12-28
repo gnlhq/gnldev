@@ -16,6 +16,8 @@ import { cancelAgentRun } from '../src/cancel.js';
 import { previewSweepRuns, sweepRuns } from '../src/retention.js';
 import { createMockModel, toolCallResult, finalTextResult } from './mock.js';
 import { mysqlStores, mongoStores, freshPostgresDatabase } from './real-backends.js';
+import { scopeOf } from '../src/store-scope.js';
+import { setAgo } from './store/queue/fixture.js';
 import { legacy018 } from './legacy-018.js';
 import { DatabaseSync, served018 } from './store/upgrade/fixture.js';
 
@@ -213,25 +215,28 @@ describe.each(STORES)('a parent reads `suspended` while a child down its chain w
       const agents = depth === 1
         ? { a: { model: worker('pay'), tools: { pay: confirmTool(done, 'pay') } } }
         : { a: { model: delegator('b'), agents: ['b'] }, b: { model: worker('pay'), tools: { pay: confirmTool(done, 'pay') } } };
-      const gnl = createGnl({ storage, agents, networks: { n: { router: router('a'), agents: ['a'] } } } as never);
-      await gnl.runNetwork('n', { runId: 'ns', task: 'x', caller: ann } as never);
+      const start = (runId: string) => createGnl({ storage, agents, networks: { n: { router: router('a'), agents: ['a'] } } } as never).runNetwork('n', { runId, task: 'x', caller: ann } as never);
+      await start('ns');
+      const chain = Object.keys(await listed(storage));
+      const store = (await scopeOf(storage.runs, 'this test')).store;
+      for (const id of chain) await setAgo(store as never, 'runs', { org_id: '', run_id: id }, 'last_activity_at', 2 * HOUR);
+      await start('young');
       const before = await listed(storage);
-      expect(Object.values(before).map((r) => r.status)).toEqual(Array(depth + 1).fill('suspended'));
-      // Past the suspended TTL, inside the plain horizon: only the waiting picks hold.
-      const opts = { olderThanMs: 1_000 * HOUR, suspendedTtlMs: 1, now: Date.now() + HOUR };
+      expect(Object.values(before).map((r) => r.status)).toEqual(Array(2 * (depth + 1)).fill('suspended'));
+      // `ns` and its chain past the suspended TTL, inside the plain horizon: only the waiting picks hold. `young` past neither.
+      const opts = { olderThanMs: 1_000 * HOUR, suspendedTtlMs: HOUR };
       const preview = await previewSweepRuns(storage.runs as never, opts);
       const swept = await sweepRuns(storage.runs as never, opts);
       expect(preview.wouldPurge.map((r) => r.runId)).toEqual(swept.purged);
-      // The waiting chain under the network is past its TTL and deleted (children first); the network itself was picked
-      // waiting, and once its waiting child is gone it no longer waits, so neither the sweep nor its preview deletes it.
-      expect(swept.purged).toHaveLength(depth);
-      expect(swept.purged).not.toContain('ns');
-      // What the sweep left reads as it should: a parent whose waiting chain is gone is no longer `suspended`.
+      // Every run of the waiting chain is past its TTL: the network and its chain are deleted together, children first.
+      expect([...swept.purged].sort()).toEqual([...chain].sort());
+      expect(swept.purged[depth]).toBe('ns');
+      // What the sweep left reads as it should: the young network and its chain still wait.
       const after = await listed(storage);
       for (const id of swept.purged) expect(after[id], id).toBeUndefined();
+      expect(Object.keys(after)).toHaveLength(depth + 1);
       for (const [id, r] of Object.entries(after)) {
-        const waitingChild = Object.values(after).some((c) => c.parent === id && c.status === 'suspended');
-        expect(r.status === 'suspended', `${id} reads ${r.status}`).toBe(waitingChild);
+        expect(r.status, id).toBe('suspended');
       }
       const c = await counts(storage);
       expect(Object.values(c).reduce((a, b) => a + b, 0)).toBe(Object.keys(after).length);

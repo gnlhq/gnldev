@@ -335,13 +335,17 @@ jobs:
       # With glibc holding rseq the allocator keeps per-thread caches, the path MongoDB starts on there.
       # Measured on 7.0.0 runners, mongo:8.0 and 8.3: no variable and rseq=0 refused, rseq=1 started and
       # held under load; on 6.17 all three started.
+      # --wiredTigerCacheSizeGB 1: without it the cache may take about half of the runner's memory, beside every other server
+      # of this job. On 28 Dec 2026 this server was gone 12 minutes into part 2 on both Postgres legs (connection refused, in
+      # a file that makes hundreds of databases), and each later MongoDB test waited 30 s for it. If it goes again, the last
+      # step of this job says how it ended. docker-compose.yml's `mongo` has the same size.
       - name: MongoDB replica set
         run: |
           docker run -d --name gnl-mongo -p 127.0.0.1::27017 --ulimit nofile=64000:64000 \
             --sysctl net.ipv4.tcp_keepalive_time=10 --sysctl net.ipv4.tcp_keepalive_intvl=5 --sysctl net.ipv4.tcp_keepalive_probes=3 \
             -e MONGO_INITDB_ROOT_USERNAME=root -e MONGO_INITDB_ROOT_PASSWORD=gnl -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
             --entrypoint sh mongo:8.0 \
-            -c 'openssl rand -base64 756 > /tmp/keyfile && chmod 400 /tmp/keyfile && chown mongodb /tmp/keyfile && exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /tmp/keyfile --bind_ip_all'
+            -c 'openssl rand -base64 756 > /tmp/keyfile && chmod 400 /tmp/keyfile && chown mongodb /tmp/keyfile && exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /tmp/keyfile --bind_ip_all --wiredTigerCacheSizeGB 1'
           ask() { docker exec gnl-mongo mongosh -u root -p gnl --quiet --eval "$1" 2>/dev/null; }
           for i in $(seq 1 90); do [ "$(ask 'db.adminCommand({getCmdLineOpts:1}).parsed.replication ? 1 : 0')" = "1" ] && break; sleep 2; done
           ask 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]}).ok'
@@ -384,6 +388,14 @@ jobs:
           GNL_MARIADB_URL: mysql://root:gnl@127.0.0.1:${{ job.services.mariadb.ports['3306'] }}/gnl
           GNL_MONGO_STANDALONE_URL: mongodb://127.0.0.1:${{ job.services.mongostandalone.ports['27017'] }}/gnl
           GNL_PG_TXPOOL_URL: postgresql://postgres:postgres@127.0.0.1:${{ job.services.pgbouncer.ports['6432'] }}/postgres
+      # How the MongoDB replica set stands, or how it ended: it is not a service, so the job prints nothing of it by itself.
+      - name: MongoDB replica set, at the end
+        if: failure() || cancelled()
+        run: |
+          docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} finished={{.State.FinishedAt}}' gnl-mongo || true
+          docker logs --tail 40 gnl-mongo 2>&1 | cut -c1-400 || true
+          sudo dmesg -T 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -10 || true
+          free -m
 
   upgrade-from-0-9-0:
     name: upgrade from 0.9.0, 0.10.0, 0.16.0 and 0.18.0

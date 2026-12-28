@@ -85,11 +85,15 @@ createWorker(storage, { remind: async (p, ctx) => sendReminder(p, ctx.signal) },
 - **`cancelJob(work, id)`** → `true` if it cancelled the job, `false` for an unknown or already finished
   one. A job that is running is not killed: its `ctx.signal` aborts on the worker's next heartbeat tick
   (`ttlMs/3`; never with `heartbeat: false`), and `ctx.run` passes that signal on. If the handler
-  finishes anyway the job shows `done`; otherwise `cancelled`. `retryJob` does not take a cancelled job.
+  finishes anyway the job shows `done`; otherwise `cancelled`. The job's run is canceled with it unless it had
+  completed: a late `ctx.run`, or any other call of that run id, is refused. `retryJob` does not take a cancelled job.
 - **`concurrency`** (default 1): that many independent poll loops in one worker, after `start()`.
   `runOnce`/`drain` still run one job per call, and `drain` runs only what is eligible now.
 - **`typeConcurrency`**: a per-type limit for the whole fleet, kept as that many leases in the run
   journal. A dead worker's slot frees after `ttlMs`. Give every worker the same numbers.
+- A job whose own run (`ctx.runId`) was canceled (`cancelAgentRun`, `cancelWorkflowRun`, a parent's cancel) or erased also
+  ends `cancelled`: its handler is not started again, no retry, no dead letter. A handler that calls ANOTHER run that is
+  canceled fails like any other.
 - `listJobs` shows `status: 'cancelled'` and, for a job that is waiting, `notBefore`.
 - During a rolling deploy, a 0.9 worker on the same storage ignores `runAt`, retry delays and cancels.
 
@@ -213,7 +217,7 @@ rather than report a partial erasure as done.
 - `enqueue(work, type, payload, { id?, maxDepth?, caller?, resourceId?, orgId?, runAt? }) → jobId` — `work` is `storage.work`.
   `caller` is an engine `Caller` (`user(id, org)`, `staff(org?)`); `resourceId`/`orgId` are its shorthand.
 - `createQueue(storage, handlers, opts?) → { enqueue, worker?, close }` — a worker over `handlers` started in this process; `opts` are `createWorker`'s plus `worker: false` (run nothing here).
-- `createWorker(storage, handlers, opts?) → { runOnce, drain, start, stop }` — `opts`: `owner`, `liveness` (only for a custom storage that cannot answer for itself — the built-in stores take it as `new XStorage({ liveness })`, and one passed here beside it is refused; default: the process's; a shared store with none is refused), `ttlMs` (lease reclaim when no process can be asked), `pollMs`, `maxAttempts`, `onError`, `backoff`, `maxPollMs`, `heartbeat`, `maxRenewFailures` (after this many heartbeat renewals fail in a row — default 3 — the worker treats the lock as lost rather than risk running the job twice), `retryDelayMs`, `concurrency`, `typeConcurrency`
+- `createWorker(storage, handlers, opts?) → { runOnce, drain, start, stop }` — `opts`: `owner`, `liveness` (only for a custom storage that cannot answer for itself — the built-in stores take it as `new XStorage({ liveness })`, and one passed here beside it is refused; default: the process's; a shared store with none is refused), `ttlMs` (lease reclaim when no process can be asked), `pollMs`, `maxAttempts`, `onError` (called for each failed attempt; without it a job that fails for good is logged once, with its run id and the error's code), `backoff`, `maxPollMs`, `heartbeat`, `maxRenewFailures` (after this many heartbeat renewals fail in a row — default 3 — the worker treats the lock as lost rather than risk running the job twice), `retryDelayMs`, `concurrency`, `typeConcurrency`
 - `JobCtx` gives the handler `{ journal, jobId, runId, caller, run, storage, orgId?, enqueue, signal }`. `ctx.run(args)` is
   `runDurable` on `journal`/`runId` as `caller` — it keeps the side effect at-most-once and the run the owner's.
 - `listJobs(work, { orgId?, cursor?, limit? })` — a page of ONE organization's jobs (with no `orgId`: the jobs that

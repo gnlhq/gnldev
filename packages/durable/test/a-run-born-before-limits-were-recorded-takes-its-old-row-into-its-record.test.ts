@@ -132,8 +132,10 @@ describe.each(STORES)('a run born before limits were recorded with it (%s)', (_k
       // The old row missing = the upgrade found neither record nor row: `legacy_absent` (limit columns empty).
       await leaveAsUpgraded(t, 'lg3', {});
       const r: any = await t.resume('lg3', first);
-      expect(r?.threw?.name, 'the resume is not refused (absence of the old row is ambiguous for a run born before the upgrade)').toBeUndefined();
-      expect(t.seen.charged, 'it continued').toBeGreaterThan(0);
+      // Not refused (absence of the old row is ambiguous for a run born before the upgrade), and no `maxToolCalls` holds it: its
+      // model asks for ever, so what ends it is the default step bound, the only one a run with no record of any has.
+      expect(r?.threw).toMatchObject({ name: 'RunLimitExceededError', detail: { kind: 'maxSteps', value: 12, limit: 12 } });
+      expect(t.seen.charged, 'it continued, past the lost maxToolCalls: 3').toBe(12);
     } finally { await storage.close?.(); }
   });
 });

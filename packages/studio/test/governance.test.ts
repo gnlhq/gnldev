@@ -109,7 +109,7 @@ describe('governance: DELETE /runs/:id (GDPR purge)', () => {
     await seedSuspended(journal, 'del-10'); // a prefix neighbor — must NOT be touched
     const app = createStudioApi({ allowOpenAccess: true, reader: journal });
 
-    const res = await call(app, '/runs/del-1', { method: 'DELETE', headers: { 'x-gnl-actor': 'dpo@acme.co' } });
+    const res = await call(app, '/runs/del-1?allowUnfinished=true', { method: 'DELETE', headers: { 'x-gnl-actor': 'dpo@acme.co' } });
     expect(res.status).toBe(200);
     expect((await res.json()).deleted).toBe(1); // the purge reports the number of RUNS it deleted
     expect(await journal.readRun('del-1')).toEqual([]); // the run and its records no longer read back
@@ -158,9 +158,29 @@ describe('governance: DELETE /runs/:id refuses a row that no run wrote', () => {
     expect((await memory.getMessages('mem')).map((m: any) => m.content)).toEqual(['MEM']);
   });
 
+  it('a run that has not ended is refused (409 run_not_ended) naming it, nothing deleted; with ?allowUnfinished=true it goes, and the audit line says so', async () => {
+    const journal = new InMemoryJournal();
+    await seedSuspended(journal, 'asks-1');
+    const app = createStudioApi({ allowOpenAccess: true, reader: journal });
+    const del = (query = '') => call(app, `/runs/asks-1${query}`, { method: 'DELETE', headers: { 'x-gnl-actor': 'dpo@acme.co' } });
+    for (const query of ['', '?allowUnfinished=1']) { // only the word `true` is the operator's yes
+      const res = await del(query);
+      expect(res.status, query).toBe(409);
+      const body = await res.json();
+      expect(body).toMatchObject({ code: 'run_not_ended', runs: [{ runId: 'asks-1', state: 'suspended', unknownEffects: 0 }] });
+      expect(typeof body.runs[0].lastActivity).toBe('number');
+      expect(body.error).toContain('deleted nothing');
+    }
+    expect((await journal.readRun('asks-1')).length).toBeGreaterThan(0);
+    expect((await (await call(app, '/audit?action=run.purge')).json()).items).toEqual([]);
+    expect((await del('?allowUnfinished=true')).status).toBe(200);
+    expect(await journal.readRun('asks-1')).toEqual([]);
+    expect((await (await call(app, '/audit?action=run.purge')).json()).items[0]).toMatchObject({ target: 'asks-1', detail: { allowUnfinished: true } });
+  });
+
   it('CONTROL: a real run still purges — the guard must not lock the operator out', async () => {
     const journal = new InMemoryJournal();
-    await seedSuspended(journal, 'real-1');
+    await seedModelStep(journal, 'real-1', { content: [{ type: 'text', text: 'ok' }], finishReason: 'stop' }); // ended: one that waits is refused (run_not_ended)
     const app = createStudioApi({ allowOpenAccess: true, reader: journal });
     const res = await call(app, '/runs/real-1', { method: 'DELETE', headers: { 'x-gnl-actor': 'dpo@acme.co' } });
     expect(res.status).toBe(200);

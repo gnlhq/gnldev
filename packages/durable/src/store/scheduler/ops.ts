@@ -17,10 +17,18 @@ import { DUE_LIMIT, MIN_DONE_HORIZON_MS, SKIP_BOUND, TRIGGER_BATCH, definitionHa
 import type { FireOutcome, RetryTime, SchedulerOps, TriggerRef, TriggerSeen } from './types.js';
 import { isExactTime } from '../time.js';
 
+/**
+ * Which rows of a status one sweep takes. A one-shot `failed` with its attempts spent failed every one of them; one with
+ * attempts left had its fire given up or its run deleted (paths.ts `commitSetOf`: `attempts` 0), so its work may be done.
+ */
+export type SweptRows = 'all' | 'one-shots' | 'attempts-spent' | 'one-shots-unspent';
+
 export interface SchedulerImpl {
   readonly engine: SchedulerEngine;
   /** One status's sweep in batches, each its own transaction; the rows deleted. */
-  sweep(orgId: string, status: 'removed' | 'done' | 'failed', horizonMs: number, onlyAt: boolean, batch: number): Promise<number>;
+  sweep(orgId: string, status: 'removed' | 'done' | 'failed' | 'canceled', horizonMs: number, which: SweptRows, batch: number): Promise<number>;
+  /** The one-shot floor as stored; undefined: no ended one-shot was ever swept. */
+  readFloor(): Promise<number | undefined>;
   /** Its own transaction, before the first `done` batch: `trigger_done_horizon_min` inserted (first wins) and lowered to `h`. */
   lowerFloor(h: number): Promise<void>;
   raiseFloor(ms: number): Promise<boolean>;
@@ -182,11 +190,21 @@ export function schedulerOps(store: () => Store, impl: SchedulerImpl): Scheduler
       if (i.doneHorizonMs !== undefined) {
         const h = gateWhole('doneHorizonMs', i.doneHorizonMs, 0);
         if (h < MIN_DONE_HORIZON_MS) throw new StoreValueError('doneHorizonMs', `must be at least one hour (${MIN_DONE_HORIZON_MS} ms), got ${h}: a passed one-shot registered within that hour still fires once`);
-        n += await impl.sweep(orgId, 'removed', h, false, batch);
+        n += await impl.sweep(orgId, 'removed', h, 'all', batch);
         await impl.lowerFloor(h);
-        n += await impl.sweep(orgId, 'done', h, true, batch);
+        // A canceled one-shot ended for good as a done one did: the same horizon, under the same floor (registered again, it fires nothing).
+        for (const ended of ['done', 'canceled'] as const) n += await impl.sweep(orgId, ended, h, 'one-shots', batch);
       }
-      if (i.failedHorizonMs !== undefined) n += await impl.sweep(orgId, 'failed', gateWhole('failedHorizonMs', i.failedHorizonMs, 0), false, batch);
+      if (i.failedHorizonMs !== undefined) {
+        const h = gateWhole('failedHorizonMs', i.failedHorizonMs, 0);
+        // Its attempts ran out: every one of them is known to have failed, so the name is forgotten and registers as a new trigger.
+        n += await impl.sweep(orgId, 'failed', h, 'attempts-spent', batch);
+        // A ONE-SHOT GIVEN UP, OR WHOSE RUN WAS DELETED, may have done its work: it goes only once the floor answers for it
+        // (registered again, it is `missed` and fires nothing), so past the floor as well as this horizon. The floor is not
+        // lowered for it: that would turn away late one-shots of other names. No floor, no such row is swept.
+        const floor = await impl.readFloor();
+        if (floor !== undefined) n += await impl.sweep(orgId, 'failed', Math.max(h, floor), 'one-shots-unspent', batch);
+      }
       return n;
     },
     async raiseDoneFloor(i) {

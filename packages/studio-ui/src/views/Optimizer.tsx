@@ -148,8 +148,8 @@ function Replay({ agent, models }: { agent: string; models: string[] }) {
           </p>
           <ul className="mt-2 space-y-1 font-mono text-[11px]">
             {result!.runs.map((r) => (
-              <li key={r.runId} className={cn(r.divergence ? 'text-warning' : 'text-muted-foreground')}>
-                {t('run')} {r.runId}: {r.divergence ? t('divergedAt', { at: r.divergence.at + 1, tool: r.divergence.call.toolName }) : t('same')}
+              <li key={r.runId} className={cn(r.divergence || r.missed.length > 0 ? 'text-warning' : 'text-muted-foreground')}>
+                {t('run')} {r.runId}: {r.divergence ? t('divergedAt', { at: r.divergence.at + 1, tool: r.divergence.call.toolName }) : r.missed.length > 0 ? t('missedLabel') : t('same')}
               </li>
             ))}
           </ul>
@@ -212,7 +212,7 @@ function History({ agent }: { agent: string }) {
               <tr key={`${e.at}-${e.model}`} className="border-t border-border">
                 <td className="py-1">{new Date(e.at).toISOString().slice(0, 16).replace('T', ' ')}</td>
                 <td>{e.model}{e.keepLast !== undefined ? ` ${t('maskAfter', { n: e.keepLast })}` : ''}</td>
-                <td>{e.summary.replayed}</td>
+                <td>{e.summary.replayed}{e.errors.length > 0 && <span className="text-destructive" title={`${e.errors[0]!.runId}: ${e.errors[0]!.error}`}> {t('notReplayed', { n: e.errors.length })}</span>}</td>
                 <td>{e.summary.diverged} ({formatShare(e.summary.divergenceRate)})</td>
                 <td>{e.summary.priced ? formatShare(e.summary.costRatio) : `${e.summary.candidateTokens.toLocaleString()} / ${e.summary.recordedTokens.toLocaleString()}`}</td>
               </tr>

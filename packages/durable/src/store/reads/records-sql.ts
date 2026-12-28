@@ -36,7 +36,7 @@ export function sqlRecordReads(engine: SqlEngine): RecordReadsImpl {
     async runFacts(orgId, runId) {
       const r = await engine.query(
         `SELECT r.owner_kind, r.subject_id, r.owner_recorded, r.outcome, ${d.exactTimeRead('r.outcome_at')} AS outcome_at, ${d.exactTimeRead('r.outcome_attempt')} AS outcome_attempt, `
-        + `${d.jsonRead('outcome_error', 'r')}, dt.run_id AS details_run_id, dt.output, ${d.jsonRead('memory_layout', 'dt')} `
+        + `${d.jsonRead('outcome_error', 'r')}, dt.run_id AS details_run_id, ${d.jsonRead('output', 'dt')}, ${d.jsonRead('memory_layout', 'dt')} `
         + `FROM ${t('runs')} r LEFT JOIN ${t('run_details')} dt ON dt.org_id = r.org_id AND dt.run_id = r.run_id WHERE r.org_id = $1 AND r.run_id = $2`,
         [orgId, runId],
       );

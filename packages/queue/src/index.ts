@@ -6,9 +6,9 @@
 // (`@gnldev/durable` store, queue domain): one transaction per take, per ending, per renewal.
 import { randomUUID } from 'node:crypto';
 import {
-  createPollLoop, withOrgStorage, claimRunOwner, runDurable, toJournal,
+  createPollLoop, withOrgStorage, claimRunOwner, runDurable, RunCanceledError, toJournal,
   processLiveness, storeLiveness, isDraining, executionGrant, holdWhile, settledExceptOwn, releaseHostHolds,
-  refuseRunIdThatCannotBeBorn, contentFingerprint, warnSameIdDifferentContentIn, queueJobKind } from '@gnldev/durable';
+  refuseRunIdThatCannotBeBorn, contentFingerprint, warnSameIdDifferentContentIn, queueJobKind, errorTextOf, endAnswerOf, hearRunFailures } from '@gnldev/durable';
 import type { RunDurableArgs, DurableResult } from '@gnldev/durable';
 import { queueOf, jobReadsOf, judgeAlive, ownStoreFormatOf, isStoreUpgradeRefusal, queuePortIsBound } from '@gnldev/durable/queue-store';
 import type { QueueStoreOps, EnqueueJobAnswer, TakenJob, LaneCursor, JobEnding, EndJobAnswer, JobStatusRead, JobOwnerKind } from '@gnldev/durable/queue-store';
@@ -454,6 +454,7 @@ export async function retryJob(
  * Cancels a job that has not finished: no worker starts it after this returns `true`. A job running at that moment is
  * not killed — its handler's `ctx.signal` is aborted on the worker's next heartbeat tick, and if the handler completes
  * anyway the job is reported `done` (it ran), else `cancelled`.
+ * The job's run (`ctx.runId`) is canceled with the job, unless it had completed: no late `ctx.run`, and nobody else, starts it again.
  *
  * Returns `false` (no-op) for an unknown id or a job already done, dead-lettered or cancelled. A cancelled job is not
  * a dead letter, so `retryJob` does not take it; enqueue it again under a new id to run it after all.
@@ -536,7 +537,10 @@ export interface QueueWorkerOptions {
   liveness?: ProcessLiveness;
   /** start() poll interval (also the base for backoff growth on an empty queue). */
   pollMs?: number;
-  /** How many failed attempts before a job becomes a dead letter (`failed`). */
+  /**
+   * How many failed attempts before a job becomes a dead letter (`failed`). A job that runs a workflow starts it again each time, which
+   * gives a failed run's unfinished steps their `retry` attempts back: a step is tried at most `retry` attempts x this many times.
+   */
   maxAttempts?: number;
   /**
    * Empty-poll exponential backoff (default ON): if runOnce() CLAIMS NO job (returns false), the next
@@ -572,6 +576,7 @@ export interface QueueWorkerOptions {
   /**
    * Called with a handler's error that counts as a failed attempt — not for a job this process released
    * (a drain, a lost liveness session), one whose run was executing elsewhere, or one cancelled while it ran.
+   * Without it, a job that fails for good is logged once (`console.error`), with its run and the error's code.
    */
   onError?: (err: unknown, jobId: string) => void;
   /**
@@ -781,10 +786,12 @@ export function createWorker(
         ...(opts.typeConcurrency ? { limits: opts.typeConcurrency } : {}), ...(cursor ? { cursor } : {}),
       });
       cursor = got.cursor;
-      // A job whose run a deletion fenced: ended `failed` by the take (no attempt can run it), reported once.
+      // A job whose own run can never run: ended by the take, reported once.
       for (const e of got.ended) {
         const id = idOfKey(e);
-        opts.onError?.(new Error(`@gnldev/queue: job ${id} was ended failed: its run was ${e.reason === 'run_erased' ? 'erased' : 'swept'}, so no attempt can run it`), id);
+        const why = new Error(`@gnldev/queue: job ${id} was ended ${e.reason === 'run_swept' ? 'failed: its run was swept' : e.reason === 'run_erased' ? 'cancelled: its run was erased' : 'cancelled: its run was canceled'}, so no attempt can run it`);
+        if (opts.onError) opts.onError(why, id);
+        else if (e.reason === 'run_swept') console.error(why.message);
       }
       if (!got.job) {
         if (asked || (await reclaimed) === 0) return false;
@@ -839,7 +846,7 @@ export function createWorker(
     }
     // THE JOB IN HAND, from here to its ending (@gnldev/durable `holdWhile`): a drain waits for it whoever called
     // runOnce, and `gnl pending` lists it. The handler runs as part of it (R2-7).
-    return await holdWhile(async (): Promise<boolean> => {
+    return await holdWhile(() => hearRunFailures(async (): Promise<boolean> => {
       try {
         const caller = job.caller;
         // ADR-0002 5a: the job's run belongs to the job's recorded owner WITHOUT the handler passing it. The take
@@ -859,13 +866,15 @@ export function createWorker(
           // A run that waits on a call's OUTCOME question (OutcomeUnknownError) is handed back like a run
           // suspended on an approval — a result, not a throw — so the handler returns and the job ends its
           // delivery the same way (no failed attempt, no retry spent).
-          run: (args) => runDurable({
+          // A CANCELED JOB STARTS NOTHING MORE: told so already (`signal`), a later `ctx.run` of the handler is refused as its canceled run
+          // is, before a recorded step could start its tool.
+          run: (args) => (grant.revoked === 'canceled' ? Promise.reject(new RunCanceledError(runId, 'its job was canceled')) : runDurable({
             ...args,
             abortSignal: args.abortSignal ? AbortSignal.any([args.abortSignal, grant.signal]) : grant.signal,
             journal: toJournal(scoped.runs), runId, caller,
             // The queue composed `job:<id>`: the run's own birth carries the composer's mark, so a swept id is refused there.
             ...composerMark(runId),
-          }).catch((e: unknown) => {
+          })).catch((e: unknown) => {
             if (attemptEndOf(e, runId) !== 'waits') throw e;
             const d = ((e as { detail?: unknown }).detail ?? {}) as { key?: unknown; toolCallId?: unknown; toolName?: unknown; attempts?: unknown; person?: unknown };
             const outcomeUnknown: NonNullable<DurableResult['outcomeUnknown']> = {
@@ -910,24 +919,33 @@ export function createWorker(
           if (upgradeRefused) opts.onError?.(err, id);
           return false;
         }
-        // ITS RUN WAS DELETED: refused at its birth, or stopped while it ran. No attempt can run it again, so none is
-        // left to spend — the job ends here, failed with that error, reported once.
-        if (ending === 'erased') {
-          await end({ kind: 'fail', error: String((err as any)?.message ?? err) }).catch(() => undefined);
+        // ITS OWN RUN WAS CANCELED OR DELETED: refused at its entry, or stopped while it ran. No attempt can run it again,
+        // so none is left to spend: the job ends here `cancelled` (no retry, no dead letter), reported once.
+        if (ending === 'erased' || ending === 'canceled') {
+          await end({ kind: 'cancel', error: errorTextOf(err) }).catch(() => undefined);
           opts.onError?.(err, id);
           return true;
         }
         // A failed attempt: retried by THE ORDER with its delay, or a dead letter at `maxAttempts`. A job ended while
         // it ran — cancelled, or settled by a late report — is not a failed attempt (`kept`): not reported.
         const n = job.attempts; // this attempt was counted when it was taken
-        const a = await end(n < maxAttempts ? { kind: 'retry', backoffMs: retryDelay(n, err) } : { kind: 'fail', error: String((err as any)?.message ?? err) });
-        if (a !== 'kept') opts.onError?.(err, id);
+        const a = await end(n < maxAttempts ? { kind: 'retry', backoffMs: retryDelay(n, err) } : { kind: 'fail', error: errorTextOf(err) });
+        if (a !== 'kept') {
+          if (opts.onError) opts.onError(err, id);
+          else if (n >= maxAttempts) {
+            // NOBODY IS TOLD OTHERWISE: the job's last failure, once. The run it names is the one the handler's error came from
+            // (an agent's run the job drove), else the job's own.
+            const at = (err as { runId?: unknown } | null | undefined)?.runId;
+            const code = endAnswerOf(err)?.code ?? (err as { code?: unknown } | null | undefined)?.code;
+            console.error(`@gnldev/queue: job ${id} (${job.kind}) FAILED after ${n} attempt(s) and will not run again until retryJob() (run ${typeof at === 'string' ? at : runId}${typeof code === 'string' ? `, ${code}` : ''}); give the worker \`onError\` to handle failures yourself:`, err);
+          }
+        }
         // swallowed: the worker loop continues; the job (unless a dead letter) retries on a later take → crash-resume.
       } finally {
         await grant.dispose();
       }
       return true; // one job was processed (success or retry)
-    }, {
+    }), {
       journal: toJournal(scoped.runs),
       name: runId, what: `job '${job.kind}' is running`,
     });

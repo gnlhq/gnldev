@@ -33,8 +33,11 @@ export async function* parseSSEStream(body: ReadableStream<Uint8Array>): AsyncGe
         if (parsed) yield parsed;
       }
     }
-    const last = parseFrame(buf);
-    if (last) yield last;
+    // WHAT IS LEFT IN `buf` IS NOT AN EVENT. A frame is complete only at its blank line (the SSE rule: an
+    // event is dispatched at the empty line, and one still open when the stream ends is discarded), and the
+    // server writes every frame with it in one write (hono `writeSSE`: `... + "\n\n"`). Bytes left here are
+    // a frame cut by the connection: `event: done\ndata: {"runId":"r1","fin` used to be yielded as a `done`
+    // whose data was that string, and a cut stream passed for a finished one.
   } finally {
     reader.releaseLock();
   }

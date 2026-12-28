@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
 import * as durable from '@gnldev/durable';
-import { toJournal, runDurable, endDrain } from '@gnldev/durable';
+import { toJournal, runDurable, endDrain, registerUpgradeSteps } from '@gnldev/durable';
 import { SqliteStorage } from '@gnldev/durable/sqlite';
 
 const loadConfig = vi.fn();
@@ -26,6 +26,12 @@ vi.mock('../src/runtime.js', async (orig) => ({ ...(await orig<object>()), loadD
 const commands = (await import('../src/commands/index.js')).commands as Record<string, { run(ctx: { argv: string[] }): Promise<void> }>;
 const { upgradeCommand } = await import('../src/commands/upgrade.js');
 const pendingMod = await import('../src/commands/pending.js');
+
+/** A step that must not run beside the earlier version's processes: work in hand holds it back (the exit-2 case). */
+const heldStep = () => [
+  { name: 'held/first', description: 'already done', pending: async () => false, plan: async () => ({}), run: async () => ({}) },
+  { name: 'held/cleanup', description: 'waits for the earlier version', requires: ['held/first'], afterOlderGone: true, pending: async () => true, plan: async () => ({}), run: async () => ({}) },
+] as never;
 
 const here = dirname(fileURLToPath(import.meta.url));
 let dir: string;
@@ -157,9 +163,10 @@ describe('gnl upgrade --wait ends', () => {
     const { release, run } = await stuckRun(holderStorage, 'r-up');
     const storage = new SqliteStorage(join(dir, 'runs.db'));
     await storage.init();
+    registerUpgradeSteps(storage, [heldStep]);
     const ran = vi.spyOn(storage, 'upgrade');
     loadConfig.mockResolvedValue({ storage, agents: {} });
-    await upgradeCommand.run({ argv: ['--wait', '--timeout', '1s'] });
+    await upgradeCommand.run({ argv: ['--only', 'held/cleanup', '--wait', '--timeout', '1s'] });
     expect(process.exitCode).toBe(2);
     const real = ran.mock.calls.filter(([o]) => !(o as { dryRun?: boolean } | undefined)?.dryRun);
     expect(real.every(([o]) => ((o as { only?: string[] }).only ?? ['?']).every((s) => s === 'run-status' || s === 'schema'))).toBe(true);
@@ -188,10 +195,11 @@ describe.skipIf(process.platform === 'win32')('a frozen holder (real process, SI
       process.kill(child.pid!, 'SIGSTOP');
       const storage = new SqliteStorage(db);
       await storage.init();
+      registerUpgradeSteps(storage, [heldStep]);
       const ran = vi.spyOn(storage, 'upgrade');
       loadConfig.mockResolvedValue({ storage, agents: {} });
       const t0 = Date.now();
-      await upgradeCommand.run({ argv: ['--wait', '--timeout', '1s'] });
+      await upgradeCommand.run({ argv: ['--only', 'held/cleanup', '--wait', '--timeout', '1s'] });
       const took = Date.now() - t0;
       expect(process.exitCode).toBe(2);
       // wall-clock bound: `--timeout 1s` is a time the user gave; what it waits for never ends here.

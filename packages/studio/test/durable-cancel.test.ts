@@ -91,10 +91,11 @@ describe('POST /workflows/runs/:id/cancel (durable-flag only, mirrors @gnldev/se
     const listed = await (await call(app, '/workflows/runs?status=canceled')).json();
     expect(listed.map((r: any) => r.runId)).toContain('wf-1');
 
-    // The cancel flag does its work: the answer that would have resumed the run finds it canceled.
-    const resumed = await (await post(app, '/workflows/order/run', { input: 'hi', runId: 'wf-1', resume: { 'step-b': { ok: true } } })).json();
-    expect(resumed.canceled).toBe(true);
-    expect(resumed.suspended).toBe(false);
+    // The cancel does its work: the answer that would have resumed the run is refused, and the run stays canceled.
+    const resumed = await post(app, '/workflows/order/run', { input: 'hi', runId: 'wf-1', resume: { 'step-b': { ok: true } } });
+    expect(resumed.status).toBe(409);
+    expect(await resumed.json()).toMatchObject({ code: 'run_canceled' });
+    expect(await workflowRunStatusOf(journal, 'wf-1')).toEqual(reg);
 
     const audit = await (await call(app, '/audit?action=workflow.cancel')).json();
     expect(audit.items[0]).toMatchObject({ target: 'wf-1', detail: { cancelled: true } });

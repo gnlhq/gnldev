@@ -1,5 +1,5 @@
 // Generate an OpenAPI 3.1 schema from the createGnl agent + workflow registry (auto-docs).
-import { LIMIT_ERROR_CODES } from '@gnldev/durable';
+import { LIMIT_ERROR_CODES, RUN_ERROR_CODES, REQUEST_ERROR_CODES } from '@gnldev/durable';
 
 /**
  * `surfacePaths` are the path templates of the wire formats mounted through `createRestApi`'s `surfaces`
@@ -35,7 +35,14 @@ export function buildOpenApi(agentNames: string[], workflowNames: string[] = [],
       },
     },
   };
+  const failedResponse = {
+    '500': {
+      description: "The run's own work failed (a tool, a workflow step, a processor's bug), or the store refused its ending. The request was fine: sent again with the same runId, the run goes on from what it recorded",
+      content: { 'application/json': { schema: { type: 'object', properties: { error: { type: 'string' }, code: { type: 'string', enum: [RUN_ERROR_CODES.RunFailed, REQUEST_ERROR_CODES.runEndingNotRecorded, REQUEST_ERROR_CODES.runLimitsUnreadable] }, resumable: { type: 'boolean' } } } } },
+    },
+  };
   const runResponse = {
+    ...failedResponse,
     '200': {
       description: 'Durable run result',
       content: {
@@ -46,6 +53,7 @@ export function buildOpenApi(agentNames: string[], workflowNames: string[] = [],
               ok: { type: 'boolean' },
               runId: { type: 'string' },
               text: { type: 'string' },
+              finishReason: { type: 'string', description: "Why the model stopped: 'stop' when it ended its answer, 'length' when `text` was cut at its output limit" },
               interrupts: { type: 'array', items: { type: 'object' } },
             },
           },
@@ -55,14 +63,14 @@ export function buildOpenApi(agentNames: string[], workflowNames: string[] = [],
     // Decision #1: run-limit exceeded — the request is valid but couldn't be processed with the given
     // `limits`; deterministic (retry DOESN'T HELP), `limits` can be raised and resumed with the SAME runId (resumable:true).
     '422': {
-      description: 'Run limit exceeded (RunLimitExceededError/ToolLoopDetectedError) — can continue with the same runId after raising limits',
+      description: 'The run was stopped: it met a limit (continues with the same runId after the host raises it), or a processor blocked it (continues once the processor changed)',
       content: {
         'application/json': {
           schema: {
             type: 'object',
             properties: {
               error: { type: 'string' },
-              code: { type: 'string', enum: [LIMIT_ERROR_CODES.runLimitExceeded, LIMIT_ERROR_CODES.toolLoopDetected] },
+              code: { type: 'string', enum: [LIMIT_ERROR_CODES.runLimitExceeded, LIMIT_ERROR_CODES.toolLoopDetected, RUN_ERROR_CODES.ProcessorTripwire] },
               detail: { type: 'object' },
               resumable: { type: 'boolean' },
             },
@@ -169,6 +177,7 @@ export function buildOpenApi(agentNames: string[], workflowNames: string[] = [],
       },
     };
     const wfRunResponse = {
+      ...failedResponse,
       '200': {
         description: 'WorkflowRunResult',
         content: {
@@ -218,17 +227,17 @@ export function buildOpenApi(agentNames: string[], workflowNames: string[] = [],
           description: 'Opaque continuation token — pass back the `nextCursor` from the previous page verbatim. Do not parse or compute it.',
           schema: { type: 'string' },
         },
-        { name: 'status', in: 'query', schema: { type: 'string', enum: ['completed', 'suspended', 'failed', 'running', 'canceled', 'pending'] } },
+        { name: 'status', in: 'query', description: "By the run's own status: a failed run over a delegated run that waits is found with `failed`, the one that waits with `suspended`.", schema: { type: 'string', enum: ['completed', 'suspended', 'failed', 'running', 'canceled', 'pending'] } },
         { name: 'agent', in: 'query', schema: { type: 'string' } },
       ],
-      responses: { '200': { description: 'RunSummary list, or {items: RunSummary[], nextCursor?: string}' } },
+      responses: { '200': { description: "RunSummary list, or {items: RunSummary[], nextCursor?: string}. A run that ended reads its ending (completed, failed, canceled) also while a run it delegated waits: `waitingChildren` (absent when none does) says how many of those still wait, and each is in the `suspended` list under its own id." } },
     },
   };
   paths['/runs/{id}/cancel'] = {
     post: {
-      summary: 'Cancel in-flight generation for a run on THIS server instance (best-effort, single-instance only — see JSDoc)',
+      summary: 'Durably cancel a run, in whichever process executes it; a run that had already ended is not changed',
       parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-      responses: { '200': { description: '{ok:true, cancelled:number}' }, '404': { description: 'run not found / not visible in this scope' } },
+      responses: { '200': { description: "{ok:true, cancel:'delivered'|'recorded'} or, for a run that had already ended, {ok:true, cancel:'none', ended:'completed'|'failed'}" }, '404': { description: 'run not found / not visible in this scope' } },
     },
   };
 

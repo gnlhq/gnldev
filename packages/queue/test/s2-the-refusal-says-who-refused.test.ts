@@ -89,7 +89,7 @@ describe.each(places)('S-2: what a refusal does to a job — %s', (_n, mk) => {
         ends[label] = { status: job?.status, attempts: job?.attempts, erased: job?.erased, error: String(job?.error ?? job?.lastError ?? '').slice(0, 60) };
       } finally { await place.drop(); }
     }
-    expect((ends.plain as any).status, 'setup: a plain RunErasedError ends the job as failed').toBe('failed');
+    expect((ends.plain as any).status, 'setup: a plain RunErasedError ends the job as cancelled').toBe('cancelled');
     expect(ends['with-format-cause'], 'the format cause turned an erased end into a release').toEqual(ends.plain);
   });
 });

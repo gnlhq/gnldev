@@ -93,7 +93,7 @@ export const ACTIONS = [
   'run.compensate', 'run.otel-export', 'run.purge',
   'thread.delete', 'thread.rename', 'thread.truncate', 'tool.exec',
   'user.create', 'user.delete', 'user.revoke', 'user.update',
-  'workflow.cancel', 'workflow.create', 'workflow.delete', 'workflow.update',
+  'workflow.cancel', 'workflow.create', 'workflow.delete', 'workflow.step.answer', 'workflow.update',
 ] as const;
 
 function actionTone(action: string): 'success' | 'destructive' | 'warning' | 'muted' | 'info' {

@@ -56,6 +56,19 @@ export function displayMillis(t: ExactTime): number {
 }
 
 /**
+ * THE TEXT OF A STORED TIME, for a name that leaves the store (a completion notice's id): UTC, six digits of a second,
+ * one form for every engine (`2026-11-28T14:08:01.123456Z`). It keeps all the store holds (Postgres, MySQL and MariaDB
+ * microseconds; SQLite and MongoDB milliseconds, the last three digits zero), so one stored time always gives one text
+ * and two different ones never the same. Never bound back: a statement takes the `ExactTime`.
+ */
+export function exactTimeText(t: ExactTime): string {
+  if (t.family === 'sqlite' || t.family === 'mongodb') return new Date(displayMillis(t)).toISOString().replace('Z', '000Z');
+  const m = /^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d{6})(?:\+00)?$/.exec(String(t.raw));
+  if (!m) throw new TypeError(`@gnldev/durable: a ${t.family} time is not in the form its dialect reads: ${String(t.raw)}`);
+  return `${m[1]}T${m[2]}Z`;
+}
+
+/**
  * STORE_NOW() as a value: put in a statement's values where a column takes the store's clock; the dialect
  * renders it as its own expression (and MongoDB as `$$NOW` in an update pipeline).
  */

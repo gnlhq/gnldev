@@ -3,6 +3,7 @@ import { useRef } from 'react';
 import { Loader2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { errMessage } from './api';
+import { kindOf, labelKeyOf, lookOf, type Tone } from './states';
 
 export const cn = (...xs: (string | false | null | undefined)[]) => xs.filter(Boolean).join(' ');
 
@@ -67,10 +68,22 @@ export function Btn({
   );
 }
 
+const TONE_CLASS: Record<Tone, string> = {
+  muted: 'border border-border bg-muted/40 text-muted-foreground',
+  brand: 'bg-brand/15 text-brand',
+  success: 'bg-success/15 text-success',
+  warning: 'bg-warning/15 text-warning',
+  info: 'bg-info/15 text-info',
+  destructive: 'bg-destructive/15 text-destructive',
+  model: 'border border-border bg-transparent text-foreground',
+  // "Not known": outlined and dashed, so it is told apart from a failure and from a wait without its colour.
+  uncertain: 'border border-dashed border-destructive bg-transparent text-destructive',
+};
+
 export function Badge({
   children, tone = 'muted', live,
 }: {
-  children: ReactNode; tone?: 'muted' | 'brand' | 'success' | 'warning' | 'info' | 'destructive' | 'model';
+  children: ReactNode; tone?: Tone;
   /** "running/live" state — adds a .live-dot pulse (only meaningful together with tone="success"). */
   live?: boolean;
 }) {
@@ -78,15 +91,7 @@ export function Badge({
   // brand=Fluo Lime tint ("active" — rare/high-impact), muted=Ink+border+muted text ("draft"/neutral),
   // destructive=soft red tint ("error"), model=Ink+border+MONO text (data badges like a model
   // name). warning/info keep their original tones outside brand scope (T1 decision: deliberate).
-  const t = {
-    muted: 'border border-border bg-muted/40 text-muted-foreground',
-    brand: 'bg-brand/15 text-brand',
-    success: 'bg-success/15 text-success',
-    warning: 'bg-warning/15 text-warning',
-    info: 'bg-info/15 text-info',
-    destructive: 'bg-destructive/15 text-destructive',
-    model: 'border border-border bg-transparent text-foreground',
-  }[tone];
+  const t = TONE_CLASS[tone];
   // Tag-strip language: mono + squared — badge contents (status/model/tool name) are data.
   return (
     <span className={cn('inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 font-mono text-[10px] font-medium tracking-wide', t)}>
@@ -99,52 +104,25 @@ export function Badge({
 /**
  * Maps a raw status string to its translated label, falling back to the string itself.
  *
- * The fallback is what makes this safe to put inside StatusBadge: the badge is fed statuses from runs,
- * Jobs and workflows alike, and an unrecognised one must still render — as it always did — rather than
- * disappear or show a missing-key marker.
+ * The names live in `states.ts`, for every state the store holds. The fallback is for a state only a newer
+ * server knows: it still renders, under its own word, rather than disappear or show a missing-key marker.
  */
 export function useStatusLabel(): (status: string) => string {
   const { t } = useTranslation('common');
   return (status: string) => {
-    const key = STATUS_LABEL_KEYS[status.toLowerCase()];
+    const key = labelKeyOf(status);
     return key ? t(key) : status;
   };
 }
 
-const STATUS_LABEL_KEYS: Record<string, string> = {
-  running: 'statusRunning', in_progress: 'statusRunning',
-  completed: 'statusCompleted', done: 'statusCompleted', ok: 'statusCompleted', success: 'statusCompleted',
-  suspended: 'statusSuspended',
-  failed: 'statusFailed', error: 'statusFailed',
-  cancelled: 'statusCancelled', canceled: 'statusCancelled',
-  pending: 'statusPending', queued: 'statusQueued', idle: 'statusIdle',
-  'needs approval': 'statusNeedsApproval', needs_approval: 'statusNeedsApproval',
-  all: 'statusAll',
-};
-
 export function StatusBadge({ status }: { status: string }) {
-  // Pill-shaped status chip. Running is INFO (cool blue) + a live pulse, deliberately distinct from
-  // Completed (success green) — before, both were green and read as the same state. Needs-approval /
-  // suspended = warning (amber); failed/error = destructive (red). Unknown → neutral (never
-  // fail-open to green). Squared mono `Badge` above is kept for DATA tags (model/tool names).
-  //
-  // Cancelled is MUTED, not destructive, and both spellings say so. A run an operator chose to stop
-  // is not an incident; painting it the same red as a 401 is how a list of genuine failures stops
-  // being scannable. And the two spellings had drifted apart the moment `RunStatus` gained 'canceled':
-  // the durable vocabulary spells it with one L, the workflow engine with two, and the same decision
-  // rendered as two different states depending on which page you were on.
+  // Pill-shaped status chip; its colour is the state's kind (`states.ts`). Running is INFO (cool blue) + a live
+  // pulse, deliberately distinct from Completed (success green). Cancelled is MUTED, not destructive: a run an
+  // operator chose to stop is not an incident. Unknown → neutral (never fail-open to green). The squared mono
+  // `Badge` above is kept for DATA tags (model/tool names).
   const label = useStatusLabel();
-  const s = status.toLowerCase();
-  const info = 'bg-info/15 text-info';
-  const muted = 'border border-border bg-muted/40 text-muted-foreground';
-  const cls =
-    s === 'running' || s === 'in_progress' ? info
-    : s === 'suspended' || s === 'needs approval' || s === 'needs_approval' || s === 'pending' ? 'bg-warning/15 text-warning'
-    : s === 'canceled' || s === 'cancelled' ? muted
-    : s === 'failed' || s === 'error' ? 'bg-destructive/15 text-destructive'
-    : s === 'completed' || s === 'done' || s === 'ok' || s === 'success' ? 'bg-success/15 text-success'
-    : muted;
-  const live = s === 'running' || s === 'in_progress';
+  const cls = TONE_CLASS[lookOf(status).tone];
+  const live = kindOf(status) === 'running';
   return (
     <span className={cn('inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium capitalize', cls)}>
       {live && <span className="live-dot" aria-hidden />}
@@ -153,12 +131,21 @@ export function StatusBadge({ status }: { status: string }) {
   );
 }
 
+/**
+ * What stands BESIDE a run's status while runs it delegated wait, never instead of it: a run that ended reads its ending, and
+ * each run that waits is a row of its own. Nothing when none does.
+ */
+export function WaitingBeside({ n }: { n?: number }) {
+  const { t } = useTranslation('common');
+  return n ? <span title={t('waitingChildrenTitle')} className="text-[11px] text-warning">{t('waitingChildren', { count: n })}</span> : null;
+}
+
 /** Stat-card summary strip (the Inspector's signature at-a-glance row) — reused across data pages so
     they share one visual language. Each item is a labeled card with a big mono value. Below md it's a
     horizontally scrollable single row (cards keep a minimum width instead of being dropped from the
     DOM); at md+ it becomes the equal-width grid. Pass only REAL, already-fetched values (no
     fabricated trend deltas). */
-export function StatStrip({ items }: { items: { label: string; value: string }[] }) {
+export function StatStrip({ items }: { items: { label: string; value: string; /** One small line under the value: what the number leaves out. */ hint?: string }[] }) {
   if (!items.length) return null;
   // gridTemplateColumns only takes effect once `md:grid` switches display to grid — under the
   // mobile flex row it's inert (grid-* properties are no-ops outside display:grid).
@@ -171,6 +158,7 @@ export function StatStrip({ items }: { items: { label: string; value: string }[]
               itself, not a label — losing it silently would mislead a budget/cost read); text-xl at the
               md breakpoint (narrowest width StatStrip renders at, before lg) leaves more room per digit. */}
           <div title={c.value} className="mt-1.5 truncate font-mono text-xl font-bold leading-none text-foreground lg:text-2xl">{c.value}</div>
+          {c.hint && <div title={c.hint} className="mt-1 truncate text-[10px] text-muted-foreground">{c.hint}</div>}
         </div>
       ))}
     </div>

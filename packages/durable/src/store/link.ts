@@ -45,7 +45,7 @@ const brand = function durableCopyVersion(): string { return ownDurableVersion()
 Object.freeze(brand);
 
 /** The domains a port answers under `STORE_OPS`. */
-const PORT_DOMAINS: ReadonlySet<string> = new Set(['workflow', 'cancel']);
+const PORT_DOMAINS: ReadonlySet<string> = new Set(['workflow', 'cancel', 'calls']);
 /** The name a structural reader gives its own refusal, so it reads as the store layer's own. */
 export const NO_PORT_ERROR_NAME = 'StorePortMissingError';
 
@@ -111,6 +111,23 @@ export function boundPort(store: Store, restriction: Restriction = NONE, swallow
     return { real, at: writeOrg(restriction).kind === 'bound' ? { via } : { via, orgId: '' } };
   })().catch((e: unknown) => { landed = undefined; throw e; }));
   const domains = new Map<string, object>();
+  // THE CALLS THAT WORK ON A RUN (outcome.ts `callOnRun`): this process's own count of them, and the one that executes a workflow run (workflow-call.ts). A workflow started
+  // on the storage's journal itself enters it here, with the journal it was given.
+  domains.set('calls', Object.freeze({
+    /** A step of a workflow failed while others that run beside it still work: said now, as the run's record is written only when the last has stopped. */
+    stepFailed: async (i: { runId: string; stepId: string; error: unknown; working: readonly string[]; inDoubt?: true }) => (await import('../outcome.js')).sayStepFailed(i),
+    enter: async (i: { journal: unknown; runId: string; answers?: Readonly<Record<string, unknown>> }) => {
+      const [{ callOnRun }, { enterAsCall, takeRunAsCall, takenOver }] = await Promise.all([import('../outcome.js'), import('../workflow-call.js')]);
+      const { call } = await enterAsCall(i.journal as never, i.runId, i.answers, async (c) => ({ held: await takeRunAsCall(i.journal as never, i.runId, c), entered: undefined }));
+      const own = callOnRun(i.journal as never, i.runId, call.by);
+      return { fail: own.fail, within: call.within, ...(call.by ? { by: call.by } : {}), takenOver: (cause?: unknown) => takenOver(i.runId, cause), leave: async (written: boolean) => { own.leave(); await call.leave(written); } };
+    },
+    /** A step's body: a call it makes on its own run is refused, until the body has ended (workflow-call.ts `insideStep`). */
+    insideStep: async (i: { journal: unknown; runId: string }, work: () => Promise<unknown>) => (await import('../workflow-call.js')).insideStep(i.journal, i.runId, work),
+    /** A person says that nobody works on the run (workflow-call.ts `releaseRunCall`). */
+    release: async (i: { journal: unknown; runId: string }) => (await import('../workflow-call.js')).releaseRunCall(i.journal as never, i.runId),
+    /** Whether a call works on the run now (process-liveness.ts `heldByAnotherCall`), the caller's own included. */
+    working: async (i: { journal: unknown; runId: string }) => { const l = await import('../process-liveness.js'); return l.outsideHeld(() => l.heldByAnotherCall(i.journal, i.runId)); } }));
   Object.defineProperty(p, STORE_OPS, {
     enumerable: false,
     value: (domain: string): object => {

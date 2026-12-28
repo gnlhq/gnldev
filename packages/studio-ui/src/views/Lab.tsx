@@ -385,8 +385,8 @@ function FormsResult({ r }: { r: LabBestForm }) {
         </div>
       ) : (
         <div role="status" className="rounded-md border border-warning/40 bg-warning/10 p-3 text-xs text-warning" data-testid="no-best-form">
-          <div className="font-medium">{t('noBestForm')}</div>
-          <div className="mt-1">{t('noBestFormNote')}</div>
+          <div className="font-medium">{t(r.forms.every((f) => f.errored > 0) ? 'noFormMeasured' : 'noBestForm')}</div>
+          <div className="mt-1">{t(r.forms.every((f) => f.errored > 0) ? 'noFormMeasuredNote' : 'noBestFormNote')}</div>
         </div>
       )}
       {r.best && overlapping(r.best, r.forms) > 0 && (
@@ -413,7 +413,7 @@ function FormsResult({ r }: { r: LabBestForm }) {
         <tbody>
           {r.forms.map((f) => (
             <tr key={name(f)} className={cn('border-t border-border', r.best && (f === r.best || name(f) === name(r.best)) ? 'bg-success/10 font-medium' : '')}>
-              <td className="py-1">{name(f)}</td><td>{formatRate(f.passRate.value)}</td><td>{formatRate(f.passRate.low)}–{formatRate(f.passRate.high)}</td><td>{formCost(f, tokens)}</td>
+              <td className="py-1">{name(f)}{f.errored > 0 && <span className="ml-1 text-destructive">{t('formUnfinished', { n: f.errored })}</span>}</td><td>{formatRate(f.passRate.value)}</td><td>{formatRate(f.passRate.low)}–{formatRate(f.passRate.high)}</td><td>{formCost(f, tokens)}</td>
             </tr>
           ))}
         </tbody>

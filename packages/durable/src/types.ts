@@ -221,7 +221,8 @@ export interface AnyTool {
    * crash ladder, `recover`). When it ends, its result is written to the thread once and the agent is
    * woken once, by a continuation run (`cont:<parentRunId>:<toolCallId>`) that answers it — after the
    * thread's live turn, if one is running. Both run as the parent run's recorded owner, in its
-   * organization, and go with it when it is deleted. `confirm` is asked before the task starts.
+   * organization, and go with it when it is deleted. A task that is canceled wakes nobody: the conversation's next turn
+   * is told of it. `confirm` is asked before the task starts.
    * Default (absent): the model waits for the body, as always. Read by the registry (`createGnl`):
    * a bare `runDurable`/`streamDurable` and a sub-agent's run, which have no conversation to come
    * back to, wait.

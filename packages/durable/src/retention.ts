@@ -36,7 +36,9 @@ import { readRunOutcome } from './outcome.js';
 import { memoryScopeOf, scopeOf, type StoreScope } from './store-scope.js';
 import { sweepExpiredCacheEverywhere } from './system-store.js';
 import { portIfAny } from './bundled-store.js';
-import { OrganizationNotFoundError, StorePortMissingError } from './store/errors.js';
+import { heldByLiving } from './process-liveness.js';
+import { OrganizationNotFoundError, PurgeUnfinishedRunError, StorePortMissingError } from './store/errors.js';
+import type { SweepFailure, UnfinishedRun, WaitingRun } from './store/cancel/types.js';
 import type { DeleteStep } from './model.js';
 import type { RunStatus, RunSummary } from './journal.js';
 export type { RunTombstone };
@@ -65,15 +67,34 @@ async function deletionStore(given: unknown): Promise<StoreScope> {
  * journal's half too, never after it. An erasure is never refused by a hold (it ends the owners itself).
  */
 async function storeTreeSteps(journal: Journal & Partial<JournalReader>, s: StoreScope, runId: string, seen: Set<string>, refuseHeld = true): Promise<DeleteStep[]> {
-  return planStoreRun(journal, s, runId, seen, refuseHeld
-    ? async (root, tree) => { if (tree.held.length) await s.store.cancel.purgeRun({ ...s.at, runId: root }); }
-    : undefined);
+  return planStoreRun(journal, s, runId, seen, refuseHeld ? (root, tree) => refuseHeldTree(s, root, tree) : undefined);
+}
+
+/** A tree an owner holds: "purge a run" is asked, and refuses it. */
+async function refuseHeldTree(s: StoreScope, root: string, tree: { readonly held: readonly string[] }): Promise<void> {
+  if (tree.held.length) await s.store.cancel.purgeRun({ ...s.at, runId: root });
+}
+
+/**
+ * WHAT A PURGE OF `runId` TAKES, AND WHAT OF IT IS UNFINISHED: the one walk `purgeRun` deletes by and `unfinishedRuns`
+ * reads (`planStoreRun`: the store's tree, and each tree a call of it names though no row links them), so the question an
+ * operator is asked names every run the purge would refuse for. `onTree` is asked with each tree first.
+ */
+async function purgeStepsOf(journal: Journal & Partial<JournalReader>, s: StoreScope, runId: string, seen: Set<string>, onTree?: (root: string, tree: { readonly held: readonly string[] }) => Promise<void>): Promise<{ steps: DeleteStep[]; unfinished: UnfinishedRun[] }> {
+  const open = new Map<string, UnfinishedRun>();
+  const steps = await planStoreRun(journal, s, runId, seen, async (root, tree) => {
+    await onTree?.(root, tree);
+    if (!tree.runs.length) return;
+    for (const r of await s.store.cancel.unfinishedRuns({ ...s.at, runId: root })) if (!open.has(r.runId)) open.set(r.runId, r);
+  });
+  // Children first, as they are deleted.
+  return { steps, unfinished: runIdsOf(steps).flatMap((id) => open.get(id) ?? []) };
 }
 
 /** The store's rows of `runIds` and their descendants ("purge a run", each with its `erased` tombstone): the runs deleted. */
-async function purgeStoreRuns(s: StoreScope, runIds: readonly string[]): Promise<number> {
+async function purgeStoreRuns(s: StoreScope, runIds: readonly string[], allowUnfinished: boolean): Promise<number> {
   let n = 0;
-  for (const runId of runIds) n += (await s.store.cancel.purgeRun({ ...s.at, runId })).deleted.length;
+  for (const runId of runIds) n += (await s.store.cancel.purgeRun({ ...s.at, runId, allowUnfinished })).deleted.length;
   return n;
 }
 
@@ -114,14 +135,23 @@ async function threadIsTheirs(journal: Journal, threadId: string, resourceId: st
   return !o.exists;
 }
 
+export interface PurgeRunOptions {
+  /** Delete the run although it, or a run under it, has not ended. Without it such a purge is refused, nothing deleted. */
+  allowUnfinished?: boolean;
+}
+
 /**
  * Permanently delete a run and every run under it, children first (its sub-agents, its workflows as tools, its
  * background tasks and their continuations, its network steps: the store's tree by `parent_run_id`).
  *
- * THE STORE'S DELETION: "purge a run" (`cancel.purgeRun`) removes each run in its own transaction, its rows, the
- * window rows it executed, its execution record and its `erased` tombstone together — so a crash leaves a run whole,
- * or gone with its tombstone, and a worker still running it reads the tombstone and stops (erasure-fence.ts). A tree
+ * THE STORE'S DELETION: "purge a run" (`cancel.purgeRun`) removes the run and every run under it at ONE moment, each
+ * with its rows, the window rows it executed, its execution record and its `erased` tombstone — so a crash leaves them
+ * all whole, or all gone with their tombstones, and a worker still running it reads the tombstone and stops (erasure-fence.ts). A tree
  * an owner holds (a job, a trigger's fire, a batch item) is refused before anything goes (`RunHeldByOwnerError`).
+ *
+ * AN UNFINISHED TREE is refused too (`PurgeUnfinishedRunError`, naming each such run, its state and its last activity),
+ * unless `allowUnfinished`: a run with no recorded ending, one that waits (an approval, a timer, an event), or one with a
+ * call or a workflow step whose effect a person has yet to tell. Its rows may be the only record of what it did. `unfinishedRuns` reads them.
  *
  * NEIGHBOUR BOUND: a run whose id EXTENDS this one — `conv:msg1` under `conv` — is a
  * different run and is left alone. A journal with no store port is refused (StorePortMissingError).
@@ -130,18 +160,31 @@ export async function purgeRun(
   journalArg: OperatorJournal,
   runId: string,
   seen: Set<string> = new Set(),
-  opts: object = {},
+  opts: PurgeRunOptions = {},
 ): Promise<number> {
   refuseUnknownNames('purgeRun', opts, PURGE_RUN_NAMES, {
     ownershipTrace: 'was removed: a deletion writes no ownership trace any more — whose thread a run was is the store\'s `threads` row, which outlives the run.',
   });
   const journal = operatorJournal(journalArg);
   const s = await deletionStore(journalArg);
-  const steps = await storeTreeSteps(journal, s, runId, seen);
+  const { steps, unfinished } = opts.allowUnfinished === true
+    ? { steps: await storeTreeSteps(journal, s, runId, seen), unfinished: [] }
+    : await purgeStepsOf(journal, s, runId, seen, (root, tree) => refuseHeldTree(s, root, tree));
+  if (unfinished.length) throw new PurgeUnfinishedRunError(runId, unfinished);
   const total = await executePlan({ journal }, steps);
   // The store's rows LAST (they found the runs): the run's tree, and any run its calls named that the store holds as a
   // tree of its own, each run with its `erased` tombstone.
-  return total + (await purgeStoreRuns(s, [runId, ...runIdsOf(steps)]));
+  return total + (await purgeStoreRuns(s, [runId, ...runIdsOf(steps)], opts.allowUnfinished === true));
+}
+
+/**
+ * The runs of `runId`'s tree whose fate is not known, children first: what `purgeRun` refuses to delete without
+ * `allowUnfinished`, a run linked to one of them only by the call that started it included (an older version's). Empty
+ * when every run of it has ended (or there is no such run). Nothing is written.
+ */
+export async function unfinishedRuns(journalArg: OperatorJournal, runId: string): Promise<UnfinishedRun[]> {
+  const s = await scopeOf(journalArg, 'unfinishedRuns');
+  return (await purgeStepsOf(operatorJournal(journalArg), s, runId, new Set())).unfinished;
 }
 
 /**
@@ -294,14 +337,14 @@ export async function purgeResource(
   // ON A STORE this is an ERASURE, never refused by a hold: the runs the listing found go with the ones the store finds
   // (`purgeResourceOnStore`), in the store's erasure batches, which end the owners themselves (each run's `erased`
   // tombstone: a fire or a batch item that holds one is refused at its next attempt; every unfinished job on them, hers
-  // too, is ended `failed` as erased in the batch). "Purge a run" refuses a held run, so it is not used here.
+  // too, is ended `cancelled` as erased in the batch). "Purge a run" refuses a held run, so it is not used here.
   return total + (await purgeResourceOnStore(journal, resourceId, owned, runs.filter((r) => !(r.threadId && owned.has(r.threadId))).map((r) => r.runId)));
 }
 
 /**
  * An ERASURE's runs on a store ("erase a person"'s run step): the journal's remainder of each run and its descendants
  * (children first), then the store's erasure batches (`cancel.eraseRuns`). Never refused by a hold, and the owners are
- * ended by the erasure itself: EVERY unfinished job on the runs, the person's own included, is ended `failed` as erased
+ * ended by the erasure itself: EVERY unfinished job on the runs, the person's own included, is ended `cancelled` as erased
  * in the batch (Q8 with no `subjectId`: `purgeResource` is not followed by the store's erasure of her jobs, and a
  * running job whose run and lease are deleted under it would otherwise stay `running` with nothing to end it); each run
  * goes with its `erased` tombstone, so a fire or a batch item that holds one is refused at its next attempt.
@@ -428,7 +471,7 @@ async function purgeThreadPlan(
   let total = await executePlan(target, [...vectorSteps, ...runSteps, ...fromStore, ...storeSteps]);
   const gone = await s.store.memory.purgeThread({ ...s.at, threadId, allowInFlight: true });
   total += gone.runs.length + Object.values(gone.rows).reduce((a, b) => a + b, 0);
-  return total + (await purgeStoreRuns(s, runIdsOf(runSteps)));
+  return total + (await purgeStoreRuns(s, runIdsOf(runSteps), true)); // the thread's own rule for a run in flight was asked above
 }
 
 /**
@@ -613,9 +656,15 @@ function organizationTarget(storage: Storage, who: string): DeleteTarget {
 }
 
 export interface SweepOptions {
-  /** Runs at least this old (ms) are deleted. Age = the run's LAST entry time (last activity). */
+  /**
+   * Runs at least this old (ms) are deleted. Age: since it ended, for an ended run; since its last activity, for any
+   * other. A run and its delegated descendants are deleted together or not at all, once every one of them is this old.
+   */
   olderThanMs: number;
-  /** Suspended (awaiting-approval) runs are preserved (default true) — pending work isn't silently deleted. */
+  /**
+   * Suspended (awaiting-approval) runs are preserved (default true) — pending work isn't silently deleted. So is a run with a
+   * call or a workflow step whose effect is not known that was canceled, failed or has not ended. A completed one goes by its age.
+   */
   keepSuspended?: boolean;
   /**
    * FAZ-4: even with keepSuspended, a suspended run at least THIS old (ms, by last activity) becomes
@@ -625,6 +674,15 @@ export interface SweepOptions {
    * behavior: suspended runs are never swept.
    */
   suspendedTtlMs?: number;
+  /**
+   * A run that started and has NO RECORDED ENDING (`running`, or an older version's row with no outcome) is kept, however
+   * long it has been idle, and every run of its tree with it (default true). Its worker may have died after an effect
+   * nobody recorded: only a person can say it is abandoned. They are counted and named (`keptUnfinished`,
+   * `unfinishedRuns`): cancel or resume them, or pass false to delete them past the horizon. A run that waits is
+   * `keepSuspended`'s. One a living process still executes is never deleted, whatever is passed, however long its model call or
+   * tool takes: the rule `pendingWork` lists it by.
+   */
+  keepUnfinished?: boolean;
   /**
    * The explicit horizon of TOMBSTONES (ms). Every swept run leaves one, always (run-tombstone.ts): a
    * digest-keyed record that refuses the id (`RunSweptError`) wherever a run is admitted, so work whose
@@ -645,6 +703,25 @@ export interface SweepResult {
   purged: string[];
   /** Number of suspended runs skipped due to keepSuspended. */
   keptSuspended: number;
+  /**
+   * Those runs, each with what it and the delegated runs under it wait for: first of all those with an effect in doubt (a
+   * person has yet to say whether a call or a step of theirs took effect). At most 1,000 are named for each organization;
+   * `moreWaiting` says there are more.
+   */
+  waitingRuns: WaitingRun[];
+  moreWaiting?: true;
+  /** Number of runs past the horizon kept because no ending of theirs is recorded (keepUnfinished). */
+  keptUnfinished: number;
+  /** Those runs. A sweep names at most 1,000 of them for each organization; `moreUnfinished` says there are more. */
+  unfinishedRuns: string[];
+  moreUnfinished?: true;
+  /**
+   * The runs this sweep could not delete, each named by the top of its tree, with how many runs the tree holds and the
+   * error's message. Each tree is kept whole (or, a large one whose last rows were not reached, deleted for every reader: the reason says so) and taken up by the next sweep; the others were swept all the same. At most
+   * 1,000 for each organization; `moreFailed` says there are more. Absent when none.
+   */
+  failedTrees?: SweepFailure[];
+  moreFailed?: true;
   /** Number of runs whose age couldn't be measured (and were thus preserved) due to missing timestamps. */
   keptNoTs: number;
   deletedEntries: number;
@@ -699,7 +776,7 @@ export async function isRealRun(journal: Journal, runId: string): Promise<boolea
 
 /**
  * Retention sweep: permanently deletes runs whose last activity is at least `olderThanMs` old.
- * Safety defaults: suspended runs and runs without a timestamp are NOT deleted.
+ * Safety defaults: suspended runs, runs with no recorded ending (`keepUnfinished`) and runs without a timestamp are NOT deleted.
  *
  * THE STORE'S SWEEP: it picks by the runs' own times (`ended_at`, `last_activity_at`, a birth record's `created_at`),
  * keeps what waits on a person and what an owner holds, and writes each swept run's `swept` tombstone in the run's own
@@ -710,7 +787,7 @@ export async function sweepRuns(journalArg: OperatorJournal, opts: SweepOptions)
   refuseUnknownNames('sweepRuns', opts, SWEEP_RUNS_NAMES);
   assertTombstoneTtl(opts.tombstoneTtlMs);
   const keepSuspended = opts.keepSuspended !== false;
-  let result: SweepResult = { scanned: 0, purged: [], keptSuspended: 0, keptNoTs: 0, deletedEntries: 0 };
+  let result: SweepResult = { scanned: 0, purged: [], keptSuspended: 0, waitingRuns: [], keptUnfinished: 0, unfinishedRuns: [], keptNoTs: 0, deletedEntries: 0 };
   for (const sc of await sweepScopesOf(journalArg)) {
     const view = operatorJournal(sc.view);
     result = addSweep(result, await sweepStoreRuns(view, await scopeOf(sc.view, 'sweepRuns'), opts, keepSuspended), sc.prefix);
@@ -734,13 +811,22 @@ async function sweepScopesOf(journal: OperatorJournal): Promise<Array<{ view: Op
   return [{ view: journal, prefix: '' }, ...orgs.map((o) => ({ view: withOrg(root, o) as OperatorJournal, prefix: orgPrefix(o) }))];
 }
 
+/** The kept runs that wait, named as the root lists them. */
+const waitingAs = (prefix: string, runs: readonly WaitingRun[]): WaitingRun[] => runs.map((w) => ({ runId: prefix + w.runId, waitsFor: [...w.waitsFor] }));
+/** Those with an effect in doubt before the others, across organizations too. */
+const doubtFirst = (runs: readonly WaitingRun[]): WaitingRun[] => [...runs.filter((w) => w.waitsFor.includes('effect')), ...runs.filter((w) => !w.waitsFor.includes('effect'))];
+
 /** One scope's sweep added to the report, its runs named as the root lists them. */
 function addSweep(a: SweepResult, b: SweepResult, prefix: string): SweepResult {
   const ghosts = [...(a.skippedGhosts ?? []), ...(b.skippedGhosts ?? []).map((id) => prefix + id)];
+  const failed = [...(a.failedTrees ?? []), ...(b.failedTrees ?? []).map((f) => ({ ...f, runId: prefix + f.runId }))];
   const fences = (a.fencesSwept ?? 0) + (b.fencesSwept ?? 0);
   const tombs = (a.tombstonesSwept ?? 0) + (b.tombstonesSwept ?? 0);
   return {
     scanned: a.scanned + b.scanned, purged: [...a.purged, ...b.purged.map((id) => prefix + id)], keptSuspended: a.keptSuspended + b.keptSuspended,
+    waitingRuns: doubtFirst([...a.waitingRuns, ...waitingAs(prefix, b.waitingRuns)]), ...(a.moreWaiting || b.moreWaiting ? { moreWaiting: true } : {}),
+    keptUnfinished: a.keptUnfinished + b.keptUnfinished, unfinishedRuns: [...a.unfinishedRuns, ...b.unfinishedRuns.map((id) => prefix + id)], ...(a.moreUnfinished || b.moreUnfinished ? { moreUnfinished: true } : {}),
+    ...(failed.length ? { failedTrees: failed } : {}), ...(a.moreFailed || b.moreFailed ? { moreFailed: true } : {}),
     keptNoTs: a.keptNoTs + b.keptNoTs, deletedEntries: a.deletedEntries + b.deletedEntries, ...(ghosts.length ? { skippedGhosts: ghosts } : {}),
     ...(fences > 0 ? { fencesSwept: fences } : {}), ...(tombs > 0 ? { tombstonesSwept: tombs } : {}),
   };
@@ -751,20 +837,21 @@ async function sweepStoreRuns(journal: Journal & Partial<JournalReader>, s: Stor
   const deletedEntries = 0;
   // The ages on the store's clock, unless the caller names the instant (`now`).
   const r = await s.store.cancel.sweepRuns({
-    ...s.at, ...sweepPick(opts, keepSuspended),
+    ...s.at, ...sweepPick(opts, keepSuspended), living: (runs) => heldByLiving(journal, runs),
     ...(opts.tombstoneTtlMs !== undefined ? { tombstoneTtlMs: opts.tombstoneTtlMs } : {}),
   });
   return {
-    scanned: r.scanned, purged: [...r.purged], keptSuspended: r.keptSuspended, keptNoTs: r.keptNoTs, deletedEntries: deletedEntries + r.purged.length,
+    scanned: r.scanned, purged: [...r.purged], keptSuspended: r.keptSuspended, waitingRuns: waitingAs('', r.waitingRuns), ...(r.moreWaiting ? { moreWaiting: true } : {}), keptUnfinished: r.keptUnfinished, unfinishedRuns: [...r.unfinishedRuns], ...(r.moreUnfinished ? { moreUnfinished: true } : {}), keptNoTs: r.keptNoTs, deletedEntries: deletedEntries + r.purged.length,
+    ...(r.failedTrees?.length ? { failedTrees: [...r.failedTrees] } : {}), ...(r.moreFailed ? { moreFailed: true } : {}),
     ...(r.skippedGhosts?.length ? { skippedGhosts: [...r.skippedGhosts] } : {}),
     ...(r.fencesSwept ? { fencesSwept: r.fencesSwept } : {}), ...(r.tombstonesSwept ? { tombstonesSwept: r.tombstonesSwept } : {}),
   };
 }
 
 /** The store's pick of a retention sweep, as `sweepRuns` and `previewSweepRuns` both ask it (ruling R3: one rule). */
-function sweepPick(opts: Pick<SweepOptions, 'olderThanMs' | 'suspendedTtlMs' | 'now'>, keepSuspended: boolean) {
+function sweepPick(opts: Pick<SweepOptions, 'olderThanMs' | 'suspendedTtlMs' | 'keepUnfinished' | 'now'>, keepSuspended: boolean) {
   return {
-    mode: 'delete' as const, olderThanMs: opts.olderThanMs, keepSuspended,
+    mode: 'delete' as const, olderThanMs: opts.olderThanMs, keepSuspended, keepUnfinished: opts.keepUnfinished !== false,
     ...(opts.now !== undefined ? { now: opts.now } : {}),
     ...(opts.suspendedTtlMs !== undefined ? { suspendedTtlMs: opts.suspendedTtlMs } : {}),
   };
@@ -780,6 +867,13 @@ export interface SweepPreview {
   /** The runs the sweep would delete, children first, in its order. */
   wouldPurge: SweepPreviewRun[];
   keptSuspended: number;
+  /** As the sweep's: the runs it would keep because they wait, and what for. */
+  waitingRuns: WaitingRun[];
+  moreWaiting?: true;
+  /** As the sweep's: the runs it would keep for want of a recorded ending. */
+  keptUnfinished: number;
+  unfinishedRuns: string[];
+  moreUnfinished?: true;
   /** Always 0: every run the store holds carries its times. */
   keptNoTs: number;
   /** Runs no run ever wrote (see `isRealRun`), which the sweep refuses. Absent when empty. */
@@ -794,11 +888,15 @@ export interface SweepPreview {
  */
 export async function previewSweepRuns(journalArg: OperatorJournal, opts: Omit<SweepOptions, 'tombstoneTtlMs'>): Promise<SweepPreview> {
   refuseUnknownNames('previewSweepRuns', opts, PREVIEW_SWEEP_RUNS_NAMES);
-  const out: SweepPreview = { scanned: 0, wouldPurge: [], keptSuspended: 0, keptNoTs: 0 };
+  const out: SweepPreview = { scanned: 0, wouldPurge: [], keptSuspended: 0, waitingRuns: [], keptUnfinished: 0, unfinishedRuns: [], keptNoTs: 0 };
   for (const sc of await sweepScopesOf(journalArg)) {
     const s = await scopeOf(sc.view, 'previewSweepRuns');
-    const r = await s.store.cancel.previewSweep({ ...s.at, ...sweepPick(opts, opts.keepSuspended !== false) });
+    const r = await s.store.cancel.previewSweep({ ...s.at, ...sweepPick(opts, opts.keepSuspended !== false), living: (runs) => heldByLiving(sc.view, runs) });
     out.scanned += r.scanned; out.keptSuspended += r.keptSuspended; out.keptNoTs += r.keptNoTs;
+    out.waitingRuns = doubtFirst([...out.waitingRuns, ...waitingAs(sc.prefix, r.waitingRuns)]);
+    if (r.moreWaiting) out.moreWaiting = true;
+    out.keptUnfinished += r.keptUnfinished; out.unfinishedRuns.push(...r.unfinishedRuns.map((id) => sc.prefix + id));
+    if (r.moreUnfinished) out.moreUnfinished = true;
     out.wouldPurge.push(...r.wouldPurge.map((x) => ({ runId: sc.prefix + x.runId, status: x.status, lastActivity: x.lastActivity })));
     if (r.skippedGhosts?.length) (out.skippedGhosts ??= []).push(...r.skippedGhosts.map((id) => sc.prefix + id));
   }
@@ -974,7 +1072,7 @@ export async function sweepThreads(journal: Journal, opts: ThreadSweepOptions): 
   // nothing (every pick kept) ends the round, so a page of kept threads is not asked again.
   const PAGE = 1000;
   for (;;) {
-    const a = await s.store.memory.sweepThreads({ ...s.at, olderThanMs: opts.olderThanMs, ...(opts.now !== undefined ? { now: opts.now } : {}), limit: PAGE });
+    const a = await s.store.memory.sweepThreads({ ...s.at, living: (runs) => heldByLiving(journal, runs), olderThanMs: opts.olderThanMs, ...(opts.now !== undefined ? { now: opts.now } : {}), limit: PAGE });
     result.scanned += a.scanned;
     result.purged.push(...a.purged);
     for (const t of a.keptInFlight ?? []) kept.add(t);
@@ -1014,8 +1112,17 @@ export interface RetentionSweeperOptions {
 }
 
 export interface RetentionSweepSummary {
-  /** Number of runs deleted via purgeRun this round. */
+  /** Number of runs deleted this round. */
   purgedRuns: number;
+  /** Runs this round kept because they wait, and what for (`SweepResult.waitingRuns`), and whether there are more. */
+  waitingRuns: WaitingRun[];
+  moreWaiting?: true;
+  /** Runs past the horizon this round kept because no ending of theirs is recorded (`SweepResult.unfinishedRuns`), and whether there are more. */
+  unfinishedRuns: string[];
+  moreUnfinished?: true;
+  /** The trees of runs this round could not delete, with their size and the reason (`SweepResult.failedTrees`): the next round tries them again. Absent when none. */
+  failedTrees?: SweepFailure[];
+  moreFailed?: true;
   /** Total number of log entries deleted this round (if logSweep was given). */
   deletedLog: number;
   /** Expired cache entries removed this round (the maintenance pass; the platform's view only, else 0). */
@@ -1063,10 +1170,20 @@ export function createRetentionSweeper(
 
   async function runOnce(): Promise<RetentionSweepSummary> {
     let purgedRuns = 0;
+    let waitingRuns: WaitingRun[] = [];
+    let moreWaiting = false;
+    let unfinishedRuns: string[] = [];
+    let moreUnfinished = false;
+    let failed: Pick<RetentionSweepSummary, 'failedTrees' | 'moreFailed'> = {};
     let deletedLog = 0;
     try {
       const res = await sweepRuns(journal, opts.sweep);
       purgedRuns = res.purged.length;
+      waitingRuns = res.waitingRuns;
+      moreWaiting = res.moreWaiting === true;
+      unfinishedRuns = res.unfinishedRuns;
+      moreUnfinished = res.moreUnfinished === true;
+      failed = { ...(res.failedTrees ? { failedTrees: res.failedTrees } : {}), ...(res.moreFailed ? { moreFailed: true } : {}) };
     } catch (err) {
       opts.onError?.(err);
     }
@@ -1097,7 +1214,7 @@ export function createRetentionSweeper(
         opts.onError?.(err);
       }
     }
-    return { purgedRuns, deletedLog, expiredCache, finishedBatchPurges };
+    return { purgedRuns, waitingRuns, ...(moreWaiting ? { moreWaiting: true } : {}), unfinishedRuns, ...(moreUnfinished ? { moreUnfinished: true } : {}), ...failed, deletedLog, expiredCache, finishedBatchPurges };
   }
 
   const loop = createPollLoop(

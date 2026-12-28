@@ -97,6 +97,8 @@ function endUserOf(options: unknown): string | undefined {
 /** What the remote agent answered, as this tool reports it. */
 export interface A2AResult {
   text: string;
+  /** Why the remote's model stopped, when it says so and it did not end its answer itself: `'length'` is a text cut at its output limit. */
+  finishReason?: string;
   interrupts: unknown;
   /** The deterministic runId the remote ran under — a GNL server answers a retry from its journal under it. */
   runId: string;
@@ -168,10 +170,13 @@ export function createA2ATool(opts: A2AToolOptions): Tool<{ task: string }, A2AR
       // Shape check: 'text' must be a string; in an interrupted run text may be empty but 'interrupts' comes populated.
       if (!json || (typeof json.text !== 'string' && !(Array.isArray(json.interrupts) && json.interrupts.length > 0)))
         throw new Error(`Remote agent '${opts.agentName}' response does not match expected shape (no 'text' field)`);
-      return { text: json.text, interrupts: json.interrupts, runId, remoteAgent: opts.agentName };
+      return { text: json.text, ...cutShort(json.finishReason), interrupts: json.interrupts, runId, remoteAgent: opts.agentName };
     },
   }), { idempotent: true });
 }
+
+/** The finish reason as the calling model is told it: only one that says the answer did not end by itself. */
+const cutShort = (reason: unknown): { finishReason?: string } => (typeof reason === 'string' && reason !== 'stop' ? { finishReason: reason } : {});
 
 type Fetch = typeof fetch;
 
@@ -236,6 +241,7 @@ function a2aCaller(opts: A2AToolOptions, doFetch: Fetch) {
     const data = (r.status?.message?.parts ?? []).find((p: any) => p?.kind === 'data' && Array.isArray(p.data?.interrupts));
     return {
       text: artifactText || (state === 'input-required' ? '' : textOf(r.status?.message?.parts)),
+      ...cutShort(r.metadata?.finishReason),
       interrupts: state === 'input-required' ? (data?.data.interrupts ?? [{ reason: textOf(r.status?.message?.parts) }]) : undefined,
       runId: typeof r.id === 'string' ? r.id : `a2a:${key}`,
       remoteAgent: opts.agentName,

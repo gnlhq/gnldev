@@ -3,6 +3,7 @@ import { useEffect } from 'react';
 import { keepPreviousData, useInfiniteQuery, useQuery, useQueryClient, type InfiniteData, type QueryClient } from '@tanstack/react-query';
 import { config } from './config';
 import { authHeader, getToken } from './auth';
+import type { JobState, RunStatus, TriggerState, WorkflowState } from './states';
 
 // ── Types (structurally compatible with server.ts responses) ────────────────
 /** A long lab call, as it goes: `done` of `total`, the failures so far and the last reason. */
@@ -176,7 +177,7 @@ export interface LabSaveScenarioBody {
 /** POST /lab/saved-scenarios/run — each kept scenario played against the agent as it is now. */
 export interface LabScenarioRuns {
   agent: string; model: string; allPassed: number; inputTokens: number; outputTokens: number; costUsd: number; priced: boolean;
-  scenarios: Array<{ id: string; title: string; passed: number; failed: number; undetermined: number; errored: number; passRate: LabInterval; failures: string[]; pending: Array<{ toolName: string; args: unknown }> }>;
+  scenarios: Array<{ id: string; title: string; passed: number; failed: number; undetermined: number; errored: number; error?: string; passRate: LabInterval; failures: string[]; pending: Array<{ toolName: string; args: unknown }> }>;
 }
 /** A conversation message as the playground sends it (an AI SDK ModelMessage). */
 export interface LabMessage { role: 'user' | 'assistant' | 'tool'; content: unknown }
@@ -193,7 +194,7 @@ export interface LabPlaygroundCall { toolName: string; args: unknown; source: 'a
 export interface LabPlay { text: string; calls: LabPlaygroundCall[]; stopped?: { toolName: string; args: unknown }; messages: LabMessage[]; inputTokens: number; outputTokens: number; costUsd: number; priced: boolean }
 /** How the plays of one definition went. */
 export interface LabPlaygroundMeasure {
-  passed: number; failed: number; undetermined: number; errored: number; passRate: LabInterval;
+  passed: number; failed: number; undetermined: number; errored: number; error?: string; passRate: LabInterval;
   paths: Array<{ calls: LabTracedCall[]; text: string; count: number; passed: number; failures?: string[] }>;
   pending: Array<{ toolName: string; args: unknown }>;
 }
@@ -468,7 +469,8 @@ export function shouldForceReauth(input: { err: unknown; authRequired: boolean; 
 export function queryRetry(failureCount: number, error: unknown): boolean {
   return !isAuthError(error) && failureCount < 1;
 }
-export interface JobStatus { id: string; type: string; status: string; attempts: number; }
+/** `status` is the queue's own (`JobState`); a newer server's word is shown as it came. */
+export interface JobStatus { id: string; type: string; status: JobState | (string & {}); attempts: number; }
 /**
  * One quarantined event delivery (GET /dead-events) — the shape @gnldev/events' `listDeadEvents`
  * returns. Addressed by the triple `(topic, consumer, id)`, never by `id` alone: a topic fans out, so
@@ -522,13 +524,14 @@ export interface SchedulerTrigger {
   attempts: number;
   maxAttempts: number;
   fireCount: number;
-  status: 'pending' | 'done' | 'failed' | 'paused';
+  status: Exclude<TriggerState, 'removed'>;
   misfire: 'latest' | 'earliest' | 'none' | 'catchup';
   /** The IANA zone a cron is read in; absent = UTC. */
   tz?: string;
   /**
    * The failed workflow's own error text — withheld without `payloads:read`, because the workflow
-   * ran on `input` and its message can quote it (same reasoning as `DeadEvent.error`).
+   * ran on `input` and its message can quote it (same reasoning as `DeadEvent.error`). A `canceled`
+   * trigger's is the store's own text (its run was canceled) and is always given.
    */
   lastError?: string;
   /** This trigger failed with text the caller may not read. Never set together with `lastError`. */
@@ -537,13 +540,19 @@ export interface SchedulerTrigger {
 }
 export interface VectorMatch { id: string; text: string; score: number; metadata?: Record<string, unknown>; }
 export interface DatasetMeta { id: string; cases: number; description?: string; }
-export interface EvalDatasetResult { datasetId: string; cases: { caseId: string; output: string; scores: Record<string, { score: number; reason?: string }> }[]; aggregate: Record<string, number>; }
+export interface EvalCaseResult { caseId: string; output: string; scores: Record<string, { score: number; reason?: string }>; /** The case did not finish. */ error?: string }
+/** `cases` keeps each case's place: `null` is one a suite stopped early never ran. */
+export interface EvalDatasetResult { datasetId: string; cases: (EvalCaseResult | null)[]; aggregate: Record<string, number>; }
 // threadId is optional: only present on runs tied to a thread (backend ready — server /runs).
 // `workKey` is the caller's own name for the unit of work, read off the run's `:input` by the
 // journal's own listRuns (RunSummary.workKey — package #2). Optional the same way `agent` is: absent
 // on every run started before the field existed and on every caller that never declared one. A
 // LABEL, never an address — every api.* call below still addresses a run by `runId`.
-export interface RunSummary { runId: string; status: 'completed' | 'suspended' | 'failed' | 'running' | 'canceled' | 'pending'; modelSteps: number; toolCalls: number; threadId?: string; agent?: string; workKey?: string; }
+export interface RunSummary {
+  runId: string; status: RunStatus; modelSteps: number; toolCalls: number; threadId?: string; agent?: string; workKey?: string; parentRunId?: string;
+  /** How many of the runs it delegated still wait; absent when none does. The status is the run's own: one that ended reads its ending. */
+  waitingChildren?: number;
+}
 /**
  * S4 pagination envelope: GET /runs?limit=&cursor= (newest first).
  *
@@ -562,8 +571,8 @@ export interface RunSummary { runId: string; status: 'completed' | 'suspended' |
 export interface RunsPage { items: RunSummary[]; nextCursor?: string; total?: number; }
 /** API-09: optional GET /runs filters (status/agent pushed down server-side; q = runId substring). */
 export interface RunsFilter { status?: RunSummary['status']; agent?: string; q?: string; }
-/** POST /retention/sweep response (purged is truncated to the first 100 runIds). */
-export interface SweepResult { ok: boolean; scanned: number; purged: string[]; keptSuspended: number; keptNoTs: number; deletedEntries: number; }
+/** POST /retention/sweep response (purged, waitingRuns and unfinishedRuns are truncated to the first 100). */
+export interface SweepResult { /** Runs it could not delete, with the runs under each and the reason; the next sweep tries again. */ failedTrees?: { runId: string; runs: number; reason: string }[]; ok: boolean; scanned: number; purged: string[]; keptSuspended: number; waitingRuns?: { runId: string; waitsFor: string[] }[]; keptUnfinished?: number; unfinishedRuns?: string[]; keptNoTs: number; deletedEntries: number; }
 export interface JournalEntry { key: string; runId: string; kind: 'model' | 'tool'; value: unknown; seq: number; ts?: number; }
 export interface RunState { step: number; messages: any[]; pending: { toolCallId: string; toolName: string }[]; }
 export interface DiffResult { step: number; added: any[]; pendingBefore: any[]; pendingAfter: any[]; }
@@ -681,7 +690,9 @@ export interface ThreadRecord { id: string; resourceId?: string; title?: string;
 export interface A2AEdge { parentRunId: string; remoteAgent: string; remoteRunId?: string; status?: string; }
 export interface McpServerInfo { id: string; name?: string; tools: { name: string; description?: string; inputSchema?: unknown }[]; error?: string; }
 export interface WorkflowRunResult { ok?: boolean; runId: string; output?: unknown; suspended?: boolean; paused?: boolean; canceled?: boolean; dryRun?: boolean; stepId?: string; reason?: unknown; steps: { id: string; kind: string; output: unknown }[]; }
-export interface WorkflowRunSummary { runId: string; startedAt?: number; steps: number; status: 'completed' | 'suspended'; suspended: boolean; }
+export interface WorkflowRunSummary { runId: string; startedAt?: number; steps: number; status: WorkflowRunStatusName; suspended: boolean; }
+/** A workflow run's status on the store (@gnldev/durable `WORKFLOW_RUN_STATUSES`); a run that executes has none. */
+export type WorkflowRunStatusName = WorkflowState;
 /**
  * D3-A: one record from the `wfrun:` run REGISTRY (GET /workflows/runs — P0.4), covering code AND
  * managed workflows in one scan. The registry key is only `wfrun:<runId>` — historically the record
@@ -694,7 +705,7 @@ export interface WorkflowRunSummary { runId: string; startedAt?: number; steps: 
  */
 export interface WorkflowRunRegistryItem {
   runId: string;
-  status: 'suspended' | 'completed' | 'canceled';
+  status: WorkflowRunStatusName;
   /** FLOW-08: the workflow this run belongs to, when the server recorded it (optional — absent on
    *  Older records). When present, this is authoritative (not a guess).
    *  Package #4 widened where it comes from: the server now also reads it out of the run's `:input`
@@ -716,13 +727,33 @@ export interface WorkflowRunRegistryItem {
 /** API-03: paged envelope for GET /workflows/runs?limit= (same shape as RunsPage, minus `total` — the
  *  registry doesn't have a cheap filtered-count aggregate, see server.ts's route JSDoc). */
 export interface WorkflowRunRegistryPage { items: WorkflowRunRegistryItem[]; nextCursor?: string; }
-export interface WorkflowRunState { runId: string; steps: { stepId: string; output: unknown }[]; suspended: boolean; suspend?: unknown; }
+export interface WorkflowRunState {
+  runId: string; steps: { stepId: string; output: unknown }[]; suspended: boolean; suspend?: unknown;
+  /** How the run ended, or where it stands (`running` while it executes). Absent for a run the store has no status of, and from an older server. */
+  status?: WorkflowRunStatusName | RunStatus;
+  /** The step it waits at, or would have run next. */
+  stepId?: string;
+  /** A canceled run's recorded reason. */
+  reason?: unknown;
+  /** What a failed run failed with. */
+  error?: string;
+  /** A failed run that left something open (a run it delegated that waits or works, a step in doubt): a cancel of it is accepted. */
+  leftOpen?: boolean;
+  /** Its steps whose effect nobody can tell. */
+  inDoubt?: StepInDoubt[];
+}
+/** A workflow's side-effect step that threw or was cut off, with no output and no answer (GET /steps-in-doubt). */
+export interface StepInDoubt {
+  runId: string; workflow?: string; runStatus: RunStatus; stepKey: string; step: string; status: 'running' | 'failed'; attempts: number; idempotencyKey: string; since: number; message?: string;
+}
 export type WfStreamEvent =
   | { type: 'start'; data: { runId: string } }
   | { type: 'step'; data: { stepId: string; output: unknown; ts: number } }
   | { type: 'suspended'; data: WorkflowRunResult }
+  | { type: 'paused'; data: WorkflowRunResult }
+  | { type: 'canceled'; data: WorkflowRunResult }
   | { type: 'done'; data: WorkflowRunResult }
-  | { type: 'error'; data: { error: string } };
+  | { type: 'error'; data: { error: string; code?: string } };
 export interface ToolExecResult { ok?: boolean; result?: unknown; error?: string; blocked?: 'deny' | 'approval'; runId?: string; }
 export interface RunResult { ok?: boolean; runId?: string; text?: string; interrupts?: Interrupt[]; error?: string; }
 export interface Interrupt { toolCallId: string; toolName: string; args?: unknown; reason?: string; }
@@ -754,7 +785,7 @@ export interface SemanticGuardSummary {
   /** precision@suspend: her semantik askının insan sonucu (denied = gerçek mükerrer yakalandı,
    *  approved = "yine de koş" ≈ yanlış alarm payı üst sınırı). rate = denied/(denied+approved),
    *  karar yokken null. Eski sunucuda alan hiç yok (additive). */
-  precision?: { approved: number; denied: number; pending: number; rate: number | null };
+  precision?: { approved: number; denied: number; pending: number; /** Ended with an answer no person gave; absent from an older server. */ notDecided?: number; rate: number | null };
   /** FAZ-7: which rung asked — deterministic identity, the rule ladder, or the judge. Absent on an
    *  older server (additive), so the card hides rather than showing three zeros. */
   byOrigin?: { identity: number; rule: number; judge: number };
@@ -920,9 +951,9 @@ const patch = <T>(p: string, body: unknown) => http<T>(p, { method: 'PATCH', bod
  *  union return) so a call site that passes a definite `limit` gets a definite `WorkflowRunRegistryPage`
  *  back — no `Array.isArray` narrowing needed there, and react-query's `useQuery` overload resolution
  *  (which chokes on a bare union queryFn return type) keeps working for useWorkflowRunsRegistry below. */
-function workflowRunsRegistry(status?: 'suspended' | 'completed' | 'canceled'): Promise<WorkflowRunRegistryItem[]>;
-function workflowRunsRegistry(status: 'suspended' | 'completed' | 'canceled' | undefined, limit: number): Promise<WorkflowRunRegistryPage>;
-function workflowRunsRegistry(status?: 'suspended' | 'completed' | 'canceled', limit?: number): Promise<WorkflowRunRegistryItem[] | WorkflowRunRegistryPage> {
+function workflowRunsRegistry(status?: WorkflowRunStatusName): Promise<WorkflowRunRegistryItem[]>;
+function workflowRunsRegistry(status: WorkflowRunStatusName | undefined, limit: number): Promise<WorkflowRunRegistryPage>;
+function workflowRunsRegistry(status?: WorkflowRunStatusName, limit?: number): Promise<WorkflowRunRegistryItem[] | WorkflowRunRegistryPage> {
   const params = new URLSearchParams();
   if (status) params.set('status', status);
   if (limit != null) params.set('limit', String(limit));
@@ -949,8 +980,8 @@ export const api = {
     if (filters?.q) params.set('q', filters.q);
     return get<RunsPage>(`/runs?${params.toString()}`);
   },
-  /** GDPR purge: permanently deletes ALL journal entries for the run (operator; caps.purge). */
-  purgeRun: (id: string) => del<{ ok: boolean; deleted: number }>(`/runs/${encodeURIComponent(id)}`),
+  /** GDPR purge: permanently deletes ALL journal entries for the run (operator; caps.purge). A run that has not ended is refused (409 `run_not_ended`, its `runs`) without `allowUnfinished`. */
+  purgeRun: (id: string, allowUnfinished = false) => del<{ ok: boolean; deleted: number }>(`/runs/${encodeURIComponent(id)}${allowUnfinished ? '?allowUnfinished=true' : ''}`),
   /** TTL sweep: purges runs older than olderThanMs (suspended ones are kept by default). */
   retentionSweep: (body: { olderThanMs: number; keepSuspended?: boolean }) =>
     post<SweepResult>('/retention/sweep', body),
@@ -1081,10 +1112,15 @@ export const api = {
     get<WorkflowRunSummary[]>(`/workflows/${encodeURIComponent(name)}/runs${limit ? `?limit=${limit}` : ''}`),
   workflowRunsRegistry,
   /** D3-A: durably cancels a workflow run (studio's counterpart of @gnldev/server's P0.4 cancel). */
+  /** Workflow steps whose effect nobody can tell, of every run or of one. */
+  stepsInDoubt: (runId?: string) => get<{ items?: StepInDoubt[] }>(`/steps-in-doubt${runId !== undefined ? `?runId=${encodeURIComponent(runId)}` : ''}`).then((r) => ({ items: r?.items ?? [] })),
+  /** A person's answer: it happened, with what the step returned, or it did not (`confirmed`: the warning was read). */
+  answerStepInDoubt: (body: { runId: string; stepKey: string } & ({ happened: true; output: unknown } | { happened: false; confirmed: true })) =>
+    post<{ ok: boolean; runStatus: RunStatus }>('/steps-in-doubt/answer', body),
   cancelWorkflowRun: (runId: string) =>
     post<{ ok: boolean; cancelled: boolean; note?: string }>(`/workflows/runs/${encodeURIComponent(runId)}/cancel`, {}),
   /** D3-A: durable-flag-only agent run cancel (stops at the run's next fresh model step, cross-worker). */
-  cancelRun: (id: string) => post<{ ok: boolean; durable: boolean }>(`/runs/${encodeURIComponent(id)}/cancel`, {}),
+  cancelRun: (id: string) => post<{ ok: boolean; durable: boolean; ended?: 'completed' | 'failed' }>(`/runs/${encodeURIComponent(id)}/cancel`, {}),
   workflowDef: (name: string) => get<WorkflowDef>(`/workflows/${encodeURIComponent(name)}/def`),
   forkWorkflowRun: (name: string, runId: string, upto: number) =>
     post<{ ok: boolean; newRunId: string; copied: number; keptSteps: string[] }>(
@@ -1440,6 +1476,11 @@ export const useOptimizerDiagnosis = (agent: string | undefined) =>
 export const useSchedulerTriggers = () => usePolled('scheduler', ['scheduler-triggers'], api.schedulerTriggers, 5000);
 // Governance: approvals inbox refreshes every 5s, organization counters every 10s; audit is keyed by filters.
 export const useApprovals = () => usePolled('approvals', ['approvals'], api.approvals, 5000);
+/** Beside the approvals and in the workflows' inbox, wherever a cancel of a workflow run may be given; an older server has no such route and the pages show none. */
+export const useStepsInDoubt = () => {
+  const caps = useCapabilities();
+  return useQuery({ queryKey: ['steps-in-doubt'], queryFn: () => api.stepsInDoubt(), refetchInterval: 5000, enabled: caps.data?.approvals === true || caps.data?.workflowRunCancel === true, retry: false });
+};
 /** FAZ-8: semantic-guard telemetry — not capability-gated; on an OLDER server the request 404s and the card stays HIDDEN (data undefined), it does not show zeros. */
 export const useSemanticGuard = () => useQuery({ queryKey: ['semantic-guard'], queryFn: api.semanticGuard, refetchInterval: 10000, retry: false });
 export const useAudit = (filters?: AuditFilters) =>
@@ -1461,7 +1502,7 @@ export const useWorkflowRuns = (name: string | null, limit?: number) =>
 // defaults to 50 (an inbox, not a browsable list — see server.ts's route JSDoc for why no "load more"
 // was added) and is part of the query key so a caller that asks for a different window gets its own
 // cache entry instead of silently mixing pages.
-export const useWorkflowRunsRegistry = (status?: 'suspended' | 'completed' | 'canceled', limit = 50) =>
+export const useWorkflowRunsRegistry = (status?: WorkflowRunStatusName, limit = 50) =>
   useQuery({ queryKey: ['wf-runs-registry', status, limit], queryFn: () => api.workflowRunsRegistry(status, limit), refetchInterval: 15000 });
 
 /**

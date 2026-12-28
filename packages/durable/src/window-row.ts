@@ -7,6 +7,7 @@ import type { Caller } from './run-identity.js';
 import type { ToolJournalRecord } from './journal.js';
 import { displayMillis } from './store/time.js';
 import type { WindowKey, WindowOwner, WindowRow, WindowScope, WindowSeen, WindowTriple } from './store/tool-calls/window-types.js';
+import { callStateOf } from './store/tool-calls/window-rules.js';
 
 /** A window's key: the request's root run, the thread, or the organization's cross-run window. */
 export function windowKeyOf(window: 'run' | 'thread' | 'cross-run', scope: { requestRootId: string; threadId?: string }, toolName: string, digest: string): WindowKey {
@@ -87,7 +88,7 @@ export function recordOfWindow(row: WindowRow | undefined): ToolJournalRecord | 
     case 'denied':
     case 'reflected':
     case 'refused':
-      return { status: row.state, output: row.result, ...(row.argsHash !== null && row.state !== 'denied' ? { argsHash: row.argsHash } : {}), ...common, ...lists } as ToolJournalRecord;
+      return { status: callStateOf(row.state, row.result), output: row.result, ...(row.argsHash !== null && row.state !== 'denied' ? { argsHash: row.argsHash } : {}), ...common, ...lists } as ToolJournalRecord;
   }
 }
 

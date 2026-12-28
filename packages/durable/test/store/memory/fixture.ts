@@ -65,11 +65,11 @@ export async function threadClaim(s: Store, orgId: string, threadId: string, kin
   const e = sql(s);
   const hash = Buffer.alloc(32, kind.length);
   if (!e) {
-    await mongo(s).coll('call_claims').insertOne({ org_id: orgId, kind, scope_kind: 'thread', scope_id: threadId, tool_name: tool, key_hash: hash, state: 'succeeded', at: new Date(), committed: true, nudged: false, not_started: false, windowed_call: true, digest_alg: 'sha256', owner_kind: 'user', subject_id: 'ann', rev: mongoLong('rev', 1) });
+    await mongo(s).coll('call_claims').insertOne({ org_id: orgId, kind, scope_kind: 'thread', scope_id: threadId, tool_name: tool, key_hash: hash, state: 'succeeded', at: new Date(), committed: true, nudged: false, not_started: false, windowed_call: true, digest_alg: 'hmac-sha256', owner_kind: 'user', subject_id: 'ann', rev: mongoLong('rev', 1) });
     return;
   }
   const d = e.dialect;
-  await e.query(`INSERT INTO ${d.table('call_claims')} (org_id, ${d.id('kind')}, scope_kind, scope_id, tool_name, key_hash, state, at, committed, nudged, not_started, windowed_call, digest_alg, owner_kind, subject_id, rev) VALUES ($1, $2, 'thread', $3, $4, $5, 'succeeded', ${d.storeNow}, ${d.boolParam('$6')}, ${d.boolParam('$7')}, ${d.boolParam('$7')}, ${d.boolParam('$6')}, 'sha256', 'user', 'ann', 1)`,
+  await e.query(`INSERT INTO ${d.table('call_claims')} (org_id, ${d.id('kind')}, scope_kind, scope_id, tool_name, key_hash, state, at, committed, nudged, not_started, windowed_call, digest_alg, owner_kind, subject_id, rev) VALUES ($1, $2, 'thread', $3, $4, $5, 'succeeded', ${d.storeNow}, ${d.boolParam('$6')}, ${d.boolParam('$7')}, ${d.boolParam('$7')}, ${d.boolParam('$6')}, 'hmac-sha256', 'user', 'ann', 1)`,
     [orgId, kind, threadId, tool, d.bindBytes(hash), d.bindBool(true), d.bindBool(false)]);
 }
 

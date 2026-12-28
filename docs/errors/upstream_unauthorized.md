@@ -8,6 +8,9 @@ The model provider refused the framework's credential: a 401 or 403 from the pro
 API key that the AI SDK reported before any call went out (`AI_LoadAPIKeyError`). When the provider
 gave a status, it rides along as `upstreamStatus`.
 
+A provider often quotes the key it refused. The key is not passed on: in `error`, `upstreamBody`, the
+stream events and the run's record it reads `[redacted]`; the rest of the message stays.
+
 `upstream_unauthorized` is about the OPERATOR's key. It says nothing about the caller's own
 credential — a request that failed this way had already passed the deployment's auth gate.
 

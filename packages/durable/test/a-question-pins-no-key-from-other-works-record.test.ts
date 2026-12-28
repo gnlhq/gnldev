@@ -42,7 +42,9 @@ async function world(c: Case): Promise<Seen> {
   if (a.signal !== 'SIGKILL') setup.push('A did not die before its effect');
   await withStorage(db, async (st) => { await cancelAgentRun(st.runs as any, 'run-a', { reason: 'operator' }); });
   await sleep(TTL + 1500);
-  const swept: any = await withStorage(db, async (st) => sweepRuns(st.runs as any, { olderThanMs: 0, now: Date.now() + 1000 } as any));
+  // A run whose effect's fate is unknown is kept by retention unless `keepSuspended: false` says it may go (a canceled one included).
+  // Retention, not `purgeRun`: a purge leaves an `erased` tombstone and its id is never born again; a sweep leaves a `swept` one.
+  const swept: any = await withStorage(db, async (st) => sweepRuns(st.runs as any, { olderThanMs: 0, keepSuspended: false, now: Date.now() + 1000 } as any));
   if (!(swept?.purged ?? []).includes('run-a')) setup.push(`retention did not sweep A: ${textOf(swept)}`);
   if (c === 'reused-other-work') {
     // S0 ruling (K-7a): a swept id is re-born only by a deliberate re-run.

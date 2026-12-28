@@ -1,6 +1,8 @@
 // The workflow domain's rules, the same on every store (plan A6): the stored step key, the owner of a key among the
 // top-level steps (today's ONE rule, `stepOwnerOf`, `workflow.ts:1397-1407`), the status values and the void record.
 
+import type { FailedStep } from '../steps/types.js';
+
 /** THE STEP KEY of a workflow step: `wf:<keyPrefix><step id>` (`wf` on THE STEP KEY's closed list). */
 export const WF = 'wf:';
 
@@ -22,12 +24,26 @@ export function stepOwnerOf(rest: string, stepIds: ReadonlySet<string>): string 
   return undefined;
 }
 
-/** The four stored values of `wf_status` (`paused` is a result, never stored). */
-export const WF_STATUSES: ReadonlySet<string> = new Set(['suspended', 'completed', 'canceled', 'forked']);
+/**
+ * The statuses a workflow run can have on the store (`runs.wf_status`): what its status reads answer and what every list
+ * filters by. A run that executes has none; its own row says `running`.
+ */
+export const WORKFLOW_RUN_STATUSES = ['suspended', 'paused', 'completed', 'failed', 'canceled', 'forked'] as const;
+export type WfStatus = (typeof WORKFLOW_RUN_STATUSES)[number];
+export const WF_STATUSES: ReadonlySet<string> = new Set(WORKFLOW_RUN_STATUSES);
 
-/** The status write's columns (row "a workflow's status", TODAY'S FIVE WRITES). */
+/** A failed run's `outcome_error` as the status reads it. */
+export interface OutcomeErrorRecord { readonly error?: unknown; readonly errorName?: unknown; readonly failedSteps?: readonly FailedStep[] }
+
+/** The status's failure fields. */
+export function failureOf(x: OutcomeErrorRecord | null | undefined): { error?: { name?: string; message: string }; failedSteps?: readonly FailedStep[] } {
+  if (typeof x?.error !== 'string') return {};
+  return { error: { ...(typeof x.errorName === 'string' ? { name: x.errorName } : {}), message: x.error }, ...(Array.isArray(x.failedSteps) ? { failedSteps: x.failedSteps } : {}) };
+}
+
+/** The status write's columns (row "a workflow's status"). `failed` is written with the run's ending (steps' `failRun`), not here. */
 export interface StatusWrite {
-  readonly status: 'suspended' | 'completed' | 'canceled' | 'forked';
+  readonly status: 'suspended' | 'paused' | 'completed' | 'canceled' | 'forked';
   /** `wf_step_id`: a value, NULL, or left as it is (`keep`). */
   readonly stepId: string | null | 'keep';
   /** `suspend_seq = :seen + 1` (a suspend). */

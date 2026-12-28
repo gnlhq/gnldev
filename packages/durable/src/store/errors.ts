@@ -37,6 +37,40 @@ export class StoreFormatError extends Error {
   }
 }
 
+/**
+ * A bundled store opened on a database that holds 0.18's tables (PL65l; CHANGELOG A11): refused before any table
+ * is created, so the new tables never share a database with 0.18's (2.1 rule 4).
+ */
+export class StoreUpgradeRequiredError extends Error {
+  override readonly name = 'StoreUpgradeRequiredError';
+  /**
+   * `unfinished`: the tables are the renamed 0.18 tables of an upgrade that has not finished (a `gnl upgrade` stopped
+   * or killed after its rename): the store is not served until the upgrade has moved every record, as a 0.18 store is not.
+   * `other`: the store records this version's format, and holds 0.18's tables all the same:
+   *  - `written-after`: a 0.18 process that still ran wrote rows into tables of its own under these names; `gnl upgrade`
+   *    sets those tables aside, every row kept;
+   *  - `replaced`: 0.18's tables stand where the core tables of this store were, which no 0.18 process can do (they are
+   *    always there): a 0.18 backup was restored over it. No upgrade can tell which rows are current.
+   */
+  constructor(readonly store: string, readonly tables: readonly string[], readonly unfinished = false, readonly other?: 'written-after' | 'replaced') {
+    super(other === 'replaced'
+      ? `@gnldev/durable: this ${store} database records a store of this version, but tables of @gnldev/durable 0.18 stand in place of its own (${tables.join(', ')}): `
+        + 'most likely a 0.18 backup was restored over it. Which rows are current cannot be told, so nothing was created or changed, and `gnl upgrade` refuses this database too. '
+        + 'To use the 0.18 backup, restore it into an empty database and run `gnl upgrade` there; to use the store of this version, restore a backup of it.'
+      : other === 'written-after'
+      ? `@gnldev/durable: this ${store} database holds a store of this version, and a process of @gnldev/durable 0.18 that still ran wrote rows into `
+        + `tables of its own in it (${tables.join(', ')}). This version does not read them, and its own tables take their names. Nothing was created or changed. `
+        + 'Stop every 0.18 process, then run `gnl upgrade` (it sets those tables aside under gnl_kept018_ names, every row kept), then start this process again.'
+      : unfinished
+      ? `@gnldev/durable: this ${store} database holds a store whose upgrade from @gnldev/durable 0.18 has not finished`
+        + `${tables.length ? ` (its renamed 0.18 tables are still there: ${tables.join(', ')})` : ''}, so some 0.18 records may not be in the new tables yet. `
+        + 'Nothing was created or changed. Run `gnl upgrade` again (it resumes where it stopped), then start this process again.'
+      : `@gnldev/durable: this ${store} database holds tables of @gnldev/durable 0.18 (${tables.join(', ')}), which this version neither reads `
+        + 'nor writes, and its own tables take their names. Nothing was created or changed. Run `gnl upgrade` once (it moves the 0.18 records into '
+        + 'the new tables), then start this process again.');
+  }
+}
+
 /** A value the gate refuses before it reaches any store (the same refusal on every store). */
 export class StoreValueError extends Error {
   override readonly name = 'StoreValueError';
@@ -205,9 +239,8 @@ export class ThreadNotLiveError extends Error {
 
 /**
  * "purge a run" REFUSED because a run it would delete is held by an owner (`runs.held_by_owner`, §7 "purge a run",
- * package 2 round 6, D2): a queue job, a trigger's fire or a batch item still owns it. `left` names the runs not
- * deleted; the runs deleted before the stop stay deleted, and the same call again finishes once the owner ends
- * (PARTIAL and RESUMABLE, QA10). The exit is one line: cancel the job, remove the trigger or `purgeBatch` the batch,
+ * package 2 round 6, D2): a queue job, a trigger's fire or a batch item still owns it. Nothing was deleted: `left` names
+ * the run and every run under it, and the same call again deletes them once the owner ends. The exit is one line: cancel the job, remove the trigger or `purgeBatch` the batch,
  * then purge. The name is the writer's choice the design leaves open.
  */
 export class RunHeldByOwnerError extends Error {
@@ -216,6 +249,40 @@ export class RunHeldByOwnerError extends Error {
     const list = held.map((h) => `'${h.runId}' (${h.owner})`).join(', ');
     super(`@gnldev/durable: purgeRun('${runId}') is refused: ${list} ${held.length === 1 ? 'is' : 'are'} held by an owner that has not ended. `
       + `Cancel the job, remove the trigger or purgeBatch the batch, then purge again. Runs not deleted: ${left.map((r) => `'${r}'`).join(', ')}.`);
+  }
+}
+
+/** One run a purge is refused for, as `UnfinishedRun` (cancel/types.ts) reads it. */
+interface Unfinished { readonly runId: string; readonly state: string; readonly lastActivity: number; readonly unknownEffects: number; readonly workflow?: true }
+
+const ENDED: ReadonlySet<string> = new Set(['completed', 'failed', 'canceled']);
+
+/** How an unfinished run reads to a person: its state, its last activity, and its calls (a workflow's steps) whose effect nobody has told. */
+export function describeUnfinished(r: Unfinished): string {
+  const n = r.unknownEffects;
+  return `${r.state === 'unrecorded' ? 'started, no outcome recorded' : r.state}, last activity ${new Date(r.lastActivity).toISOString()}`
+    + (n > 0 ? `; ${n} ${effectsOf([r], n > 1)} whose effect is not known` : '');
+}
+
+/** What holds the unknown effects of these runs: calls, steps (a workflow's), or both. */
+function effectsOf(runs: readonly Unfinished[], many: boolean): string {
+  const s = many ? 's' : '';
+  const steps = runs.some((r) => r.workflow);
+  return !steps ? `call${s}` : runs.every((r) => r.workflow) ? `step${s}` : `call${s} or step${s}`;
+}
+
+/**
+ * "purge a run" over a tree with an UNFINISHED run (no recorded ending, waiting, or a call or a step whose effect a person has yet to
+ * tell), without the caller's `allowUnfinished`: refused, nothing deleted. `unfinished` names each of them.
+ */
+export class PurgeUnfinishedRunError extends Error {
+  override readonly name = 'PurgeUnfinishedRunError';
+  constructor(readonly runId: string, readonly unfinished: readonly Unfinished[]) {
+    // Every one of them has ended: what is not known is what a call or a step of theirs did.
+    const ended = unfinished.every((r) => ENDED.has(r.state));
+    super(`@gnldev/durable: purgeRun('${runId}') deleted nothing: ${unfinished.length === 1 ? (ended ? `a run has a ${effectsOf(unfinished, false)} whose effect is not known` : 'a run has not ended') : `${unfinished.length} runs have ${ended ? `${effectsOf(unfinished, true)} whose effect is not known` : 'not ended'}`}: `
+      + `${unfinished.map((r) => `'${r.runId}' (${describeUnfinished(r)})`).join(', ')}. `
+      + `${ended ? 'Its rows are what is left to find out by.' : 'Cancel it, or answer what it waits for, then purge again;'} ${ended ? 'Pass' : 'pass'} { allowUnfinished: true } to delete it as it is.`);
   }
 }
 
@@ -296,4 +363,12 @@ export class StoreKeyUnknownError extends Error {
  */
 export function unlessPortMissing<T>(fallback: T): (e: unknown) => T {
   return (e) => { if (e instanceof StorePortMissingError) throw e; return fallback; };
+}
+
+/** A workflow run's row names another call that executes it (`RunCall`): whether that call lives is its reader's to ask. Never leaves the engine. */
+export class RunHeldError extends Error {
+  override readonly name = 'RunHeldError';
+  constructor(readonly runId: string, readonly holder: { readonly processId?: string; readonly holdId: string }) {
+    super(`@gnldev/durable: run '${runId}' is executed by another call`);
+  }
 }

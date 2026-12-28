@@ -84,7 +84,7 @@ describe('studio: P0.4 workflow resume + canceled (managed workflow, real engine
     expect(suspendedAfter.find((r: any) => r.runId === 'm-1')).toBeUndefined();
   });
 
-  it('a canceled run is reported by run() and reflected in GET /workflows/runs', async () => {
+  it('a canceled run called again is refused, 409 run_canceled, and reflected in GET /workflows/runs', async () => {
     const journal = new InMemoryJournal();
     const app = makeApp(journal);
     await post(app, '/workflows/approvewf/run', { input: 'hi', runId: 'm-2' }); // suspend
@@ -93,12 +93,29 @@ describe('studio: P0.4 workflow resume + canceled (managed workflow, real engine
     // is no longer written — CHANGELOG: no journal can be read or written by key, K34).
     expect(await cancelWorkflowRun(journal as never, 'm-2')).toBe(true);
 
-    const r2 = await (await post(app, '/workflows/approvewf/run', { input: 'hi', runId: 'm-2', resume: { approval: { ok: true } } })).json();
-    expect(r2.canceled).toBe(true);
-    expect(r2.suspended).toBe(false);
+    const r2 = await post(app, '/workflows/approvewf/run', { input: 'hi', runId: 'm-2', resume: { approval: { ok: true } } });
+    expect(r2.status).toBe(409);
+    expect(await r2.json()).toMatchObject({ code: 'run_canceled' });
 
     const canceledList = await (await call(app, '/workflows/runs?status=canceled')).json();
     expect(canceledList.map((r: any) => r.runId)).toContain('m-2');
+  });
+
+  it('failed and paused runs are listed under their own status and under no other; a cancel of a failed one says it had failed', async () => {
+    const journal = new InMemoryJournal();
+    const app = makeApp(journal);
+    const declines = workflow<string>().then(waitForResume<{ ok: boolean }>('approval')).then(step('charge', async () => { throw new Error('declined'); }));
+    await declines.runResumable('hi', { runId: 'f-1', journal: journal as never });
+    await expect(declines.runResumable('hi', { runId: 'f-1', journal: journal as never }, { resume: { approval: { ok: true } } })).rejects.toThrow('declined');
+    await workflow<string>().then(step('a', async () => 1)).then(step('b', async () => 2)).runResumable('hi', { runId: 'p-1', journal: journal as never }, { maxSteps: 1 });
+    const listed = async (status: string) => ((await (await call(app, `/workflows/runs?status=${status}`)).json()) as Array<{ runId: string }>).map((r) => r.runId);
+    expect(await listed('failed')).toEqual(['f-1']);
+    expect(await listed('paused')).toEqual(['p-1']);
+    for (const s of ['suspended', 'completed', 'canceled', 'forked']) expect(await listed(s), s).toEqual([]);
+    const canceled = await post(app, '/workflows/runs/f-1/cancel', {});
+    expect(canceled.status).toBe(200);
+    expect(await canceled.json()).toEqual({ ok: true, cancelled: false, note: 'run already failed' });
+    expect(await listed('failed')).toEqual(['f-1']);
   });
 
   it('invalid ?status= → 400; a reader without listKeys/get → 501', async () => {

@@ -3,7 +3,7 @@
 import { literal, mongoLong, mongoTime, type MongoTx } from './mongo-engine.js';
 import type { LockMode } from './lock-record.js';
 import { STORE_NOW, StoreNowPlus, isExactTime } from './time.js';
-import { later, type Row, type SqlTx } from './sql-dialect/dialect.js';
+import { later, type Row, type SqlDialect, type SqlTx } from './sql-dialect/dialect.js';
 
 /**
  * A value for a column, rendered for the dialect: STORE_NOW as the store's clock, an ExactTime bound back
@@ -20,6 +20,12 @@ export function render(tx: SqlTx, value: unknown, params: unknown[]): string {
   else params.push(value === undefined ? null : value);
   return `$${params.length}`;
 }
+
+/**
+ * A run's own rows are read through its `runs` row (`$1` the organization, `$2` the run): a tree too large for one
+ * transaction is removed `runs` rows first (cancel/paths.ts `deleteTreeIn`), and from that moment nobody reads the rest.
+ */
+export const whileRunIs = (d: SqlDialect): string => ` AND EXISTS (SELECT 1 FROM ${d.table('runs')} own WHERE own.org_id = $1 AND own.run_id = $2)`;
 
 /**
  * A read of one row by its key, under a row lock (`FOR UPDATE` / `FOR SHARE`; MariaDB `LOCK IN SHARE MODE`;

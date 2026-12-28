@@ -9,10 +9,11 @@ import { literal, mongoBytes, mongoLong, mongoMoney, mongoTime, readMongoBytes, 
 import { FinalEventTakenError, appendRunEventInMongo, mongoFirstWins, mongoFirstWinsOr, mongoLockedRead, mongoValue } from '../sql-helpers.js';
 import { STORE_NOW, displayMillis, type ExactTime } from '../time.js';
 import { moveRunCountInMongo, recordRunChangeInMongo, takeHoldInMongo } from '../admission/mongo.js';
-import { DELEGATED, deriveStatus, mongoStatusExpr } from '../admission/rules.js';
+import { DELEGATED, deriveStatus, mongoStatusExpr, canceledRow } from '../admission/rules.js';
 import { endingTailInMongo } from '../endings/package-mongo.js';
 import { relistIn } from '../tool-calls/mongo.js';
-import type { RunStatus, StartedBy } from '../admission/types.js';
+import type { ByCall, RunStatus, StartedBy } from '../admission/types.js';
+import { takenFrom } from './sql.js';
 import type { KeyRing } from '../keys.js';
 import { payloadOrAbsent, payloadText, type Money } from '../values.js';
 import type { FailPlan, GatedSpend, ResumePlan, StepsImpl } from './ops.js';
@@ -23,7 +24,7 @@ import type { AdoptEventAnswer, AnswerStepAnswer, ChargeEstimateAnswer, ClaimSte
 type Doc = Record<string, any>;
 const lng = (n: number | bigint) => mongoLong('value', n);
 const ses = (tx: MongoTx) => ({ session: tx.session });
-const SETTLED_CALL = new Set(['succeeded', 'denied', 'reflected', 'refused']);
+const SETTLED_CALL = new Set(['succeeded', 'denied', 'skipped', 'reflected', 'refused']);
 class Rollback<T> { constructor(readonly answer: T) {} }
 const setOf = (values: Record<string, unknown>) => {
   const out: Record<string, unknown> = {};
@@ -38,24 +39,41 @@ const msOf = (v: unknown): number | null => { const t = readMongoTime(v); return
 
 export interface StepRun {
   epoch: number; final: boolean; canceled: boolean; outcome: string | null; suspended: number; admitted: boolean; status: RunStatus; nextOrd: number; root: string; execStatus: string | null;
-  holderProcessId: string | null; suspendSeq: number; startedBy: StartedBy; parentRunId: string | null; awaitsCallId: string | null; awaitsAsks: number | null;
+  holderProcessId: string | null; holdId: string | null; suspendSeq: number; startedBy: StartedBy; parentRunId: string | null; awaitsCallId: string | null; awaitsAsks: number | null; workflow: boolean; wfStatus: string | null;
 }
 /** A WORKFLOW'S SUSPENSION in the run's status (sql.ts `moveWorkflowSuspensionIn`); the caller holds the run's row exclusive. */
-export async function moveWorkflowSuspensionInMongo(tx: MongoTx, orgId: string, runId: string, by: number): Promise<void> {
-  if (by === 0) return;
+export async function moveWorkflowSuspensionInMongo(tx: MongoTx, orgId: string, runId: string, by: number): Promise<RunStatus | undefined> {
+  if (by === 0) return undefined;
   const x = (await tx.coll('runs').findOne({ org_id: orgId, run_id: runId }, { session: tx.session, projection: { outcome: 1, suspended_count: 1, waiting_children: 1, admitted_at: 1 } })) as Doc | null;
-  if (!x) return;
+  if (!x) return undefined;
   const outcome = x.outcome ?? null;
   const n = readMongoWhole(x.suspended_count) ?? 0;
   const admitted = x.admitted_at !== null && x.admitted_at !== undefined;
   const next = Math.max(readMongoWhole(x.waiting_children) ?? 0, n + by); // never below the waiting children's part (sql.ts)
-  if (next === n) return;
+  if (next === n) return undefined;
   tx.locks.note('runs', [orgId, runId], 'exclusive');
   await tx.coll('runs').updateOne({ org_id: orgId, run_id: runId }, [{ $set: { suspended_count: literal(mongoLong('value', next)) } }, { $set: { status: mongoStatusExpr } }], { session: tx.session });
   const from = deriveStatus(outcome, n, admitted);
   const to = deriveStatus(outcome, next, admitted);
   await moveRunCountInMongo(tx, orgId, runId, from, to);
   if ((from === 'suspended') !== (to === 'suspended')) await relistIn(tx, orgId, runId, to === 'suspended');
+  return to;
+}
+/** A WORKFLOW RUN LEAVES ITS SUSPEND POINT because it ended there (sql.ts `leaveWorkflowPointIn`). */
+export async function leaveWorkflowPointInMongo(tx: MongoTx, orgId: string, runId: string, at: { readonly wfStatus: string | null; readonly suspendSeq: number }, to: 'canceled' | 'woken'): Promise<RunStatus | undefined> {
+  if (at.wfStatus === 'paused') return moveWorkflowSuspensionInMongo(tx, orgId, runId, -1);
+  if (at.wfStatus !== 'suspended') return undefined;
+  tx.locks.note('run_waits', [orgId, runId], 'exclusive');
+  const left = (await tx.coll('run_waits').updateMany({ $and: [{ org_id: orgId }, { run_id: runId }, { suspend_seq: lng(at.suspendSeq) }, { state: 'waiting' }] }, [{ $set: { state: literal(to) } }], ses(tx))).matchedCount;
+  return moveWorkflowSuspensionInMongo(tx, orgId, runId, -left);
+}
+/** A WORKFLOW RUN'S OWN STATUS WITH ITS ENDING (sql.ts `workflowEndedIn`). */
+export async function workflowEndedInMongo(tx: MongoTx, orgId: string, runId: string, run: StepRun, ended: 'completed' | 'failed'): Promise<RunStatus> {
+  if (!run.workflow) return run.status;
+  await leaveWorkflowPointInMongo(tx, orgId, runId, run, 'woken'); // the status count has not moved (sql.ts)
+  tx.locks.note('runs', [orgId, runId], 'exclusive');
+  await tx.coll('runs').updateOne({ org_id: orgId, run_id: runId }, [{ $set: { wf_status: ended, wf_step_id: null } }], ses(tx));
+  return run.status;
 }
 
 export async function stepRunIn(tx: MongoTx, orgId: string, runId: string, mode: 'shared' | 'exclusive'): Promise<StepRun | undefined> {
@@ -64,18 +82,33 @@ export async function stepRunIn(tx: MongoTx, orgId: string, runId: string, mode:
   const outcome = r.outcome ?? null;
   const suspended = readMongoWhole(r.suspended_count)!;
   const admitted = r.admitted_at !== null && r.admitted_at !== undefined;
-  const canceled = r.canceled_at !== null && r.canceled_at !== undefined;
+  const canceled = canceledRow(r.canceled_at, outcome);
   return {
     epoch: readMongoWhole(r.attempt_epoch)!, final: canceled || outcome === 'completed', canceled, outcome, suspended, admitted, status: deriveStatus(outcome, suspended, admitted),
-    nextOrd: readMongoWhole(r.next_ord)!, root: r.request_root_id, execStatus: r.exec_status ?? null, holderProcessId: r.holder_process_id ?? null, suspendSeq: readMongoWhole(r.suspend_seq) ?? 0,
-    startedBy: r.started_by, parentRunId: r.parent_run_id ?? null, awaitsCallId: r.awaits_call_id ?? null, awaitsAsks: readMongoWhole(r.awaits_asks),
+    nextOrd: readMongoWhole(r.next_ord)!, root: r.request_root_id, execStatus: r.exec_status ?? null, holderProcessId: r.holder_process_id ?? null, holdId: r.holder_hold_id ?? null, suspendSeq: readMongoWhole(r.suspend_seq) ?? 0,
+    startedBy: r.started_by, parentRunId: r.parent_run_id ?? null, awaitsCallId: r.awaits_call_id ?? null, awaitsAsks: readMongoWhole(r.awaits_asks), workflow: r.kind === 'workflow', wfStatus: r.wf_status ?? null,
   };
 }
 
 // ── write a run's outcome (R5) ────────────────────────────────────────────────────────────────────
 
+/** Takes the call `holdId` off a workflow run's row (sql.ts `leaveCallIn`). */
+export async function leaveCallInMongo(tx: MongoTx, orgId: string, runId: string, holdId: string): Promise<boolean> {
+  tx.locks.note('runs', [orgId, runId], 'exclusive');
+  return (await tx.coll('runs').updateOne({ $and: [{ org_id: orgId }, { run_id: runId }, { exec_status: null }, { holder_hold_id: holdId }] }, { $set: { holder_process_id: null, holder_hold_id: null } }, ses(tx))).matchedCount === 1;
+}
+/** The holder fields of a run whose call `by` is over with this write (sql.ts `callOver`). */
+export function callOverMongo(by: ByCall | undefined): Doc {
+  if (by === undefined) return {};
+  const mine = { $and: [{ $eq: [{ $ifNull: ['$exec_status', null] }, null] }, { $eq: ['$holder_hold_id', literal(by.holdId)] }] };
+  return {
+    holder_process_id: { $cond: [mine, null, { $ifNull: ['$holder_process_id', null] }] },
+    holder_hold_id: { $cond: [mine, null, { $ifNull: ['$holder_hold_id', null] }] },
+  };
+}
+
 /** "write a run's outcome" on MongoDB: R5's six rules as the filter of ONE update of the run's document (sql.ts `writeOutcomeIn`). */
-export async function writeOutcomeInMongo(tx: MongoTx, orgId: string, runId: string, w: Omit<OutcomeWrite, 'attemptStart'> & { attemptStart?: ExactTime | 'now' }, extra: Record<string, unknown> = {}): Promise<boolean> {
+export async function writeOutcomeInMongo(tx: MongoTx, orgId: string, runId: string, w: Omit<OutcomeWrite, 'attemptStart'> & { attemptStart?: ExactTime | 'now'; by?: ByCall }, extra: Record<string, unknown> = {}): Promise<boolean> {
   const attempt = w.attemptStart === 'now' ? '$$NOW' : w.attemptStart ? literal(mongoTime(w.attemptStart)) : null;
   const cond: Doc[] = [];
   if (w.fillOnly) cond.push({ $expr: false });
@@ -88,7 +121,7 @@ export async function writeOutcomeInMongo(tx: MongoTx, orgId: string, runId: str
   const error = w.status === 'failed' && w.error ? payloadText(outcomeErrorValue(w.error)) : null;
   const r = await tx.coll('runs').updateOne(
     { org_id: orgId, run_id: runId, $or: [{ outcome: null }, { $and: cond }] },
-    [{ $set: { outcome: literal(w.status), outcome_at: '$$NOW', outcome_attempt: attempt, outcome_error: literal(error), last_activity_at: '$$NOW', ...extra } }, { $set: { status: mongoStatusExpr } }],
+    [{ $set: { outcome: literal(w.status), outcome_at: '$$NOW', outcome_attempt: attempt, outcome_error: literal(error), last_activity_at: '$$NOW', ...(w.status === 'running' ? {} : callOverMongo(w.by)), ...extra } }, { $set: { status: mongoStatusExpr } }],
     ses(tx),
   );
   return r.matchedCount === 1;
@@ -455,9 +488,10 @@ export function mongoSteps(engine: MongoEngine, _keys: KeyRing): StepsImpl {
       if (run.epoch !== p.attemptEpoch) throw new Rollback({ outcome: 'stale' as const });
       // THE FINAL ENDING: a recorded `completed` or `canceled` is never replaced; the fail yields to it.
       if (run.final) return { outcome: 'yielded' as const };
-      const wrote = await writeOutcomeInMongo(q, orgId, p.runId, { status: 'failed', error: p.error, ...(p.attemptStart ? { attemptStart: p.attemptStart } : {}) }, { ended_at: '$$NOW' });
+      if (takenFrom(run, p.by)) throw new Rollback({ outcome: 'taken' as const });
+      const wrote = await writeOutcomeInMongo(q, orgId, p.runId, { status: 'failed', error: p.error, ...(p.by ? { by: p.by } : {}), ...(p.attemptStart ? { attemptStart: p.attemptStart } : {}) }, { ended_at: '$$NOW' });
       if (!wrote) return { outcome: 'yielded' as const };
-      await endingTailInMongo(q, orgId, p.runId, 'failed', run.status);
+      await endingTailInMongo(q, orgId, p.runId, 'failed', await workflowEndedInMongo(q, orgId, p.runId, run, 'failed'));
       return { outcome: 'failed' as const };
     }),
 
@@ -472,18 +506,20 @@ export function mongoSteps(engine: MongoEngine, _keys: KeyRing): StepsImpl {
       while (DELEGATED.has(up.startedBy) && up.parent !== null) {
         const x = await q.coll('runs').findOne({ org_id: orgId, run_id: up.parent }, ses(q));
         if (!x) break;
-        if ((x.canceled_at !== null && x.canceled_at !== undefined) || x.outcome === 'completed') throw new Rollback({ outcome: 'ended' as const });
+        if (canceledRow(x.canceled_at, x.outcome) || x.outcome === 'completed') throw new Rollback({ outcome: 'ended' as const });
         up = { startedBy: x.started_by, parent: x.parent_run_id ?? null };
       }
       const h = p.holder;
       await q.coll('runs').updateOne({ org_id: orgId, run_id: p.runId }, [{ $set: {
-        attempt_epoch: { $add: ['$attempt_epoch', lng(1)] }, ended_at: null, outcome_attempt: '$$NOW', last_activity_at: '$$NOW',
+        attempt_epoch: { $add: ['$attempt_epoch', lng(1)] }, ended_at: null, outcome_attempt: '$$NOW', last_activity_at: '$$NOW', wf_status: { $cond: [{ $eq: ['$wf_status', 'failed'] }, null, { $ifNull: ['$wf_status', null] }] },
         ...(h ? { holder_process_id: literal(h.processId), holder_hold_id: literal(h.holdId), exec_status: literal('running'), exec_at: '$$NOW' } : {}),
       } }], ses(q));
       const back = await q.coll('runs').findOne({ org_id: orgId, run_id: p.runId }, { ...ses(q), projection: { outcome_attempt: 1 } });
       const attemptStart = readMongoTime(back.outcome_attempt)!;
       const wrote = await writeOutcomeInMongo(q, orgId, p.runId, { status: 'running', attemptStart });
-      await moveRunCountInMongo(q, orgId, p.runId, run.status, deriveStatus(wrote ? 'running' : run.outcome, run.suspended, run.admitted));
+      const now = deriveStatus(wrote ? 'running' : run.outcome, run.suspended, run.admitted);
+      if ((run.status === 'suspended') !== (now === 'suspended')) await relistIn(q, orgId, p.runId, now === 'suspended');
+      await moveRunCountInMongo(q, orgId, p.runId, run.status, now);
       await recordRunChangeInMongo(q, orgId, p.runId);
       return { outcome: 'resumed' as const, attemptEpoch: run.epoch + 1, attemptStart };
     }),
@@ -494,6 +530,7 @@ export function mongoSteps(engine: MongoEngine, _keys: KeyRing): StepsImpl {
     },
 
     async readRun(orgId, runId) {
+      if (!(await c('runs').findOne({ org_id: orgId, run_id: runId }, { projection: { _id: 1 } }))) return []; // sql-helpers.ts `whileRunIs`
       const steps = await c('steps').find({ org_id: orgId, owner_kind: 'run', owner_id: runId, kind: 'model', $and: [{ ord: { $ne: null } }, { payload: { $ne: null } }] }).toArray();
       const calls = await c('tool_calls').find({ org_id: orgId, run_id: runId, ord: { $ne: null } }).toArray();
       type E = { ord: number; entry: Omit<RunEntry, 'seq'> };

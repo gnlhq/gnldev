@@ -11,9 +11,9 @@ import { literal, mongoLong, readMongoTime, readMongoWhole, type MongoEngine, ty
 import { STORE_NOW, displayMillis } from '../time.js';
 import type { KeyRing } from '../keys.js';
 import { mongoCancel, waitsInMongo } from '../cancel/mongo.js';
-import { purgePath } from '../cancel/paths.js';
+import { purgePath, treeHoldersPath, unfinishedUnderPath } from '../cancel/paths.js';
 import { mongoSystem } from '../system/mongo.js';
-import { ThreadAlreadyOwnedError, ThreadMissingError, VectorDimensionMismatch, VectorLabelConflictError } from './errors.js';
+import { refuseObservedPastEnd, ThreadAlreadyOwnedError, ThreadMissingError, VectorDimensionMismatch, VectorLabelConflictError } from './errors.js';
 import { mongoCopies } from './mongo-copies.js';
 import { mongoBuilders } from './mongo-builders.js';
 import { observationVectorId, refuseOwnerMarked, type IdlePick, type MemoryImpl, type ObservationRow, type PurgeTable, type ThreadRow, type ThreadRunFlag, type VectorPut, type VectorRow, type VectorWhere } from './ops.js';
@@ -133,7 +133,7 @@ export function mongoMemory(engine: MongoEngine, keys: KeyRing): MemoryImpl {
           }
         }
       }
-      const waits = await waitsInMongo((s) => q.coll(s), orgId, r, q.session);
+      const waits = await waitsInMongo((s) => q.coll(s), orgId, r, q.session, true);
       out.push({ runId: r.run_id, inFlight, held: r.held_by_owner === true, waits, startedBy: r.started_by });
     }
     return out;
@@ -270,6 +270,7 @@ export function mongoMemory(engine: MongoEngine, keys: KeyRing): MemoryImpl {
     commitObservation: (orgId, p) => tx('memory.commitObservation', async (q) => {
       const th = await lockThreadInMongo(q, orgId, p.threadId, 'exclusive');
       if (!th || th.state !== 'live') return 'moved' as const;
+      refuseObservedPastEnd(th, p);
       const u = await q.coll('threads').updateOne(and({ org_id: orgId }, { thread_id: p.threadId }, { state: 'live' }, { om_observe_seq: lng(p.n) }, { om_observed_seq: lng(p.fromSeq - 1) }),
         [{ $set: { om_observed_seq: literal(lng(p.toSeq)), om_observe_seq: literal(lng(p.n + 1)), om_next_pos: literal(lng(th.omNextPos + 1)) } }], ses(q));
       if (u.matchedCount !== 1) return 'moved' as const;
@@ -372,7 +373,9 @@ export function mongoMemory(engine: MongoEngine, keys: KeyRing): MemoryImpl {
       if (th.state !== 'deleting') await q.coll('threads').updateOne(and({ org_id: orgId }, { thread_id: threadId }), { $set: { state: 'deleting' } }, ses(q));
       return { outcome: 'marked' as const, runs };
     }),
-    purgeRun: (orgId, runId, sides, ttlMs, tomb) => purgePath(cancel.engine(orgId), runId, sides, ttlMs, tomb),
+    treeHolders: (orgId, runIds) => treeHoldersPath(cancel.engine(orgId), runIds),
+    unfinishedUnder: (orgId, runIds) => unfinishedUnderPath(cancel.engine(orgId), runIds),
+    purgeRun: (orgId, runId, sides, ttlMs, tomb) => purgePath(cancel.engine(orgId), runId, sides, ttlMs, tomb, true), // a thread's own rule for a run in flight was asked first
     purgeBatch: (orgId, threadId, table, batch, absent) => tx(`memory.purge.${table}`, async (q) => {
       // `absent` (ops.ts purgeTables): only while the thread has no row, read in this transaction's own snapshot.
       if (absent) {

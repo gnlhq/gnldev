@@ -20,7 +20,7 @@ import { STORE_NOW, type ExactTime } from '../time.js';
 import { DONE_FLOOR_KEY, fireRunId, highestFire } from './rules.js';
 import { onceLocked, tablesOf } from './installed.js';
 import type { CommitSet, HeldRow, HoldValues, SchedulerEngine, SchedulerTx } from './paths.js';
-import type { SchedulerImpl } from './ops.js';
+import type { SchedulerImpl, SweptRows } from './ops.js';
 import type { BornNext, MisfirePolicy, TriggerDefinition, TriggerKind, TriggerOwnerKind, TriggerRef, TriggerRow, TriggerSeen, TriggerStatus } from './types.js';
 import { payloadOf, payloadText } from '../values.js';
 
@@ -289,9 +289,14 @@ export function mongoScheduler(engine: MongoEngine, keys: KeyRing): SchedulerImp
   };
   return {
     engine: schedulerEngine,
-    async sweep(orgId, status, horizonMs, onlyAt, batch) {
+    async sweep(orgId, status, horizonMs, which, batch) {
+      const SWEPT: Readonly<Record<SweptRows, Doc[]>> = {
+        all: [], 'one-shots': [{ kind: 'at' }],
+        'attempts-spent': [{ $or: [{ kind: { $ne: 'at' } }, { $expr: { $gte: ['$attempts', '$max_attempts'] } }] }],
+        'one-shots-unspent': [{ kind: 'at' }, { $expr: { $lt: ['$attempts', '$max_attempts'] } }],
+      };
       const cond: Doc[] = [{ org_id: orgId }, { status }, { finished_at: { $type: 'date' } }, { $expr: { $lte: ['$finished_at', { $subtract: ['$$NOW', Math.trunc(horizonMs)] }] } },
-        { fire_token: null }, ...(onlyAt ? [{ kind: 'at' }] : [])];
+        { fire_token: null }, ...SWEPT[which]];
       let n = 0;
       for (;;) {
         const k = await engine.transaction(async (q) => {
@@ -306,6 +311,10 @@ export function mongoScheduler(engine: MongoEngine, keys: KeyRing): SchedulerImp
         n += k.k;
         if (k.page < batch) return n;
       }
+    },
+    async readFloor() {
+      const x: Doc | null = await c('store_facts').findOne({ fact_key: DONE_FLOOR_KEY });
+      return x ? readMongoWhole(x.value_number) ?? undefined : undefined;
     },
     async lowerFloor(h) {
       await engine.transaction(async (q) => {

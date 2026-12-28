@@ -58,6 +58,28 @@ for await (const ev of api.stream('support', { prompt: 'hello' })) {
 }
 ```
 
+A stream ends on `done`, `error` or `interrupt`. A server `error` event is yielded like any other
+event (and goes to `onError(message, failure)` in `streamTo`). `failure` is a `GnlRunError`: `code` (see `docs/errors`),
+`retryable`, `runId`, and `retryAfter` and `detail` when the server gave them. `retryable` means the same request may
+succeed if it is sent again unchanged with that `runId` (another worker holds the run, the provider or the server
+failed): what the run did is read from its record, not done twice. Two failures have no server event and are thrown instead,
+from `stream` and `streamTo` alike: a refusal (`GnlHttpError`, e.g. `409`/`422`/`429`) and a stream
+whose connection closed before the run's ending (`GnlStreamIncompleteError`, `code:
+'stream_incomplete'`). The text received before a cut is not a finished answer; the run is durable, so
+streaming the same `runId` again replays what it journaled and carries on. Both carry `code`, `retryable` and `runId`
+too. The React hooks put every one of them in `error`:
+
+```tsx
+import { useGnlAgent } from '@gnldev/client/react';
+import type { GnlClient } from '@gnldev/client';
+
+function Failure({ api }: { api: GnlClient }) {
+  const { error, stream } = useGnlAgent(api, 'support');
+  if (!error) return null;
+  return <p>{error.message}{error.retryable && <button onClick={() => stream({ runId: error.runId })}>Try again</button>}</p>;
+}
+```
+
 ## React
 
 ```tsx
@@ -81,15 +103,17 @@ function Chat({ api }: { api: GnlClient }) {
 
 `useGnlAgent` is the lower-level hook if you want `run`/`stream`/`resume` without the input-box
 state. Both surface `interrupts` — the tool calls the server paused for approval — and `approve`
-resumes the **same run** rather than starting a new one.
+resumes the **same run** rather than starting a new one. Both also give `finishReason`: `'length'` means the
+last answer was cut at the model's output limit. `run()` returns it, and `streamTo()` returns it and hands it to `onDone`.
 
 ## Exports
 
 | Export | What it is |
 |---|---|
 | `GnlClient` | The client: `run`, `stream`, `resume`, `listAgents` |
+| `GnlHttpError`, `GnlStreamIncompleteError` | What a refused request and a cut stream throw |
 | `useGnlAgent` / `useChat` | React hooks (from `@gnldev/client/react`) |
-| `parseSSEStream` | The SSE parser, usable on its own |
+| `parseSSEStream` | The SSE parser, usable on its own (yields complete frames only: a frame still open when the body ends is dropped) |
 | `applyRunResult`, `applyStreamEvent`, `appendUserMessage` | The pure reducers the hooks are built from — testable without a renderer |
 | `genRunId` | A run id generator, if you want to mint one client-side |
 

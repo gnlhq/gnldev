@@ -17,7 +17,12 @@ import type { SidesByRun } from '../cancel/types.js';
 export type { Scoped } from '../owners/types.js';
 
 export type TriggerKind = 'at' | 'every' | 'cron';
-export type TriggerStatus = 'pending' | 'paused' | 'done' | 'failed' | 'removed';
+/**
+ * `done`, `failed` and `canceled` are how a ONE-SHOT ends, as its fire ended: `done` when the run completed, `canceled` when
+ * the run was canceled, `failed` when its attempts ran out, the fire was given up, or its run was deleted. A calendar
+ * trigger goes on after each of those (only its attempts running out ends it, `failed`).
+ */
+export type TriggerStatus = 'pending' | 'paused' | 'done' | 'failed' | 'removed' | 'canceled';
 export type MisfirePolicy = 'latest' | 'earliest' | 'none' | 'catchup';
 export type TriggerOwnerKind = 'user' | 'staff' | 'unknown';
 export type BornNext = 'continue' | 'retry';
@@ -213,16 +218,16 @@ export type RetryTime = { readonly atMs: number } | { readonly plusMs: number };
 
 export type FireOutcome =
   | { readonly kind: 'completed' }
-  /** The run ended `canceled` by a person (F6): no attempt spent, the calendar goes on. */
+  /** The run ended `canceled` by a person (F6): no attempt spent; the calendar goes on, a one-shot ends `canceled`. */
   | { readonly kind: 'canceled' }
-  /** No `runs` row (J3). */
+  /** No `runs` row (J3): the calendar goes on; a one-shot ends `failed` (how its run ended is not known). */
   | { readonly kind: 'run-deleted' }
   /** A FAILED attempt: `attempts + 1`, the backoff; `failed` at `max_attempts`. `entered: false` is TR3's commit of a failure seen at the continuation. */
   | { readonly kind: 'retry'; readonly error: string; readonly backoffMs: number; readonly entered: boolean }
   | { readonly kind: 'suspended'; readonly at: RetryTime }
   | { readonly kind: 'budget-skip'; readonly at: RetryTime }
   | { readonly kind: 'busy-skip'; readonly at: RetryTime }
-  /** THE LIMIT: `fire_entries` passed `max_attempts`. */
+  /** THE LIMIT: `fire_entries` passed `max_attempts`: the calendar goes on; a one-shot ends `failed`. */
   | { readonly kind: 'give-up' };
 
 export interface CommitFireInput {
@@ -262,9 +267,13 @@ export type ReleaseFireHoldAnswer = 'released' | 'not-held' | 'moved';
 // ── retention, the floor, release held runs, the reads ──────────────────────────────────────────
 
 export interface SweepTriggersInput extends Scoped {
-  /** The horizon of `removed` and `done` rows (at least one hour): swept once they finished at least this long ago; absent: never. */
+  /** The horizon of `removed`, `done` and `canceled` rows (at least one hour): swept once they finished at least this long ago; absent: never. */
   readonly doneHorizonMs?: number;
-  /** The horizon of `failed` rows: swept once they finished at least this long ago; absent: never. */
+  /**
+   * The horizon of `failed` rows: swept once they finished at least this long ago; absent: never. A one-shot whose fire was
+   * given up or whose run was deleted (its work may have been done) waits also for the smallest `doneHorizonMs` ever swept
+   * with, and stays while there is none: only past it does the same one-shot, registered again, fire nothing.
+   */
   readonly failedHorizonMs?: number;
   readonly batchSize?: number;
 }
@@ -309,6 +318,7 @@ export interface TriggerInfo {
   readonly tz?: string;
   readonly resourceId?: string;
   readonly orgId?: string;
+  /** Why it ended: a `failed` or `canceled` trigger's `last_error`. */
   readonly lastError?: string;
   readonly lastErrorAt?: number;
   readonly deferrals?: number;

@@ -4,6 +4,10 @@
 import { describe, it, expect } from 'vitest';
 import { workflow, step, retry, RetryExhaustedError, sleep as wfSleep } from '../src/index.js';
 import { storeJournal, stepsOf, stepRowOf } from './fixtures/store-journal.js';
+import { toJournal } from '../../durable/src/index.js';
+import { SqliteStorage } from '../../durable/src/sqlite-storage.js';
+import { flows } from '../../durable/test/karar-a/flows.js';
+import { child, place } from '../../durable/test/karar-a/spawn.js';
 
 const mkJournal = storeJournal;
 
@@ -89,27 +93,44 @@ describe('retry', () => {
     expect(c.runs).toBe(3);
   });
 
-  it('crash-resume: consumed attempts are counted from the journal — total N is never exceeded', async () => {
+  it('a FAILED run started again gives the step its attempts back; with a fallback it goes through the attempts first', async () => {
     const journal = mkJournal();
     const c = { runs: 0 };
     const wf = workflow<number>().then(retry(flaky(99, c), { attempts: 3 }));
-    // First "process": exhausts 3 attempts and dies (error swallowed = crash simulation).
     await wf.run(1, { runId: 'r4', journal }).catch(() => {});
     expect(c.runs).toBe(3);
-    // Resume ("new process"): counter is 3 → treated as exhausted without attempting again.
+    // the run ended failed: its next start is a new try, three attempts of its own (never more)
     const err = await wf.run(1, { runId: 'r4', journal }).catch((e) => e);
     expect(err).toBeInstanceOf(RetryExhaustedError);
-    expect(c.runs).toBe(3); // did NOT retry N more times
+    expect(c.runs).toBe(6);
 
-    // With a fallback variant, resume goes straight to the fallback.
     const journal2 = mkJournal();
     const c2 = { runs: 0 };
     const mk = (withFb: boolean) => workflow<number>().then(
       retry(flaky(99, c2), { attempts: 2, ...(withFb ? { fallback: step('backup', async () => 0) } : {}) }),
     );
     await mk(false).run(1, { runId: 'r5', journal: journal2 }).catch(() => {});
+    expect(c2.runs).toBe(2);
     expect(await mk(true).run(1, { runId: 'r5', journal: journal2 })).toBe(0);
-    expect(c2.runs).toBe(2); // the step was not retried on resume
+    expect(c2.runs).toBe(4); // started again: its two attempts first, then the fallback
+  });
+
+  it('crash-resume: after the process died inside an attempt, the consumed attempts are counted — total N is never exceeded', async () => {
+    const f = place();
+    const first = child(f, 'retry-crash', 'rc');
+    expect(await first.ready).toBe('is-3'); // attempts 1 and 2 failed, the third is in flight
+    await first.kill();
+    expect(f.count('is')).toBe(3);
+
+    const storage = new SqliteStorage(f.file);
+    try {
+      const journal = toJournal(storage.runs);
+      const err = await flows['retry-crash']!(f.io).run(1, { runId: 'rc', journal } as never).catch((e: unknown) => e);
+      expect(err).toMatchObject({ name: 'RetryExhaustedError' }); // the built package's class
+      // two attempts had failed before the process died (the third never ended): the resume has the other three, not five again
+      expect(f.count('is') - 3).toBe(3);
+      expect(await stepRowOf(journal, 'rc', 'is')).toMatchObject({ attempts: 5 });
+    } finally { await storage.close(); }
   });
 
   it('suspension (sleep) does NOT consume an attempt: the suspend propagates as-is, the counter does not increase', async () => {

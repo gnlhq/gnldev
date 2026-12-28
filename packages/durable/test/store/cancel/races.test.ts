@@ -67,7 +67,7 @@ eachLeg('cancel: races', (leg, it) => {
     const r = await openRecorded(await leg.fresh());
     const s = r.store;
     const cancel = (o: string) => () => s.cancel.cancelRun({ orgId: o, runId: 'p' });
-    const purge = (o: string) => () => s.cancel.purgeRun({ orgId: o, runId: 'p' });
+    const purge = (o: string) => () => s.cancel.purgeRun({ orgId: o, runId: 'p', allowUnfinished: true });
     await tree(s, 'scratch');
     const N = await statementsOf(r, 'cancel.cancelRun', cancel('scratch'));
     for (let n = 1; n <= N; n++) {
@@ -75,7 +75,7 @@ eachLeg('cancel: races', (leg, it) => {
       await tree(s, o);
       const out = await stepAt(r, 'cancel.cancelRun', n, cancel(o), purge(o));
       expect(out.second.status, `n=${n}`).toBe('fulfilled');
-      if (out.second.status === 'fulfilled' && (out.second.value as { deleted: string[] }).deleted.length < TREE.length) await s.cancel.purgeRun({ orgId: o, runId: 'p' });
+      if (out.second.status === 'fulfilled' && (out.second.value as { deleted: string[] }).deleted.length < TREE.length) await s.cancel.purgeRun({ orgId: o, runId: 'p', allowUnfinished: true });
       expect(await countRows(s, 'runs', { org_id: o }), `n=${n}`).toBe(0);
       for (const id of TREE) expect(await tombOf(s, o, id), `n=${n} ${id}`).toBe('erased');
     }
