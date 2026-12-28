@@ -29,6 +29,8 @@ export interface TurnHalf { readonly batchKey: string; readonly messages: readon
 /** The batch keys of a run's two halves (0.18's journal markers had the same names; the upgrade reads them). */
 export const userHalfKey = (runId: string): string => `mem-user-appended:${runId}`;
 export const producedHalfKey = (runId: string): string => `mem-appended:${runId}`;
+/** The rest of a run's answer, where its produced half already holds the part an older version saved of a turn that failed. */
+export const producedRestKey = (runId: string): string => `mem-appended-rest:${runId}`;
 
 /** THE FREEZE (§8; MB11, PL95b, PL98a, PL98b, PL98i): `run_details.input` and its fields, first wins. */
 export interface FreezeValues {

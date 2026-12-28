@@ -32,6 +32,7 @@ import { engineOf } from '../../durable/src/store/port.js';
 import { scheduleWorkflow } from '../../scheduler/src/index.js';
 import { scopeOf } from '../../durable/src/store-scope.js';
 import { frozenRequestOf } from '../../durable/src/run-identity.js';
+import { workflow, step } from '@gnldev/workflow';
 import { createStudioApi } from '../src/server.js';
 import { compileManagedWorkflow } from '../src/managed-workflow.js';
 
@@ -177,6 +178,8 @@ const VERDICTS: Record<string, { verdict: Verdict; why: string }> = {
   'POST /knowledge/search': { verdict: 'org-scoped', why: 'refused unless the host vector store is passed per organization' },
   'POST /tools/:name/execute': { verdict: 'org-scoped', why: 'executes under the caller\'s scope' },
   'POST /datasets/:id/run': { verdict: 'org-scoped', why: 'writes run data for the caller\'s org' },
+  'GET /steps-in-doubt': { verdict: 'org-scoped', why: "lists the workflow steps in doubt through the caller's scoped store; proven by the block 'a step in doubt belongs to its organization' below" },
+  'POST /steps-in-doubt/answer': { verdict: 'org-scoped', why: "answers a step found through the caller's scoped store; another organization's is not found (404); proven by the block 'a step in doubt belongs to its organization' below" },
   'GET /workflows': { verdict: 'org-scoped', why: 'managed definitions are filtered by wfStoreFor' },
   'GET /workflows/:name/def': { verdict: 'org-scoped', why: 'a managed definition carries prompt templates' },
   'POST /workflows': { verdict: 'org-scoped', why: 'writes a managed definition' },
@@ -1021,6 +1024,10 @@ describe('the ownership control — acme must SEE what globex must not', () => {
     // leak-check above already proves a stranger org reads its own (empty) aggregate, and the
     // scoped-reader wiring is pinned by studio-semantic-guard.test.ts.
     'GET /semantic-guard': 'aggregate read over the org-scoped reader; no per-id surface to own',
+    // Controlled by a dedicated block at the end of this file, which seeds a step in doubt in BOTH organizations: the corpus above
+    // has none, and the generic body names no step key, so a by-answer comparison here would compare two 400s.
+    'GET /steps-in-doubt': "proven by the block 'a step in doubt belongs to its organization': each organization lists only its own step",
+    'POST /steps-in-doubt/answer': "proven by the block 'a step in doubt belongs to its organization': a stranger is told 404 and nothing is written",
     // A list read through the org-scoped `rw` reader under the reserved `__lab__:exp:` prefix; the
     // fixture keeps no experiment, so there is nothing for acme to see. lab-endpoints.test.ts keeps one
     // for acme and shows globex's list empty.
@@ -1508,3 +1515,59 @@ describe('a write reaches the host under the calling organization', () => {
 
 
 
+
+// A STEP IN DOUBT is an organization's own. Both organizations leave one (a side-effect step whose body threw, so whether it happened
+// is not known); `GET /steps-in-doubt` and `POST /steps-in-doubt/answer` read through the caller's scoped store.
+describe('a step in doubt belongs to its organization', () => {
+  const doubtful = () => workflow().then(step('charge', async () => { throw new Error('gateway 504'); }, { sideEffect: true }));
+  async function rig() {
+    const journal = new InMemoryJournal();
+    for (const org of ['acme', 'globex']) await doubtful().runResumable({}, { runId: `wf-${org}-doubt`, journal: withOrg(journal, org) } as never).catch(() => undefined);
+    const api = createStudioApi({ reader: journal, auth: authProvider, org: {} } as never) as unknown as (r: Request) => Promise<Response>;
+    const ask = async (who: string, method: string, path: string, body?: unknown) => {
+      const r = await api(new Request(`http://x${path}`, { method, headers: { authorization: `Bearer ${who}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }));
+      return { status: r.status, body: (await r.json().catch(() => null)) as any };
+    };
+    return { journal, ask };
+  }
+  const ids = (b: any) => (b.items as Array<{ runId: string }>).map((x) => x.runId);
+
+  it('each organization lists its own step and never the other\'s', async () => {
+    const { ask } = await rig();
+    const acme = await ask('acme', 'GET', '/steps-in-doubt');
+    const globex = await ask('globex', 'GET', '/steps-in-doubt');
+    expect([acme.status, ids(acme.body)], 'acme sees its own step, or the control below is vacuous').toEqual([200, ['wf-acme-doubt']]);
+    expect([globex.status, ids(globex.body)]).toEqual([200, ['wf-globex-doubt']]);
+    expect(ids((await ask('globex', 'GET', '/steps-in-doubt?runId=wf-acme-doubt')).body), 'a named run of another organization is not listed').toEqual([]);
+  });
+
+  it('a stranger answering the other organization\'s step is told 404 and nothing is written', async () => {
+    const { ask, journal } = await rig();
+    const before = await snapshot(journal, new Map());
+    for (const verdict of [{ happened: true, output: { id: 'ch_1' } }, { happened: false, confirmed: true }]) {
+      const r = await ask('globex', 'POST', '/steps-in-doubt/answer', { runId: 'wf-acme-doubt', stepKey: 'wf:charge', ...verdict });
+      expect(r.status, 'another organization\'s step answered').toBe(404);
+    }
+    expect(await snapshot(journal, new Map()), 'a refused answer writes nothing').toEqual(before);
+    expect(ids((await ask('acme', 'GET', '/steps-in-doubt')).body), 'acme\'s step is still in doubt').toEqual(['wf-acme-doubt']);
+    // The owner's own answer is taken, and leaves the other organization's step in doubt.
+    expect((await ask('acme', 'POST', '/steps-in-doubt/answer', { runId: 'wf-acme-doubt', stepKey: 'wf:charge', happened: true, output: { id: 'ch_1' } })).status).toBe(200);
+    expect(ids((await ask('globex', 'GET', '/steps-in-doubt')).body)).toEqual(['wf-globex-doubt']);
+  });
+
+  it('a caller without runs:read or run:write is refused, and nothing is written', async () => {
+    const { journal } = await rig();
+    const refusing = (action: 'read' | 'write') => createStudioApi({ reader: journal, org: {}, auth: {
+      authenticate: () => ({ kind: 'operator', roles: ['admin'], id: 'u', orgId: 'acme' }),
+      authorize: (_p: unknown, _req: unknown, ctx: { action?: string }) => (ctx.action === action ? { allow: false, status: 403 } : { allow: true }),
+      capabilities: () => ({}),
+    } } as never) as unknown as (r: Request) => Promise<Response>;
+    const noRead = refusing('read');
+    const noWrite = refusing('write');
+    expect((await noRead(new Request('http://x/steps-in-doubt'))).status).toBe(403);
+    const before = await snapshot(journal, new Map());
+    const answer = await noWrite(new Request('http://x/steps-in-doubt/answer', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId: 'wf-acme-doubt', stepKey: 'wf:charge', happened: true, output: 1 }) }));
+    expect(answer.status).toBe(403);
+    expect(await snapshot(journal, new Map())).toEqual(before);
+  });
+});

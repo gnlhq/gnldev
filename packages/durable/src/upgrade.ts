@@ -48,7 +48,8 @@ export const FORMAT_STEPS: readonly UpgradeStepName[] = STORE_UPGRADE_STEPS;
 
 /** One line per step: what `gnl upgrade --list` prints (the steps themselves: `store/upgrade/names.ts`). */
 const DESCRIPTIONS: Readonly<Record<StoreUpgradeStep, string>> = {
-  'legacy-rename': "moves 0.18's nine clashing tables (gnl_runs, gnl_threads, …) out of the way, under the gnl_legacy018_ prefix",
+  'format-2': "brings a store 0.19 wrote (store format 1) to format 2: twelve tables' value lists, checked against their rows first, and the status of a run that ended while a run it delegated waits (it reads its ending), with the counts and lists kept by it. No row is removed. Also repairs a table 0.19 created in a store already in format 2",
+  'legacy-rename': "moves 0.18's nine clashing tables (gnl_runs, gnl_threads, …) out of the way, under the gnl_legacy018_ prefix; on a store already upgraded, sets aside under gnl_kept018_ a table a 0.18 process that still ran wrote rows into, and drops the indexes one left on this version's tables",
   'legacy-debt-notes': "carries 0.18's package notes (`__upgrade_due__:`) as blocked steps",
   'legacy-counters': "copies the developer's counters and the suggestion counters into `counters`",
   'legacy-tombstones': "copies 0.18's run tombstones, so every id 0.18 refused stays refused",
@@ -205,7 +206,7 @@ async function refuseUnmetRequires(who: string, only: readonly string[], extra: 
     if (!target) return false;
     if (!storeOpen) {
       const plan = await upgradeFrom018({ store: target, dryRun: true });
-      storeOpen = new Set(plan.from === '0.18' ? STORE_UPGRADE_STEPS.filter((x) => plan.steps.find((y) => y.step === x)?.state !== 'done') : []);
+      storeOpen = new Set(plan.steps.filter((y) => y.state === 'pending').map((y) => y.step));
     }
     return storeOpen.has(name);
   };
@@ -269,9 +270,10 @@ export async function runStoreUpgrade(who: string, host: Storage, opts: UpgradeO
     const rows = Object.entries(plan.legacyRows).filter(([, n]) => n > 0);
     for (const s of STORE_UPGRADE_STEPS) {
       const st = plan.steps.find((x) => x.step === s)?.state;
-      const pending = plan.from === '0.18' && st !== 'done';
+      // A step the plan does not list has nothing to do here (no 0.18 store: only `format-2` is listed, when due).
+      const pending = st === 'pending';
       storePending ||= pending;
-      report.push(row(s, { pending, ...(pending && s === 'legacy-rename' && rows.length ? { detail: { legacyRows: Object.fromEntries(rows) } } : {}) }));
+      report.push(row(s, { pending, ...(pending && s === 'format-2' && plan.obstacles.length ? { detail: { obstacles: plan.obstacles } } : {}), ...(pending && s === 'legacy-rename' && (rows.length || plan.leftIndexes.length) ? { detail: { ...(rows.length ? { legacyRows: Object.fromEntries(rows) } : {}), ...(plan.leftIndexes.length ? { leftIndexes: plan.leftIndexes } : {}) } } : {}) }));
     }
     if (plan.hmacKey.short) {
       report.push({
@@ -284,7 +286,8 @@ export async function runStoreUpgrade(who: string, host: Storage, opts: UpgradeO
     const toRows = (steps: ReadonlyArray<{ step: StoreUpgradeStep; state: string; detail?: Record<string, unknown> }>, from: string) => {
       for (const s of STORE_UPGRADE_STEPS) {
         const o = steps.find((x) => x.step === s);
-        if (from === 'none') { report.push(row(s, { pending: false })); continue; }
+        // No 0.18 store: nothing of the 0.18 steps is pending (`0.19`: the format step alone is listed).
+        if (from === 'none' || (from === '0.19' && !o)) { report.push(row(s, { pending: false })); continue; }
         if (!o) { report.push(row(s)); continue; }
         const pending = o.state === 'skipped' ? (named(s) ? true : undefined) : o.state === 'ran';
         if (pending) storePending = o.state === 'skipped' || storePending;
@@ -301,13 +304,14 @@ export async function runStoreUpgrade(who: string, host: Storage, opts: UpgradeO
       for (const [i, s] of STORE_UPGRADE_STEPS.entries()) {
         const o = error.report.steps.find((x) => x.step === s);
         if (o) report.push(row(s, { pending: o.state === 'ran' || o.state === 'skipped', ran: o.state === 'ran', ...(o.detail ? { detail: o.detail } : {}) }));
+        else if (error.report.from === '0.19' && s !== error.step) report.push(row(s, { pending: false }));
         else if (s === error.step) report.push(row(s, { pending: true, failed: { message: error.cause instanceof Error ? error.cause.message : String(error.cause) } }));
         else if (i > at && named(s)) report.push(row(s, { pending: true, notAttempted: true }));
         else report.push(row(s));
       }
       for (const s of extra) report.push(row(s.name, { ...(named(s.name) ? { notAttempted: true as const } : {}) }));
       throw new UpgradeFailedError(
-        `${who}.upgrade: step '${error.step}' failed: ${error.cause instanceof Error ? error.cause.message : String(error.cause)}. ` +
+        `${who}.upgrade: step '${error.step}' failed: ${(error.cause instanceof Error ? error.cause.message : String(error.cause)).replace(/\.+$/, '')}. ` +
           `${ranBefore} step(s) ran before it; the ones after it were not tried. Each step is resumable: fix the cause and run upgrade() again.`,
         result(), error.step, { cause: error.cause },
       );
@@ -340,7 +344,7 @@ export async function runStoreUpgrade(who: string, host: Storage, opts: UpgradeO
   }
   if (failure) {
     throw new UpgradeFailedError(
-      `${who}.upgrade: step '${failure.step}' failed: ${report.find((x) => x.name === failure!.step)!.failed!.message}. ` +
+      `${who}.upgrade: step '${failure.step}' failed: ${report.find((x) => x.name === failure!.step)!.failed!.message.replace(/\.+$/, '')}. ` +
         `${ran.length} package step(s) ran before it; the ones after it were not tried. Each step is idempotent: fix the cause and run upgrade() again.`,
       result(), failure.step, { cause: failure.error },
     );

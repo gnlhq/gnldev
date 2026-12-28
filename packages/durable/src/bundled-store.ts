@@ -26,29 +26,11 @@ import type { OpenStoreOptions } from './store/open.js';
 import type { Engine, Store, StoreKind } from './store/port.js';
 import { NONE } from './store/restriction.js';
 import type { SqlEngine } from './store/sql-dialect/dialect.js';
-import { CLASHING_TABLES, legacyName } from './store/upgrade/names.js';
+import { StoreUpgradeRequiredError } from './store/errors.js';
+import { CLASHING_TABLES, CORE_CLASHING_TABLES, legacyName } from './store/upgrade/names.js';
 import { orgStorageView, orgView, personView, rootView } from './store/views.js';
 
-/**
- * A bundled store opened on a database that holds 0.18's tables (PL65l; CHANGELOG A11): refused before any table
- * is created, so the new tables never share a database with 0.18's (2.1 rule 4).
- */
-export class StoreUpgradeRequiredError extends Error {
-  override readonly name = 'StoreUpgradeRequiredError';
-  /**
-   * `unfinished`: the tables are the renamed 0.18 tables of an upgrade that has not finished (a `gnl upgrade` stopped
-   * or killed after its rename): the store is not served until the upgrade has moved every record, as a 0.18 store is not.
-   */
-  constructor(readonly store: string, readonly tables: readonly string[], readonly unfinished = false) {
-    super(unfinished
-      ? `@gnldev/durable: this ${store} database holds a store whose upgrade from @gnldev/durable 0.18 has not finished`
-        + `${tables.length ? ` (its renamed 0.18 tables are still there: ${tables.join(', ')})` : ''}, so some 0.18 records may not be in the new tables yet. `
-        + 'Nothing was created or changed. Run `gnl upgrade` again (it resumes where it stopped), then start this process again.'
-      : `@gnldev/durable: this ${store} database holds tables of @gnldev/durable 0.18 (${tables.join(', ')}), which this version neither reads `
-        + 'nor writes, and its own tables take their names. Nothing was created or changed. Run `gnl upgrade` once (it moves the 0.18 records into '
-        + 'the new tables), then start this process again.');
-  }
-}
+export { StoreUpgradeRequiredError };
 
 // ── THE LAZY STORE ──────────────────────────────────────────────────────────────────────────────────────
 
@@ -63,6 +45,8 @@ interface Lazy {
   close(): Promise<void>;
 }
 const lazies = new WeakMap<object, Lazy>();
+/** An opened store → the lazy store that opened it: a port may name either, and they are one store. */
+const lazyOf = new WeakMap<object, object>();
 
 /** A store whose operations open it (once; a failed open is not memoised) and are then the opened store's. */
 export function lazyStore(kind: StoreKind, open: () => Promise<Store>, pingUnopened = false): Store {
@@ -73,7 +57,7 @@ export function lazyStore(kind: StoreKind, open: () => Promise<Store>, pingUnope
     open() {
       if (closed) return Promise.reject(new Error('@gnldev/durable: this store is closed.'));
       if (!pending) {
-        const p = open().then((s) => (real = s));
+        const p = open().then((s) => { if (!lazyOf.has(s)) lazyOf.set(s, store); return (real = s); });
         pending = p;
         p.catch(() => { if (pending === p) pending = undefined; });
       }
@@ -199,13 +183,32 @@ export function linkHandles(instance: object, of: 'store' | 'org-storage' = 'sto
     const h = (instance as Record<string, unknown>)[name];
     if (typeof h !== 'object' || h === null || madeKindOf(h) !== undefined || Object.isFrozen(h)) continue;
     registerMade(h, port, { kind: 'handle', name, of });
+    if (name === 'runs' && of === 'store') runsOf.set(port.store, h);
   }
 }
+/** Each store's own `runs` handle: what answers for the store's liveness (`processLiveness`), whatever handle asks. */
+const runsOf = new WeakMap<object, object>();
+/** @internal */
+export const runsHandleOf = (given: unknown): object | undefined => {
+  const id = storeIdentityOf(given);
+  return id && runsOf.get(id);
+};
 
 /** A port's answer, or undefined for an object with none (no throw: today's callers keep their behaviour). */
 export function portIfAny(given: unknown): BoundPort | undefined {
   if (madeKindOf(given) === undefined) return undefined;
   return portOfGiven(given, 'the store');
+}
+
+/**
+ * WHICH STORE `given` IS A HANDLE OF, as one object: the same for the storage, its `runs` and every other handle, `toJournal`
+ * of any of them, an organization's or a person's view, and a view of a view. By the port, never by the handle's own identity.
+ * `undefined` for an object with no port. A second storage opened on the same database is another store: it has its own
+ * connection and its own liveness, and is judged as another process is.
+ */
+export function storeIdentityOf(given: unknown): object | undefined {
+  const store = portIfAny(given)?.store;
+  return store === undefined ? undefined : lazyOf.get(store) ?? store;
 }
 
 /** `toJournal(source)`: the bridge is a made object of its own with its SOURCE's port (D:7578-7581). */
@@ -350,7 +353,10 @@ async function upgradeUnfinished(e: Engine, found: LegacyFound): Promise<boolean
   return !(deferred && typeof deferred === 'object' && Object.keys(deferred).length > 0);
 }
 
-/** Refuses a database that holds 0.18's tables (a clashing name in today's shape), or an unfinished upgrade's, before anything is created. */
+/**
+ * Refuses a database that holds 0.18's tables (a clashing name in 0.18's shape), an unfinished upgrade's, or rows a 0.18
+ * process wrote into tables of its own after the upgrade, before anything is created.
+ */
 async function refuse018(options: OpenStoreOptions, label: string): Promise<void> {
   let e: Engine;
   switch (options.kind) {
@@ -363,7 +369,20 @@ async function refuse018(options: OpenStoreOptions, label: string): Promise<void
   }
   try {
     const found = e.family === 'sql' ? await sqlLegacyTables(e) : await mongoLegacyTables(e);
-    if (found.tables018.length) throw new StoreUpgradeRequiredError(label, found.tables018);
+    if (found.tables018.length) {
+      // Only here, never on a normal open: a store that records its format and has no unfinished upgrade is this
+      // version's, and a table of 0.18's shape in it was left by a 0.18 process that still ran (upgrade/stray.ts). An
+      // empty one is no reason to refuse; one with rows is, until `gnl upgrade` has set it aside.
+      const { recordedFormat } = await import('./store/upgrade/format-2.js');
+      const recorded = typeof (await recordedFormat(e)) === 'number';
+      const core = found.tables018.filter((t) => CORE_CLASHING_TABLES.includes(t));
+      if (recorded && core.length) throw new StoreUpgradeRequiredError(label, core, false, 'replaced');
+      if (!recorded || await upgradeUnfinished(e, found)) throw new StoreUpgradeRequiredError(label, found.tables018);
+      const { withRows } = await import('./store/upgrade/stray.js');
+      const held = await withRows(e, found.tables018);
+      if (held.length) throw new StoreUpgradeRequiredError(label, held, false, 'written-after');
+      return;
+    }
     if (await upgradeUnfinished(e, found)) throw new StoreUpgradeRequiredError(label, found.renamed, true);
   } finally {
     await e.close().catch(() => undefined);

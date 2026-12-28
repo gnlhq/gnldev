@@ -27,8 +27,10 @@ import type { CallRow, RunCallRow } from '../tool-calls/types.js';
 import type { WindowKey, WindowRow } from '../tool-calls/window-types.js';
 import type { ReadsImpl } from './ops.js';
 import type { ReadScopeHelpers } from './records-ops.js';
-import { summaryOf } from './rules.js';
-import type { Scoped } from './types.js';
+import { summaryOf, type DoubtfulStep } from './rules.js';
+import type { ReadRunStatus, Scoped } from './types.js';
+
+const ENDED: ReadonlySet<ReadRunStatus> = new Set(['completed', 'failed', 'canceled']);
 
 /** The listed row an answer is written over: a call-mode row, or THE ROW of a windowed call (with its key). */
 export type ListedRow = { readonly mode: 'call'; readonly row: CallRow } | { readonly mode: 'window'; readonly key: WindowKey; readonly row: WindowRow };
@@ -65,12 +67,38 @@ export interface PendingApproval {
   readonly agent?: string;
   readonly toolCallId?: string;
   readonly toolName?: string;
+  /** The run that started this one, when it has ENDED: the answer does not change its result. */
+  readonly startedBy?: { readonly runId: string; readonly status: ReadRunStatus };
+}
+/**
+ * A workflow's `sideEffect` step whose effect nobody can tell: its body threw, or its claim outlived its life, with no output
+ * and no verdict. Listed whatever its run reads, unless the run completed (retention keeps the same ones).
+ */
+export interface PendingStepInDoubt {
+  readonly scope?: string;
+  readonly runId: string;
+  /** The workflow's registered name, when the run has one. */
+  readonly workflow?: string;
+  /** The run's own status: a failed run's answer is recorded, and the run is started again by its caller. */
+  readonly runStatus: ReadRunStatus;
+  /** The step's stored key, `wf:<step>`; `resolveWorkflowStep` takes it. */
+  readonly stepKey: string;
+  readonly status: 'running' | 'failed';
+  readonly attempts: number;
+  readonly idempotencyKey: string;
+  /** Since when: its claim's start. */
+  readonly since: number;
+  /** What the step's error said, when the run waits for this answer. */
+  readonly message?: string;
 }
 export interface PendingWorkRead {
   readonly inDoubt: PendingInDoubt[];
+  readonly stepsInDoubt: PendingStepInDoubt[];
+  /** Suspended runs with nothing to approve: they wait only through runs they delegated, or for a step's outcome, listed themselves (or answered). */
+  readonly overWaiting: string[];
   readonly running: PendingRunning[];
   readonly awaitingApproval: PendingApproval[];
-  /** Whether anything blocks a shutdown or an upgrade (in doubt or running). */
+  /** Whether anything blocks a shutdown or an upgrade: running, or in doubt in a run that has not ended. */
   readonly blocking: boolean;
 }
 export interface PendingReadsOps {
@@ -78,8 +106,11 @@ export interface PendingReadsOps {
    * `pendingWork(journal)` of ONE organization (the port's; the raw store's `orgId`, `''` the root scope): an operator's
    * read, refused through a person's port. `isLive`: the caller's process liveness of a `running` holder (default THE
    * HOLDER IS ALIVE by the store's clock); a process that cannot be asked counts as alive, as today.
+   * `runId`: what that run alone has in hand (none of it: a run that does not execute, wait or stand in doubt).
    */
-  pendingWork(i: Scoped & { readonly isLive?: (holder: { readonly processId: string | null; readonly holdId: string | null; readonly liveByAge: boolean }) => boolean | Promise<boolean> }): Promise<PendingWorkRead>;
+  pendingWork(i: Scoped & { readonly runId?: string; readonly isLive?: (holder: { readonly processId: string | null; readonly holdId: string | null; readonly liveByAge: boolean }) => boolean | Promise<boolean> }): Promise<PendingWorkRead>;
+  /** The workflow steps in doubt alone (`PendingWorkRead.stepsInDoubt`), in one read: what a page that is polled asks. */
+  stepsInDoubt(i: Scoped & { readonly runId?: string }): Promise<PendingStepInDoubt[]>;
 }
 
 /** A row of the listing: the call's own, or THE ROW a pointer stands for. */
@@ -138,7 +169,7 @@ function carriesOutcomeQuestion(result: unknown): boolean {
   return surfaced.some(isOutcomeQuestion);
 }
 
-export function pendingReadsOps(store: () => Store, impl: Pick<ReadsImpl, 'runs' | 'pending'>, h: Pick<ReadScopeHelpers, 'portOf' | 'viewOf'>): PendingReadsOps {
+export function pendingReadsOps(store: () => Store, impl: Pick<ReadsImpl, 'runs' | 'pending' | 'stepsInDoubt' | 'outcomeWaits'>, h: Pick<ReadScopeHelpers, 'portOf' | 'viewOf'>): PendingReadsOps {
   /** The run's listing (cell K), one entry per key. */
   async function entriesOf(orgId: string, runId: string): Promise<Entry[]> {
     const out: Entry[] = [];
@@ -172,13 +203,38 @@ export function pendingReadsOps(store: () => Store, impl: Pick<ReadsImpl, 'runs'
     return (await store().toolCalls.readWindowLateReports({ orgId, key: l.key })).length > 0;
   }
 
+  /** The steps a person is asked about: those whose claim is over. */
+  const asked = (orgId: string, steps: readonly DoubtfulStep[]): PendingStepInDoubt[] => steps.filter((s) => !s.inFlight).map((s) => ({
+    ...(orgId !== '' ? { scope: orgId } : {}), runId: s.runId, ...(s.workflow !== null ? { workflow: s.workflow } : {}), runStatus: s.status, stepKey: s.stepKey, status: s.state, attempts: s.attempts,
+    idempotencyKey: `${s.runId}:${s.stepKey}`, since: s.claimedAt, ...(s.message !== undefined ? { message: s.message } : {}),
+  }));
+
+  /** Each approval of a run whose starter has ended is told so: a person answers knowing nobody waits for the result. */
+  async function tellStarters(orgId: string, list: PendingApproval[]): Promise<void> {
+    const read = async (ids: readonly string[]) => new Map(ids.length ? (await impl.runs({ orgId }, { topLevel: false, ids: [...new Set(ids)] }, { desc: false })).map((r) => [r.runId, r] as const) : []);
+    const own = await read(list.map((a) => a.runId));
+    const starters = await read([...own.values()].flatMap((r) => (r.parentRunId !== null ? [r.parentRunId] : [])));
+    for (const [n, a] of list.entries()) {
+      const by = starters.get(own.get(a.runId)?.parentRunId ?? '');
+      if (by && ENDED.has(by.status)) list[n] = { ...a, startedBy: { runId: by.runId, status: by.status } };
+    }
+  }
+
+  /** The organization an operator's read is for; a person's port is refused. */
+  const operatorOf = (i: Scoped, where: string) => {
+    const r = h.portOf(i.via, where).restriction;
+    if (hasPerson(r)) throw new StoreViewRefusedError(where, describeRestriction(r), 'what the store has in hand is an operator\'s read; nothing was read.');
+    return h.viewOf(i, where);
+  };
+
   return {
+    async stepsInDoubt(i) {
+      const v = operatorOf(i, 'stepsInDoubt');
+      return v === 'nothing' ? [] : asked(v.orgId, await impl.stepsInDoubt(v.orgId, i.runId));
+    },
     async pendingWork(i) {
-      const where = 'pendingWork';
-      const r = h.portOf(i.via, where).restriction;
-      if (hasPerson(r)) throw new StoreViewRefusedError(where, describeRestriction(r), 'what the store has in hand is an operator\'s read; nothing was read.');
-      const v = h.viewOf(i, where);
-      const out = { inDoubt: [] as PendingInDoubt[], running: [] as PendingRunning[], awaitingApproval: [] as PendingApproval[], blocking: false };
+      const v = operatorOf(i, 'pendingWork');
+      const out = { inDoubt: [] as PendingInDoubt[], running: [] as PendingRunning[], awaitingApproval: [] as PendingApproval[], stepsInDoubt: [] as PendingStepInDoubt[], overWaiting: [] as string[], blocking: false };
       if (v === 'nothing') return out;
       const orgId = v.orgId;
       const live = async (f: Facts): Promise<boolean> => {
@@ -187,8 +243,12 @@ export function pendingReadsOps(store: () => Store, impl: Pick<ReadsImpl, 'runs'
         return i.isLive ? (await i.isLive(holder)) !== false : f.liveByAge;
       };
       const exec = new Map((await impl.pending(orgId)).rows.map((x) => [x.runId, x] as const));
+      const org = orgId !== '' ? { scope: orgId } : {};
+      const steps = await impl.stepsInDoubt(orgId, i.runId);
+      for (const s of steps) if (s.inFlight) out.running.push({ ...org, runId: s.runId, what: `step '${s.stepKey.slice('wf:'.length)}' is running`, since: s.claimedAt });
+      out.stepsInDoubt.push(...asked(orgId, steps));
       // The open runs, `(created_at, run_id)` order (today `listRunsPaged({ statuses: ['running', 'suspended'] })`).
-      for (const run of await impl.runs({ orgId }, { statuses: ['running', 'suspended'], topLevel: false }, { desc: false })) {
+      for (const run of await impl.runs({ orgId }, { statuses: ['running', 'suspended'], topLevel: false, ...(i.runId !== undefined ? { ids: [i.runId] } : {}) }, { desc: false })) {
         const s = summaryOf(run);
         const at = { ...(orgId !== '' ? { scope: orgId } : {}), runId: s.runId, ...(s.agent !== undefined ? { agent: s.agent } : {}) };
         const entries = await entriesOf(orgId, s.runId);
@@ -208,7 +268,11 @@ export function pendingReadsOps(store: () => Store, impl: Pick<ReadsImpl, 'runs'
           const asked = new Set(questions.map((q) => q.e.call.callId));
           const suspendedOn = entries.filter((e) => factsOf(e.listed).state === 'suspended' && !asked.has(e.call.callId));
           const approvals = suspendedOn.filter((e) => !carriesOutcomeQuestion(factsOf(e.listed).result));
-          if (!approvals.length && !questions.length && suspendedOn.length === approvals.length) out.awaitingApproval.push(at);
+          // A run with nothing of its own to answer is no approval: what it waits for is asked at the run it delegated to.
+          // Nor is a wait for a step's outcome: asked above, or answered and about to go on.
+          const bare = !approvals.length && !questions.length && suspendedOn.length === approvals.length;
+          if (run.ownWaits <= 0 || (bare && run.kind === 'workflow' && run.ownWaits <= await impl.outcomeWaits(orgId, s.runId))) out.overWaiting.push(s.runId);
+          else if (bare) out.awaitingApproval.push(at);
           for (const e of approvals) out.awaitingApproval.push({ ...at, toolCallId: e.call.toolCallId, toolName: e.call.toolName });
           if (!questions.length) continue;
         }
@@ -240,7 +304,8 @@ export function pendingReadsOps(store: () => Store, impl: Pick<ReadsImpl, 'runs'
           if (alive) out.running.push({ ...at, what: 'the run is executing', ...(x.holderProcessId !== null ? { holder: x.holderProcessId } : {}), ...(x.quietFrom ? { since: displayMillis(x.quietFrom) } : {}) });
         }
       }
-      out.blocking = out.inDoubt.length > 0 || out.running.length > 0;
+      await tellStarters(orgId, out.awaitingApproval);
+      out.blocking = out.inDoubt.length > 0 || out.running.length > 0 || out.stepsInDoubt.some((x) => !ENDED.has(x.runStatus));
       return out;
     },
   };

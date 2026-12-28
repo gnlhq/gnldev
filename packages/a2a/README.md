@@ -24,7 +24,7 @@ What a client sees (A2A JSON-RPC binding; the card says `protocolVersion: '0.3.0
 | Request | Answer |
 | --- | --- |
 | `GET /agents/<name>/.well-known/agent.json` (or `agent-card.json`) | the Agent Card: name, description, `url`, one skill, `capabilities.streaming: false` |
-| `POST /agents/<name>` `message/send` | a `Task` — `completed` with the answer as an artifact, or `input-required` |
+| `POST /agents/<name>` `message/send` | a `Task` — `completed` with the answer as an artifact and `metadata.finishReason` (`'length'`: the answer was cut at the model's output limit), or `input-required` |
 | `POST /agents/<name>` `tasks/get` `{ id }` | the task, read from the journal (no model call) |
 | `POST /agents/<name>` `tasks/cancel` `{ id }` | the task, `canceled` |
 
@@ -35,7 +35,12 @@ What a client sees (A2A JSON-RPC binding; the card says `protocolVersion: '0.3.0
 - **`input-required` is a run suspended for approval.** The status message carries the interrupts in a
   data part (`{ interrupts: [{ toolCallId, toolName, args, reason }] }`). Reply on the task
   (`message.taskId`) with a data part `{ approvals: { <toolCallId>: true | false } }`; the run continues
-  as its recorded owner, from its frozen input.
+  as its recorded owner, from its frozen input. A run that waits for a person to say whether a call's effect happened is
+  `input-required` too, and its message says that no reply on the task answers it: a person does, in `gnl pending`.
+- **A failed task says why.** `tasks/get` carries the reason in the status message: a sentence, and a data part `{ error:
+  { code, status, retryAfter? } }`. `message/send` answers the same run with JSON-RPC `-32603`, the same sentence, and the
+  same facts with the `runId` in `data`. `code` is GNL's (`docs/errors`). A provider's own text, and an error of your code or
+  your database, are not sent to the other agent: they are in the run's record and in this process's log.
 - **`tasks/cancel` is `cancelAgentRun`**: terminal, and a generation running in this process is aborted.
   A completed or failed task answers `-32002`.
 - **A task is its owner's.** Identity goes through @gnldev/auth's `doorGate` (the same as the AG-UI, chat
@@ -106,7 +111,7 @@ const translate = createA2ATool({ protocol: 'a2a', endpoint: 'https://agents.exa
   - `protocol`: `'gnl'` (default) — `POST <endpoint>/agents/<agentName>/run` on a @gnldev/server.
     `'a2a'` — `endpoint` is the agent's base URL; the card is read once (`agent.json`, then
     `agent-card.json`) and each call is a JSON-RPC `message/send` to the card's `url`, with the same
-    deterministic key as the messageId. A `Task`'s answer is its artifacts' text; `input-required` comes
+    deterministic key as the messageId. A `Task`'s answer is its artifacts' text (the result carries `finishReason` when the remote says the answer was cut); `input-required` comes
     back as `interrupts`; `failed`, `canceled`, `rejected`, a state that is not an answer yet (`submitted`,
     `working`, `auth-required`, `unknown`) and a JSON-RPC error throw — a tool result is journaled as done,
     so only an answer may become one. `runId` in the result is the remote task id. The messageId is

@@ -86,12 +86,13 @@ describe.each(BACKENDS)('a trigger under an erased run id — %s', (_name, make)
     const out = await pollScheduler(j, r, Date.now());
     expect(calls).toBe(1);
     // CHANGELOG: "A fire whose run was deleted, erased or swept ends `run_deleted` (D5)", and "A canceled fire ends and the
-    // calendar goes on": the fire ends, it is not retried and not failed, and a one-shot has no next slot (`done`).
-    expect(out.failed).toBe(0);
+    // calendar goes on": the fire ends and is not retried; a one-shot has no next slot, and it did not complete, so it ends
+    // `failed`, says why, and the poll counts it as failed (a calendar trigger is counted `rescheduled`).
+    expect(out).toMatchObject({ fired: 0, failed: 1, rescheduled: 0, canceled: 0 });
     const [t] = await listTriggers(j);
-    expect(t.status).toBe('done');
+    expect(t.status).toBe('failed');
     expect(t.fireCount).toBe(1);
-    expect(t.lastError).toBeUndefined();
+    expect(t.lastError).toMatch(/run was deleted \(run_deleted\)/);
     // No further attempt: a later poll runs nothing again.
     await new Promise((res) => setTimeout(res, 50));
     expect((await pollScheduler(j, r, Date.now())).fired).toBe(0);

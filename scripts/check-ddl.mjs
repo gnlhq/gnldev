@@ -20,6 +20,13 @@ try {
     console.error('Regenerate them: cd packages/durable/src/store/ddl && python3 -I generate.py .');
     process.exit(1);
   }
+  // The format the files say they create is the one the store records and checks at open.
+  const said = /^STORE_FORMAT = (\d+)$/m.exec(readFileSync(join(ddl, 'generate.py'), 'utf8'))?.[1];
+  const kept = /^export const STORE_FORMAT = (\d+);$/m.exec(readFileSync(join(root, 'packages/durable/src/store/schema/types.ts'), 'utf8'))?.[1];
+  if (said === undefined || said !== kept) {
+    console.error(`check-ddl: generate.py says store format ${said}, store/schema/types.ts says ${kept}: they must be the same.`);
+    process.exit(1);
+  }
   console.log(`check-ddl: the ${files.length} schema files match generate.py.`);
 } finally {
   rmSync(out, { recursive: true, force: true });

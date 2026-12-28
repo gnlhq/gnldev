@@ -207,7 +207,7 @@ describe('purgeRun agent-tool cascade (H5)', () => {
     // NEIGHBOR: another parent's child — must not be touched.
     await seedModelStep(journal, 'agent:other', { content: [] }, { end: 'none', mint: true });
 
-    await purgeRun(journal, 'p2');
+    await purgeRun(journal, 'p2', undefined, { allowUnfinished: true }); // the seeded runs have no ending
     expect(await journal.readRun('agent:tc1')).toEqual([]);
     expect(await journal.readRun('agent:tc2')).toEqual([]); // grandchild gone too
     expect((await journal.readRun('agent:other')).length).toBe(1); // neighbor intact
@@ -225,7 +225,7 @@ describe('purgeRun agent-tool cascade (H5)', () => {
     expect((await journal.readRun('agent:tcX')).length).toBe(1); // precondition: the grandchild is there
     expect(await readNetworkRecord(journal, 'p3', { kind: 'route', iteration: 0 }), 'the route record is there').toBeDefined();
 
-    await purgeRun(journal, 'p3');
+    await purgeRun(journal, 'p3', undefined, { allowUnfinished: true }); // the seeded runs have no ending
     expect(await journal.readRun('p3')).toEqual([]);
     expect(await readNetworkRecord(journal, 'p3', { kind: 'route', iteration: 0 })).toBeUndefined();
     expect(await journal.readRun('net:p3:0')).toEqual([]);
@@ -238,7 +238,7 @@ describe('purgeRun agent-tool cascade (H5)', () => {
     const e = await seedModelStep(journal, 'agent:tcA', { content: [] }, { end: 'none', mint: true, parentRunId: 'agent:tcA' });
     await seedToolCall(journal, 'agent:tcA', e, 'tcA', 1);
     expect((await journal.readRun('agent:tcA')).length, 'the run has its rows').toBeGreaterThanOrEqual(1);
-    const deleted = await purgeRun(journal, 'agent:tcA');
+    const deleted = await purgeRun(journal, 'agent:tcA', undefined, { allowUnfinished: true }); // the seeded run has no ending
     expect(deleted).toBeGreaterThanOrEqual(1);
     expect(await journal.readRun('agent:tcA')).toEqual([]);
   });
@@ -313,7 +313,7 @@ describe('purgeRun workflow-as-tool cascade', () => {
     expect((await wfRead(journal, 'wf:tcW')).steps, 'the child has its step').toHaveLength(1);
     expect((await wfRead(journal, 'wf:tcW')).status).toMatchObject({ status: 'suspended' });
 
-    await purgeRun(journal, 'p4');
+    await purgeRun(journal, 'p4', undefined, { allowUnfinished: true }); // the runs wait
     expect((await wfRead(journal, 'wf:tcW')).steps).toEqual([]);
     expect((await wfRead(journal, 'wf:tcW')).status).toBeUndefined();
     expect(await journal.readRun('wf:tcW')).toEqual([]);
@@ -331,7 +331,7 @@ describe('purgeRun workflow-as-tool cascade', () => {
     expect((await wfRead(journal, 'r-1')).status, 'the run advertises itself').toMatchObject({ status: 'suspended' });
     expect((await wfRead(journal, 'r-1')).steps).toHaveLength(1);
 
-    await purgeRun(journal, 'r-1');
+    await purgeRun(journal, 'r-1', undefined, { allowUnfinished: true }); // the run waits
     expect((await wfRead(journal, 'r-1')).status).toBeUndefined();
     expect((await wfRead(journal, 'r-1')).steps).toEqual([]);
     expect((await wfRead(journal, 'r-10')).status).toBeDefined();

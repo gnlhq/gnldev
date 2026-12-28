@@ -107,12 +107,14 @@ describe('a streamed run with no output processor', () => {
   });
 });
 
-describe('a stale returned-output record does not outlive the processor', () => {
-  it('a run re-driven without its output processor is scored on what it returns now', async () => {
+describe('a completed run\'s recorded answer is never written again', () => {
+  it('a run re-driven without its output processor is scored on the answer it recorded, not on a rewrite', async () => {
     const journal = new InMemoryJournal();
-    await runDurable({ runId: 'r1', journal, model: echoModel(), prompt: 'hello re', processors: [masker] } as any);
-    const again: any = await runDurable({ runId: 'r1', journal, model: echoModel(), prompt: 'hello re' } as any);
+    const first: any = await runDurable({ runId: 'r1', journal, model: echoModel(), prompt: 'hello re', processors: [masker] } as any);
+    await runDurable({ runId: 'r1', journal, model: echoModel(), prompt: 'hello re' } as any);
     const r = await scoreRun(journal, 'r1', [recording().judge], { memo: false });
-    expect(r.output).toBe(again.text);
+    expect(first.text).toBe('echo: [MASKED] re');
+    expect(await readRunOutputOf(journal, 'r1'), 'the record keeps the first answer').toBe(first.text);
+    expect(r.output, 'scored on the recorded answer').toBe(first.text);
   });
 });

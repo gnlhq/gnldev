@@ -37,7 +37,7 @@ console.log(shapley(players, values)); // each part's share; they sum to value(a
 | | What | Calls a model? |
 |---|---|---|
 | `replayCounterfactual` | A recorded run played again with another model, system prompt or context policy (`prepareStep`). Every tool call is answered from the recording; a call the run never made stops the replay as a **divergence**. Only the run's own calls count as recorded — tool calls of earlier turns in its input are history, not its work. Reports both sides' cost, calls, missed calls, reordering | the candidate |
-| `DEFAULT_SUITE`, `runSuite`, `checkScenario`, `checkExpectation` | 26 scenarios a tool-using agent does, each with fake tools and an expectation a program checks: calls that must be made (with arguments), calls that must not, what the answer must say. No judge model. A model that could not be asked is an `error`, not a failed scenario | the model |
+| `DEFAULT_SUITE`, `runSuite`, `checkScenario`, `checkExpectation` | 26 scenarios a tool-using agent does, each with fake tools and an expectation a program checks: calls that must be made (with arguments), calls that must not, what the answer must say. No judge model. A model that could not be asked (not found, rate-limited, a network error) is an `error`: left out of `passRate`. A model that was asked and did not answer within `timeoutMs` is `timedOut` and failed: it counts in `passRate` | the model |
 | `maskConversation` | A `prepareStep` that changes the run's input the same way on every step — messages replaced (`replaceInput`) or left out (`dropInput`) by position, new ones put in (`insertInput`) — and leaves tool results produced during the run (`hideToolResults`, by tool name — the call stays, its output becomes a note) out | — |
 | `runTrials` | Jobs run `concurrency` at a time; one that throws is a failed trial, reported and **left out** — never counted as "the outcome did not happen" | — |
 | `retryingFetch` | A fetch for a provider client: a reset connection, a 5xx or a 429 is sent again (`retries`, pause `delayMs` × attempt, `onRetry` to count them, `fetch` to wrap another); any other answer is returned as it is | — |
@@ -61,7 +61,7 @@ console.log(shapley(players, values)); // each part's share; they sum to value(a
   is traced as `'override'`. Without them the recording always answers first, and a wrong tool result
   could never be tried as the cause of what the run did.
 - `runSuite({ model, scenarios, pricing, maxSteps, concurrency, timeoutMs })` — `scenarios` defaults to
-  `DEFAULT_SUITE`. A scenario is data: to try an agent's own system prompt or tool set on it, map the
+  `DEFAULT_SUITE`. `timeoutMs` (default 120000) is the longest one scenario may take; past it the scenario is `timedOut` (`failures` says `no answer within … ms`) and counts as run and failed in `passRate`, while an `error` (the model could not be asked) is left out of `passRate`; `SuiteResult.errored` and `.timedOut` count each. A scenario is data: to try an agent's own system prompt or tool set on it, map the
   scenarios to new ones.
 - `maskConversation({ dropInput, hideToolResults, replaceInput, insertInput })` — every position is one
   of the ORIGINAL input, applied in that order: replaced (`replaceInput: { 3: message }`), then left out

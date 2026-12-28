@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
-import { stepCountIs } from 'ai';
 import { runDurable } from '../run.js';
 import { InMemoryJournal } from '../journal.js';
 import type { Journal } from '../journal.js';
@@ -78,7 +77,7 @@ async function main(): Promise<void> {
     const turnRunId = `${session}:t${turn++}`;
 
     try {
-      let res: any = await runDurable({ runId: turnRunId, journal, model, messages, stopWhen: stepCountIs(12) });
+      let res: any = await runDurable({ runId: turnRunId, journal, model, messages });
 
       // If suspended via require-approval, ask for approval, then resume.
       while (res.interrupts?.length) {
@@ -87,7 +86,7 @@ async function main(): Promise<void> {
           const ans = await rl.question(`  ⏸ approval needed: ${it.toolName}(${JSON.stringify(it.args)}) [y/n] `);
           approvals[it.toolCallId] = ans.trim().toLowerCase().startsWith('y');
         }
-        res = await runDurable({ runId: turnRunId, journal, model, messages, approvals, stopWhen: stepCountIs(12) });
+        res = await runDurable({ runId: turnRunId, journal, model, messages, approvals });
       }
 
       for (const step of res.steps ?? []) {
@@ -98,6 +97,7 @@ async function main(): Promise<void> {
         }
       }
       console.log(res.text);
+      if (res.finishReason === 'length') console.log('  \x1b[2m(the answer was cut at the model\'s output limit)\x1b[0m');
       const total = res.usage?.totalTokens;
       if (total != null) console.log(`  \x1b[2m(${total} tokens)\x1b[0m`);
       messages.push({ role: 'assistant', content: res.text });

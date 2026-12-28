@@ -13,9 +13,9 @@ import type { Row, SqlEngine, SqlTx } from '../sql-dialect/dialect.js';
 import { STORE_NOW, displayMillis } from '../time.js';
 import type { KeyRing } from '../keys.js';
 import { sqlCancel, waitsCond } from '../cancel/sql.js';
-import { purgePath } from '../cancel/paths.js';
+import { purgePath, treeHoldersPath, unfinishedUnderPath } from '../cancel/paths.js';
 import { sqlSystem } from '../system/sql.js';
-import { ThreadAlreadyOwnedError, ThreadMissingError, VectorDimensionMismatch, VectorLabelConflictError } from './errors.js';
+import { refuseObservedPastEnd, ThreadAlreadyOwnedError, ThreadMissingError, VectorDimensionMismatch, VectorLabelConflictError } from './errors.js';
 import { sqlCopies } from './sql-copies.js';
 import { sqlBuilders } from './sql-builders.js';
 import { atMs } from '../steps/sql.js';
@@ -139,7 +139,7 @@ export function sqlMemory(engine: SqlEngine, keys: KeyRing): MemoryImpl {
       + `WHEN EXISTS (SELECT 1 FROM ${t('tool_calls')} c WHERE c.org_id = r.org_id AND c.run_id = r.run_id AND c.ord IS NOT NULL AND c.state = 'running' AND c.source_claim_kind IS NULL) THEN 1 `
       + `WHEN EXISTS (SELECT 1 FROM ${t('tool_calls')} c JOIN ${t('call_claims')} k ON k.org_id = c.org_id AND k.${d.id('kind')} = c.source_claim_kind AND k.scope_kind = c.source_scope_kind `
       + `AND k.scope_id = c.source_scope_id AND k.tool_name = c.source_tool_name AND k.key_hash = c.source_key_hash WHERE c.org_id = r.org_id AND c.run_id = r.run_id AND c.window_pointed = ${d.boolParam('$3')} AND k.state = 'running') THEN 1 `
-      + `ELSE 0 END AS in_flight, CASE WHEN ${waitsCond({ dialect: d }, 'r.')} THEN 1 ELSE 0 END AS waits FROM ${t('runs')} r WHERE r.org_id = $1 AND r.thread_id = $2 ORDER BY r.run_id`,
+      + `ELSE 0 END AS in_flight, CASE WHEN ${waitsCond({ dialect: d }, 'r.', true)} THEN 1 ELSE 0 END AS waits FROM ${t('runs')} r WHERE r.org_id = $1 AND r.thread_id = $2 ORDER BY r.run_id`,
       [orgId, threadId, d.bindBool(true)],
     );
     return r.rows.map((x) => ({ runId: d.readText(x.run_id)!, inFlight: Number(x.in_flight) === 1, waits: Number(x.waits) === 1, held: d.readBool(x.held_by_owner)!, startedBy: d.readText(x.started_by)! }));
@@ -302,6 +302,7 @@ export function sqlMemory(engine: SqlEngine, keys: KeyRing): MemoryImpl {
       // P5 step 3: the thread FOR UPDATE, the counters moved under their own condition, the row at the new `pos`.
       const th = await lockThreadIn(q, orgId, p.threadId, 'exclusive');
       if (!th || th.state !== 'live') return 'moved' as const;
+      refuseObservedPastEnd(th, p);
       const u = await q.query(
         `UPDATE ${t('threads')} SET om_observed_seq = $3, om_observe_seq = $4, om_next_pos = om_next_pos + 1 WHERE org_id = $1 AND thread_id = $2 AND state = 'live' AND om_observe_seq = $5 AND om_observed_seq = $6`,
         [orgId, p.threadId, d.bindInt(p.toSeq), d.bindInt(p.n + 1), d.bindInt(p.n), d.bindInt(p.fromSeq - 1)],
@@ -428,7 +429,9 @@ export function sqlMemory(engine: SqlEngine, keys: KeyRing): MemoryImpl {
       if (th.state !== 'deleting') await q.query(`UPDATE ${t('threads')} SET state = 'deleting' WHERE org_id = $1 AND thread_id = $2`, [orgId, threadId]);
       return { outcome: 'marked' as const, runs };
     }),
-    purgeRun: (orgId, runId, sides, ttlMs, tomb) => purgePath(cancel.engine(orgId), runId, sides, ttlMs, tomb),
+    treeHolders: (orgId, runIds) => treeHoldersPath(cancel.engine(orgId), runIds),
+    unfinishedUnder: (orgId, runIds) => unfinishedUnderPath(cancel.engine(orgId), runIds),
+    purgeRun: (orgId, runId, sides, ttlMs, tomb) => purgePath(cancel.engine(orgId), runId, sides, ttlMs, tomb, true), // a thread's own rule for a run in flight was asked first
     purgeBatch: async (orgId, threadId, table, batch, absent) => (await tablesOf(engine)).has(table) ? tx(`memory.purge.${table}`, async (q) => {
       const spec = PURGE_KEYS[table];
       // `absent` (ops.ts purgeTables): only while the thread has no row, decided in the DELETE's own statement.

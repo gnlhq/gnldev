@@ -117,7 +117,8 @@ describe('a generated project runs its demo agent, its workflow and a job, as ge
         expect(got.workflow.runs[0].status).toBe('completed');
 
         // The generated worker, unchanged, in a process of its own, drains the job.
-        const worker = spawn(TSX, ['src/jobs/index.ts'], { cwd: dir, env: { ...process.env, NODE_ENV: 'development' }, stdio: ['ignore', 'pipe', 'pipe'] });
+        const worker = spawn(TSX, ['src/jobs/index.ts'], { cwd: dir, env: { ...process.env, NODE_ENV: 'development' }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+        // `tsx` is a launcher: the worker is its child. The worker is the leader of a process group of its own, and the whole group ends below.
         let wErr = '';
         worker.stderr.on('data', (b) => { wErr += String(b); });
         let probe: any;
@@ -128,7 +129,8 @@ describe('a generated project runs its demo agent, its workflow and a job, as ge
             probe = lastJson(tsx(dir, 'zz-probe.ts').out);
           } while (Date.now() < until && !['completed', 'failed', 'canceled'].includes(probe?.job?.status));
         } finally {
-          worker.kill('SIGKILL');
+          // The whole group (the launcher and the node process it started), also when the wait above or an assertion fails.
+          try { process.kill(-worker.pid!, 'SIGKILL'); } catch { worker.kill('SIGKILL'); }
         }
         expect(probe?.job, `worker stderr: ${wErr.slice(-2000)}`).toMatchObject({ status: 'completed' });
         expect(probe.outcome, JSON.stringify(probe.outcome)).toMatchObject({ status: 'completed' });

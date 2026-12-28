@@ -1,5 +1,7 @@
 // `gnl pending` — what the store still has in hand, before a shutdown or an upgrade (Karar 2.2).
 //
+// A workflow's side-effect step in doubt is asked in the same words, whatever its run reads; "it happened" carries what the
+// step returned, because the next step reads it. One of a run that has ended does not block.
 // Three groups (@gnldev/durable pendingWork): calls in doubt and running work BLOCK; runs awaiting an
 // approval do not. A call in doubt is put to its tool's recover() first, with the key it carried; what
 // that cannot answer, a person decides — in a terminal: it happened, or it did not (any call in doubt, a failed one too). An approval given before the call ran is not that answer. Without one nothing is asked: the list is
@@ -8,7 +10,7 @@
 // "It did not run" runs the work again, so it is confirmed first with @gnldev/durable's one sentence (AM2) — in a
 // terminal by a second choice, without one (`--not-done <call key>`) by `--yes`, or refused with that sentence.
 import type * as Durable from '@gnldev/durable';
-import type { Journal, InDoubtCall, PendingWork, RunningWork, AwaitingApproval } from '@gnldev/durable';
+import type { Journal, InDoubtCall, InDoubtStep, PendingWork, RunningWork, AwaitingApproval } from '@gnldev/durable';
 import type { Command } from './types.js';
 import { flag, flagBool, strictFlags } from '../args.js';
 import { loadConfig, type GnlDevConfig } from '../config.js';
@@ -46,11 +48,29 @@ function durationText(ms: number): string {
 const where = (i: { scope?: string; runId: string }) => (i.scope !== undefined ? `${i.scope}/${i.runId}` : i.runId);
 const callName = (c: InDoubtCall) => `${c.toolName ?? '?'}${c.toolCallId ? ` [${c.toolCallId}]` : ''}`;
 
-function render(p: PendingWork, notes: string[]): string[] {
+const ended = (s: InDoubtStep) => s.runStatus === 'failed' || s.runStatus === 'canceled';
+const stepName = (s: InDoubtStep) => `${s.workflow !== undefined ? `${s.workflow} ` : ''}step '${s.step}'`;
+/** What a recorded answer leaves to do, by the run's status. */
+const afterAnswer = (s: InDoubtStep) => (s.runStatus === 'failed' ? 'the run is still failed: start it again with the same runId'
+  : s.runStatus === 'canceled' ? 'the run stays canceled' : 'the run goes on when it is resumed');
+
+/** `inform`: the list as information, once nothing waits for it (`gnl upgrade`): no group is said to block. */
+function render(p: PendingWork, notes: string[], inform = false): string[] {
+  const blocks = inform ? '' : ' — blocks';
   const out: string[] = [];
   if (p.inDoubt.length) {
-    out.push(bold('in doubt — blocks') + dim('  a side-effecting call stopped without an outcome; its effect may have happened'));
+    out.push(bold(`in doubt${blocks}`) + dim('  a side-effecting call stopped without an outcome; its effect may have happened'));
     for (const c of p.inDoubt) out.push(`  ${where(c)}  ${callName(c)}  ${dim(`${c.status}, attempt ${c.attempts}${c.idempotencyKey ? `, key ${c.idempotencyKey}` : ''}`)}`);
+  }
+  const steps = p.stepsInDoubt ?? [];
+  for (const [list, title] of [[steps.filter((s) => !ended(s)), `workflow steps in doubt${blocks}`], [steps.filter(ended), `workflow steps in doubt, their run has ended${inform ? '' : ' — do not block'}`]] as const) {
+    if (!list.length) continue;
+    out.push(bold(title) + dim('  a side-effect step stopped without an outcome; its effect may have happened'));
+    for (const s of list) {
+      out.push(`  ${where(s)}  ${stepName(s)}  ${dim(`${s.status}, run ${s.runStatus}, since ${new Date(s.since).toISOString()}, key ${s.idempotencyKey}`)}`);
+      if (s.message) out.push(dim(`    ${s.message}`));
+    }
+    out.push(dim('    answer it in a terminal (gnl pending), with --happened <key> --output <json> or --not-done <key> --yes; a step with recover() answers itself'));
   }
   const erased = p.erasedClaims ?? [];
   if (erased.length) {
@@ -61,7 +81,7 @@ function render(p: PendingWork, notes: string[]): string[] {
     }
   }
   if (p.running.length) {
-    out.push(bold('running — blocks') + dim('  a live process is executing it'));
+    out.push(bold(`running${blocks}`) + dim('  a live process is executing it'));
     for (const r of p.running) {
       const who = [r.holder !== undefined ? `held by ${r.holder}` : '', r.since !== undefined ? `since ${new Date(r.since).toISOString()}` : ''].filter(Boolean).join(', ');
       out.push(`  ${where(r)}  ${dim(r.what)}${who ? dim(`  (${who})`) : ''}`);
@@ -69,7 +89,7 @@ function render(p: PendingWork, notes: string[]): string[] {
   }
   if (p.awaitingApproval.length) {
     out.push(bold('awaiting approval — does not block') + dim('  the next version asks the same question'));
-    for (const a of p.awaitingApproval) out.push(`  ${where(a)}${a.toolName ? `  ${a.toolName}${a.toolCallId ? ` [${a.toolCallId}]` : ''}` : ''}`);
+    for (const a of p.awaitingApproval) out.push(`  ${where(a)}${a.toolName ? `  ${a.toolName}${a.toolCallId ? ` [${a.toolCallId}]` : ''}` : ''}${a.startedBy ? dim(`  (started by ${a.startedBy.runId}, which has already ${a.startedBy.status === 'canceled' ? 'been canceled' : a.startedBy.status}${a.startedBy.status === 'failed' ? ': it reads the result only if it is started again' : ': the answer does not change its result'})`) : ''}`);
   }
   out.push(...notes);
   if (!p.blocking) out.push(green('nothing blocks a shutdown or an upgrade'));
@@ -92,6 +112,11 @@ export interface SettleOptions {
   clock?: { now(): number; sleep(ms: number): Promise<void> };
   /** Print nothing (a caller that prints the result itself). */
   quiet?: boolean;
+  /**
+   * LIST ONLY (`gnl upgrade`, once no step of it waits for the work): nothing is asked, of a person or of a recover(),
+   * nothing is waited for and nothing is written.
+   */
+  inform?: boolean;
 }
 
 /**
@@ -116,6 +141,10 @@ export async function settlePending(config: GnlDevConfig, d: typeof Durable, opt
   try {
     for (;;) {
       const p = await d.pendingWork(journal);
+      if (opts.inform) {
+        if (!opts.quiet) for (const l of render(p, notes, true)) console.log(l);
+        return p;
+      }
       let acted = false;
       for (const c of p.inDoubt) {
         const id = idOf(c);
@@ -155,20 +184,56 @@ export async function settlePending(config: GnlDevConfig, d: typeof Durable, opt
           if (await d.declareInDoubtNotDone(journal, c, { by })) notes.push(`${green('✓')} ${where(c)} ${callName(c)}: recorded as not done (declared by ${by}) — the run runs it again when it continues`);
           acted = true;
         } else if (choice === 'cancel') {
-          await d.cancelPendingRun(journal, c, 'canceled by an operator (gnl pending)');
-          notes.push(`${yellow('•')} ${where(c)}: canceled`);
+          const out = await d.cancelPendingRun(journal, c, 'canceled by an operator (gnl pending)');
+          notes.push(out.canceled ? `${yellow('•')} ${where(c)}: canceled` : `${yellow('•')} ${where(c)}: had already ${out.ended} — nothing was changed`);
           acted = true;
         } else {
           leftToItsVersion.add(id);
         }
       }
       if (opts.interactive) {
+        for (const s of p.stepsInDoubt ?? []) {
+          const id = `step ${where(s)}#${s.stepKey}`;
+          if (leftToItsVersion.has(id)) continue;
+          const choice = await selectPrompt([
+            { id: 'done', label: 'It happened — record what it returned', hint: 'the next step reads it' },
+            { id: 'not-done', label: ended(s) ? 'It did not happen' : 'It did not happen — run it again', ...(ended(s) ? { hint: afterAnswer(s) } : {}) },
+            ...(s.runStatus === 'canceled' ? [] : [{ id: 'cancel', label: s.runStatus === 'failed' ? 'Cancel the run for good' : 'Cancel the run' }]),
+            { id: 'keep', label: 'Leave it unanswered', hint: ended(s) ? 'it stays listed and blocks nothing' : 'the shutdown or upgrade waits' },
+          ], { title: `${where(s)} ${stepName(s)} — in doubt (${s.status}, run ${s.runStatus}, key ${s.idempotencyKey})${s.message ? `: ${s.message}` : ''}`, initial: 'keep' });
+          if (choice === 'cancel') {
+            const out = await d.cancelPendingRun(journal, s, 'canceled by an operator (gnl pending)');
+            notes.push(out.canceled ? `${yellow('•')} ${where(s)}: canceled` : `${yellow('•')} ${where(s)}: had already ${out.ended} — nothing was changed`);
+            acted = true;
+            continue;
+          }
+          let verdict: Parameters<typeof d.resolveStepInDoubt>[2] | undefined;
+          if (choice === 'done') {
+            const said = outputOf(await askLine('What did it return? JSON, the next step reads it (null for nothing): '));
+            if ('problem' in said) notes.push(`${yellow('•')} ${where(s)} ${stepName(s)}: ${said.problem} — nothing was recorded`);
+            else verdict = { kind: 'landed', output: said.output };
+          } else if (choice === 'not-done') {
+            const sure = await selectPrompt([
+              { id: 'confirm', label: 'Yes — it did not happen' },
+              { id: 'keep', label: 'No — leave it unanswered', hint: 'the work waits and is not lost' },
+            ], { title: confirmationOf(d), initial: 'keep' });
+            if (sure === 'confirm') verdict = { kind: 'never-fired' };
+          }
+          leftToItsVersion.add(id); // asked once: unanswered, it stays as it is
+          if (!verdict) continue;
+          notes.push(stepAnswerLine(s, verdict.kind, await d.resolveStepInDoubt(journal, s, verdict)));
+          acted = true;
+        }
         for (const r of p.running) {
           const choice = await selectPrompt([
             { id: 'wait', label: 'Wait for it' },
             { id: 'cancel', label: 'Cancel the run', hint: 'it stops at its next step or tool' },
           ], { title: `${where(r)} — ${r.what}` });
-          if (choice === 'cancel') { await d.cancelPendingRun(journal, r, 'canceled by an operator (gnl pending)'); acted = true; }
+          if (choice === 'cancel') {
+            const out = await d.cancelPendingRun(journal, r, 'canceled by an operator (gnl pending)');
+            if (!out.canceled) notes.push(`${yellow('•')} ${where(r)}: had already ${out.ended} — nothing was changed`);
+            acted = true;
+          }
         }
         for (const a of p.awaitingApproval) {
           if (!a.agent || !a.toolCallId) continue;
@@ -182,8 +247,9 @@ export async function settlePending(config: GnlDevConfig, d: typeof Durable, opt
       if (acted) continue; // read again: a decision is never made on a list that may have moved
       // Blocking is what is left after recover() and the person: a call left to its version blocks.
       const settled: PendingWork = { ...p, inDoubt: p.inDoubt.filter((c) => !safeToRerun.has(idOf(c))) };
-      settled.blocking = settled.inDoubt.length > 0 || settled.running.length > 0;
-      const onlyRunning = settled.inDoubt.length === 0 && settled.running.length > 0;
+      const blockingSteps = (settled.stepsInDoubt ?? []).some((s) => !ended(s));
+      settled.blocking = settled.inDoubt.length > 0 || settled.running.length > 0 || blockingSteps;
+      const onlyRunning = settled.inDoubt.length === 0 && !blockingSteps && settled.running.length > 0;
       if (opts.wait && onlyRunning) {
         const now = clock.now();
         if (now - waitStarted < timeoutMs) {
@@ -236,6 +302,48 @@ function confirmationOf(d: typeof Durable): string {
   return d.DID_NOT_RUN_CONFIRMATION;
 }
 
+/** The output a person typed or passed for "it happened": JSON, said on purpose (`null`: the step returned nothing). */
+function outputOf(text: string): { output: unknown } | { problem: string } {
+  if (!text.trim()) return { problem: '"it happened" needs what the step returned: JSON, or null when it returned nothing' };
+  try { return { output: JSON.parse(text) as unknown }; } catch { return { problem: `'${text.trim().slice(0, 60)}' is not JSON (a text goes in quotes: "sent")` }; }
+}
+
+async function askLine(question: string): Promise<string> {
+  const { createInterface } = await import('node:readline/promises');
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try { return await rl.question(question); } finally { rl.close(); }
+}
+
+const stepAnswerLine = (s: InDoubtStep, verdict: 'landed' | 'never-fired', written: boolean) => (written
+  ? `${green('✓')} ${where(s)} ${stepName(s)}: recorded as ${verdict === 'landed' ? 'done, with its output' : 'not done'} — ${afterAnswer(s)}`
+  : `${yellow('•')} ${where(s)} ${stepName(s)}: not taken — the step changed since it was listed, or its claim may still be at work`);
+
+/** One step in doubt by its key (`--happened`, `--not-done`), answered; false when no such step is in doubt now. */
+async function answerStep(d: typeof Durable, journal: Journal, key: string, verdict: Parameters<typeof d.resolveStepInDoubt>[2]): Promise<boolean> {
+  const all = ((await d.pendingWork(journal)).stepsInDoubt ?? []).filter((x) => x.idempotencyKey === key || (x.scope !== undefined && `${x.scope}/${x.idempotencyKey}` === key));
+  if (all.length > 1) throw new Error(`gnl pending: ${key} is in doubt in more than one organization (${all.map((x) => x.scope ?? 'the root').join(', ')}) — name it as <organization>/${key}. Nothing was answered.`);
+  const s = all[0];
+  if (!s) return false;
+  const written = await d.resolveStepInDoubt(journal, s, verdict);
+  if (!written) throw new Error(`gnl pending: the answer for ${key} was not taken — the step changed since it was listed, or its claim may still be at work. Nothing was written. See it again with: gnl pending`);
+  console.log(stepAnswerLine(s, verdict.kind, written));
+  return true;
+}
+
+/** `gnl pending --happened <step key> --output <json>`: "it happened" for one workflow step in doubt, without a terminal. */
+async function answerHappened(configPath: string, key: string, output: string | undefined): Promise<void> {
+  const said = outputOf(output ?? '');
+  if ('problem' in said) throw new Error(`gnl pending --happened: ${said.problem}. Give --output '<json>'. Nothing was answered.`);
+  const config = await loadConfig(configPath);
+  try {
+    const d = await loadDurable(projectDirOf(configPath));
+    if (typeof d.resolveStepInDoubt !== 'function') throw new Error("gnl pending: this project's @gnldev/durable is older than the CLI — it has no resolveStepInDoubt(). Upgrade @gnldev/durable.");
+    if (!(await answerStep(d, getJournal(config, d) as unknown as Journal, key, { kind: 'landed', output: said.output }))) throw new Error(`gnl pending --happened: ${key} is not a workflow step in doubt now — nothing was answered. See them with: gnl pending`);
+  } finally {
+    await (config.storage as { close?: () => Promise<void> } | undefined)?.close?.().catch(() => {});
+  }
+}
+
 /**
  * `gnl pending --not-done <call key> --yes`: "it did not run" for one call in doubt, without a terminal (AM2, AP3). The
  * confirmation is stated by `--yes`; without it nothing is read or written and the command is refused with the sentence.
@@ -253,6 +361,7 @@ async function answerNotDone(configPath: string, key: string, confirmed: boolean
     const release = await establishLiveness(config, d, journal);
     try {
       const c = (await d.pendingWork(journal)).inDoubt.find((x) => x.key === key);
+      if (!c && typeof d.resolveStepInDoubt === 'function' && (await answerStep(d, journal, key, { kind: 'never-fired' }))) return;
       if (!c) throw new Error(`gnl pending --not-done: ${key} is not a call in doubt now — nothing was answered. See them with: gnl pending`);
       const by = process.env.USER ?? 'operator';
       if (!(await d.declareInDoubtNotDone(journal, c, { by }))) {
@@ -269,16 +378,21 @@ export const pendingCommand: Command = {
   name: 'pending',
   group: 'operate',
   summary: 'What the store still has in hand: calls in doubt and running work block a shutdown or an upgrade; approvals do not',
-  usage: 'gnl pending [--wait [--timeout 10m]] [--json] [--not-done <call key> --yes] [--config gnl.config.ts]',
+  usage: 'gnl pending [--wait [--timeout 10m]] [--json] [--not-done <call or step key> --yes] [--happened <step key> --output <json>] [--config gnl.config.ts]',
   async run(ctx) {
     // Every `--` flag is read strictly (AR5, AR10): `--not-done=K` is `--not-done K`; a flag not listed here — `--done`
     // included, `gnl pending` has none — is refused with a sentence, and nothing is read or written.
-    const argv = strictFlags('pending', ctx.argv, { value: ['config', 'timeout', 'not-done'], bool: ['wait', 'json', 'yes'] });
+    const argv = strictFlags('pending', ctx.argv, { value: ['config', 'timeout', 'not-done', 'happened', 'output'], bool: ['wait', 'json', 'yes'] });
     const configPath = flag(argv, 'config') ?? 'gnl.config.ts';
     const notDone = flag(argv, 'not-done');
     if (argv.includes('--not-done')) {
       if (!notDone || notDone.startsWith('--')) throw new Error('gnl pending --not-done: name the call — gnl pending --not-done <call key> --yes (the keys are in: gnl pending --json)');
       return answerNotDone(configPath, notDone, flagBool(argv, 'yes'));
+    }
+    if (argv.includes('--happened')) {
+      const key = flag(argv, 'happened');
+      if (!key || key.startsWith('--')) throw new Error("gnl pending --happened: name the workflow step — gnl pending --happened <step key> --output '<json>' (the keys are in: gnl pending)");
+      return answerHappened(configPath, key, flag(argv, 'output'));
     }
     const json = flagBool(argv, 'json');
     const { wait, timeoutMs } = waitOptionsOf(argv); // a bad duration is refused before anything is read
@@ -295,7 +409,7 @@ export const pendingCommand: Command = {
     }
     if (json) {
       const strip = <T extends object>(xs: T[]) => xs.map((x) => { const { record: _r, ...rest } = x as T & { record?: unknown }; return rest; });
-      console.log(JSON.stringify({ blocking: p.blocking, ...(p.timedOut ? { timedOut: true } : {}), inDoubt: strip(p.inDoubt), erasedClaims: (p.erasedClaims ?? []).map((c) => ({ ...c, recover: recoverClaimLine(c) })), running: strip<RunningWork>(p.running), awaitingApproval: strip<AwaitingApproval>(p.awaitingApproval) }, null, 2));
+      console.log(JSON.stringify({ blocking: p.blocking, ...(p.timedOut ? { timedOut: true } : {}), inDoubt: strip(p.inDoubt), stepsInDoubt: p.stepsInDoubt ?? [], erasedClaims: (p.erasedClaims ?? []).map((c) => ({ ...c, recover: recoverClaimLine(c) })), running: strip<RunningWork>(p.running), awaitingApproval: strip<AwaitingApproval>(p.awaitingApproval) }, null, 2));
     }
     if (p.blocking) process.exitCode = PENDING_BLOCKS_EXIT;
   },

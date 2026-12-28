@@ -191,7 +191,7 @@ describe('audit findings — v1 package', () => {
     expect(state.n.bare).toBe(1);
   });
 
-  it("a 'denied' skip terminal: does not mark the loop-reflect chain, replay returns the same notice, NO override promise", async () => {
+  it("a 'skipped' terminal: does not mark the loop-reflect chain, replay returns the same notice, NO override promise", async () => {
     const journal = new InMemoryJournal();
     const state = { n: {} as Record<string, number> };
     const gnl = createGnl({ journal, preset: 'headless', agents: {
@@ -203,7 +203,7 @@ describe('audit findings — v1 package', () => {
     expect(txt).toContain('__gnl_skipped');
     expect(txt).not.toContain('you may retry'); // removed an unbacked promise (K30)
     expect(txt).toContain('approval-capable flow');
-    // terminal status is denied — the reflected chain was not marked
+    // the call is recorded skipped — the reflected chain was not marked
     const { readIncidents } = await import('../src/incidents.js');
     const inc = await readIncidents(journal, 'k2');
     expect(inc.some((i) => i.action === 'skip')).toBe(true);

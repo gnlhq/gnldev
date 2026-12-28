@@ -168,7 +168,7 @@ describe('V5 — controls and siblings for V1/V2/V4', () => {
     const running = wf.run({}, { runId: 'w-live', journal: j, identity: { kind: 'user', id: 'ayse', runId: 'w-live' } }).then(() => 'completed', (e) => e?.name);
     await sleep(10);
     expect(await ownerOf(j, 'w-live'), 'the workflow run is live').toBe('user:ayse');
-    await purgeRun(j as any, 'w-live');
+    await purgeRun(j as any, 'w-live', undefined, { allowUnfinished: true });
     const fenced = await storeRunErased(j, 'w-live');
     release();
     const r = await running;

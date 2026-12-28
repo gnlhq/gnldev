@@ -34,7 +34,7 @@ const BASELINE = new Set([
   'scheduler/WorkflowWakerOptions.jitterMs',
   'server/OrgOptions.maxInstances',
   'studio/MakeRunnerOptions.toJsonSchema',
-  'studio/StudioApiOptions.evalGate', 'studio/StudioApiOptions.modelSuggestions',
+  'studio/StudioApiOptions.modelSuggestions',
   'studio/StudioApiOptions.otelExport',
 ]);
 

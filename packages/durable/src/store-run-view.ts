@@ -98,6 +98,19 @@ export async function readRunInput(journal: object, runId: string): Promise<Owne
 }
 
 /**
+ * What the run's record says of its answer, through the journal's view: how the run ended (`runs.outcome`; `running` until
+ * it has), and the text it returned when an output processor changed the model's (`run_details.output`). A journal with no
+ * store port is refused. @internal — engine plumbing shared with the GNL chat door.
+ */
+export async function readRunAnswer(journal: object, runId: string): Promise<{ status?: string; processedText?: string }> {
+  const at = await scopeOfRun(journal, runId, 'readRunAnswer');
+  const [outcome, processedText] = await Promise.all([
+    at.s.store.reads.readRunOutcome({ ...at.s.at, runId: at.runId }), at.s.store.reads.readRunOutput({ ...at.s.at, runId: at.runId }),
+  ]);
+  return { ...(outcome ? { status: outcome.status } : {}), ...(processedText !== undefined ? { processedText } : {}) };
+}
+
+/**
  * The run's memory context as frozen with its input (`run_details.memory_layout`, today's `:memctx` whole: recall
  * hits, recent window, observations, working memory, the layout), through the journal's view; `undefined` when the
  * run has no row, is not the view's, or froze no memory context; a journal with no store port is refused.
@@ -194,6 +207,7 @@ export async function withStoreFacts(journal: object, runs: RunSummary[]): Promi
       ...r,
       ...(r.agent === undefined && row.agent !== undefined ? { agent: row.agent } : {}),
       ...(r.parentRunId === undefined && row.parentRunId !== undefined ? { parentRunId: row.parentRunId } : {}),
+      ...(row.waitingChildren !== undefined ? { waitingChildren: row.waitingChildren } : {}),
       ...(r.status === 'running' && row.status === 'suspended' ? { status: 'suspended' as RunStatus } : {}),
       // The run's model steps are the store's (`model_steps`): a 0.18 store's are moved there by `gnl upgrade`.
       modelSteps: row.modelSteps,

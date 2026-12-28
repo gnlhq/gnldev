@@ -7,7 +7,8 @@ import type { SSEStreamingApi } from 'hono/streaming';
 import { sseResponse } from './sse.js';
 
 import { STUDIO_ERROR_CODES } from './error-codes.js';
-import { isOrganizationRegistered, withRootScope, ORG_KEY_PREFIX, parseOrganizationKey, orgPrefix, asReaderJournal, reconstructState, forkRun, beginFork, settleModelContent, getRunCost, withOrg, appendAuditLine, readAuditPage, purgeRun, isRealRun, purgeOrganization, OrganizationNotFoundError, registerOrganizationOnStore, listOrganizationsOnStore, sweepRuns, sweepLog, listOrphanThreadState, readPolicy, writePolicy, writePricing, effectivePricingTable, DEFAULT_PRICING, readPricing, readBudget, readOwnBudget, writeBudget, regressionReport, knownModelProviders, getNetworkTrace, RunLimitExceededError, ToolLoopDetectedError, WIRE_ERROR_STATUS, blockedErrorCode, upstreamFailure, upstreamWire, readProcessorReports, readIncidents, agentVisibleToOrg, readMetricsSummary, listRunMetrics, isRunRecorded, cancelAgentRun, listAgentRegistry, approveAgent, blockAgent, callerConflictCode, surfacedInterrupts, isOutcomeQuestion, resolveApprovals as dResolveApprovals, hasRunProbe, runOwnerOf, LIMIT_ERROR_CODES, requestRefusal, splitMemoryForOrganization, MemoryNotSplittableError, eraseSubject, subjectRuns, toJournal, decodeStepRecord, listWorkflowRunRows, cancelWorkflowRunFromStudio, forkWorkflowRunFromStudio, workflowStepOutputOf, listWorkflowStepRows, workflowRunStatusOf, InMemoryJournal, readJsonObject, isRunCursor, pageRunsFromArray, userIdOf, threadOwnerOf } from '@gnldev/durable';
+import { isOrganizationRegistered, withRootScope, ORG_KEY_PREFIX, parseOrganizationKey, orgPrefix, asReaderJournal, reconstructState, forkRun, beginFork, settleModelContent, getRunCost, withOrg, appendAuditLine, readAuditPage, purgeRun, isRealRun, purgeOrganization, OrganizationNotFoundError, registerOrganizationOnStore, listOrganizationsOnStore, sweepRuns, sweepLog, listOrphanThreadState, readPolicy, writePolicy, writePricing, effectivePricingTable, DEFAULT_PRICING, readPricing, readBudget, readOwnBudget, writeBudget, regressionReport, knownModelProviders, getNetworkTrace, RunLimitExceededError, ToolLoopDetectedError, WIRE_ERROR_STATUS, blockedErrorCode, upstreamFailure, upstreamWire, readProcessorReports, readIncidents, agentVisibleToOrg, readMetricsSummary, listRunMetrics, isRunRecorded, cancelAgentRun, listAgentRegistry, approveAgent, blockAgent, callerConflictCode, endAnswerOf, FINISHED_ERROR_CODES, surfacedInterrupts, isOutcomeQuestion, resolveApprovals as dResolveApprovals, hasRunProbe, runOwnerOf, LIMIT_ERROR_CODES, requestRefusal, splitMemoryForOrganization, MemoryNotSplittableError, eraseSubject, subjectRuns, toJournal, decodeStepRecord, listWorkflowRunRows, cancelWorkflowRunFromStudio, forkWorkflowRunFromStudio, workflowStepOutputOf, listWorkflowStepRows, workflowRunStatusOf, WORKFLOW_RUN_STATUSES, checkEvalThresholds, describeEvalFailure, readRunOutcome, type WorkflowRunRow, InMemoryJournal, readJsonObject, isRunCursor, pageRunsFromArray, userIdOf, threadOwnerOf, errorTextOf, stepsInDoubt, resolveStepInDoubt, runLeftOpen, DID_NOT_RUN_CONFIRMATION } from '@gnldev/durable';
+import type { ToolCallState } from '@gnldev/durable/states';
 import type { PolicyDoc, PolicyRule, BudgetLimit, PricingDoc, AuditTargetKind } from '@gnldev/durable';
 import type { JournalReader, Journal, Memory, WorkflowLike, MetricsRunRow, Caller, Storage, SubjectEraser, RunSummary, RunChange, Interrupt } from '@gnldev/durable';
 import { makeGate, normalizeAuth, bindsIdentity, principalOf, isPlatformAdmin, principalScope, assertAssignablePrivileges, isPrincipalKind, callerKind, actorIdOf, engineCallerOf, answererOf, markRefusal, decisionNotRecorded, type AuthProvider, type Principal, type PrincipalKind, type RefusalReason, type EngineAnswerer } from '@gnldev/auth';
@@ -377,7 +378,8 @@ export interface DatasetMeta { id: string; cases: number; description?: string }
 /** A dataset eval suite result (structurally compatible with @gnldev/evals `evalDataset` output). */
 export interface EvalDatasetResultLike {
   datasetId: string;
-  cases: { caseId: string; output: string; scores: Record<string, { score: number; reason?: string }> }[];
+  /** `error`: the case did not finish. Pass it on as `evalDataset` gives it: the promote gate rejects on it. */
+  cases: { caseId: string; output: string; scores: Record<string, { score: number; reason?: string }>; error?: string }[];
   aggregate: Record<string, number>;
 }
 /**
@@ -851,8 +853,9 @@ export interface StudioApiOptions {
   };
   /**
    * Eval gate (governance): this dataset suite runs BEFORE an agent is promoted; if ANY aggregate score
-   * fails to clear minAvg (default 0.5), the promote is rejected with 412. The gate decision
-   * (passed/failed + aggregate) is always logged to audit. Requires the `datasets` option.
+   * fails to clear minAvg (default 0.5, a number from 0 to 1), or a case did not finish, the promote is rejected with
+   * 412 and the answer names both (the rule is `@gnldev/evals`' `checkEvalThresholds`). The gate decision
+   * (passed/failed + aggregate + the cases that did not finish) is always logged to audit. Requires the `datasets` option.
    */
   evalGate?: { datasetId: string; minAvg?: number };
   /**
@@ -863,6 +866,8 @@ export interface StudioApiOptions {
   retention?: {
     olderThanMs: number;
     keepSuspended?: boolean;
+    /** Keep the runs with no recorded ending, whatever their age (default true; `sweepRuns`'s `keepUnfinished`). */
+    keepUnfinished?: boolean;
     /**
      * Also sweep `__audit__` records older than this (ms). OFF unless set.
      *
@@ -1488,6 +1493,11 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     ...(typeof (rawReader as any).listRunsPaged === 'function'
       ? { listRunsPaged: (q: any) => (scopedNow() as any).listRunsPaged(q) }
       : {}),
+    // countRuns takes the run id prefix, so withOrg bridges it per organization and withRootScope per root
+    // (organization.ts): plain delegation is scoped. Optional-chained like countRunsByStatus, in case a view lacks it.
+    ...(typeof (rawReader as any).countRuns === 'function'
+      ? { countRuns: (q?: { runIdPrefix?: string }) => (scopedNow() as any).countRuns?.(q) }
+      : {}),
     // The change feed GET /events reads. withOrg passes the organization's run id range down and
     // withRootScope drops organizations' rows (organization.ts), so plain delegation is scoped.
     ...(typeof (rawReader as any).listRunsChangedSince === 'function'
@@ -1872,7 +1882,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     | 'org.budget' | 'org.create' | 'org.delete'
     | 'user.create' | 'user.delete' | 'user.revoke' | 'user.update'
     | 'job.retry' | 'event.release' | 'cache.invalidate' | 'run.otel-export' | 'optimizer.replay' | 'lab.explain' | 'lab.best-form' | 'lab.capsule' | 'lab.thread'
-    | 'lab.scenario-save' | 'lab.scenario-edit' | 'lab.scenario-delete' | 'lab.scenario-run' | 'lab.playground' | 'lab.prune' | 'lab.words' | 'workflow.cancel'
+    | 'lab.scenario-save' | 'lab.scenario-edit' | 'lab.scenario-delete' | 'lab.scenario-run' | 'lab.playground' | 'lab.prune' | 'lab.words' | 'workflow.cancel' | 'workflow.step.answer'
     | 'agent.approve' | 'agent.block';
   /**
    * Actor attribution — priority: an authenticated principal.id (e.g. a basic-auth user) > the
@@ -1915,7 +1925,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (action.startsWith('thread.')) return 'thread';
     if (action === 'job.retry') return 'job';
     if (action.startsWith('agent.')) return 'agent';
-    if (action.startsWith('run.') || action === 'approve' || action === 'deny' || action === 'fork' || action === 'workflow.cancel'
+    if (action.startsWith('run.') || action === 'approve' || action === 'deny' || action === 'fork' || action === 'workflow.cancel' || action === 'workflow.step.answer'
       || action === 'lab.capsule' || action === 'lab.explain' || action === 'lab.prune' || action === 'lab.thread' || action === 'lab.words') return 'run';
     return 'other';
   }
@@ -2468,10 +2478,10 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const byOrigin = { identity: 0, rule: 0, judge: 0 };
     // precision@suspend (tasarım raporunun zorunlu telemetri listesindeki son parça): her semantik
     // askının İNSAN sonucu, aynı toolCallId'nin tool kaydından türetilir — 'denied' = kapı gerçek
-    // mükerreri yakaladı; 'succeeded' = insan "yine de koş" dedi (tasarım bunu tombstone'la "farklı
+    // mükerreri yakaladı; koşmuş her kayıt = insan "yine de koş" dedi (tasarım bunu tombstone'la "farklı
     // iş" hükmü sayar → yanlış alarm payı; bilinçli tekrar da buraya düşer, oran üst sınırdır).
     // Semantik v2 (salt-skor dalı, kalibrasyon) ANCAK bu veriyle tartışılır — veri-kapısı budur.
-    const precision = { approved: 0, denied: 0, pending: 0, rate: null as number | null };
+    const precision = { approved: 0, denied: 0, pending: 0, notDecided: 0, rate: null as number | null };
     // FAZ-7 — the two surfaces the cost recipe in the docs actually needs.
     //
     // `scan`: what the deterministic half did WITHOUT asking. `grayCalls` is the honest price quote
@@ -2498,8 +2508,10 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     }
     // Cap: this aggregates on every 10s UI poll — unbounded N+1 over a retention-sized journal grows
     // linearly forever. The most RECENT slice carries the calibration signal; the cap is reported.
-    const allRuns = await reader.listRuns();
-    const runs = allRuns.slice(0, 500);
+    // The window is asked of the store, newest first (see newestRuns), and read oldest-first as before.
+    const newest = await newestRuns(500);
+    const runs = newest.items.slice().reverse();
+    const totalRuns = newest.listed ?? (await runCount()) ?? (await reader.listRuns()).length;
     for (const r of runs) {
       const incidents = await readIncidents(kj, r.runId).catch(() => []);
       for (const i of incidents) {
@@ -2567,17 +2579,54 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       // Aynı okuma iki sayacı besliyor: genel oran (precision) ve o oranın HANGİ beyandan geldiği
       // (byDeclaration). İkinci bir readRun turu açmak aynı diski iki kez okumak olurdu.
       const row = s.declKey ? byDeclaration.get(s.declKey) : undefined;
-      if (rec?.status === 'succeeded') { precision.approved++; if (row) row.approved++; }
-      else if (rec?.status === 'denied') { precision.denied++; if (row) row.denied++; }
-      else precision.pending++; // hâlâ askıda ya da kayıt okunamadı — karara sayılmaz
+      // Every state a call can be in is named here, so a new one does not compile until it is placed.
+      const state = rec?.status as ToolCallState | undefined;
+      switch (state) {
+        // A person let it run, whatever became of it then (`refused` is the tool's own answer: it ran and did nothing).
+        case 'succeeded': case 'failed': case 'running': case 'refused': precision.approved++; if (row) row.approved++; break;
+        case 'denied': precision.denied++; if (row) row.denied++; break;
+        case 'suspended': precision.pending++; break;
+        // It ended with an answer no person gave (a loop nudge, the duplicate policy), or its record is gone: nobody
+        // is asked any more, and it says nothing about the guard.
+        case 'reflected': case 'skipped': case undefined: precision.notDecided++; break;
+        default: { const unknown: never = state; void unknown; precision.notDecided++; }
+      }
     }
     const decided = precision.approved + precision.denied;
     if (decided > 0) precision.rate = precision.denied / decided;
     recent.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
     // En çok "yine de koş" alan beyan başa: düzeltilecek deklarasyon arayan geliştiricinin sırası bu.
     const decls = [...byDeclaration.values()].sort((a, b) => b.approved - a.approved || b.suspend - a.suspend);
-    return c.json({ totals, byTool, byOrigin, scan, judge, precision, byDeclaration: decls, recent: recent.slice(0, 50), scannedRuns: runs.length, totalRuns: allRuns.length });
+    return c.json({ totals, byTool, byOrigin, scan, judge, precision, byDeclaration: decls, recent: recent.slice(0, 50), scannedRuns: runs.length, totalRuns });
   });
+
+  /**
+   * The newest `limit` runs of the caller's scope, NEWEST FIRST — asked of the store, as GET /runs asks it.
+   *
+   * `listRuns()` promises no order (contract/journal.ts), and a capped route that read it whole and kept one
+   * end (`slice(0, N)`, then `slice(-N)`) both read every run on each poll and trusted an order nobody
+   * promised: a reader listing newest first, or in any other order, got the wrong window. `listRunsPaged`
+   * with `order: 'desc'` is the store's own newest-first page. A reader without it is paged the way GET /runs
+   * pages it (`pageRunsFromArray`, ordered by each run's creation key); `listed` is then the whole count,
+   * already read.
+   */
+  async function newestRuns(limit: number): Promise<{ items: RunSummary[]; listed?: number }> {
+    if (typeof reader.listRunsPaged === 'function') return { items: (await reader.listRunsPaged({ order: 'desc', limit })).items };
+    const all = await reader.listRuns();
+    return { items: pageRunsFromArray(all, { order: 'desc', limit }).items, listed: all.length };
+  }
+
+  /**
+   * How many runs the caller's scope holds, counted by the store — `countRuns` (bridged per organization), else
+   * the sum of `countRunsByStatus` (root scope only, see the reader bridge) — or `undefined` when the reader
+   * can only count by listing.
+   */
+  async function runCount(): Promise<number | undefined> {
+    const n = typeof rw.countRuns === 'function' ? await Promise.resolve(rw.countRuns()).catch(() => undefined) : undefined;
+    if (typeof n === 'number') return n;
+    const by = typeof rw.countRunsByStatus === 'function' ? await Promise.resolve(rw.countRunsByStatus()).catch(() => undefined) : undefined;
+    return by ? Object.values(by).reduce((a, b) => a + b, 0) : undefined;
+  }
 
   /**
    * The suspended runs of the caller's scope, in creation order — what GET /approvals walks. Through
@@ -3060,7 +3109,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       });
       return c.json({ ok: true, ...created }); // { user, token } — token only here
     } catch (e: any) {
-      return c.json({ error: String(e?.message ?? e) }, 400);
+      return c.json({ error: errorTextOf(e) }, 400);
     }
   });
 
@@ -3174,7 +3223,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
         }
       } catch (e) {
         await audit(c, 'user.delete', id, { failed: String((e as Error)?.message ?? e) }, undefined, person);
-        return c.json({ error: `erasing the user's data failed; the user was revoked, not deleted: ${String((e as Error)?.message ?? e)}` }, 500);
+        return c.json({ error: `erasing the user's data failed; the user was revoked, not deleted: ${errorTextOf(e)}` }, 500);
       }
     }
     await opts.users.remove(id);
@@ -3263,7 +3312,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       await audit(c, 'user.update', id, { roles: user.roles, ...(user.permissions ? { permissions: user.permissions } : {}), ...(body.kind !== undefined ? { kind: body.kind } : {}) });
       return c.json({ ok: true, user });
     } catch (e: any) {
-      return c.json({ error: String(e?.message ?? e) }, 400);
+      return c.json({ error: errorTextOf(e) }, 400);
     }
   });
 
@@ -3386,14 +3435,13 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   // refused (storePortRefusal). Response shape is UNCHANGED.
   app.get('/metrics/runs', async (c) => {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
-    let runs = await reader.listRuns();
-    // P1.6b: optional ?limit= — clamp 1..1000, slicing the run list BEFORE fetching any rows (a cheap
-    // partial win). Full cursor-based pagination for this endpoint is P0.3's job — not attempted here.
+    // P1.6b: optional ?limit= — clamp 1..1000. Full cursor-based pagination for this endpoint is P0.3's job.
+    // With a limit, the NEWEST `limit` runs, asked of the store (newestRuns): the Inspector looks these rows up
+    // for the run list it shows newest first (GET /runs). Answered oldest first, as the unlimited list is.
     const limitRaw = c.req.query('limit');
-    if (limitRaw !== undefined) {
-      const limit = Math.min(Math.max(Math.floor(Number(limitRaw)) || 0, 1), 1000);
-      runs = runs.slice(0, limit);
-    }
+    const runs = limitRaw === undefined
+      ? await reader.listRuns()
+      : (await newestRuns(Math.min(Math.max(Math.floor(Number(limitRaw)) || 0, 1), 1000))).items.reverse();
     const stored = new Map<string, MetricsRunRow>();
     try {
       for (const m of await listRunMetrics(scopedStoreNow() as unknown as Journal)) stored.set(m.runId, m);
@@ -3578,7 +3626,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       // BACKWARD COMPAT is handled CLIENT-SIDE (a JSON.parse failure there falls back to full
       // invalidation) — this endpoint doesn't fork into two implementations for old vs new clients.
       let cheapSig: string | undefined;
-      let known = new Map<string, string>(); // runId -> `${status}|${modelSteps}|${toolCalls}`
+      let known = new Map<string, string>(); // runId -> `${status}|${modelSteps}|${toolCalls}|${waitingChildren}`
       let baselined = false;
       let legacyLast = ''; // fallback-path signature, used ONLY when countRunsByStatus is unavailable
       let tick = 0; // counts cheap-path ticks SINCE the baseline (for FULL_SCAN_EVERY_TICKS below)
@@ -3608,7 +3656,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
           const since = base() - CHANGE_WINDOW_MS;
           const changed: string[] = [];
           for (const r of await readChangedRuns(since, Date.now() + CHANGE_WINDOW_MS)) {
-            const fp = `${r.status}|${r.modelSteps}|${r.toolCalls}`;
+            const fp = `${r.status}|${r.modelSteps}|${r.toolCalls}|${r.waitingChildren ?? 0}`;
             if (!first && seen.get(r.runId)?.fp !== fp) changed.push(r.runId);
             seen.set(r.runId, { fp, at: r.updatedAt });
             if (high === undefined || r.updatedAt > high) high = r.updatedAt;
@@ -3632,7 +3680,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
             // did its own initial fetch, so reporting every existing run as "changed" here would be a
             // needless (and, at tens of thousands of runs, large) initial payload.
             cheapSig = sig;
-            known = new Map((await reader.listRuns()).map((r) => [r.runId, `${r.status}|${r.modelSteps}|${r.toolCalls}`]));
+            known = new Map((await reader.listRuns()).map((r) => [r.runId, `${r.status}|${r.modelSteps}|${r.toolCalls}|${r.waitingChildren ?? 0}`]));
             baselined = true;
           } else {
             tick++;
@@ -3646,7 +3694,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
               const nextKnown = new Map<string, string>();
               const changed: string[] = [];
               for (const r of runs) {
-                const fp = `${r.status}|${r.modelSteps}|${r.toolCalls}`;
+                const fp = `${r.status}|${r.modelSteps}|${r.toolCalls}|${r.waitingChildren ?? 0}`;
                 nextKnown.set(r.runId, fp);
                 if (known.get(r.runId) !== fp) changed.push(r.runId);
               }
@@ -3663,7 +3711,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
           // Fallback: no cheap aggregate available → PRESERVE the exact pre-API-04 behavior (full
           // listRuns() scan every poll, diffed as one whole-list signature, old uninformative payload).
           const runs = await reader.listRuns();
-          const fullSig = JSON.stringify(runs.map((r) => [r.runId, r.status, r.modelSteps, r.toolCalls]));
+          const fullSig = JSON.stringify(runs.map((r) => [r.runId, r.status, r.modelSteps, r.toolCalls, r.waitingChildren ?? 0]));
           if (fullSig !== legacyLast) { legacyLast = fullSig; await stream.writeSSE({ data: 'runs', event: 'change' }); }
         }
         await stream.sleep(EVENTS_POLL_MS);
@@ -3705,7 +3753,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       // A run whose recorded input the engine will not use (durable recordedInputProblem): 400 + its code.
       const refused = requestRefusal(e);
       if (refused) return c.json(refused.body, refused.status, refused.headers);
-      return c.json({ error: err.message ?? String(e) }, 500);
+      return c.json({ error: errorTextOf(e) }, 500);
     }
     await audit(c, 'fork', id, { step: body.step ?? 0, newRunId: fork.newRunId });
     return c.json({ ok: true, ...fork, ...r });
@@ -3784,7 +3832,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       // A run whose recorded input the engine will not use (durable recordedInputProblem): 400 + its code.
       const refused = requestRefusal(e);
       if (refused) return c.json(refused.body, refused.status, refused.headers);
-      return c.json({ error: err.message ?? String(e) }, 500);
+      return c.json({ error: errorTextOf(e) }, 500);
     }
     // THE RECORD, NOT THE WISH. This used to audit `body.approvals` — what the caller ASKED for —
     // while the batch branch two functions up reads the journal's `recorded` and says in its own
@@ -3847,7 +3895,12 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const id = decodeURIComponent(c.req.param('id'));
     if (!(await runVisible(id))) return c.json({ error: `run '${id}' not found` }, 404);
     // The cancel is the store's: this request's store-made view (the bridge `rw` carries no port).
-    await cancelAgentRun(scopedStoreNow() as unknown as Journal, id, { reason: 'studio-cancel' });
+    const out = await cancelAgentRun(scopedStoreNow() as unknown as Journal, id, { reason: 'studio-cancel' });
+    // A run that had already ENDED is not rewritten: nothing was recorded, and the answer names the ending.
+    if (!out.canceled) {
+      await audit(c, 'run.cancel', id, { durable: false, ended: out.ended });
+      return c.json({ ok: true, durable: false, ended: out.ended, note: `run already ${out.ended}: nothing was changed` });
+    }
     await audit(c, 'run.cancel', id, { durable: true });
     return c.json({ ok: true, durable: true });
   });
@@ -3907,8 +3960,16 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     // The run's owner, read from its row before the purge deletes it (the line is about that person).
     const owner = await runOwnerOf((target ?? rawReader) as unknown as Parameters<typeof runOwnerOf>[0], runId);
     const ownerId = owner.state === 'owned' ? userIdOf(owner.owner) : undefined;
-    const deleted = await purgeRun(target ?? rawReader as unknown as Journal, runId);
-    await audit(c, 'run.purge', id, { deleted }, undefined, { ...(ownerId !== undefined ? { subjectId: ownerId } : {}), ...(physical ? { orgId: physical.orgId } : {}) });
+    const allowUnfinished = c.req.query('allowUnfinished') === 'true';
+    let deleted: number;
+    try {
+      deleted = await purgeRun(target ?? rawReader as unknown as Journal, runId, undefined, { allowUnfinished });
+    } catch (e) {
+      // A run of the tree has not ended: nothing was deleted, and the operator is told which before saying so again.
+      if ((e as { name?: unknown })?.name !== 'PurgeUnfinishedRunError') throw e;
+      return c.json({ error: String((e as Error).message), code: STUDIO_ERROR_CODES.runNotEnded, runs: (e as { unfinished?: unknown }).unfinished }, 409);
+    }
+    await audit(c, 'run.purge', id, { deleted, ...(allowUnfinished ? { allowUnfinished } : {}) }, undefined, { ...(ownerId !== undefined ? { subjectId: ownerId } : {}), ...(physical ? { orgId: physical.orgId } : {}) });
     return c.json({ ok: true, deleted });
   });
 
@@ -4034,7 +4095,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       } catch (e) {
         await writes;
         if (stop.signal.aborted) return;
-        await stream.writeSSE({ event: 'error', data: JSON.stringify({ error: e instanceof Error ? e.message : String(e), status: labErrorStatus(e) }) });
+        await stream.writeSSE({ event: 'error', data: JSON.stringify({ error: errorTextOf(e), status: labErrorStatus(e) }) });
       }
     });
   }
@@ -4614,12 +4675,13 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       return c.json({ error: 'retention requires a store (the host gave Studio no store)' }, 501);
     }
     const parsedBody = await jsonBody(c); if (!parsedBody.ok) return parsedBody.response;
-    const body = parsedBody.value as { olderThanMs?: number; keepSuspended?: boolean; auditOlderThanMs?: number; suspendedTtlMs?: number; tombstoneTtlMs?: number };
+    const body = parsedBody.value as { olderThanMs?: number; keepSuspended?: boolean; keepUnfinished?: boolean; auditOlderThanMs?: number; suspendedTtlMs?: number; tombstoneTtlMs?: number };
     // A name this sweep does not take (the removed `tombstones` among them) is refused by name, not ignored.
     try { refuseUnknownNames('POST /retention/sweep', body, RETENTION_NAMES); assertTombstoneTtl(body.tombstoneTtlMs, 'POST /retention/sweep'); } catch (e) { return c.json({ error: String((e as Error).message) }, 400); }
     const olderThanMs = body.olderThanMs ?? opts.retention?.olderThanMs;
     if (olderThanMs == null) return c.json({ error: 'olderThanMs is required (body or the retention option)' }, 400);
     const keepSuspended = body.keepSuspended ?? opts.retention?.keepSuspended ?? true;
+    const keepUnfinished = body.keepUnfinished ?? opts.retention?.keepUnfinished ?? true;
     // `suspendedTtlMs` motorda VARDI ama bu uç onu `sweepRuns`'a hiç geçirmiyordu: kurulu ama
     // ulaşılamaz bir katman. `keepSuspended` varsayılan olarak açık olduğu için cevapsız kalan her
     // askı ölümsüzdü — ve askıdaki `args` kişisel veri taşıyor. TTL, "kimse onaylamaya gelmeyecek"
@@ -4629,7 +4691,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const tombstoneTtlMs = body.tombstoneTtlMs ?? opts.retention?.tombstoneTtlMs;
     // `rawReader`: the sweep is defined over every organization's runs (see the platform-admin check above).
     const result = await sweepRuns(rawReader as any, {
-      olderThanMs, keepSuspended,
+      olderThanMs, keepSuspended, keepUnfinished,
       ...(suspendedTtlMs != null ? { suspendedTtlMs } : {}),
       ...(tombstoneTtlMs != null ? { tombstoneTtlMs } : {}),
     });
@@ -4641,12 +4703,12 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       ? undefined
       : await sweepLog(rawReader as unknown as Journal, '__audit__', { olderThanMs: auditOlderThanMs });
     await audit(c, 'retention.sweep', 'runs', {
-      olderThanMs, keepSuspended,
+      olderThanMs, keepSuspended, keepUnfinished,
       scanned: result.scanned, purged: result.purged.length,
-      keptSuspended: result.keptSuspended, keptNoTs: result.keptNoTs,
+      keptSuspended: result.keptSuspended, keptUnfinished: result.keptUnfinished, keptNoTs: result.keptNoTs,
       ...(auditSwept ? { auditOlderThanMs, auditDeleted: auditSwept.deleted, auditScanned: auditSwept.scanned } : {}),
     });
-    return c.json({ ok: true, ...result, purged: result.purged.slice(0, 100), ...(auditSwept ? { audit: auditSwept } : {}) });
+    return c.json({ ok: true, ...result, purged: result.purged.slice(0, 100), waitingRuns: result.waitingRuns.slice(0, 100), unfinishedRuns: result.unfinishedRuns.slice(0, 100), ...(auditSwept ? { audit: auditSwept } : {}) });
   });
 
   // Thread state that belongs to no thread the memory port knows — and therefore to no erasure
@@ -4887,7 +4949,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       // This endpoint had no catch at all, so the SAME upstream failure that other endpoints turned
       // into a 400 became an unhandled 500 here — one fault, two answers, depending only on which
       // path the caller took. Now it goes through the same taxonomy as the rest.
-      return runErrorResponse(c, e) ?? c.json({ error: String((e as Error)?.message ?? e) }, 400);
+      return runErrorResponse(c, e) ?? c.json({ error: errorTextOf(e) }, 400);
     }
   });
 
@@ -4906,8 +4968,8 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
    * NOT dependent on @gnldev/server (no dependency in package.json, only @gnldev/durable) → it's set up
    * LOCALLY here. The code/HTTP status choices are IDENTICAL to packages/server/src/index.ts: run_limit_
    * exceeded/tool_loop_detected → 422 + resumable:true; side_effect_retry_blocked/run_busy → 409 +
-   * resumable:true; retry_limit_exceeded → 422, NO resumable (permanently 'failed' in the journal). If
-   * nothing matches → undefined → the caller falls through to the generic 400 path (existing behavior).
+   * resumable:true; retry_limit_exceeded → 422, NO resumable (permanently 'failed' in the journal). Every
+   * ending not written out here is `endAnswerOf`'s. Undefined: an error about the request → the generic 400.
    */
   function runErrorResponse(c: Context, e: unknown): Response | undefined {
     if (e instanceof RunLimitExceededError || (e as any)?.name === 'RunLimitExceededError') {
@@ -4937,9 +4999,8 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (reserved) return reserved;
     const up = upstreamFailure(e);
     if (up) {
-      const eu = e as { message?: string } | null | undefined;
       const res = c.json({
-        error: eu?.message ?? String(e),
+        error: errorTextOf(e),
         code: up.code,
         ...(up.upstreamStatus !== undefined ? { upstreamStatus: up.upstreamStatus } : {}),
         ...upstreamWire(up),
@@ -4949,10 +5010,15 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       return res;
     }
     const code = blockedErrorCode(e);
-    if (!code) return undefined;
-    const err = e as { message?: string; detail?: unknown } | null | undefined;
-    const body = { error: err?.message ?? String(e), code, detail: err?.detail };
-    return code === 'retry_limit_exceeded' ? c.json(body, 422) : c.json({ ...body, resumable: true }, 409);
+    if (code) {
+      const err = e as { message?: string; detail?: unknown } | null | undefined;
+      const body = { error: errorTextOf(e), code, detail: err?.detail };
+      return code === 'retry_limit_exceeded' ? c.json(body, 422) : c.json({ ...body, resumable: true }, 409);
+    }
+    // Every other ending, by the one mapping the other doors answer with: a canceled run, a process that is leaving, the
+    // run's own failure (500), never the generic 400.
+    const a = endAnswerOf(e);
+    return a ? c.json(a.body, a.status as 409, a.headers) : undefined;
   }
 
   // ── Playground (if gnl is given) ──────────────────────────────────────────────
@@ -5011,7 +5077,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     try {
       return c.json(await listAgentRegistry(rawReaderIn as unknown as Journal));
     } catch (e: any) {
-      return c.json({ error: String(e?.message ?? e) }, 501);
+      return c.json({ error: errorTextOf(e) }, 501);
     }
   });
 
@@ -5085,7 +5151,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       // not saying. Additive field, so existing clients are unaffected.
       return c.json({ ok: true, runId: body.runId, text: r.text, interrupts: r.interrupts ?? [], finishReason: r.finishReason });
     } catch (e: any) {
-      return runErrorResponse(c, e) ?? c.json({ error: String(e?.message ?? e) }, 400);
+      return runErrorResponse(c, e) ?? c.json({ error: errorTextOf(e) }, 400);
     }
   });
 
@@ -5133,7 +5199,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       // Same taxonomy as the non-streaming /agents/:name/run handler above: this catch fires
       // BEFORE the SSE body starts (gnl.stream() only sets up the run — pipeAgentStream() below
       // is what actually streams), so a normal JSON error response is still safe here.
-      return runErrorResponse(c, e) ?? c.json({ error: String(e?.message ?? e) }, 400);
+      return runErrorResponse(c, e) ?? c.json({ error: errorTextOf(e) }, 400);
     }
     await audit(c, 'agent.run', name, { runId: body.runId, stream: true });
     return pipeAgentStream(c, body.runId, result);
@@ -5207,7 +5273,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       await audit(c, 'thread.rename', decodeURIComponent(c.req.param('id')), patch);
       return c.json({ ok: true, thread });
     } catch (e) {
-      return reservedIdResponse(c, e) ?? c.json({ error: String((e as Error)?.message ?? e) }, 400);
+      return reservedIdResponse(c, e) ?? c.json({ error: errorTextOf(e) }, 400);
     }
   });
   app.delete('/threads/:id', async (c) => {
@@ -5229,7 +5295,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       if ((e as { name?: unknown })?.name === 'ThreadRunsInFlightError') {
         return c.json({ error: String((e as Error).message), code: STUDIO_ERROR_CODES.threadRunsInFlight, runs: (e as { runIds?: unknown }).runIds }, 409);
       }
-      return reservedIdResponse(c, e) ?? c.json({ error: String((e as Error)?.message ?? e) }, 400);
+      return reservedIdResponse(c, e) ?? c.json({ error: errorTextOf(e) }, 400);
     }
   });
   // Truncates a thread AFTER a message index (destructive, e.g. for "retry from here"/branching flows) —
@@ -5253,7 +5319,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       await audit(c, 'thread.truncate', id, { afterIndex: body.afterIndex, removed });
       return c.json({ ok: true, removed });
     } catch (e) {
-      return reservedIdResponse(c, e) ?? c.json({ error: String((e as Error)?.message ?? e) }, 400);
+      return reservedIdResponse(c, e) ?? c.json({ error: errorTextOf(e) }, 400);
     }
   });
 
@@ -6166,9 +6232,10 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const all = await listTriggers(storeSource as Journal);
     const triggers = org === undefined ? all : all.filter((t) => t.orgId === org);
     if (await allowP(c.req.raw, 'payloads:read')) return c.json(triggers);
+    // A canceled trigger's `lastError` is the store's own text, not the workflow's: it quotes nothing.
     return c.json(triggers.map(({ input: _input, lastError, ...rest }) => ({
       ...rest,
-      ...(lastError !== undefined ? { lastErrorRestricted: true as const } : {}),
+      ...(lastError === undefined ? {} : rest.status === 'canceled' ? { lastError } : { lastErrorRestricted: true as const }),
     })));
   });
 
@@ -6235,13 +6302,8 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
           };
           return c.json({ ok: true, ...(await gnl.runWorkflow(name, body.input, Object.keys(wfOpts).length ? wfOpts : undefined, callbackCtx(c))) });
         } catch (e: any) {
-          // K9/K10: the critical preset's workflow gates throw the SAME conflict family the agent
-          // routes map — flattening them to 400 here made one error wear two shapes on two surfaces.
-          const conflict = callerConflictCode(e);
-          if (conflict) return c.json({ error: String(e?.message ?? e), code: conflict, detail: e?.detail }, 409);
-          const blocked = blockedErrorCode(e);
-          if (blocked) return c.json({ error: String(e?.message ?? e), code: blocked, ...(blocked !== 'retry_limit_exceeded' ? { resumable: true } : {}), detail: e?.detail }, blocked === 'retry_limit_exceeded' ? 422 : 409);
-          return c.json({ error: String(e?.message ?? e) }, 400);
+          // The taxonomy of the agent routes: one error, one shape on both surfaces.
+          return runErrorResponse(c, e) ?? c.json({ error: errorTextOf(e) }, 400);
         }
       }
     }
@@ -6252,7 +6314,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
         const runId = body.runId ?? `${body.dryRun ? 'dry-' : ''}wf-${name}-${Date.now()}`;
         return c.json({ ok: true, ...(await runManaged(wf!, name, body.input, runId, body.maxSteps, body.dryRun, (n) => managedOverrides(n, c), body.resume, callbackCtx(c))) });
       } catch (e: any) {
-        return c.json({ error: String(e?.message ?? e) }, 400);
+        return runErrorResponse(c, e) ?? c.json({ error: errorTextOf(e) }, 400);
       }
     }
     if (wf && !compileWorkflow && (await wf.get(name)))
@@ -6297,9 +6359,16 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     // BORN its source's (its id the caller's or the engine's pick, through the run-id gate) before a single row is
     // copied, then each kept step's rows (its nested, parallel, branch, loop and foreach rows with it; no counter, no
     // claim). Through the request's store-made view (its organization).
-    const r = await forkWorkflowRunFromStudio(scopedStoreNow() as unknown as Journal, {
-      sourceRunId: src, workflowName: name, keptStepIds: [...keep], topLevelStepIds: stepIds, ...(body.newRunId !== undefined ? { newRunId: body.newRunId } : {}),
-    });
+    // An id that already names a run is refused: the fork would mix two histories.
+    let r: Awaited<ReturnType<typeof forkWorkflowRunFromStudio>>;
+    try {
+      r = await forkWorkflowRunFromStudio(scopedStoreNow() as unknown as Journal, {
+        sourceRunId: src, workflowName: name, keptStepIds: [...keep], topLevelStepIds: stepIds, ...(body.newRunId !== undefined ? { newRunId: body.newRunId } : {}),
+      });
+    } catch (e) {
+      if ((e as { name?: unknown })?.name === 'ForkDestinationError') return c.json({ error: (e as Error).message }, 409);
+      throw e;
+    }
     if (r.outcome === 'not-found') return c.json({ error: `run '${src}' not found` }, 404);
     const dst = r.newRunId;
     const copied = r.copied;
@@ -6361,9 +6430,40 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       while (!settled && !stream.aborted) { await emitNew(); await stream.sleep(120); }
       await p;
       await emitNew(); // final steps the poll didn't catch up to
-      if (error) await stream.writeSSE({ event: 'error', data: JSON.stringify({ error: String(error?.message ?? error) }) });
-      else await stream.writeSSE({ event: result?.suspended ? 'suspended' : 'done', data: JSON.stringify(result ?? { runId }) });
+      // The refusal's body is the one every door gives (`endAnswerOf`): its code and detail beside the sentence.
+      if (error) await stream.writeSSE({ event: 'error', data: JSON.stringify(endAnswerOf(error)?.body ?? { error: errorTextOf(error) }) });
+      // One event for each way the call can end. `done` is a completed run's alone.
+      else await stream.writeSSE({ event: result?.canceled ? 'canceled' : result?.suspended ? 'suspended' : result?.paused ? 'paused' : 'done', data: JSON.stringify(result ?? { runId }) });
     });
+  });
+
+  // ── A workflow's side-effect steps in doubt ─────────────────────────────────
+  // Its body threw or was cut off, so whether its effect happened is not known; no run starts it again unasked. Listed whatever
+  // the run reads (a failed one too), and answered here in `gnl pending`'s words. `?runId=`: that run's alone.
+  app.get('/steps-in-doubt', async (c) => refusingPortless(c, async () => {
+    if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
+    const runId = c.req.query('runId') || undefined;
+    return c.json({ items: await stepsInDoubt(scopedStoreNow() as unknown as Journal, runId !== undefined ? { runId } : {}) });
+  }));
+  // `{ runId, stepKey, happened: true, output }`: it happened; `output` is what the step returned (the next step reads it), said on
+  // purpose, `null` included. `{ …, happened: false, confirmed: true }`: it did not, and the warning was read (AM2).
+  app.post('/steps-in-doubt/answer', async (c) => {
+    if (!(await allowP(c.req.raw, 'run:write'))) return deny(c.req.raw, 'write');
+    if (!writable) return c.json({ error: 'answering a step requires a store (the host gave Studio no store)' }, 501);
+    const parsedBody = await jsonBody(c); if (!parsedBody.ok) return parsedBody.response;
+    const body = parsedBody.value as { runId?: unknown; stepKey?: unknown; happened?: unknown; output?: unknown; confirmed?: unknown } | null;
+    if (typeof body?.runId !== 'string' || typeof body.stepKey !== 'string' || typeof body.happened !== 'boolean') return c.json({ error: 'runId, stepKey and happened (true or false) are required' }, 400);
+    if (body.happened && !('output' in body)) return c.json({ error: '"it happened" needs `output`: what the step returned, null when it returned nothing. The next step reads it. Nothing was recorded.' }, 400);
+    if (!body.happened && body.confirmed !== true) return c.json({ error: `${DID_NOT_RUN_CONFIRMATION} To answer "it did not happen", send confirmed: true.` }, 400);
+    const { runId, stepKey } = body;
+    const view = scopedStoreNow() as unknown as Journal;
+    const step = (await stepsInDoubt(view, { runId })).find((x) => x.stepKey === stepKey);
+    if (!step) return c.json({ error: `step '${stepKey}' of run '${runId}' is not in doubt now` }, 404);
+    if (!(await resolveStepInDoubt(view, step, body.happened ? { kind: 'landed', output: body.output } : { kind: 'never-fired' }))) {
+      return c.json({ error: 'the answer was not taken: the step changed since it was listed, or its claim may still be at work. Nothing was recorded.' }, 409);
+    }
+    await audit(c, 'workflow.step.answer', runId, { stepKey, happened: body.happened });
+    return c.json({ ok: true, runStatus: step.runStatus });
   });
 
   // The status of a workflow RUN (step outputs + suspend, from the journal) — open a past run / replay.
@@ -6371,13 +6471,24 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
     if (!writable) return c.json({ error: 'wf run state requires a store (the host gave Studio no store)' }, 501);
     const runId = decodeURIComponent(c.req.param('runId'));
-    // On the store (B8): the run's recorded steps in the order they were written, and its suspend when its status is
-    // `suspended` (the step, the waitId and the reason it suspended with).
+    // On the store (B8): the run's recorded steps in the order they started (those of one millisecond by name), and its suspend when its status is
+    // `suspended` (the step, the waitId and the reason it suspended with). `status` says how it ended, or that it has
+    // not: a run that executes has no workflow status, and the run's own row says `running`.
     const view = scopedStoreNow();
     const steps = (await listWorkflowStepRows(view, runId)).map((r) => ({ stepId: r.stepId, output: r.output }));
     const st = await workflowRunStatusOf(view, runId);
     const suspend = st?.status === 'suspended' ? { stepId: st.stepId, waitId: st.waitId, reason: st.reason } : null;
-    return c.json({ runId, steps, suspended: !!suspend, suspend });
+    const outcome = await readRunOutcome(view as never, runId);
+    const status = st?.status ?? outcome?.status;
+    const inDoubt = await stepsInDoubt(view as unknown as Journal, { runId });
+    const leftOpen = status === 'failed' && (await runLeftOpen(view as unknown as Journal, runId));
+    return c.json({
+      runId, steps, suspended: !!suspend, suspend,
+      ...(inDoubt.length ? { inDoubt } : {}), ...(leftOpen ? { leftOpen } : {}),
+      ...(status !== undefined ? { status } : {}), ...(st?.stepId !== undefined ? { stepId: st.stepId } : {}),
+      ...(status === 'canceled' && st?.reason !== undefined ? { reason: st.reason } : {}),
+      ...(status === 'failed' && outcome?.error !== undefined ? { error: outcome.error } : {}),
+    });
   });
 
   // Lists ALL runs of a workflow (persistent history; server-side instead of localStorage).
@@ -6395,22 +6506,21 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     // each with its recorded steps counted.
     const view = scopedStoreNow();
     const { items } = await listWorkflowRunRows(view);
-    const runs: { runId: string; startedAt?: number; steps: number; status: 'completed' | 'suspended'; suspended: boolean }[] = [];
+    const runs: { runId: string; startedAt?: number; steps: number; status: WorkflowRunRow['status']; suspended: boolean }[] = [];
     for (const r of items) {
       const runId = r.runId;
       if (!runId.startsWith(prefix)) continue;
       if (longerSibs.some((s) => runId.startsWith(`wf-${s}-`))) continue;
       const n = (await listWorkflowStepRows(view, runId)).length;
-      const status: 'completed' | 'suspended' = r.status === 'suspended' ? 'suspended' : 'completed';
       const tail = runId.slice(prefix.length);
-      runs.push({ runId, startedAt: /^\d+$/.test(tail) ? Number(tail) : undefined, steps: n, status, suspended: status === 'suspended' });
+      runs.push({ runId, startedAt: /^\d+$/.test(tail) ? Number(tail) : undefined, steps: n, status: r.status, suspended: r.status === 'suspended' });
     }
     runs.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0) || (a.runId < b.runId ? 1 : -1));
     return c.json(runs.slice(0, limit));
   });
 
   /**
-   * P0.4 the suspended/completed/canceled workflow-run query — every workflow run (code OR managed) of the request's
+   * P0.4 the workflow-run query by status (`WORKFLOW_RUN_STATUSES`) — every workflow run (code OR managed) of the request's
    * scope, by its status on the store (B8: "a workflow's status by `runs_kind`"), in the runs' birth order, newest
    * first. Read through the request's store-made view (its organization), as every store read here; the studio CORE
    * stays decoupled from @gnldev/workflow (the store's doors are @gnldev/durable's).
@@ -6419,8 +6529,9 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
     if (!writable) return c.json({ error: 'wf run listing requires a store (the host gave Studio no store)' }, 501);
     const statusRaw = c.req.query('status');
-    if (statusRaw != null && statusRaw !== 'suspended' && statusRaw !== 'completed' && statusRaw !== 'canceled') {
-      return c.json({ error: `invalid status '${statusRaw}' (expected 'suspended', 'completed', or 'canceled')` }, 400);
+    const status = WORKFLOW_RUN_STATUSES.find((s) => s === statusRaw);
+    if (statusRaw != null && status === undefined) {
+      return c.json({ error: `invalid status '${statusRaw}' (expected one of ${WORKFLOW_RUN_STATUSES.join(', ')})` }, 400);
     }
     type WfRunRow = {
       runId: string; status: string; stepId?: string; waitId?: string; reason?: unknown; updatedAt: number;
@@ -6469,7 +6580,6 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       });
     };
 
-    const status = statusRaw as 'suspended' | 'completed' | 'canceled' | undefined;
     // API-03: `limit` omitted → the legacy flat-array contract, UNCHANGED (older callers — e.g.
     // packages/server — never send `limit` and must keep getting a bare array back).
     if (limitRaw === undefined) {
@@ -6487,7 +6597,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   /**
    * D3-A durably cancels a workflow run — studio's counterpart of @gnldev/server's POST /workflows/runs/:id/cancel
    * (P0.4), on the store (B8, "cancel a workflow run from Studio"): VISIBLE when the run has a status, or a wait not
-   * yet ahead of it, in the request's scope (else 404, no existence leak); a `completed` run is a no-op; otherwise the
+   * yet ahead of it, in the request's scope (else 404, no existence leak); a run that ended (`completed`, `failed`) is a no-op; otherwise the
    * run's cancel (its flag, checked by runResumable before every step — reaching a run in flight on ANOTHER worker at
    * its next step boundary — the cancel of the runs it delegated to, its ending) and its status `canceled`.
    */
@@ -6499,7 +6609,9 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     const r = await cancelWorkflowRunFromStudio(scopedStoreNow(), runId);
     if (r.outcome === 'not-found') return c.json({ error: `workflow run '${runId}' not found` }, 404);
     await audit(c, 'workflow.cancel', runId, { cancelled: r.cancelled });
-    return c.json(r.cancelled ? { ok: true, cancelled: true } : { ok: true, cancelled: false, note: 'run already completed' });
+    if (r.cancelled) return c.json({ ok: true, cancelled: true });
+    const ended = (await readRunOutcome(scopedStoreNow() as never, runId))?.status;
+    return c.json({ ok: true, cancelled: false, note: `run already ${ended === 'failed' ? 'failed' : 'completed'}` });
   });
 
   // ── Workflow CRUD (managed; if wfStoreSource exists) ─────────────────────────
@@ -6630,38 +6742,42 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
       if (!datasets) return c.json({ error: 'evalGate is configured but the datasets option is missing' }, 501);
       const minAvg = opts.evalGate.minAvg ?? 0.5;
       let aggregate: Record<string, number>;
+      let failures: ReturnType<typeof checkEvalThresholds>['failures'];
       try {
         // The organization too. This is the eval gate for PROMOTING a managed agent version, which
         // happens in an organization's context — leaving it off would be the same rule applied to
         // the call sites that were easy to find rather than to all of them.
-        aggregate = (await datasets.run(opts.evalGate.datasetId, undefined, callbackCtx(c))).aggregate;
+        const suite = await datasets.run(opts.evalGate.datasetId, undefined, callbackCtx(c));
+        aggregate = suite.aggregate;
+        // The rule every other gate over a suite uses: each mean clears the threshold, and every case finished.
+        ({ failures } = checkEvalThresholds({ cases: suite.cases ?? [], aggregate }, Object.fromEntries(Object.keys(aggregate).map((k) => [k, minAvg]))));
       } catch (e: any) {
-        return c.json({ error: `eval gate could not run: ${String(e?.message ?? e)}` }, 500);
+        return c.json({ error: `eval gate could not run: ${errorTextOf(e)}` }, 500);
       }
       // A GATE THAT MEASURED NOTHING HAS NOT PASSED. Two degenerate answers used to sail through, both
-      // because `filter` cannot flag what it never sees: an EMPTY aggregate — the dataset ran with no
-      // scorers attached, so `evalDataset` builds `{}`, `Object.entries({})` is `[]`, `failing` is empty
-      // and `passed` is true — and a NON-FINITE average, since `NaN < minAvg` is false so it is not
-      // "failing" either. Both answer "promote it" to the question "is this version good enough", which
+      // because nothing flags what was never measured: an EMPTY aggregate — the dataset ran with no
+      // scorers attached, so `evalDataset` builds `{}` and there is no mean to hold to the threshold —
+      // and a NON-FINITE average (`checkEvalThresholds` refuses it). Both answer "promote it" to the question "is this version good enough", which
       // is the one direction a gate must never fail in. Neither is reachable from a shipped code path
       // today (no caller passes `scorers: []`, and every shipped scorer guards its own arithmetic), but
       // that is a property of today's callers, not of the gate.
-      const measured = Object.entries(aggregate);
-      if (measured.length === 0) {
+      if (Object.keys(aggregate).length === 0) {
         return c.json({
           error: 'eval gate could not decide: the dataset produced no scores. Attach at least one scorer '
             + 'to the datasets manager, or remove the gate — a gate with nothing to measure is not a pass.',
           aggregate,
         }, 412);
       }
-      const failing = measured.filter(([, v]) => !Number.isFinite(v) || v < minAvg);
-      const passed = failing.length === 0;
-      await audit(c, 'agent.gate', name, { version: target.version, datasetId: opts.evalGate.datasetId, minAvg, aggregate, passed });
+      const passed = failures.length === 0;
+      const unfinished = failures.filter((f) => f.rule === 'case-error');
+      await audit(c, 'agent.gate', name, {
+        version: target.version, datasetId: opts.evalGate.datasetId, minAvg, aggregate, passed,
+        ...(unfinished.length ? { unfinished: unfinished.map((f) => f.caseId) } : {}),
+      });
       if (!passed) {
-        return c.json({
-          error: `eval gate FAILED: ${failing.map(([k, v]) => `${k}=${v.toFixed(2)}<${minAvg}`).join(', ')} — promote rejected`,
-          aggregate,
-        }, 412);
+        // The means in the form the page reads its table from, then each case that did not finish.
+        const said = failures.map((f) => (f.rule === 'mean' ? `${f.scorer}=${f.got!.toFixed(2)}<${minAvg}` : describeEvalFailure(f)));
+        return c.json({ error: `eval gate FAILED: ${said.join(', ')} — promote rejected`, aggregate, minAvg, unfinished: unfinished.map((f) => ({ caseId: f.caseId, reason: f.reason })) }, 412);
       }
     }
 
@@ -6726,7 +6842,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     try {
       return c.json({ ok: true, ...(await scorers.score(id, body.scorers ?? [], { expected: body.expected })) });
     } catch (e: any) {
-      return c.json({ error: String(e?.message ?? e) }, 400);
+      return c.json({ error: errorTextOf(e) }, 400);
     }
   });
 
@@ -6742,7 +6858,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
     try {
       return c.json({ ok: true, ...(await datasets.run(id, { scorers: body.scorers }, callbackCtx(c))) });
     } catch (e: any) {
-      return c.json({ error: String(e?.message ?? e) }, 400);
+      return c.json({ error: errorTextOf(e) }, 400);
     }
   });
 
@@ -6774,7 +6890,7 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
         const { tools } = await s.client.listTools();
         out.push({ id: s.id, name: s.name, tools });
       } catch (e: any) {
-        out.push({ id: s.id, name: s.name, tools: [], error: String(e?.message ?? e) });
+        out.push({ id: s.id, name: s.name, tools: [], error: errorTextOf(e) });
       }
     }
     return c.json(out);

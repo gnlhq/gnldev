@@ -12,7 +12,8 @@ import {
   api, errMessage, ApiError, useLabCatalog, type Capabilities, type RunSummary, type RunCost, type NetworkTrace,
   type ProcessorReport, type JournalEntry, type RunIncident,
 } from '../api';
-import { Btn, StatusBadge, StatStrip, Spinner, Empty, EmptyState, ErrorBox, JsonBlock, Tabs, Badge, cn, useStatusLabel } from '../components';
+import { Btn, StatusBadge, WaitingBeside, StatStrip, Spinner, Empty, EmptyState, ErrorBox, JsonBlock, Tabs, Badge, cn, useStatusLabel } from '../components';
+import { RUN_STATES, kindOf, lookOf, successRate } from '../states';
 import { toast, ConfirmDialog } from '../ui';
 import { TextDiff } from '../text-diff';
 import { MediaParts } from '../media';
@@ -242,7 +243,7 @@ export function Inspector() {
               Tamamlandı · Askıda · Başarısız · İptal edildi"), yani hepsini tek satıra sığdırmaya
               çalışmak yanlış hedef. shrink-0 ayrıca etiketlerin kırpılmasını engelliyor. */}
           <div className="flex flex-wrap items-center gap-1">
-            {(['all', 'running', 'completed', 'suspended', 'failed', 'canceled', 'pending'] as const).map((s) => (
+            {(['all', ...RUN_STATES] as const).map((s) => (
               <button
                 key={s}
                 type="button"
@@ -360,22 +361,24 @@ export function Inspector() {
 }
 
 /** Inspector stat strip (new design) — 4 real, at-a-glance metrics from GET /metrics: total runs,
-    success rate (completed/total), avg cost per run, total tokens. Desktop only (md+). No fabricated
+    success rate (`successRate`: completed over completed and failed; the rest is named under it), avg cost per run, total tokens. Desktop only (md+). No fabricated
     trend deltas — there is no historical baseline in /metrics, so a "+12%" here would be fake. */
 function StatCards() {
   const { t } = useTranslation('inspector');
   const m = useMetrics();
   const d = m.data;
   const total = d?.total ?? 0;
-  const completed = d?.byStatus?.completed ?? 0;
-  const successRate = total ? (completed / total) * 100 : 0;
+  const statusLabel = useStatusLabel();
+  const rate = successRate(d?.byStatus);
+  // What the rate leaves out, by name: runs that have not ended, and those stopped on purpose.
+  const leftOut = Object.entries(d?.byStatus ?? {}).filter(([s, n]) => n > 0 && s !== 'completed' && s !== 'failed').map(([s, n]) => `${statusLabel(s)} ${n}`).join(' · ');
   const avgCost = total ? d!.costUsd / total : 0;
   const fmt = (n: number) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n));
   return (
     <StatStrip
       items={[
         { label: t('statRuns'), value: total.toLocaleString(currentLocale()) },
-        { label: t('statSuccess'), value: total ? successRate.toFixed(1) + '%' : '—' },
+        { label: t('statSuccess'), value: rate === undefined ? '—' : (rate * 100).toFixed(1) + '%', ...(leftOut ? { hint: t('statSuccessLeftOut', { states: leftOut }) } : {}) },
         { label: t('statCost'), value: '$' + avgCost.toFixed(4) },
         { label: t('statTokens'), value: fmt(d?.tokens ?? 0) },
       ]}
@@ -436,9 +439,6 @@ function RunRow({ run, metricsById, active, onClick }: { run: RunSummary; metric
   // up O(1) via the `metricsById` Map the parent builds once — see API-10 in Inspector()).
   const { t } = useTranslation('inspector');
   const metric = metricsById.get(run.runId);
-  const suspended = run.status === 'suspended';
-  const failed = run.status === 'failed';
-  const canceled = run.status === 'canceled';
   const { org, displayId } = parseOrgFromRunId(run.runId);
   const label = run.agent ?? displayId; // agent name = primary label (mockup); runId falls to the meta line
   const meta = [run.agent ? displayId : `${run.modelSteps} model${run.toolCalls > 0 ? ` · ${run.toolCalls} tool` : ''}`,
@@ -450,11 +450,7 @@ function RunRow({ run, metricsById, active, onClick }: { run: RunSummary; metric
       className={cn('mb-0.5 flex w-full items-start gap-2.5 rounded-md px-2.5 py-2 text-left transition-colors',
         active ? 'bg-muted' : 'hover:bg-muted/60')}
     >
-      {/* Canceled is checked FIRST, matching deriveRunStatus's precedence — and it takes the MUTED
-          tone rather than destructive red: a run an operator chose to stop is not an incident, and
-          colouring it like one buries the failures that are. */}
-      <span aria-hidden className={cn('mt-1.5 h-2 w-2 shrink-0 rounded-full',
-        canceled ? 'bg-muted-foreground/60' : failed ? 'bg-destructive' : suspended ? 'bg-warning' : run.status === 'running' ? 'bg-info' : 'bg-success/60')} />
+      <span aria-hidden className={cn('mt-1.5 h-2 w-2 shrink-0 rounded-full', lookOf(run.status).dot)} />
       <span className="min-w-0 flex-1">
         <span className="flex items-center gap-1.5">
           <span className="truncate text-[13px] font-semibold text-foreground">{label}</span>
@@ -466,6 +462,7 @@ function RunRow({ run, metricsById, active, onClick }: { run: RunSummary; metric
         {/* The run's OWN status — this used to be a two-way expression, so a failed run displayed as
             'completed' even once the API had started reporting it correctly. */}
         <StatusBadge status={run.status} />
+        <WaitingBeside n={run.waitingChildren} />
         {metric && metric.costUsd > 0 && (
           <span className="font-mono text-[11px] text-muted-foreground">${metric.costUsd.toFixed(4)}</span>
         )}
@@ -575,17 +572,20 @@ function RunDetail({ runId, status, caps, allRuns, allRunsLoading, metricsById, 
   // or workflow run, an agent left out of the host's lab) has nothing to replay, so it is not offered.
   const labCatalog = useLabCatalog(!!caps?.lab);
   const [purgeOpen, setPurgeOpen] = useState(false);
+  // The runs a purge was refused for (they have not ended): the operator is shown them and asked once more.
+  const [unfinished, setUnfinished] = useState<Array<{ runId: string; state: string; lastActivity: number; unknownEffects: number }> | null>(null);
   const [unwindOpen, setUnwindOpen] = useState(false);
   const [cancelOpen, setCancelOpen] = useState(false);
   // Display-only org derivation; the full `runId` prop is what every api.* call below uses.
   const detailOrg = parseOrgFromRunId(runId);
-  const doPurge = async () => {
+  const doPurge = async (allowUnfinished = false) => {
     try {
-      const r = await api.purgeRun(runId);
+      const r = await api.purgeRun(runId, allowUnfinished);
       toast.success(t('runDeletedToast', { count: r.deleted }));
       void qc.invalidateQueries({ queryKey: ['runs'] });
       onPurged?.();
     } catch (e) {
+      if (e instanceof ApiError && e.code === 'run_not_ended' && Array.isArray(e.body?.runs)) { setUnfinished(e.body.runs as NonNullable<typeof unfinished>); return; }
       toast.error(t('deleteFailedToast', { message: (e as Error).message }));
     }
   };
@@ -607,8 +607,8 @@ function RunDetail({ runId, status, caps, allRuns, allRunsLoading, metricsById, 
   // terminal/no-uncancel posture as Unwind, hence the same confirm-dialog treatment.
   const doCancel = async () => {
     try {
-      await api.cancelRun(runId);
-      toast.success(t('cancelRunDoneToast', { runId }));
+      const r = await api.cancelRun(runId);
+      toast.success(r.ended ? t('cancelRunEndedToast', { runId, ended: r.ended }) : t('cancelRunDoneToast', { runId }));
       void qc.invalidateQueries({ queryKey: ['runs'] });
     } catch (e) {
       toast.error(t('cancelRunFailedToast', { message: (e as Error).message }));
@@ -632,6 +632,10 @@ function RunDetail({ runId, status, caps, allRuns, allRunsLoading, metricsById, 
   // header's label costs nothing the agent name did not already cost.
   const runWorkKey = runRow?.workKey;
   const suspended = status === 'suspended';
+  // The runs under this one that wait, and the run that started it: both read from the list already on the page.
+  const waitingKids = runRow?.waitingChildren ? allRuns.filter((r) => r.parentRunId === runId && r.status === 'suspended') : [];
+  const starter = runRow?.parentRunId ? allRuns.find((r) => r.runId === runRow.parentRunId) : undefined;
+  const statusLabel = useStatusLabel();
   // Number of runs in the same lineage tree (for the tab badge text): those sharing a common root.
   const family = useMemo(() => allRuns.filter((r) => forkRoot(r.runId) === forkRoot(runId)), [allRuns, runId]);
 
@@ -709,6 +713,13 @@ function RunDetail({ runId, status, caps, allRuns, allRunsLoading, metricsById, 
               one, which is every raw-runId call and every run older than the field. */}
           {runWorkKey && <Badge tone="muted">{t('workKeyBadge', { workKey: runWorkKey })}</Badge>}
           {status && <StatusBadge status={status} />}
+          <WaitingBeside n={runRow?.waitingChildren} />
+          {waitingKids.map((r) => (
+            <button key={r.runId} type="button" onClick={() => onSelectRun(r.runId)} className="font-mono text-[11px] text-muted-foreground underline hover:text-foreground">{parseOrgFromRunId(r.runId).displayId}</button>
+          ))}
+          {starter && status === 'suspended' && kindOf(starter.status) !== 'waiting' && kindOf(starter.status) !== 'running' && (
+            <span className="text-[11px] text-muted-foreground">{t('askedByEnded', { runId: parseOrgFromRunId(starter.runId).displayId, status: statusLabel(starter.status) })}</span>
+          )}
           {/* Runtime scorer results (exactly-once, from the journal): name + score badge. */}
           {scores.data && Object.entries(scores.data.scores).map(([name, s]) => (
             <Badge key={name} tone={typeof s?.score === 'number' && s.score >= 0.5 ? 'success' : 'warning'} >
@@ -729,8 +740,8 @@ function RunDetail({ runId, status, caps, allRuns, allRunsLoading, metricsById, 
           {/* D3-A: durable cancel (irreversible → confirm dialog, same treatment as Unwind): only when
               the host journal is writable (caps.runCancel — studio has no in-process abort here). */}
           {caps?.runCancel && (
-            <Btn variant="outline" size="xs" title={t('cancelRunButtonTitle')} onClick={() => setCancelOpen(true)}>
-              <Ban size={13} className="text-warning" /> {t('cancelRunLabel')}
+            <Btn variant="outline" size="xs" title={t(status === 'failed' ? 'cancelFailedRunButtonTitle' : 'cancelRunButtonTitle')} onClick={() => setCancelOpen(true)}>
+              <Ban size={13} className="text-warning" /> {t(status === 'failed' ? 'cancelFailedRunLabel' : 'cancelRunLabel')}
             </Btn>
           )}
           {/* Saga unwind (irreversible → confirm dialog): only when the host wired compensateRun. */}
@@ -781,6 +792,17 @@ function RunDetail({ runId, status, caps, allRuns, allRunsLoading, metricsById, 
         onConfirm={() => void doPurge()}
       />
       <ConfirmDialog
+        open={unfinished !== null}
+        onOpenChange={(o) => { if (!o) setUnfinished(null); }}
+        title={t('purgeUnfinishedTitle')}
+        description={t('purgeUnfinishedDescription', {
+          runs: (unfinished ?? []).map((r) => `${r.runId} (${r.state}, ${new Date(r.lastActivity).toLocaleString()}${r.unknownEffects > 0 ? `, ${t('purgeUnknownEffects', { count: r.unknownEffects })}` : ''})`).join('; '),
+        })}
+        confirmLabel={t('purgeConfirmLabel')}
+        destructive
+        onConfirm={() => void doPurge(true)}
+      />
+      <ConfirmDialog
         open={unwindOpen}
         onOpenChange={setUnwindOpen}
         title={t('unwindDialogTitle', { runId })}
@@ -793,7 +815,7 @@ function RunDetail({ runId, status, caps, allRuns, allRunsLoading, metricsById, 
         open={cancelOpen}
         onOpenChange={setCancelOpen}
         title={t('cancelRunDialogTitle', { runId })}
-        description={t('cancelRunDialogDescription')}
+        description={t(status === 'failed' ? 'cancelFailedRunDialogDescription' : 'cancelRunDialogDescription')}
         confirmLabel={t('cancelRunConfirmLabel')}
         destructive
         onConfirm={() => void doCancel()}

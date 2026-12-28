@@ -3,6 +3,8 @@
   "description": "Live status of every scheduled trigger — next run time, misfire policy, and retry attempts, refreshed automatically.",
   "statSchedules": "Schedules",
   "statActive": "Active",
+  "statPaused": "Paused",
+  "notWhilePaused": "does not fire while paused",
   "statNextRun": "Next run",
   "statFailures": "Failures",
   "unitDay": "d",

@@ -37,7 +37,7 @@ const PATHS: readonly Path[] = [
     state: canceledState },
   { name: 'purge a run (five runs, children first, each with its tombstone)', op: 'cancel.purgeRun',
     seed: async (s, o) => { await tree(s, o); },
-    call: (s, o) => s.cancel.purgeRun({ orgId: o, runId: 'p' }),
+    call: (s, o) => s.cancel.purgeRun({ orgId: o, runId: 'p', allowUnfinished: true }),
     state: async (s, o) => ({ left: await leftRows(s, o, TREE), tombs: await Promise.all(TREE.map((id) => tombOf(s, o, id))) }) },
   { name: 'retention\'s "end-first" (the ending, then the cascade)', op: 'cancel.sweepRuns',
     seed: async (s, o) => { await tree(s, o); await age(s, o, 'p', 3_600_000); },

@@ -54,6 +54,22 @@ describe('@gnldev/server GET /workflows/runs (P0.4)', () => {
     expect(globexStillSuspended.map((r: any) => r.runId)).toEqual(['wf-globex-1']);
   });
 
+  it('a run that failed, before or after a wait, and one stopped by maxSteps are listed under their own status and under no other', async () => {
+    const journal = new InMemoryJournal();
+    const declines = workflow<string>().then(waitForResume<{ ok: boolean }>('approval')).then(step('charge', async () => { throw new Error('declined'); }));
+    const plain = workflow<string>().then(step('charge', async () => { throw new Error('declined'); }));
+    const api = createRestApi({ journal, workflows: { wf: makeWf(), declines, plain } }, { allowOpenAccess: true });
+    await expect(plain.run('hi', { runId: 'failed-1', journal: journal as never })).rejects.toThrow('declined');
+    await declines.runResumable('hi', { runId: 'failed-2', journal: journal as never });
+    await expect(declines.runResumable('hi', { runId: 'failed-2', journal: journal as never }, { resume: { approval: { ok: true } } })).rejects.toThrow('declined');
+    await makeWf().runResumable('hi', { runId: 'paused-1', journal: journal as never }, { maxSteps: 1 });
+    const listed = async (status: string) => ((await (await call(api, `/workflows/runs?status=${status}`)).json()) as Array<{ runId: string }>).map((r) => r.runId).sort();
+    expect(await listed('failed')).toEqual(['failed-1', 'failed-2']);
+    expect(await listed('paused')).toEqual(['paused-1']);
+    for (const s of ['suspended', 'completed', 'canceled', 'forked']) expect(await listed(s), s).toEqual([]);
+    expect((await (await call(api, '/workflows/runs')).json()).map((r: any) => [r.runId, r.status]).sort()).toEqual([['failed-1', 'failed'], ['failed-2', 'failed'], ['paused-1', 'paused']]);
+  });
+
   it('invalid ?status= → 400', async () => {
     const journal = new InMemoryJournal();
     const api = createRestApi({ journal, workflows: { wf: makeWf() } }, { allowOpenAccess: true });
@@ -64,7 +80,7 @@ describe('@gnldev/server GET /workflows/runs (P0.4)', () => {
 });
 
 describe('@gnldev/server POST /workflows/runs/:id/cancel (P0.4)', () => {
-  it('cancels a suspended run — a later resume attempt with the SAME runId reports canceled; the audit line is filed under the organization it is about', async () => {
+  it('cancels a suspended run — a later resume attempt with the SAME runId is refused, 409 run_canceled; the audit line is filed under the organization it is about', async () => {
     const journal = new InMemoryJournal();
     const api = createRestApi({ journal, workflows: { wf: makeWf() } }, { allowOpenAccess: true, org: {} });
     await runWf(api, 'wf-acme-2', 'acme');
@@ -74,12 +90,10 @@ describe('@gnldev/server POST /workflows/runs/:id/cancel (P0.4)', () => {
     const cancelBody = await cancelRes.json();
     expect(cancelBody).toMatchObject({ ok: true, cancelled: true });
 
-    // subsequent run with the SAME runId (a resume attempt) reports canceled, not completed.
+    // a subsequent run with the SAME runId (a resume attempt) is refused as canceled.
     const after = await runWf(api, 'wf-acme-2', 'acme', { resume: { approval: { ok: true } } });
-    expect(after.status).toBe(200);
-    const afterBody = await after.json();
-    expect(afterBody.canceled).toBe(true);
-    expect(afterBody.suspended).toBe(false);
+    expect(after.status).toBe(409);
+    expect(await after.json()).toMatchObject({ code: 'run_canceled' });
 
     // idempotent: canceling again is still 200 (cancelWorkflowRun is idempotent while non-completed).
     const again = await call(api, '/workflows/runs/wf-acme-2/cancel', { method: 'POST', headers: { 'x-gnl-org': 'acme' } });

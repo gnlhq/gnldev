@@ -137,7 +137,7 @@ function SavedScenarios({ agent, models }: { agent: string; models: string[] }) 
             <tbody>
               {items.map((s) => {
                 const r = byId.get(s.id);
-                const ok = r && r.failed === 0 && r.undetermined === 0 && r.passed > 0;
+                const ok = r && r.failed === 0 && r.undetermined === 0 && r.errored === 0 && r.passed > 0;
                 return (
                   <tr key={s.id} className="border-t border-border align-top" data-testid="saved-row">
                     <td className="py-1"><input type="checkbox" aria-label={t('savedTick', { title: s.title })} checked={picked.includes(s.id)} onChange={() => toggle(s.id)} data-testid="saved-tick" /></td>
@@ -150,7 +150,8 @@ function SavedScenarios({ agent, models }: { agent: string; models: string[] }) 
                     <td data-testid="saved-result">
                       {!r ? <span className="text-muted-foreground">—</span> : (
                         <>
-                          <span className={cn('font-medium tabular-nums', ok ? 'text-success' : r.failed > 0 ? 'text-destructive' : 'text-warning')}>{t('savedPassed', { passed: r.passed, n: r.passed + r.failed + r.undetermined })}</span>
+                          <span className={cn('font-medium tabular-nums', ok ? 'text-success' : r.failed > 0 || r.errored > 0 ? 'text-destructive' : 'text-warning')}>{t('savedPassed', { passed: r.passed, n: r.passed + r.failed + r.undetermined + r.errored })}</span>
+                          {r.errored > 0 && <div className="text-destructive" data-testid="saved-errored">{t('playsUnfinished', { n: r.errored })}{r.error ? ` ${r.error}` : ''}</div>}
                           {r.undetermined > 0 && <div className="text-warning">{t('savedUndetermined', { n: r.undetermined, calls: r.pending.map(callLabel).join(', ') })}</div>}
                           {r.failures.length > 0 && <ul className="list-disc pl-4 text-destructive">{r.failures.map((f, i) => <li key={i}>{f}</li>)}</ul>}
                         </>

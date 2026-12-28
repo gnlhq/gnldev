@@ -2,15 +2,16 @@
 // one gets RunBusyError, side-effect (charge) stays exactly-once.
 //
 // The lock is the store's `run_holds` row of kind `lock` (0.18: the journal record `<runId>:lock`), dated and judged
-// on the store's clock only: the tests below let real time pass instead of moving a process clock.
-import { describe, it, expect } from 'vitest';
+// on the store's clock only: the tests below let real time pass, or age the row, instead of moving a process clock.
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { stepCountIs } from 'ai';
 import { InMemoryJournal } from '../src/journal.js';
 import { runDurable } from '../src/run.js';
 import { acquireRunLock } from '../src/run-lock.js';
 import { RunBusyError } from '../src/errors.js';
 import { createMockModel, countToolResults, toolCallResult, finalTextResult } from './mock.js';
-import { runLockRow } from './fixtures/run-lock-row.js';
+import { ageRunLock, runLockRow } from './fixtures/run-lock-row.js';
+import { scopeOf } from '../src/store-scope.js';
 
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -58,39 +59,46 @@ describe('M4 run-lock', () => {
 });
 
 describe('B4 lock heartbeat (renew mid-run)', () => {
-  it('a run longer than ttlMs keeps the lock held (renewed) → a second acquire mid-run still fails', async () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  // The order is the test's, not a clock's: the run stands in its tool until it is let go, its lock's first life is moved into
+  // the past on the store's row, and the heartbeat beats when the test says so. (With a 40 ms life and a 90 ms wait a busy
+  // machine beat late, the lock had really expired, and the second worker rightly took it.)
+  it.each([['after a beat', true], ['with no beat (the control: such a lock is free)', false]] as const)('a run outlives its lock\'s first life; %s', async (_what, beats) => {
+    const ttlMs = 60_000;
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const journal = new InMemoryJournal();
+    const admission = (await scopeOf(journal, 'run-lock-test')).store.admission as { renewHold(...a: unknown[]): Promise<boolean> };
+    const renew = admission.renewHold.bind(admission);
+    const renewals: Array<Promise<boolean>> = [];
+    admission.renewHold = (...a) => { const r = renew(...a); renewals.push(r); return r; };
     const counter = { charges: 0 };
-    const ttlMs = 40; // short TTL; the run body outlives it several times over
-    const tools = {
-      charge: {
-        execute: async () => {
-          counter.charges++;
-          await new Promise((r) => setTimeout(r, 150)); // > 3× ttlMs → without renewal the lock expires mid-run
-          return { charged: 20 };
-        },
-      },
-    };
+    let letGo!: () => void;
+    const held = new Promise<void>((r) => { letGo = r; });
+    let began!: () => void;
+    const inTool = new Promise<void>((r) => { began = r; });
+    const tools = { charge: { execute: async () => { counter.charges++; began(); await held; return { charged: 20 }; } } };
     const model = createMockModel(async ({ prompt }: any) =>
       countToolResults(prompt) === 0
         ? toolCallResult('charge', 'call-c', { amount: 20 })
         : finalTextResult('done'),
     );
-
-    // Start the locked run but do not await yet — it holds the lock while the 150ms tool runs.
     const running = runDurable({
       runId: 'r-hb', journal, model, tools, stopWhen: stepCountIs(6), prompt: 'x',
       lock: { owner: 'w', ttlMs },
     } as any);
-
-    // Wait well past the ORIGINAL ttl (but before the body finishes). With the heartbeat, the lock has
-    // been renewed and is still live; a second worker must NOT be able to take it over.
-    await new Promise((r) => setTimeout(r, 90));
+    await inTool;
+    await ageRunLock(journal, 'r-hb', 2 * ttlMs); // its first life has passed; the body has not finished
+    if (beats) {
+      vi.advanceTimersByTime(ttlMs / 2);
+      expect(renewals).toHaveLength(1);
+      expect(await renewals[0]).toBe(true);
+    }
     const takeover = await acquireRunLock(journal, 'r-hb', 'B', ttlMs);
-    expect(takeover).toBeNull(); // renewed → still held (pre-fix: the t=40ms-expired lock would be taken over → non-null)
-
-    const res = await running;
-    expect(res.text).toContain('done');
+    if (beats) expect(takeover).toBeNull();
+    else expect(takeover).not.toBeNull();
+    letGo();
+    expect((await running).text).toContain('done');
     expect(counter.charges).toBe(1);
   });
 });

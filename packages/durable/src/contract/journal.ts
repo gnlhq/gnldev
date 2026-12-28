@@ -138,6 +138,12 @@ export interface RunSummary {
    */
   parentRunId?: string;
   /**
+   * How many of the runs this one delegated (sub-agents, workflow tools, network steps; the direct ones) still wait: for a
+   * person, a time or an event. Absent when none does. A run that has not ended reads `suspended` while one waits; one that
+   * ENDED reads its ending, and this number is what says that something under it is still open.
+   */
+  waitingChildren?: number;
+  /**
    * When the run was created: epoch ms of its first record, as the writing process's clock read it
    * (`gnl_runs.created_at` on Sqlite and Postgres). With `runId` it is the key every run listing is
    * ordered and paged by, so a listing built from an array of summaries (the Studio's, the server's,

@@ -168,6 +168,62 @@ export async function writeTombstoneInMongo(tx: MongoTx, keys: KeyRing, orgId: s
   return out;
 }
 
+const chunks = <T>(list: readonly T[], size: number): T[][] => Array.from({ length: Math.ceil(list.length / size) }, (_, n) => list.slice(n * size, (n + 1) * size));
+const digestsOf = (keys: KeyRing, orgId: string, ids: readonly string[]) => ids.flatMap((id) => runDigestsOf(keys, orgId, id).map((g) => [g.toString('hex'), { id, g: mongoBytes(g) }] as const));
+
+/** THE TOMBSTONES of a removed tree on MongoDB (sql.ts `writeTombstonesIn`). */
+export async function writeTombstonesInMongo(tx: MongoTx, keys: KeyRing, orgId: string, list: readonly TombstoneWrite[]): Promise<void> {
+  const c = tx.coll('run_tombstones');
+  for (const some of chunks(list, 200)) {
+    const of = new Map(digestsOf(keys, orgId, some.map((w) => w.runId)));
+    for (const hex of of.keys()) tx.locks.note('run_tombstones', [orgId, hex], 'exclusive');
+    const found = (await c.find({ org_id: orgId, run_digest: { $in: [...of.values()].map((x) => x.g) } }, { session: tx.session }).toArray()) as Doc[];
+    const there = new Set(found.map((x) => of.get(readMongoBytes(x.run_digest)!.toString('hex'))!.id));
+    for (const w of some) if (there.has(w.runId)) await writeTombstoneInMongo(tx, keys, orgId, w);
+    const fresh = some.filter((w) => !there.has(w.runId));
+    if (!fresh.length) continue;
+    await c.bulkWrite(fresh.map((w) => {
+      const k = keys.digest(RUN_DIGEST_TAG, orgId, w.runId);
+      const key = { org_id: orgId, run_digest: mongoBytes(k.digest) };
+      const at = w.atMs === undefined ? '$$NOW' : literal(new Date(Math.trunc(w.atMs)));
+      return { updateOne: { filter: key, update: [{ $set: {
+        org_id: literal(orgId), run_digest: literal(key.run_digest), kind: literal(w.kind), digest_alg: literal('hmac-sha256'), key_id: literal(k.keyId), at,
+        expires_at: w.ttlMs === undefined ? literal(null) : { $add: [at, w.ttlMs] }, ...workOf(w),
+      } }], upsert: true } };
+    }), { ordered: true, session: tx.session });
+  }
+}
+const workOf = (w: TombstoneWrite) => ({
+  work_scope: literal(w.kind === 'swept' ? w.workScope ?? null : null),
+  work_key_hash: literal(w.kind === 'swept' && w.workKeyHash !== undefined ? mongoBytes(digestBytes('workKeyHash', w.workKeyHash)) : null),
+});
+
+/** The fences of a removal in batches turned into the tombstones it owes (sql.ts `closeTombstonesIn`). */
+export async function closeTombstonesInMongo(tx: MongoTx, keys: KeyRing, orgId: string, list: readonly TombstoneWrite[]): Promise<void> {
+  const plain = list.filter((w) => w.workKeyHash === undefined && w.workScope === undefined);
+  for (const some of [...chunks(plain, 200), ...list.filter((w) => !plain.includes(w)).map((w) => [w])]) {
+    const w = some[0]!;
+    const at = w.kind === 'erased' ? '$at' : w.atMs === undefined ? '$$NOW' : literal(new Date(Math.trunc(w.atMs)));
+    await tx.coll('run_tombstones').updateMany({ $and: [{ org_id: orgId }, { run_digest: { $in: digestsOf(keys, orgId, some.map((x) => x.runId)).map(([, x]) => x.g) } }, { kind: 'erased' }] },
+      [{ $set: { kind: literal(w.kind), at, expires_at: w.ttlMs === undefined ? literal(null) : { $add: [at, w.ttlMs] }, ...workOf(w) } }], { session: tx.session });
+  }
+}
+
+/** The same fences deleted (sql.ts `dropTombstonesIn`). */
+export async function dropTombstonesInMongo(tx: MongoTx, keys: KeyRing, orgId: string, ids: readonly string[]): Promise<void> {
+  for (const some of chunks(ids, 200)) await tx.coll('run_tombstones').deleteMany({ $and: [{ org_id: orgId }, { run_digest: { $in: digestsOf(keys, orgId, some).map(([, x]) => x.g) } }, { kind: 'erased' }] }, { session: tx.session });
+}
+
+/** Of `ids`, those an `erased` tombstone closes to every entry. */
+export async function fencedInMongo(coll: (s: string) => any, keys: KeyRing, orgId: string, ids: readonly string[]): Promise<Set<string>> {
+  const out = new Set<string>();
+  for (const some of chunks(ids, 200)) {
+    const of = new Map(digestsOf(keys, orgId, some));
+    for (const x of (await coll('run_tombstones').find({ $and: [{ org_id: orgId }, { run_digest: { $in: [...of.values()].map((v) => v.g) } }, { kind: 'erased' }] }, { projection: { run_digest: 1 } }).toArray()) as Doc[]) out.add(of.get(readMongoBytes(x.run_digest)!.toString('hex'))!.id);
+  }
+  return out;
+}
+
 // ── extension records ────────────────────────────────────────────────────────────────────────────
 
 function recOf<T>(d: Doc): StoredRecord<T> {

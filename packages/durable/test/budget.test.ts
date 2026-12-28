@@ -227,7 +227,7 @@ describe('budget (journal-backed live quota)', () => {
       // r2 is open: no ending counted it — it must still be deletable without corrupting the counter.
       await seedModelStep(j, 'r2', modelRecord({ input: 5, output: 5 }), { end: 'open' });
 
-      await purgeRun(j, 'r2');
+      await purgeRun(j, 'r2', undefined, { allowUnfinished: true });
 
       expect(await counterOf(j)).toEqual({ runs: 1, tokens: 100, costUsd: 0 });
     });

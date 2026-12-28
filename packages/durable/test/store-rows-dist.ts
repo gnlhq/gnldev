@@ -13,7 +13,7 @@ const show = (v: unknown): string => JSON.stringify(v, (_k, x) => {
   return x;
 });
 
-/** One line per row (tables named in `skip` left out) of every table of `storage`'s store: `<table>|<column>=<value> ¦ …`, a text column as it is stored (not re-escaped; MySQL/MariaDB return a text VARBINARY column as a Buffer: decoded as text), any other value as JSON. */
+/** One line per row (tables named in `skip` left out) of every table of `storage`'s store: `<table>|<column>=<value> ¦ …`, a text column as it is stored (not re-escaped; MySQL/MariaDB return a text VARBINARY column as a Buffer: decoded as text), any other value as JSON. MongoDB's `fence` is left out: that store's row lock, which a locking read adds 1 to and nothing reads (src/store/sql-helpers.ts MONGODB'S FOR UPDATE), not data. */
 export async function storeRows(storage: object, skip: readonly string[] = []): Promise<string[]> {
   const store = await openedStore(portOfGiven(storage, 'storeRows').store);
   const e = engineOf(store) as any;
@@ -22,7 +22,7 @@ export async function storeRows(storage: object, skip: readonly string[] = []): 
     if (skip.includes(table)) continue;
     const rows: Array<Record<string, unknown>> = e.family === 'sql'
       ? (await e.query(`SELECT * FROM ${e.dialect.table(table)}`, [])).rows
-      : await e.coll(table).find({}).toArray();
+      : (await e.coll(table).find({}).toArray()).map(({ fence, ...r }: Record<string, unknown>) => r);
     for (const r of rows) out.push(`${table}|${Object.entries(r).map(([k, v]) => `${k}=${typeof v === 'string' ? v : Buffer.isBuffer(v) ? v.toString('utf8') : show(v)}`).join(' ¦ ')}`);
   }
   return out;

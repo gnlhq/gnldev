@@ -31,7 +31,8 @@ setInterval(() => pollScheduler(journal, gnl), 30_000);
 ```
 
 Give exactly one of `at` (epoch ms), `every` (ms, greater than 0) or `cron` (5 fields, UTC unless you
-give `tz` — see [Time zones](#time-zones)). A spec that
+give `tz` — see [Time zones](#time-zones)). A cron field takes `*`, a value, a list `a,b`, a range `a-b` and a step
+`/n`; one value with a step (`5/15`) runs from it to the field's maximum (5, 20, 35, 50). A spec that
 could not fire — a cron with hour 25, `every: 0`, two of the three, `0 0 30 2 *` (there is no 30
 February) — is refused before anything is written. Whether a cron can fire does not depend on the date
 you ask: `0 0 29 2 *` fires on every leap day, four (across 2100, eight) years apart.
@@ -121,7 +122,7 @@ await unscheduleWorkflow(journal, { id: 'ayse-weekly', resourceId: 'ayse', orgId
 
 Name the trigger as you scheduled it: the `id` (or the workflow name, if you gave no id) and the same
 owner. Each returns `true` when the trigger is in the asked-for state and `false` when there was nothing
-to act on (no such trigger; or, for pause and resume, one that is removed, `done` or `failed`).
+to act on (no such trigger; or, for pause and resume, one that is removed, `done`, `failed` or `canceled`).
 
 - **Removing** makes the trigger never fire again and drops it from `listTriggers`. A fire already in
   flight finishes (the run is not aborted), and its result is discarded, so it cannot bring the trigger
@@ -137,6 +138,34 @@ to act on (no such trigger; or, for pause and resume, one that is removed, `done
 
 Each is a single write to the trigger's state, compared against the state it read, so it never
 overwrites a fire it did not see.
+
+**How often a failing step is tried.** Each attempt of a fire starts its run again, and a failed run started again gives its
+unfinished steps their `retry` attempts back. So a step is tried at most `attempts` x `maxAttempts` times (`retry` 3, `maxAttempts` 5: 15).
+`maxAttempts: 1` leaves it to `retry` alone. A run that waits, for a person, a time or an answer about a side effect nobody can speak
+for, spends no attempt; nor does one that another call executes.
+
+**Canceling a fire's run** (`cancelWorkflowRun(journal, 'sched:<id>:<n>')`, or any cancel of that run)
+stops that one occurrence at its next step boundary. The fire is recorded as canceled, not completed:
+`PollResult.canceled` counts it (`fired` does not), and no attempt is spent. The trigger itself goes on
+with its next occurrence. To stop the trigger, pause or remove it.
+
+`PollResult.rescheduled` counts the triggers that did not finish this time and fire again. It is the sum of four
+counters, each its own field: `retrying` (the workflow threw; an attempt is spent), `waiting` (the run waits, on a
+person or on time, and is continued), `runDeleted` (the fire's run was deleted; the calendar goes on) and `missed`
+(the misfire policy fires nothing for that occurrence).
+
+A one-shot (`at`) has no next occurrence, so it ends as its fire ended: `done` when the run completed,
+`canceled` when the run was canceled, `failed` when its attempts ran out, when the fire was given up
+because its process kept stopping, or when its run was deleted. For `canceled` and `failed`,
+`listTriggers` gives the reason in `lastError`. An ended one-shot does not fire again: register a
+different definition with `ifExists: 'replace'`, or remove it and schedule it again.
+
+`sweepTriggers` (the store's own operation, `schedulerOf(journal, …)`) deletes ended triggers, and an ended
+one-shot that was swept does not come back to life when your boot code registers it again: it is written
+`done` and fires nothing. That holds for `done`, `canceled` and those `failed` ones whose work may have been
+done (the fire given up, the run deleted). The last kind goes once it is past `failedHorizonMs` and past the
+smallest `doneHorizonMs` ever swept with; while no `doneHorizonMs` was ever used it stays. A one-shot whose
+attempts ran out failed every time: once swept it is forgotten, and the same registration is a new trigger.
 
 ## Triggers for an end user
 

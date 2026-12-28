@@ -86,24 +86,22 @@ describe.each(BACKENDS)('a job under an erased run id — %s', (_name, make) => 
     expect((await jobOf(s, 'weekly:w43'))?.status).toBe('done');
   });
 
-  it('a job whose run is deleted before its next attempt ends failed as erased, with no further attempt', async () => {
+  it('a job whose run is deleted before its next attempt ends cancelled, with no further attempt', async () => {
     const s = await make();
     let calls = 0;
-    // The first attempt fails (a transient error) and waits out a short retry delay; the person's runs are deleted in
-    // that wait — between the attempts, not by the attempt itself (a run deleted while its attempt runs ends that
-    // attempt as erased).
-    const r = rig(s, async () => { calls++; throw new Error('transient'); }, 100);
+    // The first attempt fails (a transient error) and its retry is due at once; the person's runs are deleted between the
+    // attempts, not by the attempt itself (a run deleted while its attempt runs ends that attempt as erased).
+    const r = rig(s, async () => { calls++; throw new Error('transient'); });
     await enqueue(s.work!, 't', {}, { id: 'report:7', caller: ayse });
-    await r.worker.drain();
+    await r.worker.runOnce();
     expect((await jobOf(s, 'report:7'))?.status, 'the job waits for its retry').toBe('pending');
     expect(calls).toBe(1);
     await purgeResource(toJournal(s.runs), 'ayse');
-    await new Promise((res) => setTimeout(res, 250));
     await r.worker.drain();
     const job = await jobOf(s, 'report:7');
     expect(calls).toBe(1);
-    expect(job?.status).toBe('failed');
-    // The deletion ends the job `failed` itself (the store's own step for a deleted run's job), before any retry: no
+    expect(job?.status).toBe('cancelled');
+    // The deletion ends the job `cancelled` itself (the store's own step for a deleted run's job), before any retry: no
     // attempt started after it, and nothing is reported about a run "running" that never ran again.
     expect(job?.attempts).toBe(1);
     expect(r.errors).toEqual(['transient']);

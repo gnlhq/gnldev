@@ -151,6 +151,8 @@ export function toAguiEvents(
       const evt: RunErrorEvent = { type: EventType.RUN_ERROR, message: String(error ?? 'unknown error') };
       if (code) evt.code = code;
       if (detail !== undefined) evt.rawEvent = detail;
+      const { runId, retry, retryAfter, resumable } = gnlEvent.data ?? {};
+      for (const [k, v] of Object.entries({ runId, retry, retryAfter, resumable })) if (v !== undefined) (evt as unknown as Record<string, unknown>)[k] = v;
       return { events: [...closed.events, evt], state: closed.state };
     }
     case 'done': {

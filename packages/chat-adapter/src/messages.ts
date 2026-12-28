@@ -14,7 +14,7 @@
 // instead of relying on reconstructState's simplified content. Files/sources ARE dropped for v1 (no
 // `file`/`source` UIMessage parts are produced) — a real limitation, called out here rather than papered
 // over.
-import { reconstructState, settleModelContent, readRunInput } from '@gnldev/durable';
+import { reconstructState, settleModelContent, readRunInput, readRunAnswer } from '@gnldev/durable';
 import type { Interrupt, JournalEntry, JournalReader, ReconstructSeed } from '@gnldev/durable';
 import type { UIMessage } from 'ai';
 import { maskSentinelOutput } from './sentinel-mask.js';
@@ -32,6 +32,12 @@ export interface ToUIMessagesOptions {
    * (`entries[0].runId`), so two runs never share ids; `'run'` only when there are no entries at all.
    */
   runId?: string;
+  /**
+   * What the run RETURNED, when it is not its last step's text: the text its output processors made of it, shown in that
+   * step's place, or `null` when the run returned no text at all (it failed or was canceled), and none is shown there. The
+   * entries hold only what the model wrote. `readUIMessages` reads it from the run's record; absent: the model's text is shown.
+   */
+  returnedText?: string | null;
 }
 
 function parseToolInput(input: unknown): unknown {
@@ -63,7 +69,7 @@ function textFromContent(content: unknown): string {
  * their own `UIMessage` — they're merged into the owning assistant message's tool part.
  */
 export function toUIMessages(entries: JournalEntry[], opts: ToUIMessagesOptions = {}): UIMessage[] {
-  refuseUnknownNames('toUIMessages', opts, optionNames<ToUIMessagesOptions>()(['seed', 'runId']));
+  refuseUnknownNames('toUIMessages', opts, optionNames<ToUIMessagesOptions>()(['seed', 'runId', 'returnedText']));
   const runId = opts.runId ?? entries[0]?.runId ?? 'run';
   const { messages } = reconstructState(entries, entries.length, opts.seed);
 
@@ -102,7 +108,8 @@ export function toUIMessages(entries: JournalEntry[], opts: ToUIMessagesOptions 
       return;
     }
     const rawContent = i >= seedLen ? settleModelContent(modelEntries[modelIdx++]?.value) : undefined;
-    const contentForParts: any[] = rawContent ?? (Array.isArray(m.content) ? m.content : []);
+    let contentForParts: any[] = rawContent ?? (Array.isArray(m.content) ? m.content : []);
+    if (opts.returnedText !== undefined && rawContent !== undefined && modelIdx === modelEntries.length) contentForParts = withReturnedText(contentForParts, opts.returnedText);
     const parts: UIMessage['parts'] = [];
     for (const p of contentForParts) {
       if (p?.type === 'text' && p.text) {
@@ -130,6 +137,31 @@ export function toUIMessages(entries: JournalEntry[], opts: ToUIMessagesOptions 
   return out;
 }
 
+/** The run's last step with the text it returned in place of the model's; its reasoning and tool calls stay. */
+function withReturnedText(content: any[], returned: string | null): any[] {
+  const at = content.findIndex((p) => p?.type === 'text');
+  const rest = content.filter((p) => p?.type !== 'text');
+  if (returned === null) return rest;
+  // No text of the model's to replace: after the reasoning, before the calls.
+  const place = at >= 0 ? content.slice(0, at).filter((p) => p?.type !== 'text').length : rest.filter((p) => p?.type === 'reasoning').length;
+  return [...rest.slice(0, place), { type: 'text', text: returned }, ...rest.slice(place)];
+}
+
+/**
+ * What the run's record says it returned, for `toUIMessages`: its output processors' text; `null` for a run that ended
+ * with no answer and whose last step reads as one (it called no tool), text its caller was never given (a processor that
+ * refused it, a limit, a cancel); undefined otherwise: no processor changed the text, or the run has not ended.
+ */
+async function returnedOf(journal: Pick<JournalReader, 'readRun'>, runId: string, entries: JournalEntry[]): Promise<string | null | undefined> {
+  const { status, processedText } = await readRunAnswer(journal, runId);
+  if (status === 'failed' || status === 'canceled') {
+    const last = entries.filter((e) => e.kind === 'model').at(-1);
+    const content = last ? settleModelContent(last.value) ?? [] : [];
+    return (content as any[]).some((p) => p?.type === 'tool-call') ? undefined : null;
+  }
+  return processedText;
+}
+
 /**
  * The conversation of ONE run as `useChat` messages, user bubble included — what a page reload needs.
  *
@@ -137,13 +169,19 @@ export function toUIMessages(entries: JournalEntry[], opts: ToUIMessagesOptions 
  * frozen input, which `readRun` does not return. This reads both from the run's store and
  * hands the input to `toUIMessages` as its seed, so the caller does not have to know the record exists.
  * Ids are prefixed with `runId`, so the messages of several runs of one thread can be concatenated.
+ *
+ * The answer shown is the one the run RETURNED (`returnedText`): what its output processors made of the model's text. A run
+ * that failed or was canceled with an answer it never returned shows none. A run that has not ended (it waits on a person,
+ * it is still working) is shown as its record has it, in the model's own words: no output processor has run on it yet. So
+ * are the texts of the steps before the last.
  */
 export async function readUIMessages(journal: Pick<JournalReader, 'readRun'>, runId: string): Promise<UIMessage[]> {
   const [entries, input] = await Promise.all([
     journal.readRun(runId),
     readRunInput(journal, runId) as Promise<ReconstructSeed | undefined>,
   ]);
-  return toUIMessages(entries, { runId, seed: input ?? undefined });
+  const returnedText = await returnedOf(journal, runId, entries);
+  return toUIMessages(entries, { runId, seed: input ?? undefined, ...(returnedText !== undefined ? { returnedText } : {}) });
 }
 
 // Re-exported for callers who want to inspect a raw Interrupt shape alongside toUIMessages' output

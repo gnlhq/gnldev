@@ -58,6 +58,23 @@ export function stepBoundOf(stopWhen: unknown): number | undefined {
   return typeof n === 'number' ? n : undefined;
 }
 
+/** A run that stopped at its step bound: the breach in the shape of the other limits' (`limitBreachFromSteps`). */
+export interface StepBoundBreach { kind: 'maxSteps'; message: string; detail: { kind: 'maxSteps'; value: number; limit: number } }
+const STEP_BOUND_BREACH = Symbol.for('@gnldev/durable.stepBoundBreach');
+/**
+ * Marks `step`, the last of a run, as the one its step bound stopped the run at while the model still asked for tools.
+ * A tool limit leaves a sentinel in the step's results; a bound stops no call, so it is told on the step itself (not
+ * enumerable: it is in no copy and no record of the step). Whoever reads the steps reads it with the other limits.
+ * @internal
+ */
+export function markStepBoundBreach(step: object, breach: StepBoundBreach): void {
+  Object.defineProperty(step, STEP_BOUND_BREACH, { value: breach, enumerable: false, configurable: true });
+}
+/** @internal */
+export function stepBoundBreachOf(step: unknown): StepBoundBreach | undefined {
+  return typeof step === 'object' && step !== null ? (step as Record<symbol, StepBoundBreach | undefined>)[STEP_BOUND_BREACH] : undefined;
+}
+
 const NUMERIC = ['maxCostUsd', 'maxTokens', 'maxToolCalls', 'maxConcurrency'] as const;
 
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);

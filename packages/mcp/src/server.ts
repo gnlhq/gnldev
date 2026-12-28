@@ -24,7 +24,7 @@
 // over what the transport authenticated — and the runId is derived from it through the same
 // `resolveWorkIdentity` the HTTP surfaces use. The client's key is demoted to what it honestly is: a
 // label for the work, unique only within one caller.
-import { durableTool, refuseBadMaxRetries, readRunOutcome, completeRunOnStore, currentAttemptEpoch, warnSameIdDifferentContent, mcpCallKind, resolveWorkIdentity, sealRequestContext, sealFieldsOf, blockedErrorCode, withOrg, admitRun, runIdentity, toolContextFor } from '@gnldev/durable';
+import { durableTool, refuseBadMaxRetries, readRunOutcome, completeRunOnStore, currentAttemptEpoch, warnSameIdDifferentContent, mcpCallKind, resolveWorkIdentity, sealRequestContext, sealFieldsOf, blockedErrorCode, errorTextOf, withOrg, admitRun, runIdentity, toolContextFor } from '@gnldev/durable';
 import type { Journal, WorkScope, RequestContext, Caller, GnlToolContext } from '@gnldev/durable';
 import { doorGate, actorIdOf, OpenAccessNotChosenError, refusesSignedOut, opensToSignedOut, type DoorAccessHandle, type Identify, type Principal } from '@gnldev/auth';
 import { asSchema } from 'ai';
@@ -344,7 +344,7 @@ function hookFailure(hook: string, err: unknown): Error {
 function blockedToolError(err: unknown, toolName: string): { isError: true; content: { type: 'text'; text: string }[] } | undefined {
   const code = blockedErrorCode(err);
   if (code === undefined) return undefined;
-  const message = err instanceof Error ? err.message : String(err);
+  const message = errorTextOf(err);
   // `retry_limit_exceeded` is the one that will NOT succeed on a retry — the REST host gives it 422
   // without `resumable`, and advertising it as retryable would put a client in a loop.
   const resumable = code !== 'retry_limit_exceeded';

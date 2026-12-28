@@ -7,6 +7,7 @@ import { withTimeout, StepTimeoutError } from './timeout.js';
 import { repeatQuestion, repeatNote, priorOrigin, otherRunWords, type RepeatFacts } from './question-text.js';
 import { stampFormat, upgradeFormat } from './format.js';
 import { StorePortMissingError } from './store/errors.js';
+import { inBody, ownWord, type Body } from './body-scope.js';
 import { DivergenceError, RetryLimitExceededError, OutcomeUnknownError, RunBusyError, SideEffectRetryBlockedError, IdempotencyOwnerMismatchError, DuplicateMarkerContendedError } from './errors.js';
 import { runKeys } from './journal.js';
 import { userIdOf, ownerFields, fieldsOwner, decideRunAccess, toolContextFor, withCallContext, closeLegacyResourceId, requestOf, bornOnFirstWrite } from './run-identity.js';
@@ -104,12 +105,12 @@ interface Seat {
 }
 
 /** A record that answers the call without running it: a result, a refusal, a nudge, or a question. */
-type AnswerRecord = Extract<ToolJournalRecord, { status: 'succeeded' | 'denied' | 'reflected' | 'suspended' }>;
+type AnswerRecord = Extract<ToolJournalRecord, { status: 'succeeded' | 'denied' | 'skipped' | 'reflected' | 'suspended' }>;
 const isAnswer = (r: ToolJournalRecord | undefined): r is AnswerRecord =>
-  r?.status === 'succeeded' || r?.status === 'denied' || r?.status === 'reflected' || r?.status === 'suspended';
+  r?.status === 'succeeded' || r?.status === 'denied' || r?.status === 'skipped' || r?.status === 'reflected' || r?.status === 'suspended';
 /** A record that answers the call for good: everything `isAnswer` accepts except a question. */
-const isDone = (r: ToolJournalRecord | undefined): r is Extract<AnswerRecord, { status: 'succeeded' | 'denied' | 'reflected' }> =>
-  r?.status === 'succeeded' || r?.status === 'denied' || r?.status === 'reflected';
+const isDone = (r: ToolJournalRecord | undefined): r is Extract<AnswerRecord, { status: 'succeeded' | 'denied' | 'skipped' | 'reflected' }> =>
+  r?.status === 'succeeded' || r?.status === 'denied' || r?.status === 'skipped' || r?.status === 'reflected';
 
 /**
  * The 'running' stamp a claim writes into `journal`: dated by the shared clock, counted, carrying its own
@@ -217,8 +218,8 @@ export function attemptsInDoubt(rec: ToolJournalRecord | undefined): number | un
   return undefined;
 }
 
-/** The body's own "I did not run" (ToolDidNotRunError) — by name, so two copies of this package agree. */
-const isToolDidNotRun = (e: unknown): boolean => (e as { name?: unknown } | null | undefined)?.name === 'ToolDidNotRunError';
+/** The body's own "I did not run" (ToolDidNotRunError) — by name, so two copies of this package agree; ITS OWN, not one it met (body-scope.ts). */
+const saidDidNotRun = (e: unknown, body: Body): boolean => (e as { name?: unknown } | null | undefined)?.name === 'ToolDidNotRunError' && ownWord(e, body);
 
 /**
  * THE FORMS OF AN ATTEMPT WHOSE OUTCOME IS UNKNOWN — what the outcome ladder (durableTool `settleDoubt`)
@@ -560,14 +561,14 @@ async function consumeExistingRecord(
   // one status whose meaning is "the side effect may have run and nobody knows", which the caller has
   // to turn into a refusal or a recover() hook rather than a return value. Excluding it here makes the
   // compiler check that at every call site instead of trusting each one's own guard.
-  record: Extract<ToolJournalRecord, { status: 'succeeded' | 'denied' | 'reflected' | 'suspended' }>,
+  record: Extract<ToolJournalRecord, { status: 'succeeded' | 'denied' | 'skipped' | 'reflected' | 'suspended' }>,
   toolCallId: string,
   /** A windowed call's consume on the store (its lists and mirror); the record as that write left it, else the one read. */
   written?: () => Promise<ToolJournalRecord | undefined>,
 ): Promise<unknown> {
   // Terminal records: record that THIS call was resolved by this record. Returns what is now stored.
   const after = written ? await written() : undefined;
-  const latest = (after && (after.status === 'succeeded' || after.status === 'denied' || after.status === 'reflected' || after.status === 'suspended') ? after : record) as typeof record;
+  const latest = (after && (after.status === 'succeeded' || after.status === 'denied' || after.status === 'skipped' || after.status === 'reflected' || after.status === 'suspended') ? after : record) as typeof record;
   // A suspended record carries the toolCallId of the run that FIRST suspended. Returning it verbatim
   // reports an id this run never emitted, while its approval is looked up under its own — so the
   // operator sees an id that resolves to nothing, approving leaves the call suspended and denying
@@ -962,7 +963,7 @@ export function durableTool<T extends AnyTool>(tool: T, ctx: DurableCtx, toolNam
       // EVERY READ-AND-RETURN POINT (consumeExistingRecord): a windowed call appends itself to the window row's lists and
       // writes its mirror in one transaction (W7, `consumeWindow`; the stand-alone helper the row's lists only), and
       // answers from the row as that write left it.
-      const consume = async (rec: Extract<ToolJournalRecord, { status: 'succeeded' | 'denied' | 'reflected' | 'suspended' }>): Promise<unknown> => {
+      const consume = async (rec: Extract<ToolJournalRecord, { status: 'succeeded' | 'denied' | 'skipped' | 'reflected' | 'suspended' }>): Promise<unknown> => {
         if (callMode) return consumeExistingRecord(ctx, key, rec, toolCallId);
         return consumeExistingRecord(ctx, key, rec, toolCallId, async () => {
           if (alone) {
@@ -970,7 +971,7 @@ export function durableTool<T extends AnyTool>(tool: T, ctx: DurableCtx, toolNam
             const out = await cs.store.toolCalls.consumeWindowAlone({ ...cs.at, call: aloneCall(), key: wk! });
             return out.outcome === 'consumed' ? recordOfWindow(out.row) : undefined;
           }
-          const read = wrow && wrow.state === rec.status ? wrow : undefined;
+          const read = wrow && recordOfWindow(wrow)?.status === rec.status ? wrow : undefined;
           for (let round = 0; round < 3; round++) {
             const out = await cs.store.toolCalls.consumeWindow({
               ...cs.at, call: await wcall(), key: wk!, ...(rec.status === 'suspended' ? { question: winQuestionOf(rec.output) } : {}), ...(read ? { read } : {}),
@@ -1078,7 +1079,7 @@ export function durableTool<T extends AnyTool>(tool: T, ctx: DurableCtx, toolNam
         const over = cur && !(cur.state === 'running' && cur.holdId === null && cur.claimEpoch === 0) ? seenOf(cur) : undefined;
         for (let round = 0; round < 3; round++) {
           const attemptEpoch = await takeEpoch();
-          if (rec.status === 'denied' || rec.status === 'reflected') {
+          if (rec.status === 'denied' || rec.status === 'skipped' || rec.status === 'reflected') {
             const out = await cs.store.toolCalls.decideCall({ ...cs.at, runId: ctx.runId, attemptEpoch, call: facts(), state: rec.status, result: rec.output, ...(over ? { over } : {}) });
             if (out.outcome === 'stale') continue;
             if (out.outcome !== 'decided') return 'moved';
@@ -1104,9 +1105,10 @@ export function durableTool<T extends AnyTool>(tool: T, ctx: DurableCtx, toolNam
       const winRecordOf = (rec: ToolJournalRecord, keyFrom?: ToolJournalRecord): WindowRecord => {
         const r = rec as { output?: unknown; attempts?: number };
         const sus = rec.status === 'suspended' ? (r.output as { __gnl_suspend?: { kind?: unknown; toolCallId?: unknown; inDoubt?: { status?: unknown } } } | undefined)?.__gnl_suspend : undefined;
-        const answered = rec.status === 'denied' || rec.status === 'reflected' || rec.status === 'refused';
+        const answered = rec.status === 'denied' || rec.status === 'skipped' || rec.status === 'reflected' || rec.status === 'refused';
         return {
-          state: rec.status as IdemState, result: r.output ?? null,
+          // A window's row has no `skipped`: its answer is `denied`, and its output names it (window-rules.ts `callStateOf`).
+          state: rec.status === 'skipped' ? 'denied' : rec.status as IdemState, result: r.output ?? null,
           ...(r.attempts !== undefined ? { attempts: r.attempts } : {}),
           ...(rec.status === 'reflected' ? { argsHash: hash } : {}),
           idempotencyKey: idempotencyKeyOf(rec) ?? idempotencyKeyOf(keyFrom) ?? derivedKey,
@@ -1116,7 +1118,7 @@ export function durableTool<T extends AnyTool>(tool: T, ctx: DurableCtx, toolNam
         };
       };
       const decideOnWindow = async (rec: ToolJournalRecord, cur: WindowRow | undefined, declined?: { digest: string }): Promise<'written' | 'moved'> => {
-        if (rec.status !== 'denied' && rec.status !== 'reflected' && rec.status !== 'suspended') {
+        if (rec.status !== 'denied' && rec.status !== 'skipped' && rec.status !== 'reflected' && rec.status !== 'suspended') {
           throw new Error(`@gnldev/durable: '${toolName}' (${key}): a decision with no claim cannot write '${rec.status}'`);
         }
         const seen = recordOfWindow(cur) === undefined ? null : tripleOf(cur!);
@@ -2517,11 +2519,10 @@ export function durableTool<T extends AnyTool>(tool: T, ctx: DurableCtx, toolNam
               message: `duplicate skipped: '${toolName}' already succeeded in ${dupWhere} (first: ${marker.firstToolCallId})`,
               detail: output.detail,
             });
-            // Terminal 'denied' (BİLİNÇLİ, 'reflected' değil): reflected loop-detection zincirini
-            // işaretler ve bir sonraki meşru farklı işte hard-block eskalasyonu üretirdi (denetçi K12);
-            // denied ise "politika bu çağrıyı reddetti (zaten yapılmış)" — replay'de aynı notice döner,
-            // success yan-yazımları (dup marker/XID) tetiklenmez.
-            { const moved = await decide({ status: 'denied', output }); if (moved) return moved.answered; }
+            // Terminal, and deliberately not 'reflected': that marks the loop chain and would harden the next, different, legitimate
+            // call into a block (K12). 'skipped' is every reader's 'denied' (the same notice on a replay, none of a success's side
+            // writes) under its true name: the policy left out work already done, nobody refused it.
+            { const moved = await decide({ status: 'skipped', output }); if (moved) return moved.answered; }
             return output;
           }
           if (dupAction === 'suspend') {
@@ -3706,6 +3707,8 @@ export function durableTool<T extends AnyTool>(tool: T, ctx: DurableCtx, toolNam
         }
       }
       let output: unknown;
+      /** This attempt's run of the body: whose "I did not run" is believed. */
+      const body: Body = {};
       // ITS RECORD IS STILL BEING WRITTEN, in the background: the body ran, and the store did not take the
       // outcome (settleSuccess, or a body stopped by its session below). The attempt ends when that write
       // lands, not before: its stamp reads live meanwhile (a twin waits for the record rather than run the
@@ -3891,7 +3894,7 @@ export function durableTool<T extends AnyTool>(tool: T, ctx: DurableCtx, toolNam
           : tool.idempotent === true && attemptsNow > 1 && attemptsNow >= (tool.maxRetries ?? DEFAULT_MAX_RETRIES)
             ? `${journaledError} (gnl attempted this call ${attemptsNow} times with the same idempotency key; every attempt failed)`
             : journaledError;
-        const failedRecord: ToolJournalRecord = { status: 'failed', error: told, attempts: attemptsNow, sideEffect, ...((sideEffect || tool.idempotent === true) && isToolDidNotRun(error) ? { didNotRun: true } : {}),
+        const failedRecord: ToolJournalRecord = { status: 'failed', error: told, attempts: attemptsNow, sideEffect, ...((sideEffect || tool.idempotent === true) && saidDidNotRun(error, body) ? { didNotRun: true } : {}),
           // The plan stays with the attempt: whoever settles its outcome (a person's "it happened") writes them.
           ...(planned ? { sideRecords: planned } : {}) };
         const written = await attempt.fail(
@@ -3934,7 +3937,10 @@ export function durableTool<T extends AnyTool>(tool: T, ctx: DurableCtx, toolNam
       // call's claim. The claim is taken first; the twin is read after it; a twin that completed or whose holder is known
       // alive releases the claim before the body starts and the call is asked again. (This call's own marker and id are
       // never a twin of it.)
+      /** The store was asked something since the claim was proven above: it is proven again before the body. */
+      let askedSince = planned.sem !== undefined;
       if (approved === true && !isProxySuspend && decidedOn?.status === 'suspended') {
+        askedSince = true;
         const sus = (decidedOn.output as { __gnl_suspend?: Suspend } | undefined)?.__gnl_suspend;
         const again0 = sus ? await twinVerdict(sus) : undefined;
         if (sus && again0) {
@@ -3977,11 +3983,23 @@ export function durableTool<T extends AnyTool>(tool: T, ctx: DurableCtx, toolNam
         // Past the check: the record says so, so a call that lands its own after this is asked whatever its date (K12-20).
         if (mine) await mine.commit();
       }
+      // PROVEN AGAIN after those questions and writes: a process frozen in one of them was taken over, and woke up to run the body
+      // beside the attempt that has the call now. No statement while the claim is younger than half its life (Attempt.assertHeld).
+      if (askedSince) await attempt.assertHeld();
+      // READ LAST, WITH NOTHING AWAITED BETWEEN THEM AND THE BODY: the drain, and the caller's signal (a cancel, or the right to run
+      // taken away). Nothing ran, so the claim is given back and the error leaves as it is.
+      if (isDraining()) throw new RunDrainedError(ctx.runId);
+      if (options?.abortSignal?.aborted) {
+        const why: unknown = options.abortSignal.reason;
+        // Still this attempt's call: the note that its outcome is open goes with it. (One that stays is judged by the call's own record.)
+        if (planned.sem) await removeSemMine(planned.sem).catch(() => undefined);
+        throw why;
+      }
       // Set BEFORE the call: a synchronous throw from execute is already the body. From here on a
       // failure may follow an effect, so the claim is never given back (Attempt.giveBack).
       attempt.started = true;
       attemptedHere = true;
-      const p = runBody(original, input, execOpts, emit);
+      const p = inBody(body, () => runBody(original, input, execOpts, emit));
       let pSettled = false;
       p.then(() => { pSettled = true; }, () => { pSettled = true; });
       try {
@@ -4080,7 +4098,7 @@ export function durableTool<T extends AnyTool>(tool: T, ctx: DurableCtx, toolNam
         // the model), otherwise the outcome question — the run waits, as on the crash path. Never run
         // again by the framework on its own. A body that says it did not run (ToolDidNotRunError) is a plain
         // failure, as is input that failed the schema (it never reaches the body).
-        if (sideEffect && !isToolDidNotRun(error)) {
+        if (sideEffect && !saidDidNotRun(error, body)) {
           const thrown = await reread();
           if (thrown?.status === 'failed' && doubtFormOf(thrown) === 'failed') {
             const s = await settleDoubt(thrown);

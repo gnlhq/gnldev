@@ -1,7 +1,7 @@
 // Converts a createGnl instance into the Playground/Tools runner (StudioAgentRunner). Pure adapter — does not import `ai`.
 // @gnldev/cli and the studio CLI `--config` share this → single source of truth.
 import type { AgentMeta, StudioAgentRunner, StudioCallbackCtx, ToolMeta, ToolListItem } from './server.js';
-import { durableTool, toolDescriptionText, sealRequestContext, serverIdentityOf, runIdentity, userIdOf, UNKNOWN, refuseConfigNames, runOwnerOf, decideRunAccess } from '@gnldev/durable';
+import { durableTool, errorTextOf, toolDescriptionText, sealRequestContext, serverIdentityOf, runIdentity, userIdOf, UNKNOWN, refuseConfigNames, runOwnerOf, decideRunAccess } from '@gnldev/durable';
 import type { Guard, Journal, JournalReader, WorkflowMeta, WorkflowRunResult } from '@gnldev/durable';
 import { refuseUnknownNames } from '@gnldev/options';
 import { CREATE_STUDIO_RUNNER_OPTS_NAMES } from './option-names.js';
@@ -211,7 +211,7 @@ export function createStudioRunner(
 
   const runner: StudioAgentRunner = {
     listAgents: () => meta,
-    run: (name, runOpts, ctx) => gnl.run(name, withAnswerer(withCallerOrg(runOpts, ctx), ctx), ctx).then((r) => ({ text: r.text, interrupts: r.interrupts ?? [] })),
+    run: (name, runOpts, ctx) => gnl.run(name, withAnswerer(withCallerOrg(runOpts, ctx), ctx), ctx).then((r) => ({ text: r.text, interrupts: r.interrupts ?? [], finishReason: r.finishReason })),
     ...(gnl.stream ? { stream: (name: string, runOpts: any, ctx?: StudioCallbackCtx) => gnl.stream!(name, withAnswerer(withCallerOrg(runOpts, ctx), ctx), ctx) } : {}),
   };
 
@@ -257,7 +257,7 @@ export function createStudioRunner(
           if (out && out.__denied) return { error: `approval denied${out.reason ? ': ' + out.reason : ''}`, blocked: 'deny', runId };
           return { result: out, runId };
         } catch (e: any) {
-          return { error: String(e?.message ?? e), runId };
+          return { error: errorTextOf(e), runId };
         }
       }
 
@@ -270,7 +270,7 @@ export function createStudioRunner(
           if (out && out.__denied) return { error: `guard denied${out.reason ? ': ' + out.reason : ''}`, blocked: 'deny', runId };
           return { result: out, runId };
         } catch (e: any) {
-          return { error: String(e?.message ?? e), runId };
+          return { error: errorTextOf(e), runId };
         }
       }
 
@@ -283,14 +283,14 @@ export function createStudioRunner(
           if (d.action === 'require-approval' || d.action === 'approve' || d.action === 'confirm')
             return { error: `this tool requires approval (test-run does not support the approval flow)${d.reason ? ': ' + d.reason : ''}`, blocked: 'approval' };
         } catch (e: any) {
-          return { error: `guard error: ${String(e?.message ?? e)}` };
+          return { error: `guard error: ${errorTextOf(e)}` };
         }
       }
       try {
         const result = await t.execute(input, { toolCallId });
         return { result };
       } catch (e: any) {
-        return { error: String(e?.message ?? e) };
+        return { error: errorTextOf(e) };
       }
     };
   }

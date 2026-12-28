@@ -163,11 +163,11 @@ describe('@gnldev/server POST /runs/:id/cancel (P0.3)', () => {
     const crossOrg = await call(api, '/runs/r-acme/cancel', { method: 'POST', headers: { 'x-gnl-org': 'globex' } });
     expect(crossOrg.status).toBe(404);
 
-    // acme itself CAN target its own (already-completed, executing nowhere) run — 200, recorded, not delivered.
+    // acme itself CAN target its own (already-completed) run — 200, and the answer says it had ended: nothing recorded.
     const ownScope = await call(api, '/runs/r-acme/cancel', { method: 'POST', headers: { 'x-gnl-org': 'acme' } });
     expect(ownScope.status).toBe(200);
     const body = await ownScope.json();
-    expect(body).toMatchObject({ ok: true, cancel: 'recorded' });
+    expect(body).toEqual({ ok: true, cancel: 'none', ended: 'completed', note: 'run already completed: nothing was changed' });
   });
 
   it('a read-only identity is denied (write-permission gate)', async () => {

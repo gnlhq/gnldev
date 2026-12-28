@@ -56,7 +56,7 @@ export interface WorkflowRunsOfNameInput extends Scoped {
 /** `getWorkflowRunStatus` (§9g.1 (11); §8 "a workflow's status"): a forked row has today's own shape. */
 export type WorkflowStatusRead =
   | WorkflowRunStatus
-  | { readonly runId: string; readonly status: 'forked'; readonly forkedFrom: { readonly runId: string; readonly fromStepId: string }; readonly at: number };
+  | { readonly runId: string; readonly status: 'forked'; readonly forkedFrom: { readonly runId: string; readonly fromStepId?: string }; readonly at: number };
 
 /** One job (today `JobStatus`, `queue/src/index.ts:371`; §9g.2 (1)). */
 export interface JobStatusRead {

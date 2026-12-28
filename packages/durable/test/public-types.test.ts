@@ -295,7 +295,7 @@ const ownerId: Same<OwnerIdError['code'], 'owner_id_invalid'> = true;
 const vectorOwner: Same<VectorOwnerConflictError['code'], 'vector_owner_conflict'> = true;
 const idemOwner: Same<IdempotencyOwnerMismatchError['code'], 'idempotency_owner_mismatch'> = true;
 const limitKind: Same<RunLimitExceededError['detail']['kind'], RunLimitKind> = true;
-const limitKinds: Same<RunLimitKind, 'maxCostUsd' | 'maxTokens' | 'maxToolCalls'> = true;
+const limitKinds: Same<RunLimitKind, 'maxCostUsd' | 'maxTokens' | 'maxToolCalls' | 'maxSteps'> = true;
 const loopDetail: Same<ToolLoopDetectedError['detail'], { toolName: string; argsHash: string; repeats: number; maxRepeats: number }> = true;
 export function onError(err: unknown): string | undefined {
   if (err instanceof RunLimitExceededError) return LIMIT_ERROR_CODES.runLimitExceeded;

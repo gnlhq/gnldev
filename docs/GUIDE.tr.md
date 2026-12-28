@@ -663,6 +663,7 @@ await wf.run(siparis, { runId: 'wf-42', journal });
 ```
 Her adım deftere yazılır → süreç ortasında çökerse tamamlanan adımlar atlanır. `retry`'ın deneme
 sayacı bile defterdedir: çökme sonrası "3 deneme hakkı" sıfırlanmaz.
+*Başarısız* bitmiş işi yeniden başlatmak ise hakları geri verir: `attempts` her başlatma için sayılır.
 
 ### 7.7 Kalite ölçümü (evals)
 
@@ -1002,12 +1003,13 @@ stateDiagram-v2
     Silindi2 --> [*]
 ```
 
-- **`sweepRuns({ olderThanMs })`** — süpürücü: son aktivitesi eşikten eski koşuları kalıcı siler.
-  Güvenlik varsayılanları: **askıdaki** (onay bekleyen) koşular ve zaman damgası okunamayan
-  kayıtlar SİLİNMEZ — "bekleyen işi çöpe atma" ilkesi. Bunu bir cron'a (zamanlanmış görev)
+- **`sweepRuns({ olderThanMs })`** — süpürücü: eşikten eski, bitmiş koşuları kalıcı siler.
+  Güvenlik varsayılanları: **askıdaki** (onay bekleyen) koşular ve **bitişi kayıtlı olmayan** koşular
+  (`running`; işçisi çoktan ölmüş olabilir) SİLİNMEZ — "bekleyen işi çöpe atma" ilkesi. İkisi de sonuçta
+  adıyla yazar: birinciler neyi beklediğiyle `waitingRuns` içinde, ikinciler `unfinishedRuns` içinde. İptal et, sürdür ya da ikincileri `keepUnfinished: false` ile yaşına göre sildir. Etkisi bilinmeyen bir çağrısı ya da iş akışı adımı olan koşu, iptal edilmiş ya da başarısız olsa bile birincilerin arasındadır; tamamlanmış olan ise normal yaşında silinir. Bunu bir cron'a (zamanlanmış görev)
   bağlarsın; `@gnldev/scheduler` ile GNL'in kendi içinden de kurulabilir.
 - **`purgeRun(runId)`** — nokta atışı silme (GDPR "unutulma hakkı" için): koşunun TÜM izini siler
-  ve **özyinelemelidir** (özyinelemeli/recursive: çocukları, çocukların çocuklarını da işler) —
+  (bitmemişi yalnız `allowUnfinished: true` ile) ve **özyinelemelidir** (özyinelemeli/recursive: çocukları, çocukların çocuklarını da işler) —
   alt-ajan defterleri hangi derinlikte olursa olsun yetim kalmaz:
 
 ```mermaid
@@ -1119,7 +1121,8 @@ Salı: developer modeli değiştirdi (gpt-4o → claude-sonnet), sunucu açıld�
 | **Prompt / sistem talimatını** | Girdi ilk çağrıda deftere yazılır, İLK-YAZAN-KAZANIR: resume'da farklı prompt versen bile defterdeki orijinal geçerlidir (`resumeRun` girdiyi defterden okur). Koşu, başladığı soruyla biter. |
 | **Tool'un kodunu** | Kayıtlı tool çağrıları defterden döner (tool gövdesi yeniden ÇALIŞMAZ — eski kod ne döndürdüyse o). Yeni çağrılar yeni kodla koşar. |
 | **Tool'u tamamen sildi** | Kayıtlı çağrılar sorunsuz (defterden). Model YENİ bir adımda artık olmayan aracı çağırmaya kalkarsa normal "araç bulunamadı" hatası — bu framework'ün değil, tasarım değişikliğinin sonucu. |
-| **Agent'ın diğer ayarlarını** (maxSteps, guard, alt-agent listesi...) | Kayıtlı kısım sabit; yeni adımlar yeni ayarlarla. |
+| **Agent'ın `maxSteps` değerini** | Koşuyla birlikte kaydedilir: var olan koşu, doğduğu andaki sınırı korur. `resumeRun(runId, { ..., maxSteps })` o koşu için değiştirir. |
+| **Agent'ın diğer ayarlarını** (guard, alt-agent listesi...) | Kayıtlı kısım sabit; yeni adımlar yeni ayarlarla. |
 | **Ağ (network) yönlendiricisini** | Yönlendirme kararları CAS ile donmuştur → resume aynı yolu izler; yeni router eski kararları DEĞİŞTİREMEZ. |
 
 ### 12.3 Drift koruması: uyumsuzluk fark edilirse?

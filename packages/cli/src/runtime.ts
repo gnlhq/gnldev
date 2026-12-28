@@ -73,6 +73,8 @@ export const REQUIRED_DURABLE_EXPORTS = [
   'sweepRuns',
   'previewSweepRuns',
   'purgeRun',
+  'unfinishedRuns',
+  'describeUnfinished',
   'resumeRun',
   'createGnl',
   'resolveModel',

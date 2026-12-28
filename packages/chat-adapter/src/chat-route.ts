@@ -9,7 +9,7 @@ import type { Context } from 'hono';
 import { Hono } from 'hono';
 import { convertToModelMessages } from 'ai';
 import type { UIMessage } from 'ai';
-import { createGnl, scopeConfigToOrg, endAnswerOf, requestRefusal, sealRequestContext, sealFieldsOf, resolveWorkIdentity, readJsonObject, RUN_ID_NAMED_BY } from '@gnldev/durable';
+import { createGnl, hearRunFailures, scopeConfigToOrg, errorTextOf, endAnswerOf, requestRefusal, sealRequestContext, sealFieldsOf, resolveWorkIdentity, readJsonObject, RUN_ID_NAMED_BY } from '@gnldev/durable';
 import type { CreateGnlConfig } from '@gnldev/durable';
 import { doorGate, AGENTS_RUN, markRefusal, settleDecision, decisionNotRecorded, type AccessDecision, type Authorize, type Identify, refuseMisplacedOptions, doorOptionKeys, REMOVED_IDENTITY_OPTIONS } from '@gnldev/auth';
 import { refuseUnknownNames } from '@gnldev/options';
@@ -195,6 +195,8 @@ export function createChatRoute(
     restMount: 'createRestApi(config, { auth, surfaces: [chatSurface()] })',
   });
   const app = new Hono();
+  // Each request hears which errors the runs it drives fail with, so it answers them as the run's (@gnldev/durable run-failures.ts).
+  app.use('*', (_c, next) => hearRunFailures(() => next()));
   // The outcome, reported once the route has answered (see `onDecision`).
   if (opts.onDecision) {
     const onDecision = opts.onDecision;
@@ -295,7 +297,7 @@ export function createChatRoute(
         } catch (e: any) {
           // An unknown agent, or a scope that cannot be addressed. There is no run to correlate with,
           // so no X-Gnl-Run-Id either — the header names a run, and there is none.
-          return c.json({ error: String(e?.message ?? e) }, 400);
+          return c.json({ error: errorTextOf(e) }, 400);
         }
       } else {
         runId = workName;
@@ -375,7 +377,7 @@ export function createChatRoute(
         // this response, not the turn — its answer is in the thread when the user comes back.
       });
     } catch (e: any) {
-      const res = typedErrorResponse(c, e, workKey) ?? c.json({ error: String(e?.message ?? e) }, 400);
+      const res = typedErrorResponse(c, e, workKey) ?? c.json({ error: errorTextOf(e) }, 400);
       res.headers.set('X-Gnl-Run-Id', runId);
       return res;
     }

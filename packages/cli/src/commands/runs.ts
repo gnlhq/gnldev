@@ -10,7 +10,7 @@ import { getJournal, portJournal } from '../journal-util.js';
 import { loadDurable, projectDirOf, resolveFromProject } from '../runtime.js';
 import type * as SchedulerStore from '@gnldev/durable/scheduler-store';
 import { loadSchedulerStore } from './triggers.js';
-import { colorStatus, printTable } from '../ansi.js';
+import { colorStatus, dim, printTable } from '../ansi.js';
 
 export interface RunsOptions {
   /** The FULL RunStatus vocabulary. This union used to stop at 'failed' while the row below already
@@ -43,6 +43,8 @@ export interface RunRow {
    * on an opaque id. Absent on every run started with a raw runId, which is most of them.
    */
   workKey?: string;
+  /** How many of the runs it delegated still wait; absent when none does. The status is the run's own: an ended one reads its ending. */
+  waitingChildren?: number;
 }
 
 /** Newest-first (journal append order is ascending → reversed), same convention as studio's GET /runs. */
@@ -80,6 +82,7 @@ export async function listRunsCore(config: GnlDevConfig, d: typeof Durable, opts
         // Omitted rather than `undefined`-valued: `--json` output is read by scripts, and an absent
         // field says "this run declared nothing" more honestly than a null does.
         ...(workKey ? { workKey } : {}),
+        ...(r.waitingChildren ? { waitingChildren: r.waitingChildren } : {}),
       };
     }),
   );
@@ -196,5 +199,9 @@ export const runsCommand: Command = {
         ...(anyWorkKey ? [r.workKey ?? '-'] : []),
       ]),
     );
+    // Said under the table, never in the status column: a run that ended reads its ending, and what waits is another run.
+    const over = rows.filter((r) => r.waitingChildren);
+    for (const r of over) console.log(dim(`${r.runId}: ${d.waitingChildrenText(r.waitingChildren)}`));
+    if (over.length) console.log(dim('each run that waits is listed under its own id: gnl runs --status suspended'));
   },
 };

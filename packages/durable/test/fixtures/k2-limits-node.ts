@@ -325,7 +325,7 @@ const server = createServer(async (req, res) => {
       const cols = await sc.store.admission.readRunLimits({ ...sc.at, runId: url.searchParams.get('runId')! });
       return json(res, 200, cols && cols.limitsSource !== undefined && cols.limitsSource !== 'legacy_absent' ? cols : null);
     }
-    if (req.method === 'POST' && url.pathname === '/purge') { const b = await body(req); return json(res, 200, { deleted: await purgeRun(journal as any, b.runId) }); }
+    if (req.method === 'POST' && url.pathname === '/purge') { const b = await body(req); return json(res, 200, { deleted: await purgeRun(journal as any, b.runId, undefined, { allowUnfinished: true }) }); }
     if (req.method === 'GET' && url.pathname === '/outcome') return json(res, 200, (await readRunOutcome(journal, url.searchParams.get('runId')!)) ?? null);
     if (req.method === 'GET' && url.pathname === '/model-records') {
       // The run's model steps are the store's rows (store.steps).

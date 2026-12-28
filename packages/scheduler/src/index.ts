@@ -4,7 +4,7 @@
 // trigger's fire (a hold with a token, on the row), freezes its occurrence, births the fire's run
 // (`sched:<id>:<fireCount>`), counts the entry, runs it, and commits its outcome conditioned on the hold and on the
 // state it read: exactly-once per fire. Time is data (the frozen slot on the row): resolve-then-freeze, replay-safe.
-import { orgScopeOf, toJournal, executionGrant, createPollLoop, holdWhile, isDraining, stableStringify, refuseRunIdThatCannotBeBorn, withOrg, claimRunOwner, storeLiveness, bindOwnLiveness } from '@gnldev/durable';
+import { orgScopeOf, errorTextOf, toJournal, executionGrant, createPollLoop, holdWhile, isDraining, stableStringify, refuseRunIdThatCannotBeBorn, withOrg, claimRunOwner, storeLiveness, bindOwnLiveness } from '@gnldev/durable';
 import { attemptEndOf, orgPrefix, ownedName, composerMark, orgStorageScopeOf } from '@gnldev/durable/contract';
 import type { Journal, Caller, ProcessLiveness, UpgradeStep, UpgradeStepFactory, UnheededText } from '@gnldev/durable/contract';
 import { schedulerOf, judgeAlive, upgradeTriggersOf, ownStoreFormatOf, isStoreUpgradeRefusal } from '@gnldev/durable/scheduler-store';
@@ -40,7 +40,13 @@ export interface WorkflowRunner {
       scheduledFor?: number;
       signal?: AbortSignal;
     },
-  ): Promise<{ runId: string; suspended?: boolean; output?: unknown }>;
+  ): Promise<{
+    runId: string;
+    suspended?: boolean;
+    /** The run was canceled (its cancel flag, found at a step boundary): no step ran after it. The fire ends canceled. */
+    canceled?: boolean;
+    output?: unknown;
+  }>;
 }
 
 /**
@@ -68,7 +74,10 @@ export interface ScheduleSpec {
    * (02:30 → 03:30); one that happens twice fires once, at the first — unless the hour field is `*`.
    */
   tz?: string;
-  /** Max attempts on failure (default 5). */
+  /**
+   * Max attempts on failure (default 5). Each starts the fire's run again, which gives a failed run's unfinished steps their `retry`
+   * attempts back: a step is tried at most `retry` attempts x this many times.
+   */
   maxAttempts?: number;
   /**
    * The end user this trigger works for — shorthand for `caller: user(resourceId, orgId)`. Each fire
@@ -215,7 +224,7 @@ interface TriggerState {
    * waits for `resumeTrigger`; `'removed'` is gone (`unscheduleWorkflow`) and is read as absent by
    * everything but the fire counter.
    */
-  status: 'pending' | 'done' | 'failed' | 'paused' | 'removed';
+  status: 'pending' | 'done' | 'failed' | 'canceled' | 'paused' | 'removed';
   /**
    * The fingerprint of the definition this state was computed FOR (`argsHash` of it). A state
    * whose `of` names another definition is a half-written trigger, and a registration repairs it.
@@ -519,8 +528,18 @@ export async function scheduleWorkflow(journal: Journal, input: ScheduleSpec, no
 }
 
 export interface PollResult {
+  /** Fires whose run completed. A canceled run is not counted here (see `canceled`). */
   fired: number;
+  /** Triggers that did not finish this time and fire again: `retrying + waiting + runDeleted + missed`, each counted by its own name too. */
   rescheduled: number;
+  /** Of `rescheduled`: the fire failed (its workflow threw) and is tried again; its attempt is spent. */
+  retrying: number;
+  /** Of `rescheduled`: the run waits (on a person, or on time) and is continued by a later fire; no attempt is spent. */
+  waiting: number;
+  /** Of `rescheduled`: the fire's run was deleted, so that occurrence is given up and the calendar goes on. */
+  runDeleted: number;
+  /** Of `rescheduled`: the occurrence was missed and the misfire policy fires nothing for it; the calendar goes on. */
+  missed: number;
   failed: number;
   /**
    * Triggers that were NOT RUN and are NOT a failure — counted together because they mean the same thing to
@@ -532,7 +551,18 @@ export interface PollResult {
    * None of them consume an attempt. Without a guard and without contention this stays 0.
    */
   skipped: number;
+  /**
+   * Fires that ended because their run was canceled (by `cancelWorkflowRun`, a run cancel, or before this fire entered
+   * it): committed with the store's canceled ending, not counted in `fired`, no attempt spent. The calendar goes on
+   * with the next occurrence; a one-shot ends `canceled`.
+   */
+  canceled: number;
 }
+
+/** A poll's counters before anything was decided. */
+const noFires = (): PollResult => ({ fired: 0, rescheduled: 0, retrying: 0, waiting: 0, runDeleted: 0, missed: 0, failed: 0, skipped: 0, canceled: 0 });
+/** THE ONE PLACE `rescheduled` grows, so it stays the sum of the four. */
+function reschedule(out: PollResult, why: 'retrying' | 'waiting' | 'runDeleted' | 'missed'): void { out[why]++; out.rescheduled++; }
 
 export interface PollOptions {
   /** Kept for compatibility of the options bag: a fire's hold is named by its own token, not by this name. */
@@ -612,7 +642,7 @@ export async function pollScheduler(
 ): Promise<PollResult> {
   refuseUnknownNames('pollScheduler', opts, POLL_SCHEDULER_OPTS_NAMES);
   journal = rootJournal(journal, 'pollScheduler');
-  const out: PollResult = { fired: 0, rescheduled: 0, failed: 0, skipped: 0 };
+  const out: PollResult = noFires();
   const fires = await dispatchDue(journal, runner, now, opts, fireSlots(opts.concurrency, 'pollScheduler'), out);
   // Every fire ends before the answer; a store error in one of them is the poll's error, as it was.
   const ended = await Promise.allSettled(fires);
@@ -745,7 +775,7 @@ async function dispatchDue(
       const plan = row.slotMs === null ? slotToFire(def, row.nextRunAtMs, now) : undefined;
       if (plan !== undefined && plan.fire === undefined) {
         // Nothing runs: the calendar goes on (one statement conditioned on the state read).
-        if (await sched.calendarGoesOn({ ref, seen: row.seen, resumeAt: plan.resume })) out.rescheduled++;
+        if (await sched.calendarGoesOn({ ref, seen: row.seen, resumeAt: plan.resume })) reschedule(out, 'missed');
         continue;
       }
       // A NEW OCCURRENCE IS FROZEN ONLY WHILE ITS STORE SERVES: a store that is not upgraded refused this poll's first read
@@ -797,11 +827,11 @@ async function dispatchDue(
       if (a.kind === 'lost') console.warn(`[scheduler] stale state write rejected (trigger ${id}, ${what}) — the hold or the trigger moved (another poller, a remove, a replace); this poller's result is DISCARDED.`);
       return a;
     };
-    /** A committed failed attempt: `failed` at `maxAttempts`, else a retry after its backoff. */
-    const countRetry = (a: CommitFireAnswer): void => {
+    /** A committed fire that did not complete: the trigger ended `failed` (its attempts ran out, a one-shot's run deleted), or it fires again. */
+    const countRetry = (a: CommitFireAnswer, why: 'retrying' | 'runDeleted'): void => {
       if (a.kind !== 'committed') return;
       if (a.status === 'failed') out.failed++;
-      else out.rescheduled++;
+      else reschedule(out, why);
     };
     try {
       // The occurrence as frozen by the hold, read back with the exact state the birth is conditioned on.
@@ -831,27 +861,27 @@ async function dispatchDue(
         // THE CONTINUATION'S DECISION: an ended run is committed without running it again.
         if (b.decision === 'commit-retry') {
           const a = await commit(seen, { kind: 'retry', error: "the fire's run failed", backoffMs: backoff(seen.attempts + 1), entered: false }, 'retry');
-          if (a.kind !== 'moved') { countRetry(a); return; }
+          if (a.kind !== 'moved') { countRetry(a, 'retrying'); return; }
           // `moved`: a person resumed the run in between; it is entered again below.
         } else {
           const outcome: FireOutcome = b.decision === 'commit-completed' ? { kind: 'completed' } : b.decision === 'commit-canceled' ? { kind: 'canceled' } : { kind: 'run-deleted' };
           const a = await commit(seen, outcome, outcome.kind);
-          if (a.kind === 'committed') { if (outcome.kind === 'completed') out.fired++; else out.rescheduled++; }
+          if (a.kind === 'committed') { if (outcome.kind === 'completed') out.fired++; else if (outcome.kind === 'canceled') out.canceled++; else countRetry(a, 'runDeleted'); }
           return;
         }
       }
-      // THE ATTEMPT IS COUNTED AT THE ENTRY: a fire entered more than `maxAttempts` times is given up (its calendar goes on).
+      // THE ATTEMPT IS COUNTED AT THE ENTRY: a fire entered more than `maxAttempts` times is given up (its calendar goes on; a one-shot ends `failed`).
       const e = await sched.countEntry({ ref, token, seen, attemptEpoch: b.kind === 'born' ? b.attemptEpoch : (b.attemptEpoch ?? 0) });
       if (e.kind === 'lost') { ended = true; return; }
       if (e.kind === 'limit') {
         const a = await commit(seen, { kind: 'give-up' }, 'give-up');
         if (a.kind === 'committed') {
           if (a.as === 'completed') out.fired++;
-          else if (a.as === 'retry') countRetry(a);
-          else if (a.as === 'canceled') out.rescheduled++;
+          else if (a.as === 'retry') countRetry(a, 'retrying');
+          else if (a.as === 'canceled') out.canceled++;
           else {
             out.failed++;
-            console.warn(`[scheduler] trigger ${id}: fire '${runId}' was given up after ${def.maxAttempts} entries (its process stopped during the fire); the trigger goes on with its next occurrence.`);
+            console.warn(`[scheduler] trigger ${id}: fire '${runId}' was given up after ${def.maxAttempts} entries (its process stopped during the fire); ${goesOn(a)}.`);
           }
         }
         return;
@@ -875,7 +905,7 @@ async function dispatchDue(
           return;
         }
       }
-      let result: { suspended?: boolean; output?: unknown };
+      let result: { suspended?: boolean; canceled?: boolean; output?: unknown };
       try {
         // Inside this try on purpose: a trigger whose organization cannot be reached fails like any other fire —
         // counted and retried — instead of running where it does not belong.
@@ -904,7 +934,7 @@ async function dispatchDue(
         // The fire's run waits on a person's answer to a call's OUTCOME question: as a run suspended on an approval —
         // the trigger keeps its schedule and its attempts, and the same run id is fired again.
         if (end === 'waits') {
-          if ((await commit(seen, { kind: 'suspended', at: { plusMs: retryMs } }, 'suspended')).kind === 'committed') out.rescheduled++;
+          if ((await commit(seen, { kind: 'suspended', at: { plusMs: retryMs } }, 'suspended')).kind === 'committed') reschedule(out, 'waiting');
           return;
         }
         // RELEASED, not failed: this process drains ("another process continues it"), cannot judge other processes
@@ -921,12 +951,19 @@ async function dispatchDue(
           return;
         }
         // ITS RUN WAS DELETED (erased, or its id swept): no fire can run it again under this id — the fire ends as one
-        // whose run was deleted, and the calendar goes on.
+        // whose run was deleted, and the calendar goes on (a one-shot ends `failed`).
         if (end === 'erased' || end === 'swept') {
-          if ((await commit(seen, { kind: 'run-deleted' }, 'run-deleted')).kind === 'committed') {
-            out.rescheduled++;
-            console.warn(`[scheduler] trigger ${id}: fire '${runId}' cannot run - its run was ${end === 'erased' ? 'erased' : 'swept'}; the trigger goes on with its next occurrence.`);
+          const a = await commit(seen, { kind: 'run-deleted' }, 'run-deleted');
+          if (a.kind === 'committed') {
+            countRetry(a, 'runDeleted');
+            console.warn(`[scheduler] trigger ${id}: fire '${runId}' cannot run - its run was ${end === 'erased' ? 'erased' : 'swept'}; ${goesOn(a)}.`);
           }
+          return;
+        }
+        // ITS RUN WAS CANCELED, before this call or while it ran: the fire ends canceled, no attempt is spent, and the
+        // calendar goes on (as for a runner that answers `canceled`).
+        if (end === 'canceled') {
+          if ((await commit(seen, { kind: 'canceled' }, 'canceled')).kind === 'committed') out.canceled++;
           return;
         }
         // DEFERRAL, not attempt: the run is already in flight elsewhere. No attempt is spent; the deferral is counted
@@ -935,12 +972,16 @@ async function dispatchDue(
           if ((await commit(seen, { kind: 'busy-skip', at: { plusMs: retryMs } }, 'run-busy-skip')).kind === 'committed') out.skipped++;
           return;
         }
-        countRetry(await commit(seen, { kind: 'retry', error: String((err as Error)?.message ?? err), backoffMs: backoff(seen.attempts + 1), entered: true }, 'retry'));
+        countRetry(await commit(seen, { kind: 'retry', error: errorTextOf(err), backoffMs: backoff(seen.attempts + 1), entered: true }, 'retry'), 'retrying');
         return;
       }
-      if (result.suspended) {
+      if (result.canceled) {
+        // The run was canceled (no step ran after the cancel): the fire ends with the store's canceled ending, not as a
+        // completed one, and the calendar goes on.
+        if ((await commit(seen, { kind: 'canceled' }, 'canceled')).kind === 'committed') out.canceled++;
+      } else if (result.suspended) {
         // workflow suspended → the same runId is continued later (fireCount unchanged).
-        if ((await commit(seen, { kind: 'suspended', at: { plusMs: retryMs } }, 'suspended')).kind === 'committed') out.rescheduled++;
+        if ((await commit(seen, { kind: 'suspended', at: { plusMs: retryMs } }, 'suspended')).kind === 'committed') reschedule(out, 'waiting');
       } else if ((await commit(seen, { kind: 'completed' }, 'done')).kind === 'committed') {
         out.fired++;
       }
@@ -964,6 +1005,9 @@ function gateUnanswered(error: unknown): string {
   const why = String((error as Error)?.message ?? error).split('\n')[0]!.trim();
   return `its store could not be asked whether it is upgraded: ${why} - nothing was fired or spent; it is asked again later.`;
 }
+
+/** What a trigger does after a fire that did not complete, as its commit answered: a one-shot ended with it. */
+const goesOn = (a: { status: string }): string => (a.status === 'failed' ? 'the trigger ended failed' : 'the trigger goes on with its next occurrence');
 
 /** The reason, with the way out, for a stored definition that cannot fire. */
 function invalidDefinitionError(problem: string): string {
@@ -992,8 +1036,12 @@ export interface TriggerInfo {
   attempts: number;
   maxAttempts: number;
   fireCount: number;
-  /** `'paused'`: kept, not fired, until `resumeTrigger`. A removed trigger is not listed at all. */
-  status: 'pending' | 'done' | 'failed' | 'paused';
+  /**
+   * `'paused'`: kept, not fired, until `resumeTrigger`. A removed trigger is not listed at all. A one-shot (`at`) ends as its
+   * fire ended: `'done'` (its run completed), `'canceled'` (its run was canceled) or `'failed'` (its attempts ran out, it was
+   * given up, or its run was deleted), the last two with the reason in `lastError`.
+   */
+  status: 'pending' | 'done' | 'failed' | 'canceled' | 'paused';
   misfire: MisfirePolicy;
   /** The IANA zone a cron is read in; absent = UTC. */
   tz?: string;
@@ -1001,7 +1049,7 @@ export interface TriggerInfo {
   resourceId?: string;
   /** The organization this trigger works in. */
   orgId?: string;
-  /** Last error if status='failed' (if any). The store's clock. */
+  /** Why the trigger ended, when its status is 'failed' or 'canceled'. `lastErrorAt` is on the store's clock. */
   lastError?: string;
   lastErrorAt?: number;
   /**
@@ -1197,7 +1245,7 @@ export function createScheduler(
   // ONE set of slots for this scheduler, across its ticks and its manual polls: the limit is per scheduler.
   const slots = fireSlots(opts.concurrency, 'createScheduler', pollMs);
   const poll = async (now?: number): Promise<PollResult> => {
-    const out: PollResult = { fired: 0, rescheduled: 0, failed: 0, skipped: 0 };
+    const out: PollResult = noFires();
     const ended = await Promise.allSettled(await dispatchDue(journal, runner, now, pollOpts, slots, out));
     const failed = ended.find((e): e is PromiseRejectedResult => e.status === 'rejected');
     if (failed) throw failed.reason;
@@ -1207,7 +1255,7 @@ export function createScheduler(
   // so the next tick comes on time and a long fire does not hold up any other trigger. A fire's own
   // store error is logged as a tick's was; it never stops the loop. The calendar's clock is the store's.
   const tick = async (): Promise<boolean> => {
-    const fires = await dispatchDue(journal, runner, undefined, pollOpts, slots, { fired: 0, rescheduled: 0, failed: 0, skipped: 0 });
+    const fires = await dispatchDue(journal, runner, undefined, pollOpts, slots, noFires());
     for (const f of fires) f.catch((err) => console.warn('[scheduler] a fire failed outside the workflow (the trigger stays due):', err));
     // A trigger in a refusal period counts as work owed: the loop's own idle backoff (`backoff: true`) does not grow
     // on top of the trigger's gap, so after the upgrade it fires within one capped interval.

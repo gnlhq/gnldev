@@ -13,6 +13,8 @@ operator — and a canceled run never resumes. Every door says so the same way:
 - `POST /agents/:name/stream` and the AG-UI route send an `error` event (AG-UI: `RUN_ERROR`) whose `code` is
   `run_canceled`, to a client that was following the run when it was canceled and to one that asks for it
   afterwards. Before, a followed run that was canceled ended with a bare `done`.
+- `POST /workflows/:name/run` (a run or a `resume`) answers `409` with `code: "run_canceled"` when the run was
+  canceled before the request. A request the cancel met while it ran answers `200` with `canceled: true`.
 - The chat route's error text reads `run_canceled: <message>` instead of the masked "An error occurred.".
 
 ## Why

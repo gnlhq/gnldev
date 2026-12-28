@@ -119,7 +119,7 @@ describe('batch — repeat policies', () => {
     expect(state.n).toBe(3); // it did not run
   });
 
-  it('skip: a visible result and an incident trail without executing (classified by output shape, even though the terminal status is denied)', async () => {
+  it('skip: a visible result and an incident trail without executing (classified by output shape, not by the stored status of the call)', async () => {
     const journal = new InMemoryJournal();
     const state = { n: 0 };
     const b = createBatch(journal, CFG(state, 'skip'));

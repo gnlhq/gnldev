@@ -5,6 +5,8 @@ import { firstWinsInsert, lockedRead } from '../sql-helpers.js';
 import type { Row, SqlDialect, SqlEngine, SqlTx } from '../sql-dialect/dialect.js';
 import { STORE_NOW } from '../time.js';
 import { gateId, wholeNumber } from '../values.js';
+import { CLASHING_TABLES, legacyName } from '../upgrade/names.js';
+import { replaceEmptyStrays } from '../upgrade/stray.js';
 import { readSqlSchema, type DdlFile, type StorePackage } from './ddl.js';
 import {
   FACT_KEY_LIMIT, STORE_FORMAT, prefixEnd,
@@ -74,10 +76,21 @@ export function sqlSchemaOps(engine: SqlEngine): SchemaOps {
       // A store that holds every wanted table and index and its format mark is opened WITHOUT a write transaction: no
       // schema session, no first-wins insert. Read plainly first, so opening an up-to-date store writes nothing and
       // waits on no other connection's write lock (on SQLite a write transaction is BEGIN IMMEDIATE, queued behind it).
-      const missing = (cat: { tables: ReadonlySet<string>; indexes: ReadonlySet<string> }) => schema.tables.some((block) => wanted.has(block.pkg)
+      type Catalog = { tables: ReadonlySet<string>; indexes: ReadonlySet<string> };
+      const missing = (cat: Catalog, of: ReadonlySet<StorePackage> = wanted) => schema.tables.some((block) => of.has(block.pkg)
         && block.statements.some((s) => (s.kind === 'table' ? !cat.tables.has(s.table) : !cat.indexes.has(`${s.table}/${s.index}`))));
+      // THE FORMAT BEFORE ANY TABLE: a store that records another format is refused before a missing table of a package is
+      // created in it (this version's shape in a store of another format). A new database holds no `store_facts`, and one
+      // whose first open was killed before its mark holds no fact: neither records a format, so both are created here.
+      const refuseOtherFormat = async (query: SqlTx['query'], tables: ReadonlySet<string>): Promise<Fact | undefined> => {
+        if (!tables.has('store_facts')) return undefined;
+        const fact = await readFactIn({ dialect: d, query }, 'schema_version');
+        if (fact && fact.valueNumber !== STORE_FORMAT) throw new StoreFormatError(fact.valueNumber ?? undefined, STORE_FORMAT);
+        return fact;
+      };
       const found = await engine.catalog(engine.query);
-      const ready = !missing(found) && (await readFactIn({ dialect: d, query: engine.query }, 'schema_version')) !== undefined;
+      const format = await refuseOtherFormat(engine.query, found.tables);
+      const ready = !missing(found) && format !== undefined;
       if (ready) {
         // The catalog just read is the store's tables: the open's next need (`tablesOf`) takes them from here, not
         // from a second read of the catalog (on MySQL/MariaDB two information_schema statements per open).
@@ -88,6 +101,17 @@ export function sqlSchemaOps(engine: SqlEngine): SchemaOps {
         created.length = 0; // a retried session starts over
         for (const p of schema.preamble) if (!/^PRAGMA\b/i.test(p)) await q(p); // SQLite's PRAGMA is set on the connection at open
         const cat = await engine.catalog(q);
+        const mark = await refuseOtherFormat(q, cat.tables); // again under the schema lock: another process may have made the store meanwhile
+        // A TABLE OF 0.18'S SHAPE UNDER A NAME OF OURS (upgrade/stray.ts), in a store that records its format or beside its
+        // own renamed 0.18 table (an upgrade's build): a 0.18 process that still ran made it. Asked only for a package that is there in part (never on a normal open or a
+        // package's first creation): such a table has none of our indexes, and each package with a clashing name has an
+        // index on the LAST such table it creates (vectors, cache), so a package cut anywhere before its end is asked.
+        const suspects = CLASHING_TABLES.map((n) => n.slice('gnl_'.length)).filter((n) => cat.tables.has(n) && (mark !== undefined || cat.tables.has(legacyName(n).slice('gnl_'.length)))
+          && schema.tables.some((b) => b.table === n && wanted.has(b.pkg) && missing(cat, new Set([b.pkg]))));
+        for (const n of suspects.length ? await replaceEmptyStrays(d, q, suspects, mark !== undefined) : []) {
+          cat.tables.delete(n);
+          for (const i of [...cat.indexes]) if (i.startsWith(`${n}/`)) cat.indexes.delete(i);
+        }
         const todo: string[] = [];
         // MySQL/MariaDB: a table made here is made WITH its indexes, in its one CREATE TABLE. Each separate CREATE INDEX
         // is an online ALTER of a table just made (measured on the test server: a fresh store's open took 4.4 s, its
@@ -170,10 +194,10 @@ export function sqlSchemaOps(engine: SqlEngine): SchemaOps {
           row = await read();
         }
         const from = d.readText(row!.state) as StepState;
-        if (from === 'done') return { kind: 'unchanged', state: 'done' };
+        if (from === 'done' && !end.again) return { kind: 'unchanged', state: 'done' };
         // blocked -> done, blocked -> failed, failed -> done, failed -> failed (a failed step run again updates its row).
         const r = await tx.query(
-          `UPDATE ${t('schema_migrations')} SET state = $1, attempts = attempts + 1, last_error = CASE WHEN $1 = 'failed' THEN $2 ELSE last_error END, detail = $3, `
+          `UPDATE ${t('schema_migrations')} SET state = $1, attempts = attempts + 1, last_error = CASE WHEN $1 = 'failed' THEN $2 ELSE last_error END, detail = ${end.again ? 'COALESCE($3, detail)' : '$3'}, `
           + `package_version = COALESCE($4, package_version), data_version = COALESCE($5, data_version), finished_at = ${d.storeNow} `
           + `WHERE step = $6 AND state = $7`,
           [end.outcome, end.error ?? null, end.detail ?? null, end.packageVersion ?? null, end.dataVersion ?? null, step, from],

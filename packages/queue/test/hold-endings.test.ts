@@ -15,6 +15,7 @@ import {
 } from '@gnldev/durable';
 import { enqueue, createWorker, cancelJob } from '../src/index.js';
 import { scheduleWorkflow, pollScheduler } from '../../scheduler/src/index.js';
+import { workOn } from '../../durable/src/process-liveness.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const packagesDir = join(here, '..', '..');
@@ -92,7 +93,7 @@ interface Site { site: string; file: string; marker: string; endings: Ending[]; 
 
 const SITES: Site[] = [
   {
-    site: 'runDurable', file: 'durable/src/run.ts', marker: 'holdWhile(() => runDurableHeld(args)',
+    site: 'runDurable', file: 'durable/src/run.ts', marker: 'holdWhile(() => runDurableHeld(args, call)',
     endings: ['complete', 'error', 'cancel', 'drain-from-inside'],
     run: async (ending) => {
       const journal = toJournal(new InMemoryStorage().runs);
@@ -148,7 +149,7 @@ const SITES: Site[] = [
     run: (ending) => queueCase(ending, 'runOnce'),
   },
   {
-    site: 'queue job', file: 'queue/src/index.ts', marker: 'return await holdWhile(async (): Promise<boolean> => {',
+    site: 'queue job', file: 'queue/src/index.ts', marker: 'return await holdWhile(() => hearRunFailures(async (): Promise<boolean> => {',
     endings: ['complete', 'error', 'cancel', 'close-from-inside', 'drain-from-inside'],
     run: (ending) => queueCase(ending, 'job'),
   },
@@ -170,6 +171,22 @@ const SITES: Site[] = [
       expect(await settles(pollScheduler(journal as any, runner as any, T0 + 60_000))).not.toBe('never settled');
       if (ending === 'drain-from-inside') expect(inside).toMatchObject({ drained: true });
       await assertReleased(journal, `sched:t-${ending}:0`);
+    },
+  },
+  {
+    site: 'workOn', file: 'durable/src/process-liveness.ts', marker: "holdWhile(() => work(call), { journal, name: runId, what: 'a call works on the run', call })",
+    endings: ['complete', 'error', 'drain-from-inside'],
+    run: async (ending) => {
+      const journal = toJournal(new InMemoryStorage().runs);
+      let inside: { drained: boolean; ms: number } | undefined;
+      const p = workOn(journal, `wo-${ending}`, async () => {
+        if (ending === 'error') throw new Error('call failed');
+        if (ending === 'drain-from-inside') inside = await drainFromInside();
+        return 'ok';
+      });
+      expect(await settles(p.then(() => 'ok', () => 'threw'))).not.toBe('never settled');
+      if (ending === 'drain-from-inside') expect(inside).toMatchObject({ drained: true });
+      await assertReleased(journal, `wo-${ending}`);
     },
   },
 ];

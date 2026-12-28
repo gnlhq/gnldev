@@ -15,6 +15,19 @@ export class DivergenceError extends Error {
 }
 
 /**
+ * A step of a workflow run called its own run (`run`, `runResumable`, `gnl.runWorkflow` with the run's own id). The inner call would come to the
+ * step that makes it, still unfinished, and run the steps beside it a second time, so it is refused before anything is read or
+ * written; the step fails with this. To run other steps inside a step, nest a workflow (`asStep`) or give the inner run its own id.
+ */
+export class RunInsideItselfError extends Error {
+  readonly code = 'run_inside_itself' as const;
+  constructor(readonly runId: string) {
+    super(`@gnldev/durable: a step of workflow run '${runId.slice(0, 80)}' called the run it belongs to; nothing was run. Nest a workflow in the step (asStep), or give the inner run another runId.`);
+    this.name = 'RunInsideItselfError';
+  }
+}
+
+/**
  * The same runId is being run by another process/concurrent call (run-level lock held, or a tool
  * execute in-flight). Thrown by opt-in concurrency control.
  */
@@ -26,6 +39,8 @@ export class RunBusyError extends Error {
    */
   readonly runId?: string;
   readonly atLockAcquisition?: boolean;
+  /** A workflow answer (`resume`) given to the run while it worked: these waits' answers are kept, and the call that works goes on with them. */
+  readonly answersKept?: readonly string[];
   constructor(message: string, refusal?: { runId: string; atLockAcquisition: true }) {
     super(message);
     this.name = 'RunBusyError';
@@ -124,11 +139,17 @@ export class RetryLimitExceededError extends Error {
  * unknown outcome: it reaches the model as a plain failure, nobody is asked whether its effect happened, and
  * reading it again gives the same failure. Any other throw of a side-effecting body may have come after the
  * effect, so the outcome ladder decides (recover(), `idempotent`, otherwise a person — OutcomeUnknownError).
+ *
+ * It speaks for the body that MAKES it, so make it where you throw it. One that comes to a body out of another tool, an agent or a
+ * workflow it called is that one's word: when nothing of this body's own effect can have happened, say so yourself (`cause` keeps the other).
  */
 export class ToolDidNotRunError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);
     this.name = 'ToolDidNotRunError';
+    // The body at work now (body-scope.ts), by its registered symbols: this module imports nothing.
+    const body = (globalThis as unknown as Record<symbol, { getStore(): unknown } | undefined>)[Symbol.for('@gnldev/durable.bodies')]?.getStore();
+    if (body !== undefined) Object.defineProperty(this, Symbol.for('@gnldev/durable.madeIn'), { value: body, enumerable: false });
   }
 }
 
@@ -432,15 +453,17 @@ export class RunOwnerMismatchError extends Error {
 }
 
 /**
- * The model's stream ended without saying it finished: a cut between the provider and this process.
- * What came before the cut is not the step's answer, so nothing complete is recorded for it, and the
+ * The model's answer did not finish: it ended without saying so (a cut between the provider and this process), or it
+ * ended with finishReason 'error' and no error of its own (`how: 'error'`). Or every call that worked on the run left it, and the
+ * one that failed could not hand its error to the last (`how: 'left'`, outcome.ts `failRunOnStore`).
+ * What came before is not the step's answer, so nothing complete is recorded for it, and the
  * same runId calls the model again (a tool call already journaled replays instead of being re-planned).
  * `code` is the wire code — `upstreamFailure` reads it, on the thrown error and on one read back.
  */
 export class RunUnfinishedError extends Error {
   readonly code = 'run_unfinished';
-  constructor(runId: string, step: number, cause?: unknown) {
-    super(`run '${runId}': the model's stream was cut at step ${step} — it ended without saying it finished${cause === undefined ? '' : ` (${String((cause as Error | null)?.message ?? cause)})`}`, cause === undefined ? undefined : { cause });
+  constructor(runId: string, step: number, cause?: unknown, how: 'stream' | 'answer' | 'error' | 'left' = 'stream') {
+    super(how === 'left' ? `run '${runId}': the calls that worked on it are gone and none of them ended it; the one that failed has told its own caller why` : how === 'error' ? `run '${runId}': the model ended its answer with finishReason 'error' and gave no error (step ${step})` : `run '${runId}': the model's ${how} was cut at step ${step} — it ended without saying it finished${cause === undefined ? '' : ` (${String((cause as Error | null)?.message ?? cause)})`}`, cause === undefined ? undefined : { cause });
     this.name = 'RunUnfinishedError';
   }
 }
@@ -769,6 +792,8 @@ const BLOCKED_BY_NAME = {
   RetryLimitExceededError: 'retry_limit_exceeded',
   OutcomeUnknownError: 'outcome_unknown',
   RunBusyError: 'run_busy',
+  // A stream whose model step another call of the same run answered first (attempt.ts): the run goes on there.
+  AttemptLost: 'run_busy',
   // FAZ-1: @gnldev/workflow's side-effect claim refusal (StepRetryBlockedError, workflow.ts). Matched
   // by NAME here (blockedErrorCode works via err.name) — workflow stays zero-dependency, and a blocked
   // workflow step surfacing through runWorkflow → server/agui/studio still renders a typed code
@@ -791,6 +816,16 @@ export const BLOCKED_ERROR_CODES: typeof BLOCKED_BY_NAME & { readonly [errorName
 export function blockedErrorCode(err: unknown): BlockedErrorCode | undefined {
   const name = (err as { name?: unknown } | null | undefined)?.name;
   return typeof name === 'string' ? BLOCKED_ERROR_CODES[name] : undefined;
+}
+
+/**
+ * The code of the refusal that stopped a run at a call (durable-tool.ts `blockedOrThrow`), by its error's name: a blocked call, or
+ * a run undone or canceled while it worked. A name this version does not know (another version's worker wrote it) is a failure of
+ * the run: read as `run_busy`, it told its caller to send the same request again, for ever.
+ */
+export function blockedCodeOf(name: string): BlockedErrorCode | (typeof FINISHED_ERROR_CODES)[keyof typeof FINISHED_ERROR_CODES] | typeof RUN_ERROR_CODES.RunFailed {
+  if (name === 'RunCanceledError' || name === 'CompensatedRunError') return FINISHED_ERROR_CODES[name];
+  return blockedErrorCode({ name }) ?? RUN_ERROR_CODES.RunFailed;
 }
 
 /**
@@ -1057,10 +1092,49 @@ export function safeUpstreamUrl(raw: unknown): string | undefined {
   }
 }
 
+// What a labelled secret is called in a header, a JSON body, an environment variable, a query or a connection string.
+const SECRET_LABEL = String.raw`(?:(?:api|access|private|secret|account|shared|service|subscription|encryption|signing)[ _-]?(?:access[ _-]?)?key(?:[ _-]?id)?|(?:client[ _-]?)?secret|(?:access|refresh|id|auth|session|bearer|bot)?[ _-]?token|authorization|auth|password|passwd|passphrase|pwd|credentials?|cookie)`;
+// The word after a label that is the sentence going on ("password: must be …", "Authorization: Bearer …"), not a secret.
+const PLAIN_WORD = String.raw`(?!(?:must|should|is|was|are|not|no|cannot|can|expected|required|invalid|missing|undefined|null|none|wrong|incorrect|expired|revoked|unknown|unauthorized|denied|failed|string|number|boolean|value|field|the|this|your|please|bearer|basic|header|auth|authentication|authorization|token|scheme|realm|credentials?)(?![A-Za-z0-9_-]))`;
+const SECRETS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|$)/g, '[redacted]'],
+  // user:password@ of a URL or a connection string (the user stays); a bare token in an http(s) URL's place for both.
+  [/(\b[a-z][a-z0-9+.-]{0,30}:\/\/[^\s:@/"'<>]{0,200}):[^\s/"'<>]{1,500}@/gi, '$1:[redacted]@'],
+  [/(\bhttps?:\/\/)[^\s:@/"'<>]{8,500}@/gi, '$1[redacted]@'],
+  [/([?&](?:key|sig|signature|code|x-amz-(?:signature|credential|security-token)|(?:api|access|auth|client)[_-]?(?:key|token|secret)|token|secret|password)=)[^&#\s"'<>]+/gi, '$1[redacted]'],
+  [new RegExp(String.raw`\b(Bearer|Basic)\s+${PLAIN_WORD}[A-Za-z0-9._~+/=-]{6,}`, 'gi'), '$1 [redacted]'],
+  // Keys known by how they begin, wherever they stand.
+  [/(?<![A-Za-z0-9])(?:sk|gsk|xai|nvapi|pplx|tvly|whsec|glpat|dop_v1|lsv2|github_pat|gh[opusr]|xox[abeoprs]|xapp)[-_][A-Za-z0-9_-]{8,}/g, '[redacted]'],
+  // These begin plain names too (`pk_users_email`, a constraint): a key of theirs has a digit or a capital in it.
+  [/(?<![A-Za-z0-9])(?:pk|rk|hf|r8|fw|csk|npm)[-_](?=[a-z_-]{0,100}[A-Z0-9])[A-Za-z0-9_-]{8,}/g, '[redacted]'],
+  [/(?<![A-Za-z0-9])(?:AIza[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[A-Z0-9]{12,}|ya29\.[A-Za-z0-9._-]{10,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?)/g, '[redacted]'],
+  // A labelled one: a quoted value whole, a bare one to its end; then a key named in a sentence ("Incorrect API key provided: …").
+  [new RegExp(String.raw`(${SECRET_LABEL}\\?["']?\s{0,3}[:=]\s{0,3}(\\?["']))(?:(?!\2)[^\r\n]){1,2000}(?=\2)`, 'gi'), '$1[redacted]'],
+  [new RegExp(String.raw`(${SECRET_LABEL}\\?["']?\s{0,3}[:=]\s{0,3}\\?["']?)${PLAIN_WORD}[^"'\\\s,;}&]{4,}`, 'gi'), '$1[redacted]'],
+  [/(\b(?:api|access|secret|private|license)[ _-]?key(?: provided| used| given| is)?:?\s{1,3}["'`]?)(?=[A-Za-z_-]{0,100}\d)[A-Za-z0-9_-]{12,}/gi, '$1[redacted]'],
+];
+/**
+ * THE ONE MASK for text that may carry a credential and leaves the process: an error's message (a provider quotes the key it
+ * refused, a driver its connection string), its stack, a response body. The secret goes, the rest of the text stays: it is
+ * what a developer reads. What it knows: bearer and basic credentials, keys of the common prefixes (`sk-`, `ghp_`, `AIza…`,
+ * `AKIA…`), JWTs, private key blocks, the password of a URL or connection string, a key in a query, and a value after its
+ * label (`api_key: …`, `password=…`). A secret with neither a known form nor a label passes. Masking twice changes nothing.
+ */
+export function maskSecrets(text: string): string {
+  let t = text;
+  for (const [re, by] of SECRETS) t = t.replace(re, by);
+  return t;
+}
+
+/** What an error says, as a door answers with it: its message through `maskSecrets`. */
+export function errorTextOf(err: unknown): string {
+  return maskSecrets(String((err as { message?: unknown } | null | undefined)?.message ?? err));
+}
+
 /**
  * The first part of a provider's response body — enough to read "404 page not found" or "Incorrect API key
  * provided: sk-…1234" — as one line, at most 240 characters, with anything credential-shaped masked
- * (bearer tokens, `sk-`/`nvapi-`/… keys, `api_key: …` fields). A bounded, masked excerpt, not a copy: the
+ * (`maskSecrets`). A bounded, masked excerpt, not a copy: the
  * run's event log already keeps the conversation itself, so this is the same class of data, and the cap is
  * what keeps a provider that echoes the request from filling it.
  */
@@ -1068,10 +1142,7 @@ export function safeUpstreamBody(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;
   let t = raw.replace(/\s+/g, ' ').trim();
   if (!t) return undefined;
-  t = t
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 [redacted]')
-    .replace(/\b(?:sk|pk|rk|gsk|xai|nvapi|hf|ghp|AIza)[-_][A-Za-z0-9_-]{8,}/g, '[redacted]')
-    .replace(/((?:api[_-]?key|access[_-]?token|auth(?:orization)?|secret|password|token)["']?\s*[:=]\s*["']?)[^"'\s,}&]{4,}/gi, '$1[redacted]');
+  t = maskSecrets(t);
   return t.length > 240 ? `${t.slice(0, 240)}…` : t;
 }
 
@@ -1186,7 +1257,7 @@ function upstreamFailureOf(e: { name?: string; statusCode?: number; responseHead
  */
 export function endUserError(err: unknown): { code?: string; message: string } | undefined {
   const a = endAnswerOf(err);
-  if (a && !a.upstream) return { code: a.code, message: a.body.error };
+  if (a && !a.upstream && !a.hostText) return { code: a.code, message: a.body.error };
   const named = (err as { name?: unknown } | null | undefined)?.name;
   const message = (err as { message?: unknown } | null | undefined)?.message;
   if (named === 'StepTimeoutError' && typeof message === 'string') return { message };
@@ -1226,6 +1297,8 @@ const WIRE_STATUS_BY_CODE = {
   run_not_continued: 409,
   // finished — the run was canceled; it never resumes (fork the completed prefix to continue the work)
   run_canceled: 409,
+  // finished — the run's side effects were undone; it never resumes (start the work under a new runId)
+  run_compensated: 409,
   // limit — resumable: raise the ceiling (or fix the loop) and re-drive the same runId
   run_limit_exceeded: 422,
   tool_loop_detected: 422,
@@ -1241,6 +1314,12 @@ const WIRE_STATUS_BY_CODE = {
   invalid_limits: 400,
   // a run's ending the store refused to record: the run ends failed rather than publish an ending the store does not hold
   run_ending_not_recorded: 500,
+  // the run's own work failed (a tool, a workflow step, a processor's bug): the request was fine; the same runId runs it again
+  run_failed: 500,
+  // a step of a workflow called its own run: the workflow's code is to be changed
+  run_inside_itself: 500,
+  // a processor refused what the run read or wrote — resumable once the processor changed: its recorded steps are kept
+  blocked_by_processor: 422,
   // reserved id — the caller named what its scope may not name; change the id
   thread_id_reserved: 400,
   // request shape — the body is not a JSON object (readJsonObject); fix the request
@@ -1281,8 +1360,8 @@ export const WIRE_ERROR_STATUS: typeof WIRE_STATUS_BY_CODE & { readonly [code: s
  *
  * `hidden`: the answer reads as an absent run (`runNotFound`), so a door puts no correlation header on it.
  * `ownership`: the door records it as an ownership refusal (`markRefusal`). `upstream`: the provider failure
- * it was read from, for a door that words it for a person. Undefined: not an ending the framework names — the
- * door's own answer for an error of the host's (`400` on `/run`, the masked text on chat).
+ * it was read from, for a door that words it for a person. Undefined: no run ended with it — the error is about the request,
+ * and the door answers it as that (`400` on `/run`).
  */
 export interface RunEndAnswer {
   status: number;
@@ -1292,28 +1371,73 @@ export interface RunEndAnswer {
   hidden: boolean;
   ownership: boolean;
   upstream?: UpstreamFailure;
+  /** The sentence in `body.error` is the host's or its database's, not gnl's: a door that speaks to a person or a stranger says its own instead. */
+  hostText?: true;
 }
 
 /**
- * A run that ended by a decision: it was canceled (`RunCanceledError`, cancel.ts). 409 — the request is fine,
+ * A run that ended by a decision: it was canceled (`RunCanceledError`, cancel.ts) or compensated. 409 — the request is fine,
  * the run is over, and nothing re-sent clears it (a canceled run never resumes; `forkRun` continues the work).
  * Name-matched like `blockedErrorCode`.
  */
 export const FINISHED_ERROR_CODES = {
   RunCanceledError: 'run_canceled',
+  /** Its side effects were undone (`CompensatedRunError`, compensation.ts): it never resumes either. */
+  CompensatedRunError: 'run_compensated',
 } as const;
+
+/**
+ * How a run's own work ended it.
+ *
+ * `run_failed`: with an error no other family names: a tool or a workflow step that threw, a processor's own bug, a database
+ * behind them. 500 — the request was fine. The error is known for one by where it came from (`hearRunFailures`), not
+ * by its name: the same `TypeError` thrown before the run began is about the request, and stays the door's to answer.
+ *
+ * `run_inside_itself`: a step of a workflow called its own run (`RunInsideItselfError`). 500 — the workflow's code, not the request.
+ *
+ * `blocked_by_processor`: a processor refused, on purpose, what the run read or wrote (processor.ts). 422 — nothing broke, and
+ * the same run meets the same refusal until the processor changes. Name-matched like `blockedErrorCode`. The two retry errors
+ * are the same refusal: the processor refused the answer it was last given, and no try was left (`runDurable`), or the door has
+ * none to give (`ProcessorRetry` itself: a stream, `gnl.run`).
+ */
+export const RUN_ERROR_CODES = {
+  RunFailed: 'run_failed',
+  RunInsideItselfError: 'run_inside_itself',
+  ProcessorTripwire: 'blocked_by_processor',
+  RetryExhaustedByProcessorError: 'blocked_by_processor',
+  ProcessorRetry: 'blocked_by_processor',
+} as const;
+
+const RUN_FAILURE = Symbol.for('gnl.run-failure');
+/**
+ * Marks an error THE ENGINE MADE from one run's record as that run's ending, for `endAnswerOf`. Returned as it is. Never an error a caller's
+ * code threw: that object may be thrown again elsewhere, and is said to the call instead (run-failures.ts `runFailedWith`). @internal
+ */
+export function asRunFailure<E extends Error>(made: E): E {
+  Object.defineProperty(made, RUN_FAILURE, { value: true, enumerable: false, configurable: true });
+  return made;
+}
+/** Whether a run failed with `err`: the engine made it from the run's record, or the call asked in heard it (run-failures.ts, by its registered symbol: this module imports nothing). @internal */
+export const isRunsOwnFailure = (err: unknown): boolean => (err !== null && typeof err === 'object' && (err as Record<symbol, unknown>)[RUN_FAILURE] === true)
+  || (globalThis as unknown as Record<symbol, { getStore(): { of: ReadonlySet<unknown> } | undefined } | undefined>)[Symbol.for('@gnldev/durable.runFailures')]?.getStore()?.of.has(err) === true;
 
 /** Seconds a client is told to wait before re-sending a request for a run another worker holds right now. */
 const RUN_BUSY_RETRY_AFTER_S = 5;
 
 export function endAnswerOf(err: unknown, workKey?: string): RunEndAnswer | undefined {
   const e = err as { name?: unknown; message?: unknown; detail?: unknown } | null | undefined;
-  const error = typeof e?.message === 'string' ? e.message : String(err);
+  const error = errorTextOf(err);
 
   // A run-limit breach: valid request, a ceiling stopped it — raise the ceiling and re-drive the same runId.
   if (e?.name === 'RunLimitExceededError' || e?.name === 'ToolLoopDetectedError') {
     const code = e.name === 'RunLimitExceededError' ? LIMIT_ERROR_CODES.runLimitExceeded : LIMIT_ERROR_CODES.toolLoopDetected;
     return { status: WIRE_ERROR_STATUS[code]!, code, body: { error, code, detail: e.detail, resumable: true }, hidden: false, ownership: false };
+  }
+
+  // A processor refused the run on purpose. The sentence is the processor's, and may quote what it refused.
+  if (e?.name === 'ProcessorTripwire' || e?.name === 'RetryExhaustedByProcessorError' || e?.name === 'ProcessorRetry') {
+    const code = RUN_ERROR_CODES[e.name];
+    return { status: WIRE_ERROR_STATUS[code]!, code, body: { error, code, resumable: true }, hidden: false, ownership: false, hostText: true };
   }
 
   // The caller's mistake about its own work (and a "not your run", answered as an absent run). Includes the
@@ -1349,12 +1473,43 @@ export function endAnswerOf(err: unknown, workKey?: string): RunEndAnswer | unde
     return { status: up.status, code: up.code, body, ...(up.retryAfter !== undefined ? { headers: { 'Retry-After': String(up.retryAfter) } } : {}), hidden: false, ownership: false, upstream: up };
   }
 
-  // Finished by a decision: the run was canceled. 409 — the request is fine, the run is over; nothing re-sent clears it.
-  if (e?.name === 'RunCanceledError') {
-    const code = FINISHED_ERROR_CODES.RunCanceledError;
+  // Finished by a decision: canceled, or undone. 409 — the request is fine, the run is over; nothing re-sent clears it.
+  if (e?.name === 'RunCanceledError' || e?.name === 'CompensatedRunError') {
+    const code = FINISHED_ERROR_CODES[e.name];
     return { status: WIRE_ERROR_STATUS[code]!, code, body: { error, code }, hidden: false, ownership: false };
   }
+
+  // The run's own code called the run from inside it: the sentence is gnl's, and sending the request again changes nothing.
+  if (e?.name === 'RunInsideItselfError') {
+    const code = RUN_ERROR_CODES.RunInsideItselfError;
+    return { status: WIRE_ERROR_STATUS[code]!, code, body: { error, code }, hidden: false, ownership: false };
+  }
+
+  // The server's own failures. The two that carry their code: a run whose recorded limits cannot be read, an ending the store
+  // refused. And the run's own work, whatever it threw (`isRunsOwnFailure`). A run that failed runs again under the same runId:
+  // what is recorded is not done twice.
+  const own = (err as { code?: unknown } | null | undefined)?.code;
+  if (own === REQUEST_ERROR_CODES.runLimitsUnreadable) return { status: WIRE_ERROR_STATUS[own]!, code: own, body: { error, code: own }, hidden: false, ownership: false };
+  if (own === REQUEST_ERROR_CODES.runEndingNotRecorded || isRunsOwnFailure(err)) {
+    const code = own === REQUEST_ERROR_CODES.runEndingNotRecorded ? own : RUN_ERROR_CODES.RunFailed;
+    return { status: WIRE_ERROR_STATUS[code]!, code, body: { error, code, resumable: true }, hidden: false, ownership: false, hostText: true };
+  }
   return undefined;
+}
+
+/**
+ * How a run ended, for a reader OUTSIDE the deployment (another agent over A2A): the code, status and sentence of
+ * `endAnswerOf`, with no text gnl did not write — a provider's body, a host's error or a database's may hold a key, a
+ * password or a hostname. Any other error says only that it is internal.
+ */
+export function publicEndingOf(err: unknown): { message: string; code?: string; status?: number; retryAfter?: number } {
+  const a = endAnswerOf(err);
+  if (!a) return { message: 'internal error' };
+  const up = a.upstream;
+  const message = up ? `The model provider failed${up.upstreamStatus !== undefined ? ` (HTTP ${up.upstreamStatus})` : ''}.`
+    : a.code === RUN_ERROR_CODES.ProcessorTripwire ? 'A processor of this agent blocked the run, so there is no answer.'
+    : a.hostText ? 'The run failed.' : a.body.error;
+  return { message, code: a.code, status: a.status, ...(up?.retryAfter !== undefined ? { retryAfter: up.retryAfter } : {}) };
 }
 
 /**

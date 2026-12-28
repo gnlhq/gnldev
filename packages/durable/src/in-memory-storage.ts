@@ -4,7 +4,6 @@
 import { StoreCacheHandle } from './store-cache.js';
 import { StoreMemoryHandle, StoreMetaHandle, StoreRunJournal, StoreVectorHandle, StoreWorkHandle, adoptOnStore } from './store-handles.js';
 import { markWorkOf } from './storage.js';
-import { withBirth } from './run-identity.js';
 import { PROCESS_LOCAL } from './process-liveness.js';
 import { runStoreUpgrade, type UpgradeOptions, type UpgradeReport } from './upgrade.js';
 import { UPGRADE_NAMES } from './option-names.js';
@@ -37,7 +36,6 @@ export class InMemoryStorage implements Storage {
   readonly meta = new StoreMetaHandle();
   constructor() {
     Object.defineProperty(this.runs, PROCESS_LOCAL, { value: true, enumerable: true });
-    withBirth(this.runs as never); // the birth a package without this one reaches through it (run-identity.ts)
     markWorkOf(this);
     // THE PORT BESIDE THE CLASS (B1; PL29): an in-memory store, so the storage and its handles resolve to one store.
     linkBundled(this, inMemoryStore());

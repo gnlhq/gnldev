@@ -128,8 +128,8 @@ describe('agentStreamEvents — every part type', () => {
     expect(evs[0].data).toEqual({ toolCallId: 'c1', toolName: 'charge', error: '503' });
   });
 
-  it('a part-level error keeps the message', async () => {
-    expect(body(await events([{ type: 'error', error: new Error('boom') }]))).toEqual([{ event: 'error', data: { error: 'boom' } }]);
+  it('a part-level error keeps the message, and is the last event: no `done` after it, nor what the stream still held', async () => {
+    expect(await events([{ type: 'error', error: new Error('boom') }, { type: 'text-delta', text: 'more' }])).toEqual([{ event: 'error', data: { error: 'boom' } }]);
   });
 
   it('the deliberately silent parts emit nothing', async () => {

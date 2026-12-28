@@ -15,7 +15,7 @@ import { InMemoryStorage, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
 import { runKeys } from '../src/journal.js';
-import { birthOnWriteView } from '../src/store/views.js';
+import { anotherProcess, aroundEach } from './own-journal.js';
 import { withDurableModel } from '../src/durable-model.js';
 import { durableTool } from '../src/durable-tool.js';
 import { readStepClaim, readStepRecord } from './store-seed.js';
@@ -50,12 +50,8 @@ const settled = <T>(p: Promise<T>) => p.then((v) => v, (e) => e);
  */
 function worker(journal: Journal) {
   let down: ReturnType<typeof gate> | undefined;
-  const j = birthOnWriteView(journal as object, (p) => {
-    if (p === 'processLiveness') return { value: undefined };
-    const v = (journal as any)[p];
-    if (typeof v !== 'function') return undefined;
-    return { value: async (...a: unknown[]) => { while (down) await down.p; return v.apply(journal, a); } };
-  }) as Journal;
+  // Another process: a second lazy store over the opened one (one database is one store), no liveness of its own; its journal's members wait while the link is cut.
+  const j = anotherProcess(journal as object, (real) => aroundEach(real, (_name, fn) => async (...a: unknown[]) => { while (down) await down.p; return fn(...a); })) as unknown as Journal;
   return { journal: j, cut() { down = gate(); }, heal() { const d = down; down = undefined; d?.open(); } };
 }
 

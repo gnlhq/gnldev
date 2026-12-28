@@ -12,8 +12,8 @@ import {
   cancelJobPath, endPath, enqueuePath, enqueueManyPath, movePath, passBatchPurgesPath, planBatchPath, purgeBatchPath, reclaimPath, renewPath, reportBatchPath,
   retryPath, takePath, birthItemPath, type EnqueueValues, type FullKey, type QueueEngine,
 } from './paths.js';
-import { JOB_BATCH, KEEP_PLACE_DEFAULT, defaultJobRunId, gateItemKey, gateOwnerKey, gateOwnerKind, gateQueueId, gateTime, gateWhole } from './rules.js';
-import type { BatchItemOutcome, EnqueueJobInput, JobEnding, KeepPlace, QueueOps } from './types.js';
+import { BATCH_ITEM_OUTCOMES, JOB_BATCH, KEEP_PLACE_DEFAULT, defaultJobRunId, gateItemKey, gateOwnerKey, gateOwnerKind, gateQueueId, gateTime, gateWhole } from './rules.js';
+import type { EnqueueJobInput, JobEnding, KeepPlace, QueueOps } from './types.js';
 
 export interface QueueImpl {
   readonly engine: QueueEngine;
@@ -24,8 +24,6 @@ export interface QueueImpl {
   removeWorker(owner: string): Promise<void>;
   anyWorkerLive(): Promise<boolean>;
 }
-
-const OUTCOMES: readonly BatchItemOutcome[] = ['done', 'replayed', 'skipped', 'denied', 'suspended', 'failed', 'not-run'];
 
 function keepOf(v: unknown): KeepPlace {
   if (v === undefined) return KEEP_PLACE_DEFAULT;
@@ -38,10 +36,12 @@ function endingOf(e: JobEnding): JobEnding {
     case 'done': case 'release': return e;
     case 'retry': return { kind: 'retry', backoffMs: gateWhole('backoffMs', e.backoffMs, 0), keepPlace: keepOf(e.keepPlace) };
     case 'defer': return { kind: 'defer', leaseMs: gateWhole('leaseMs', e.leaseMs, 1) };
+    case 'cancel':
     case 'fail':
       if (typeof e.error !== 'string') throw new StoreValueError('ending.error', 'must be the text written for a person');
+      if (e.kind === 'cancel') return { kind: 'cancel', error: e.error };
       return { kind: 'fail', error: e.error, ...(e.backoffMs !== undefined ? { backoffMs: gateWhole('backoffMs', e.backoffMs, 0) } : {}) };
-    default: throw new StoreValueError('ending', `must be done, retry, fail, release or defer, got ${JSON.stringify((e as { kind?: unknown })?.kind)}`);
+    default: throw new StoreValueError('ending', `must be done, retry, fail, cancel, release or defer, got ${JSON.stringify((e as { kind?: unknown })?.kind)}`);
   }
 }
 
@@ -170,7 +170,7 @@ export function queueOps(store: () => Store, impl: QueueImpl): Omit<QueueOps, ke
     async reportBatch(i) {
       const { orgId } = at(i, 'reportBatch');
       const items = i.items.map((it, n) => {
-        if (!OUTCOMES.includes(it.outcome)) throw new StoreValueError(`items[${n}].outcome`, `must be one of ${OUTCOMES.join(', ')}`);
+        if (!BATCH_ITEM_OUTCOMES.includes(it.outcome)) throw new StoreValueError(`items[${n}].outcome`, `must be one of ${BATCH_ITEM_OUTCOMES.join(', ')}`);
         return { itemKey: gateItemKey(`items[${n}].itemKey`, it.itemKey), outcome: it.outcome, ...(it.detail !== undefined ? { detail: String(it.detail) } : {}) };
       });
       return reportBatchPath(e, orgId, gateItemKey('batchId', i.batchId), items);

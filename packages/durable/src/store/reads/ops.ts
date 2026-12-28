@@ -14,7 +14,7 @@ import type { Store } from '../port.js';
 import { describeRestriction, hasPerson, readScope } from '../restriction.js';
 import { displayMillis, type ExactTime, type TimeFamily } from '../time.js';
 import { gateId, nanoToMoney, type Money } from '../values.js';
-import { acrossSummaryOf, decodeCursor, encodeCursor, pageSize, prefixUpper, statusSet, summaryOf, type RunRow } from './rules.js';
+import { acrossSummaryOf, decodeCursor, encodeCursor, pageSize, prefixUpper, statusSet, summaryOf, type DoubtfulStep, type RunRow } from './rules.js';
 import type { RunEntry } from '../steps/types.js';
 import { recordReadsOps, type RecordReadsImpl } from './records-ops.js';
 import { metricsReadsOps } from './metrics-ops.js';
@@ -114,6 +114,10 @@ export interface ReadsImpl extends RecordReadsImpl {
   metrics(v: ReadView): Promise<MetricsRow[]>;
   /** The executor's rows (`exec_status` IN running, ending, parked), of one organization or of all; the store's clock with them. */
   pending(orgId: string | undefined): Promise<{ readonly now: ExactTime; readonly rows: PendingRow[] }>;
+  /** The workflow steps in doubt of every run that did not complete (tool-calls/doubt.ts), or of one run, oldest claim first. */
+  stepsInDoubt(orgId: string, runId?: string): Promise<DoubtfulStep[]>;
+  /** How many of a run's waits are for a step's outcome (rules.ts `OUTCOME_WAIT`), answered already or not: none of them is an approval. */
+  outcomeWaits(orgId: string, runId: string): Promise<number>;
   /** The executor records of the organization (undefined: of every organization), `released` included, `(org_id, run_id)` order. */
   executions(orgId: string | undefined): Promise<ExecRow[]>;
   /** The consumers of every topic, `(topic, consumer)` order, each with its counts for `orgId`, capped at `cap + 1`; the global figures when `root`. */

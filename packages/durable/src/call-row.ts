@@ -86,9 +86,10 @@ export function recordOfRow(row: CallRow | undefined): ToolJournalRecord | undef
     case 'suspended':
       return { status: 'suspended', output: row.result, ...(attempts !== undefined ? { attempts } : {}), ...(declared ? { declaredNotDone: declared } : {}), ...common } as ToolJournalRecord;
     case 'denied':
+    case 'skipped':
     case 'reflected':
     case 'refused':
-      return { status: row.state, output: row.result, ...(row.argsHash !== null && row.state !== 'denied' ? { argsHash: row.argsHash } : {}), ...common, ...lists } as ToolJournalRecord;
+      return { status: row.state, output: row.result, ...(row.argsHash !== null && row.state !== 'denied' && row.state !== 'skipped' ? { argsHash: row.argsHash } : {}), ...common, ...lists } as ToolJournalRecord;
   }
 }
 
@@ -122,7 +123,7 @@ export async function readCallRow(s: StoreScope, runId: string, toolCallId: stri
 }
 
 /** A row's states that answer its call for good: nothing this run does later writes over them. */
-const SETTLED_FOR_GOOD: ReadonlySet<string> = new Set(['succeeded', 'denied', 'reflected', 'refused']);
+const SETTLED_FOR_GOOD: ReadonlySet<string> = new Set(['succeeded', 'denied', 'skipped', 'reflected', 'refused']);
 
 /**
  * A resumed run's call rows in ONE read (`listRunCalls`), loaded beside the replay snapshot (only when there is one: a

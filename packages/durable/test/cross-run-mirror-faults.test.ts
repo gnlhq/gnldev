@@ -144,15 +144,18 @@ describe('a failing pointer write', () => {
     expect(journal.mirrorAttempts, 'the write was never attempted — this test proves nothing').toBe(1);
     expect(await leftBehind(journal, 'r1'), 'the failed write left a row behind — a claim nobody can release').toEqual({ calls: 0, windows: 0 });
 
-    // The next time anything replays this run, the call is pointed and recorded.
-    await runDurable({ runId: 'r1', journal, model: model('call-1'), tools: { charge }, guard, prompt: 'go' } as never);
+    // The next time anything replays this run, the call is pointed and recorded. The FIRST call completed the run (the model was told the
+    // tool's error), and a run that ended reads its own ending: so the question is in what this call returned, the step is `suspended`,
+    // and `listRuns` reads `completed`, not `suspended`.
+    const second = await runDurable({ runId: 'r1', journal, model: model('call-1'), tools: { charge }, guard, prompt: 'go' } as never) as { interrupts?: Array<{ toolCallId?: string }> };
+    expect(second.interrupts?.length, 'the second call carries the question').toBe(1);
 
     const step = (await journal.readRun('r1')).find((e) => e.kind === 'tool');
     expect(step, 'the call was never recorded — the run stays invisible to the approvals inbox forever').toBeTruthy();
     expect((step?.value as { status?: string })?.status).toBe('suspended');
     const runs = await journal.listRuns();
     expect(runs.find((r) => r.runId === 'r1')?.status,
-      'a run waiting for approval still reports itself as running').toBe('suspended');
+      'a run that ended reads its own ending').toBe('completed');
   });
 
   it('does not turn a withIdempotency dedup HIT into a journal write', async () => {

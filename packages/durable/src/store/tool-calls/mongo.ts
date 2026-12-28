@@ -11,7 +11,7 @@ import { mongoFenceUpdate, mongoFirstWins, mongoLockedRead, mongoValue } from '.
 import { STORE_NOW } from '../time.js';
 import { nanoToMoney } from '../values.js';
 import { moveRunCountInMongo, recordRunChangeInMongo } from '../admission/mongo.js';
-import { deriveStatus, mongoStatusExpr } from '../admission/rules.js';
+import { deriveStatus, mongoStatusExpr, canceledRow } from '../admission/rules.js';
 import { tombstoneCheckInMongo } from '../owners/mongo.js';
 import type { KeyRing } from '../keys.js';
 import type { WindowKey } from './window-types.js';
@@ -28,7 +28,7 @@ import {
 import type { SideKey, SideOutcome } from './side-types.js';
 import { ANSWERS, callHasRun, NOT_APPROVAL_KINDS, CHAIN_CAS_ATTEMPTS, LISTED, countable, historyOver, isSeatOnly, mergedProvenance, nextAttempt, nextChain, payloadJson, payloadRead, sameAsSettled, seatFlip } from './rules.js';
 import type { CountersRead, RequestTotals, RunCounters } from './types.js';
-import type { CompClaimAnswer, CompensationRow, AnswerAnswer, AskAnswer, CallEnding, CallRow, CallState, ClaimAnswer, EndAnswer, LateReport, LoopChain, RunAnswer, RunCallRow, QuestionKind, QuestionRow, RunTaintRow, SeatState, SettleCallAnswer, ThreadTaintRow } from './types.js';
+import type { CompClaimAnswer, CompensationRow, AnswerAnswer, AskAnswer, CallEnding, CallRow, CallState, ClaimAnswer, DecideCallInput, EndAnswer, LateReport, LoopChain, RunAnswer, RunCallRow, QuestionKind, QuestionRow, RunTaintRow, SeatState, SettleCallAnswer, ThreadTaintRow } from './types.js';
 import { runIdFamilyOf, runRecordPrefix } from '../../run-id-grammar.js';
 
 type Doc = Record<string, any>;
@@ -80,7 +80,7 @@ async function runIn(tx: MongoTx, orgId: string, runId: string, mode: 'shared' |
   if (!r) return undefined;
   const outcome = r.outcome ?? null;
   const suspended = readMongoWhole(r.suspended_count)!;
-  const canceled = r.canceled_at !== null && r.canceled_at !== undefined;
+  const canceled = canceledRow(r.canceled_at, outcome);
   return {
     epoch: readMongoWhole(r.attempt_epoch)!, final: canceled || outcome === 'completed', canceled, compensated: r.compensated_at !== null && r.compensated_at !== undefined, nextOrd: readMongoWhole(r.next_ord)!, suspended, outcome, admitted: r.admitted_at !== null && r.admitted_at !== undefined, status: deriveStatus(outcome, suspended, r.admitted_at !== null && r.admitted_at !== undefined),
     owner: { ownerKind: r.owner_kind, subjectId: r.subject_id ?? null },
@@ -243,7 +243,7 @@ export function mongoToolCalls(engine: MongoEngine, keys: KeyRing): ToolCallsImp
     return { go: true, run, row };
   };
   /** A decision written over no record (the call's first write, `ord` taken) or over the row as read; its own lists. */
-  const decideIn = async (q: MongoTx, orgId: string, run: RunState, runId: string, row: CallRow | undefined, call: GatedFacts, set: { state: 'reflected' | 'denied'; result: unknown }): Promise<number> => {
+  const decideIn = async (q: MongoTx, orgId: string, run: RunState, runId: string, row: CallRow | undefined, call: GatedFacts, set: { state: DecideCallInput['state']; result: unknown }): Promise<number> => {
     const ord = row?.ord ?? run.nextOrd + 1;
     const values = { state: set.state, result: set.result, settled_at: STORE_NOW, resolved_call_ids: [call.toolCallId], resolved_by: [{ runId, toolCallId: call.toolCallId }] };
     if (!row) await mongoFirstWins(q, { table: 'tool_calls', key: { org_id: orgId, call_id: call.callId }, values: newCallDoc(runId, call, { ...values, claim_epoch: lng(0), ord: lng(ord) }) });
@@ -588,6 +588,7 @@ export function mongoToolCalls(engine: MongoEngine, keys: KeyRing): ToolCallsImp
     },
 
     async listRunCalls(orgId, runId): Promise<RunCallRow[]> {
+      if (!(await c('runs').findOne({ org_id: orgId, run_id: runId }, { projection: { _id: 1 } }))) return []; // sql-helpers.ts `whileRunIs`
       const xs = await c('tool_calls').aggregate([{ $match: { $and: [{ org_id: orgId }, { run_id: runId }] } }, { $addFields: { live: liveExpr } }]).toArray();
       return xs.map((x: Doc) => {
         const call = callOf(x);

@@ -34,6 +34,8 @@ export interface RunSummaryRead {
   readonly workKey?: string;
   /** `runs.parent_run_id`; absent when NULL. */
   readonly parentRunId?: string;
+  /** `runs.waiting_children`: how many of the runs it delegated wait, whatever its own status says; absent when none does. */
+  readonly waitingChildren?: number;
   /** `runs.created_at`, the store's clock, in display milliseconds (CHANGELOG B45). */
   readonly createdAt: number;
   /** `runs.org_id`: present only on a read across organizations (`Across`). */

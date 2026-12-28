@@ -5,6 +5,8 @@ import type { Store } from '../port.js';
 import { landing } from '../landing.js';
 import { gateId, payloadText } from '../values.js';
 import type { ExactTime } from '../time.js';
+import type { ByCall } from '../admission/types.js';
+import { gateByCall } from '../admission/ops.js';
 import type { TurnHalf } from '../messages/types.js';
 import { gateHalf, gateHashes } from '../messages/ops.js';
 import { gateFinalEvent } from '../tool-calls/ops.js';
@@ -12,7 +14,7 @@ import type { SideKey } from '../tool-calls/side-types.js';
 import type { CompleteRunAnswer, CompletionRow, EndedCallAnswer, EndedCallInput, EndingsOps, ErasedClaimAnswer, ErasedClaimInput, ErasedClaimRow, FinishEndingAnswer, OwedEnding, TakeOverEndingAnswer } from './types.js';
 
 export interface CompletePlan {
-  runId: string; attemptEpoch: number; attemptStart?: ExactTime; lockToken?: string;
+  runId: string; attemptEpoch: number; attemptStart?: ExactTime; lockToken?: string; by?: ByCall;
   thread?: { threadId: string; user?: TurnHalf; produced: TurnHalf; taintHashes?: readonly string[] };
   sides: Readonly<Record<string, readonly SideKey[]>>;
   output?: { text: string; processed: boolean };
@@ -22,7 +24,7 @@ export interface TakeOverEndingPlan { runId: string; seenEpoch: number; dead: st
 export interface EndingsImpl {
   complete(orgId: string, p: CompletePlan): Promise<CompleteRunAnswer>;
   readCompletion(orgId: string, runId: string): Promise<CompletionRow | undefined>;
-  finish(orgId: string, runId: string, holdId: string, delivered: boolean, final?: { seq: number; payload: string }): Promise<FinishEndingAnswer>;
+  finish(orgId: string, runId: string, holdId: string, delivered: boolean, final?: { seq: number; payload: string }, endedAt?: ExactTime): Promise<FinishEndingAnswer>;
   giveBack(orgId: string, runId: string, holdId: string, delivered: boolean): Promise<'given-back' | 'not-holder' | 'no-run'>;
   park(orgId: string, runId: string, holdId: string, reason: string): Promise<'parked' | 'not-holder' | 'no-run'>;
   pickOwed(orgs: readonly string[], limit: number): Promise<OwedEnding[]>;
@@ -77,7 +79,7 @@ export function endingsOps(store: () => Store, impl: EndingsImpl): EndingsOps {
       } : undefined;
       if (thread?.user && thread.user.batchKey === thread.produced.batchKey) throw new StoreValueError('thread.produced.batchKey', 'must differ from the user half\'s');
       return impl.complete(orgId, {
-        runId: gateId('runId', i.runId), attemptEpoch: whole('attemptEpoch', i.attemptEpoch, 1), ...(i.attemptStart ? { attemptStart: i.attemptStart } : {}),
+        runId: gateId('runId', i.runId), attemptEpoch: whole('attemptEpoch', i.attemptEpoch, 1), ...gateByCall(i.by), ...(i.attemptStart ? { attemptStart: i.attemptStart } : {}),
         ...(i.lockToken !== undefined ? { lockToken: gateId('lockToken', i.lockToken) } : {}), ...(thread ? { thread } : {}), sides: i.sides ?? {},
         ...(i.output !== undefined ? { output: { text: outputText(i.output.text), processed: i.output.processed === true } } : {}),
       });
@@ -88,7 +90,7 @@ export function endingsOps(store: () => Store, impl: EndingsImpl): EndingsOps {
     },
     async finishEnding(i) {
       const { orgId } = at(i, 'finishEnding', true);
-      return impl.finish(orgId, gateId('runId', i.runId), gateId('holdId', i.holdId), i.delivered === true, gateFinalEvent(i.finalEvent));
+      return impl.finish(orgId, gateId('runId', i.runId), gateId('holdId', i.holdId), i.delivered === true, gateFinalEvent(i.finalEvent), i.endedAt);
     },
     async giveBackEnding(i) {
       const { orgId } = at(i, 'giveBackEnding', true);
