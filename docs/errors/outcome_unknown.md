@@ -47,7 +47,8 @@ To have this answered without a person:
   its step, at once, with the same idempotency key, up to `maxRetries` attempts (`recover()`, if any, asked before
   each one), and only the last failure reaches the model — a body whose time limit ran out while it may still be
   running is not attempted again beside itself;
-- or, when the body knows nothing external was done, throw `ToolDidNotRunError` (from `@gnldev/durable`).
+- or, when the body knows nothing external was done, write `throw new ToolDidNotRunError(...)` (from
+  `@gnldev/durable`) in the body itself; one made elsewhere, as a module constant, does not count.
   The model gets the error and nobody is asked. Met again by a continuation while its own model step is still
   open, the call is a new attempt within `maxRetries` (`recover()`, if any, is asked first); once a later step is
   recorded, the same error answers it. Input that fails the tool's schema is also a plain failure.

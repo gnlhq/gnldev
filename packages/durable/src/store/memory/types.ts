@@ -9,7 +9,7 @@
 // (THE ORGANIZATION FROM THE BOUND PORT); a write that decides refuses a person's port.
 import type { Caller } from '../../contract/identity.js';
 import type { Scoped } from '../owners/types.js';
-import type { SidesByRun } from '../cancel/types.js';
+import type { RunHolders, SidesByRun } from '../cancel/types.js';
 import type { StepSpend } from '../steps/types.js';
 import type { RecallOptions } from '../../contract/storage.js';
 
@@ -292,6 +292,8 @@ export type RecalledMessage = MessageRead & { readonly score?: number };
 
 /** `sweepThreads` (today `retention.ts:998`): live threads idle past the horizon, purged with NO tombstone. */
 export interface SweepThreadsInput extends Scoped {
+  /** Which of these runs a living process holds (`SweepRunsInput.living`): one of a thread's, or of the runs under them, keeps the thread. */
+  readonly living?: (runs: readonly RunHolders[]) => Promise<ReadonlySet<string>>;
   readonly olderThanMs: number;
   /** The age's clock in epoch milliseconds (today `opts.now`); absent: the store's clock. */
   readonly now?: number;

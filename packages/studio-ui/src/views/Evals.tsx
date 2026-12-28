@@ -4,6 +4,11 @@ import { useTranslation } from 'react-i18next';
 import { useScorers, useDatasets, useRuns, useCapabilities, api, errMessage, type EvalDatasetResult } from '../api';
 import { Btn, Spinner, Empty, EmptyState, ErrorBox, Badge, JsonBlock, PageHeader } from '../components';
 
+/** Cases the suite could not finish: they have no score, and count as 0 in the averages. */
+const unfinished = (r: EvalDatasetResult) => r.cases.filter((c) => c !== null && c.error !== undefined);
+/** Cases a suite stopped early never ran: each counts as 0 in the averages. */
+const notRun = (r: EvalDatasetResult) => r.cases.filter((c) => c === null);
+
 export function Evals() {
   const { t } = useTranslation('evals');
   const caps = useCapabilities();
@@ -66,27 +71,42 @@ function DatasetsPanel({ datasets, scorerNames }: { datasets: { id: string; case
 }
 
 function EvalResultTable({ result }: { result: EvalDatasetResult }) {
+  const { t } = useTranslation('evals');
   const scorerKeys = Object.keys(result.aggregate);
+  const bad = unfinished(result).length;
+  const left = notRun(result).length;
   return (
-    <div className="mt-3 overflow-x-auto rounded-md border border-border">
+    <div className="mt-3">
+    {bad > 0 && <p role="alert" className="mb-2 text-xs text-destructive">{t('unfinishedNote', { count: bad, total: result.cases.length })}</p>}
+    {left > 0 && <p role="alert" className="mb-2 text-xs text-destructive">{t('notRunNote', { count: left, total: result.cases.length })}</p>}
+    <div className="overflow-x-auto rounded-md border border-border">
       <table className="w-full text-left text-xs">
         <thead className="bg-muted/50 text-muted-foreground">
           <tr><th className="px-3 py-2">case</th><th className="px-3 py-2">output</th>{scorerKeys.map((k) => <th key={k} className="px-3 py-2">{k}</th>)}</tr>
         </thead>
         <tbody>
-          {result.cases.map((c) => (
+          {result.cases.map((c, n) => (c === null ? (
+            <tr key={`not-run-${n}`} className="border-t border-border">
+              <td className="px-3 py-2 font-mono text-muted-foreground">#{n + 1}</td>
+              <td className="px-3 py-2"><Badge tone="muted">{t('caseNotRun')}</Badge></td>
+              {scorerKeys.map((k) => <td key={k} className="px-3 py-2"><ScorePill v={undefined} /></td>)}
+            </tr>
+          ) : (
             <tr key={c.caseId} className="border-t border-border">
               <td className="px-3 py-2 font-mono">{c.caseId}</td>
-              <td className="max-w-xs truncate px-3 py-2 text-muted-foreground" title={c.output}>{c.output}</td>
+              {c.error !== undefined
+                ? <td className="max-w-xs truncate px-3 py-2 text-destructive" title={c.error}><Badge tone="destructive">{t('caseUnfinished')}</Badge> {c.error}</td>
+                : <td className="max-w-xs truncate px-3 py-2 text-muted-foreground" title={c.output}>{c.output}</td>}
               {scorerKeys.map((k) => <td key={k} className="px-3 py-2"><ScorePill v={c.scores[k]?.score} /></td>)}
             </tr>
-          ))}
+          )))}
           <tr className="border-t-2 border-border bg-muted/30 font-medium">
             <td className="px-3 py-2" colSpan={2}>aggregate</td>
             {scorerKeys.map((k) => <td key={k} className="px-3 py-2"><ScorePill v={result.aggregate[k]} /></td>)}
           </tr>
         </tbody>
       </table>
+    </div>
     </div>
   );
 }

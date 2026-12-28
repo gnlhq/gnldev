@@ -31,7 +31,8 @@ export interface ResolvedAgent {
   model: unknown;
   tools?: ToolSet;
   guard?: Guard;
-  maxSteps: number;
+  /** The agent's step bound, when its config names one. */
+  maxSteps?: number;
 }
 
 /** Resolves a registered agent's model/tools/guard for a resume — same request-context shape (empty
@@ -41,12 +42,5 @@ export async function resolveAgentForResume(d: typeof Durable, agentCfg: AgentCo
   const modelSpec = await resolveDyn(agentCfg.model, rc);
   const model = await materializeModel(d, modelSpec, runId, journal);
   const tools = agentCfg.tools ? await resolveDyn(agentCfg.tools, rc) : undefined;
-  return { model, tools, guard: agentCfg.guard, maxSteps: agentCfg.maxSteps ?? 12 };
-}
-
-/** Local equivalent of the AI SDK's `stepCountIs(n)` — avoided importing the 'ai' package here on
- *  purpose (it is not a runtime dependency of @gnldev/cli; only @gnldev/durable itself needs it). The shape
- *  is exactly what @gnldev/durable's composeStopWhen expects: `(opts: { steps }) => boolean`. */
-export function stepCountIs(n: number): (opts: { steps: { length: number } }) => boolean {
-  return ({ steps }) => steps.length >= n;
+  return { model, tools, guard: agentCfg.guard, ...(agentCfg.maxSteps !== undefined ? { maxSteps: agentCfg.maxSteps } : {}) };
 }

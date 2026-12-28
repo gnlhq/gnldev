@@ -474,7 +474,9 @@ function RetentionPanel() {
           <span className="flex gap-1.5">
             <Badge tone="muted">{t('scannedBadge', { count: result.scanned })}</Badge>
             <Badge tone="destructive">{t('deletedBadge', { count: result.purged.length })}</Badge>
-            {result.keptSuspended > 0 && <Badge tone="warning">{t('keptSuspendedBadge', { count: result.keptSuspended })}</Badge>}
+            {result.keptSuspended > 0 && <span title={(result.waitingRuns ?? []).map((w) => `${w.runId}: ${w.waitsFor.join(', ')}`).join('\n')}><Badge tone="warning">{t('keptSuspendedBadge', { count: result.keptSuspended })}</Badge></span>}
+            {!!result.failedTrees?.length && <span title={result.failedTrees.map((f) => `${f.runId}: ${f.reason}`).join('\n')}><Badge tone="destructive">{t('failedTreesBadge', { count: result.failedTrees.length })}</Badge></span>}
+            {(result.keptUnfinished ?? 0) > 0 && <span title={(result.unfinishedRuns ?? []).join('\n')}><Badge tone="warning">{t('keptUnfinishedBadge', { count: result.keptUnfinished })}</Badge></span>}
             {result.keptNoTs > 0 && <Badge tone="muted">{t('keptNoTsBadge', { count: result.keptNoTs })}</Badge>}
           </span>
         )}

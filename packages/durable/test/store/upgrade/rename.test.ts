@@ -95,7 +95,7 @@ describe('the rename step (SQLite)', () => {
 
   it('refuses a 0.18 step name in only, naming its own steps', async () => {
     for (const name of ['relations', 'verify-relations']) {
-      await expect(upgradeFrom018({ store: sqliteOptions('/nowhere.db'), only: [name] })).rejects.toThrow(/is not a step of this store\. Its steps: legacy-rename, legacy-debt-notes, legacy-counters, legacy-tombstones, legacy-runs, legacy-windows, legacy-sides, legacy-executions, legacy-questions, legacy-request-totals, legacy-threads, legacy-vectors, legacy-working-memory, legacy-cache, legacy-jobs, legacy-triggers, legacy-events, legacy-metrics, legacy-organizations, legacy-budget, legacy-pricing, legacy-policy, legacy-agents, legacy-mcp-pins, legacy-idem-ledger, legacy-suggestions, legacy-staff, legacy-journal-delete, legacy-drop\./);
+      await expect(upgradeFrom018({ store: sqliteOptions('/nowhere.db'), only: [name] })).rejects.toThrow(/is not a step of this store\. Its steps: legacy-rename, format-2, legacy-debt-notes, legacy-counters, legacy-tombstones, legacy-runs, legacy-windows, legacy-sides, legacy-executions, legacy-questions, legacy-request-totals, legacy-threads, legacy-vectors, legacy-working-memory, legacy-cache, legacy-jobs, legacy-triggers, legacy-events, legacy-metrics, legacy-organizations, legacy-budget, legacy-pricing, legacy-policy, legacy-agents, legacy-mcp-pins, legacy-idem-ledger, legacy-suggestions, legacy-staff, legacy-journal-delete, legacy-drop\./);
     }
   });
 });

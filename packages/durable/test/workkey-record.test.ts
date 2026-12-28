@@ -213,7 +213,7 @@ describe('workKey and the tombstone (§10.3 — deletion stays deleted)', () => 
     });
     const sc = await scopeOf(journal, 'workkey-record.test');
     await age(sc.store, sc.at.orgId ?? '', 'wf-tomb', 3 * HOUR, ['last_activity_at', 'created_at', 'ended_at']);
-    const res = await sweepRuns(journal, { olderThanMs: HOUR });
+    const res = await sweepRuns(journal, { olderThanMs: HOUR, keepUnfinished: false }); // it has no ending of its own
     expect(res.purged).toEqual(['wf-tomb']);
     const tomb = await readTombstoneOnStore(journal, 'wf-tomb');
     expect(tomb?.workKeyHash).toBe(workKeyHash('recon-2026-09-12'));

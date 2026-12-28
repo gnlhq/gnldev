@@ -79,7 +79,8 @@ describe('a managed workflow is born through the journal it runs on', () => {
   it('a request runId of an engine-begun family is refused, nothing written under it', async () => {
     const journal = new InMemoryJournal();
     const res = await post(app(journal), { input: 'x', runId: 'agent:victim:c2' });
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(409);
+    expect((await res.json() as { code?: string }).code).toBe('run_owner_mismatch');
     expect(await rowsOf(journal, 'agent:victim:c2')).toEqual({});
   });
 

@@ -32,6 +32,7 @@ import { loadDurable, projectDirOf, registerInstalledUpgradeSteps, resolveFromPr
 import { loadSchedulerStore } from './triggers.js';
 import { identityRow } from '../protections-view.js';
 import { bold, dim, yellow } from '../ansi.js';
+import { obstaclesOf } from './upgrade.js';
 
 /**
  * How far back the incident search is willing to walk.
@@ -202,7 +203,7 @@ export const doctorCommand: Command = {
       const format = steps.filter((s) => (d.FORMAT_STEPS as readonly string[]).includes(s.name) && s.pending);
       if (!format.length && !/upgrade to 0\.18 first/i.test(refusal?.message ?? '')) throw e;
       console.log(bold('upgrade pending'));
-      for (const s of format) console.log(`  ${s.name}  ${dim(`— ${s.description}`)}`);
+      for (const s of format) for (const l of [`  ${s.name}  ${dim(`— ${s.description}`)}`, ...obstaclesOf(s).map((o) => `      would be refused, nothing changed:  ${o}`)]) console.log(l);
       if (refusal) console.log(dim(`  ${refusal.message}`));
       console.log(dim(`  ${(e as Error).message}`));
       process.exitCode = 1;
@@ -269,8 +270,11 @@ export const doctorCommand: Command = {
         for (const s of pending) {
           const after = Array.isArray(s.detail?.after) ? (s.detail.after as string[]) : [];
           console.log(`  ${s.name}  ${dim(`— ${s.description}`)}${typeof s.detail?.waits === 'string' ? dim('  (waits for every process of the earlier version to be gone)') : ''}${after.length ? dim(`  (runs after ${after.join(', ')})`) : ''}`);
+          for (const o of obstaclesOf(s)) { console.log(`      would be refused, nothing changed:  ${o}`); process.exitCode = 1; }
           // A debt no registered step answers is the one pending thing that stays pending whatever is run: say what fixes it.
           if (s.detail?.notRegistered === true) { console.log(dim(`      add where the store is built:  ${s.detail.register as string}`)); process.exitCode = 1; }
+          // What a refused 0.18 boot left on this version's own tables (MongoDB): every write pays for it, nothing reads it.
+          if (Array.isArray(s.detail?.leftIndexes)) console.log(dim(`      left by a 0.18 process on this version's tables, slows every write:  ${(s.detail.leftIndexes as string[]).join(', ')}`));
           // A configured GNL_HMAC_KEY under 32 bytes (A4): the upgrade refuses it, and after the upgrade the store does.
           if (s.detail?.shortKey === true) console.log(dim(`      generate one of 32 bytes:  ${s.detail.generate as string}`));
         }

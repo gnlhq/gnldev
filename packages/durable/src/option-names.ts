@@ -86,7 +86,7 @@ const DURABLE_OWN_NAMES = optionNames<Record<DurableOwnName, unknown>>()([
   'journal', 'runId', 'trustRecordedInput', 'origin', 'guard', 'approvals', 'memory', 'threadId', 'resourceId', 'caller',
   'channel', 'agentName', 'workKey', 'workScope', 'replay', 'lock', 'exclusiveModelStep', 'replayCacheMaxBytes', 'toolPolicy',
   'strictInput', 'conflictLedger', 'auditOnReject', 'replayDisclosure', 'questionText', 'tombstonePolicy', 'actor', 'processors', 'schemaCompat',
-  'limits', 'timeouts', 'onBlocked', 'answerer', 'approvers',
+  'limits', 'maxSteps', 'timeouts', 'onBlocked', 'answerer', 'approvers',
 ]);
 /**
  * The AI SDK's names, as this build knows them. A newer AI SDK's option close to none of these passes
@@ -111,7 +111,7 @@ const AI_SDK_NAMES = ([
 const DURABLE_ARG_NAMES = [...DURABLE_OWN_NAMES, ...AI_SDK_NAMES] as const;
 export const RESUME_NAMES = [
   ...optionNames<ResumeAgentConfig>()([
-    'model', 'tools', 'guard', 'stopWhen', 'replay', 'limits', 'replayDisclosure', 'questionText', 'channel', 'processors', 'memory', 'resourceId',
+    'model', 'tools', 'guard', 'stopWhen', 'maxSteps', 'replay', 'limits', 'replayDisclosure', 'questionText', 'channel', 'processors', 'memory', 'resourceId',
     'lock', 'timeouts', 'exclusiveModelStep', 'schemaCompat', 'toolPolicy', 'strictInput', 'conflictLedger', 'auditOnReject',
     'tombstonePolicy', 'actor',
   ]),
@@ -203,6 +203,7 @@ export function refuseDurableArgNames(where: string, args: RunDurableArgs | Stre
   refuseUnknownNames(`${where}: lock`, (args as { lock?: unknown }).lock, LOCK_NAMES);
   refuseUnknownNames(`${where}: exclusiveModelStep`, (args as { exclusiveModelStep?: unknown }).exclusiveModelStep, EXCLUSIVE_STEP_NAMES);
   refuseRunLimitNames(`${where}: limits`, (args as { limits?: RunLimits }).limits);
+  assertStepBound(where, (args as { maxSteps?: unknown }).maxSteps);
 }
 
 export function refuseNetworkRunNames(opts: RunNetworkOptions): void {
@@ -215,14 +216,14 @@ export const BUDGET_LIMIT_NAMES = optionNames<NonNullable<Parameters<typeof impo
 export const ASSERT_BUDGET_NAMES = optionNames<NonNullable<Parameters<typeof import('./budget.js').assertBudget>[1]>>()(['orgId', 'fallback', 'costCache', 'strictSuspendedCost']);
 export const COMPENSATE_RUN_NAMES = optionNames<NonNullable<Parameters<typeof import('./compensation.js').compensateRun>[1]>>()(['journal', 'tools', 'dryRun']);
 export const AGENT_TOOL_NAMES = optionNames<NonNullable<Parameters<typeof import('./agent-tool.js').createAgentTool>[0]>>()(['journal', 'model', 'tools', 'system', 'guard', 'maxSteps', 'limits', 'actor', 'channel', 'toolPolicy', 'approvals', 'parentRunId']);
-export const PURGE_RUN_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').purgeRun>[3]>>()([]);
+export const PURGE_RUN_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').purgeRun>[3]>>()(['allowUnfinished']);
 export const PURGE_THREAD_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').purgeThread>[2]>>()(['memory', 'vectors', 'allowInFlight']);
 export const PURGE_ORGANIZATION_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').purgeOrganization>[2]>>()(['erasers', 'memory']);
 export const PURGE_CROSS_RUN_CLAIMS_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').purgeCrossRunClaims>[1]>>()(['orgId', 'batchSize']);
 export const PURGE_RESOURCE_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').purgeResource>[2]>>()(['vectors', 'memory', 'outsideOrganizations']);
 export const RETENTION_SWEEPER_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').createRetentionSweeper>[1]>>()(['intervalMs', 'sweep', 'logSweep', 'onError']);
-export const SWEEP_RUNS_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').sweepRuns>[1]>>()(['olderThanMs', 'keepSuspended', 'suspendedTtlMs', 'tombstoneTtlMs', 'now']);
-export const PREVIEW_SWEEP_RUNS_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').previewSweepRuns>[1]>>()(['olderThanMs', 'keepSuspended', 'suspendedTtlMs', 'now']);
+export const SWEEP_RUNS_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').sweepRuns>[1]>>()(['olderThanMs', 'keepSuspended', 'keepUnfinished', 'suspendedTtlMs', 'tombstoneTtlMs', 'now']);
+export const PREVIEW_SWEEP_RUNS_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').previewSweepRuns>[1]>>()(['olderThanMs', 'keepSuspended', 'keepUnfinished', 'suspendedTtlMs', 'now']);
 export const SWEEP_LOG_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').sweepLog>[2]>>()(['olderThanMs', 'markerFor', 'now']);
 export const SWEEP_THREADS_NAMES = optionNames<NonNullable<Parameters<typeof import('./retention.js').sweepThreads>[1]>>()(['olderThanMs', 'now']);
 export const RUN_COST_NAMES = optionNames<NonNullable<Parameters<typeof import('./cost.js').getRunCost>[2]>>()(['modelId', 'pricing']);
@@ -302,4 +303,5 @@ export const RECOVER_OPERATOR_NAMES = optionNames<NonNullable<Parameters<EndedCa
 type ErasedClaim = typeof import('./pending-work.js').recoverErasedClaim;
 export const RECOVER_ERASED_CLAIM_NAMES = optionNames<Parameters<ErasedClaim>[1]>()(['scope', 'key']);
 export const RECOVER_ERASED_OPERATOR_NAMES = optionNames<Parameters<ErasedClaim>[2]>()(['ran']);
+export const STEPS_IN_DOUBT_NAMES = optionNames<NonNullable<Parameters<typeof import('./pending-work.js')['stepsInDoubt']>[1]>>()(['runId']);
 export const TAKE_READY_HELD_NAMES = optionNames<Parameters<typeof import('./ready-hold.js').takeReadyHeld>[3]>()(['now', 'ttlMs', 'skipKinds']);

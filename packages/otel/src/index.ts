@@ -1,7 +1,7 @@
 // @gnldev/otel — converts the journal into a real OpenTelemetry trace and sends it to a SpanExporter (or an
 // OTLP endpoint). Deterministic ids → idempotent; post-hoc from the journal → complete even after a crash,
 // consistent across replays = exactly-once / crash-proof observability (frameworks that live-instrument cannot offer this).
-import { readRunOutcome } from '@gnldev/durable';
+import { readRunOutcome, deriveRunStatus, outcomeQuestionsOf } from '@gnldev/durable';
 import {
   BasicTracerProvider,
   SimpleSpanProcessor,
@@ -10,7 +10,7 @@ import {
 } from '@opentelemetry/sdk-trace-base';
 import { trace, context, SpanKind, SpanStatusCode } from '@opentelemetry/api';
 import { getRunCost } from '@gnldev/durable';
-import type { Journal, JournalReader, ModelPricing } from '@gnldev/durable';
+import type { Journal, JournalReader, ModelPricing, RunStatus } from '@gnldev/durable';
 import { traceIdFor, spanIdFor, QueueIdGenerator, mapEntry } from './spans.js';
 import { serviceResource } from './sdk-resource.js';
 import { refuseUnknownNames } from '@gnldev/options';
@@ -71,6 +71,21 @@ async function otlpExporter(endpoint: string): Promise<SpanExporter> {
 }
 
 /**
+ * The root span's code for each status a run can have. OK means "ended well" and ERROR "ended badly": a run that has not ended,
+ * waits, or was stopped by an operator is neither, so it is UNSET (`gnl.status` names it). A cancel is an operator's action,
+ * and OTel's conventions keep ERROR for unexpected endings: paging an on-call for one trains people to ignore the signal.
+ * Exhaustive by its type: a status added to a run does not compile until it is placed here.
+ */
+const ROOT_CODE: Readonly<Record<RunStatus, SpanStatusCode>> = {
+  completed: SpanStatusCode.OK,
+  failed: SpanStatusCode.ERROR,
+  canceled: SpanStatusCode.UNSET,
+  suspended: SpanStatusCode.UNSET,
+  running: SpanStatusCode.UNSET,
+  pending: SpanStatusCode.UNSET,
+};
+
+/**
  * Exports a run from the journal as an OTEL trace: 1 root span `agent.run` + one child span per
  * model/tool entry. trace_id/span_id are deterministic (hash of runId/seq) → exporting the same run
  * twice yields the SAME trace (idempotent). Duration is derived from each entry's `ts` (created_at).
@@ -86,15 +101,12 @@ export async function exportRun(
   // produced no error-bearing entry and was therefore exported as OK with $0 of cost: the single most
   // misleading signal this exporter could send. The outcome lives on the store; a bare JournalReader with
   // no store behind it reads none and degrades to the entry-derived status rather than throwing.
-  const outcome: { status?: string; error?: string } | undefined =
-    await readRunOutcome(reader as unknown as Journal, runId);
+  const outcome = await readRunOutcome(reader as unknown as Journal, runId);
   // A run with no journal entries and no outcome did not happen — exporting it produced a root span
   // marked OK and `completed` for a runId nothing ever ran under. Refused, before any span is made.
   if (entries.length === 0 && outcome === undefined) {
     throw new Error(`@gnldev/otel: run '${runId}' has no journal entries and no outcome — there is nothing to export (a mistyped runId, another organization's journal, or a run already swept).`);
   }
-  const runFailed = outcome?.status === 'failed';
-  const runCanceled = outcome?.status === 'canceled';
   // The one free-text value that leaves this exporter — see `redact` on the options for why the
   // processor chain never touched it. Computed once so the status message and the attribute cannot
   // disagree about what was masked.
@@ -142,7 +154,6 @@ export async function exportRun(
   });
   const parentCtx = trace.setSpan(context.active(), root);
 
-  let anyError = false;
   let anySuspended = false;
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]!;
@@ -156,31 +167,20 @@ export async function exportRun(
     );
     if (m.isError) {
       span.setStatus({ code: SpanStatusCode.ERROR });
-      anyError = true;
     }
     if (m.isSuspended) anySuspended = true;
     span.end(end > start ? end : start);
   }
 
-  // A cancel is an OPERATOR ACTION, not a system fault, so it decides the run's ending outright — the
-  // outcome record is the authority on HOW a run ended, and an errored entry earlier in a run someone
-  // then chose to stop does not make the stopping a failure. The child span that errored keeps its own
-  // ERROR status, so nothing is hidden; it simply stops being the root's verdict.
-  const failed = !runCanceled && (anyError || runFailed);
-  const stillRunning = !failed && !runCanceled && outcome?.status === 'running';
-  // A run whose write-ahead has no terminal yet is UNSET, not OK: OTel's OK means "ended fine", and
-  // this run has not ended — exporting mid-flight (or after a crash) must not report a success.
-  // A canceled run is UNSET for the mirror-image reason: it ended, but not WELL enough for OK and not
-  // BADLY enough for ERROR. OTel's semantic conventions reserve ERROR for unexpected endings, and
-  // paging an on-call because an operator cancelled a run is exactly the false alarm that trains
-  // people to ignore the signal. `gnl.status` carries the fact for anyone filtering on it.
-  root.setStatus(failed
-    ? { code: SpanStatusCode.ERROR, ...(errorText ? { message: errorText } : {}) }
-    : stillRunning || runCanceled ? { code: SpanStatusCode.UNSET } : { code: SpanStatusCode.OK });
-  // Same precedence as deriveRunStatus in @gnldev/durable: canceled is terminal and wins over even
-  // suspended (a canceled run's pending approval can never be applied), then suspended is a live state.
-  root.setAttribute('gnl.status', runCanceled ? 'canceled' : anySuspended ? 'suspended' : failed ? 'failed' : stillRunning ? 'running' : 'completed');
-  if (runFailed && errorText) root.setAttribute('gnl.error', errorText);
+  // THE ROOT IS THE RUN'S OWN ENDING, by the one status rule every list reads (@gnldev/durable `deriveRunStatus`): never what
+  // one call in it did. A failed call the model answered around keeps ERROR on its own span; the run completed.
+  const status = deriveRunStatus(anySuspended, outcome);
+  root.setStatus({ code: ROOT_CODE[status], ...(status === 'failed' && errorText ? { message: errorText } : {}) });
+  root.setAttribute('gnl.status', status);
+  // A run no process executes, whose call may have done its work or not, reads `running` in every list; what it waits for is a
+  // person's answer to that, and the trace says so.
+  if (status === 'running' && (await outcomeQuestionsOf(reader as unknown as Journal, runId).catch(() => [])).length) root.setAttribute('gnl.waiting_for', 'outcome');
+  if (status === 'failed' && errorText) root.setAttribute('gnl.error', errorText);
   root.end(lastTs > firstTs ? lastTs : firstTs);
 
   // Guarantee the export via forceFlush; DO NOT call shutdown (the caller owns the exporter; on InMemory,

@@ -121,6 +121,9 @@ function finalModelText(entries: readonly JournalEntry[]): string {
 /**
  * The output a completed run RETURNED (`run_details.output`, written by its "complete" when an output processor changed
  * it, I:27), or undefined: one store read. A 0.18 store's `<runId>:output` is moved there by `gnl upgrade`.
+ * WHOEVER ANSWERS WITH A FINISHED RUN'S TEXT ASKS THIS FIRST (`gnl.run`, a followed run's `text`, a scorer's sample, A2A's
+ * `tasks/get`): the run's events and model records keep what the model wrote, with what a processor took out of it.
+ * @internal — engine plumbing shared with the GNL doors.
  */
 export async function readRunOutputOf(journal: unknown, runId: string): Promise<string | undefined> {
   const s = await scopeOf(journal, 'readRunOutput');

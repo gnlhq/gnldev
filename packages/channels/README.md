@@ -54,6 +54,10 @@ channels the bot is mentioned in (the reply is looked up there after a lost conn
   idempotency key in Slack's message metadata, so a post whose connection was cut is settled by reading
   the thread: found, it was posted; not found, it is posted now. Never twice, and not lost to a cut
   connection (a Slack that keeps failing past the job's retries leaves the job in the dead letters).
+- **A failed run says nothing in the chat; it tells you.** When the agent's run fails, its job is retried and then ends
+  in the dead letters, and nothing is posted: what to say to a person is yours. Give `workerOptions: { onError: (err,
+  jobId) => … }`: it is called for each failed attempt. Without it the last failure is logged once (`console.error`), with
+  the run's id and the error's code. The same holds for Telegram.
 - **Each person's conversation is their own.** The GNL thread is the Slack thread and the person, and
   the run is theirs (`slack:<team>:<user>`): in a thread two people share, neither run reads the other's
   messages.

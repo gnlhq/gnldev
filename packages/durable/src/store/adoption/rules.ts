@@ -73,8 +73,8 @@ export const MARK_BLOCKERS: readonly Blocker[] = [
 export const WORK_BLOCKERS: readonly Blocker[] = [
   { table: 'jobs', root: 'org_id', name: ['owner_key', 'job_id', 'status'], conds: [{ col: 'status', notIn: ['done', 'failed', 'cancelled', 'moved'] }],
     reason: 'a job that is not finished stays at the root while its run would move; finish or cancel it first' },
-  { table: 'batch_items', root: 'org_id', name: ['batch_id', 'item_key'], conds: [{ col: 'outcome', nullOrIn: ['suspended'] }],
-    reason: 'a batch item that has not ended stays at the root while its run would move; let the batch finish first' },
+  { table: 'batch_items', root: 'org_id', name: ['batch_id', 'item_key'], conds: [{ col: 'outcome', nullOrIn: ['suspended', 'in-doubt'] }],
+    reason: 'a batch item that has not ended stays at the root while its run would move; let the batch finish first (one that is suspended or in doubt waits for a person: see `gnl pending`)' },
   { table: 'run_holds', root: 'org_id', name: ['run_id'], conds: [{ col: 'kind', eq: 'lease' }],
     reason: "a job's lease would move with its run while the job stays at the root; let the worker finish first" },
   { table: 'job_type_slots', root: 'lease_org_id', name: ['kind', 'slot_no', 'lease_run_id'], conds: [],

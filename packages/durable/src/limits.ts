@@ -304,7 +304,8 @@ export interface RunLimits {
   strict?: boolean;
 }
 
-export type RunLimitKind = 'maxCostUsd' | 'maxTokens' | 'maxToolCalls';
+/** `maxSteps` is the step bound (an agent's `maxSteps`, `runDurable({ maxSteps })`, or the default), not a field of `RunLimits`. */
+export type RunLimitKind = 'maxCostUsd' | 'maxTokens' | 'maxToolCalls' | 'maxSteps';
 
 /**
  * The per-run cost/quota cap was exceeded. At the moment it's thrown, the journal is ALWAYS consistent

@@ -117,8 +117,9 @@ export function continueDecision(run: { outcome: string | null; attemptEpoch: nu
   return 'enter';
 }
 
-export const canceledText = 'the fire\'s run was canceled; the calendar goes on';
-export const runDeletedText = 'the fire\'s run was deleted (run_deleted); the calendar goes on';
+/** What a commit writes on `last_error` for a fire whose run was canceled or deleted: a one-shot has no calendar to go on. */
+export const canceledText = (oneShot: boolean) => `the fire's run was canceled${oneShot ? '' : '; the calendar goes on'}`;
+export const runDeletedText = (oneShot: boolean) => `the fire's run was deleted (run_deleted)${oneShot ? ' before its ending was recorded on the trigger: whether it did its work is not known' : '; the calendar goes on'}`;
 export const givenUpText = (maxAttempts: number, attempts: number) =>
   `the fire was given up after more than ${maxAttempts} entries (its process stopped during the fire); ${attempts} of them were failed attempts`;
 
@@ -126,7 +127,7 @@ export const givenUpText = (maxAttempts: number, attempts: number) =>
 export function triggerInfoOf(r: TriggerRow): TriggerInfo {
   const d = r.definition;
   const value = d.kind === 'at' ? d.atMs! : d.kind === 'every' ? d.everyMs! : d.cronExpr!;
-  const failed = r.status === 'failed' && r.lastError !== null;
+  const says = (r.status === 'failed' || r.status === 'canceled') && r.lastError !== null;
   return {
     id: ownedTriggerId(r.orgId, r.ownerKey, r.triggerId), name: d.workflowName, kind: d.kind, value, input: d.input,
     nextRunAt: r.nextRunAtMs, attempts: r.attempts, maxAttempts: d.maxAttempts, fireCount: r.fireCount,
@@ -134,7 +135,7 @@ export function triggerInfoOf(r: TriggerRow): TriggerInfo {
     ...(d.tz !== undefined ? { tz: d.tz } : {}),
     ...(r.ownerKey !== '' ? { resourceId: r.ownerKey } : {}),
     ...(r.orgId !== '' ? { orgId: r.orgId } : {}),
-    ...(failed ? { lastError: r.lastError!, ...(r.lastErrorAtMs !== null ? { lastErrorAt: r.lastErrorAtMs } : {}) } : {}),
+    ...(says ? { lastError: r.lastError!, ...(r.lastErrorAtMs !== null ? { lastErrorAt: r.lastErrorAtMs } : {}) } : {}),
     ...(r.deferrals > 0 ? { deferrals: r.deferrals, ...(r.lastDeferralAtMs !== null ? { lastDeferralAt: r.lastDeferralAtMs } : {}) } : {}),
   };
 }

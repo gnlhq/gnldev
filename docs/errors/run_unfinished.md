@@ -4,10 +4,15 @@
 
 ## What happened
 
-The model's stream ended without saying it finished, and nothing on this side stopped it — no cancel, no
-release by a draining process, no timeout. The engine reads an ending from what the provider sent, so a
-stream that simply stops is not taken as an answer. The run is recorded `failed` with this code, and the
-text that streamed before the cut is in its event log.
+The model's answer did not finish. Either it ended with `finishReason: 'error'` and no error of its own, or
+its stream (or a whole answer, asked for without a stream) ended without saying it finished, and nothing on
+this side stopped it — no cancel, no release by a draining process, no timeout. The engine reads an ending
+from what the provider sent, so a stream that simply stops is not taken as an answer. The run is recorded
+`failed` with this code, and the text that streamed before the cut is in its event log.
+
+The run's record can carry it without a model's cut: two calls worked on the run from two processes, the one that was
+ahead failed while the other was still there, and the other left last. The run is recorded `failed` with this code, and
+the error itself went to the caller of the call that failed.
 
 What usually produces it is a stream cut between the model and the run: a provider or proxy that closed
 the connection mid-answer, a socket reset, or a custom launch that returned early. The AI SDK does not

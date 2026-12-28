@@ -195,7 +195,7 @@ system prompt, `withTool` offers a fake tool, `withoutTool` takes one away, or w
 `{ apply }`. Every subset of components is a form of the agent, run on the scenarios `trials` times
 (expectations a program checks, no judge). `best` is the cheapest form whose pass rate reaches
 `target` (default: the best pass rate measured) — absent when no form passed a single scenario run, so
-the cheapest of forms that all fail is never named best; `shares` is each component's part of the pass rate.
+the cheapest of forms that all fail is never named best, and never a form with runs that did not finish (`errored`): it was not measured in full; `shares` is each component's part of the pass rate.
 It picks nothing for you and deploys nothing: write the chosen components into the agent's code.
 
 Options: `model`, `scenarios`, `components` (at most 12), `baseSystem` (the system prompt every form
@@ -479,6 +479,8 @@ host's code defines (`scenarios`, or `DEFAULT_SUITE`), which New agent tries its
 In code: `scenarioOfRun({ journal, runId, agent, title, by, expect, overrides?, answers?, system? })` copies
 a turn (writes nothing), `saveScenario`, `listScenarios`, `findScenario`, `deleteScenario`, `updateScenario` keep them, and
 `runScenarios({ scenarios, model, system?, tools?, trials? })` plays them.
+A play that did not finish is counted in `errored`, with the first one's `error`; its scenario is not in `allPassed`,
+however the other plays went.
 
 **Change and try** is the capsule of the turn: its recorded system prompt to edit,
 the agent's tools to keep, take away, describe otherwise or add (a new one with its JSON Schema), the

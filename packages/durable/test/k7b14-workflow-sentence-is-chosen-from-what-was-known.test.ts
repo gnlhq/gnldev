@@ -8,7 +8,9 @@
 //      still refused there).
 // B88 / B91 V5: an object that is not the engine's workflow — with or without its own `runResumable` — gets B82's
 //      sentence, asserted positively ("receives the new input and decides itself what to do with it").
-// B89: a run the engine knows is canceled gets "the run was canceled; no step runs for the new input".
+// B89: a run already canceled is refused (`RunCanceledError`), whatever the input: the refusal says it was canceled and no
+//      step runs, so nothing is warned about the input beside it. A cancel of a run that had FAILED changes nothing: the
+//      next call is an ordinary new attempt with the ordinary B75 sentence about its other input.
 // B91 V9: the "already compared" mark never reaches a child workflow started from a step with the step's context.
 // Behaviour of every call is pinned to the base (2cf7b992), MEASURED in `.impl/t-k7b14-base.log` (impl-018/t-k7b).
 import { describe, it, expect, afterEach, beforeEach, afterAll } from 'vitest';
@@ -23,7 +25,7 @@ import { SqliteStorage } from '../src/sqlite-storage.js';
 import { createGnl } from '../src/registry.js';
 import { captureWarnings, type Captured } from './k7b2/warnings.js';
 import { expectNotFinishedSentence } from './k7b12/sentence.js';
-import { expectPlainSentence, expectCanceledSentence } from './k7b14/sentences.js';
+import { expectPlainSentence } from './k7b14/sentences.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 let w: Captured;
@@ -42,26 +44,26 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const settle = (p: Promise<any>) => p.then((r: any) => (r && typeof r === 'object' ? { status: r.status ?? (r.suspended ? 'suspended' : r.canceled ? 'canceled' : r.paused ? 'paused' : 'completed'), output: r.output } : { status: 'completed', output: r }), (e: any) => ({ status: 'error', error: e?.name }));
 const say = (tag: string, v: unknown) => process.stdout.write(`K7B14 ${tag} ${JSON.stringify(v)}\n`);
 
-/** Base behaviour (MEASURED on 2cf7b992, `.impl/t-k7b14-base.log`); `undefined` = not pinned. */
+/** Base behaviour (MEASURED on 2cf7b992, `.impl/t-k7b14-base.log`), except C1 and PROC (0.20: the overlapping second call is refused as busy and runs no step); `undefined` = not pinned. C3's `r2` is newer: a canceled run called again is refused, and a cancel of a run that had ended changes nothing. */
 // Identical on in-memory and SQLite (one entry per key; the measuring script asserted that).
 const BASE: Record<string, unknown> = {
-  "C1 gnl.runWorkflow": {"a": {"status": "completed", "output": {"mailed": 1}}, "b": {"status": "completed", "output": {"mailed": 1}}, "seen": [{"charge": 1}, {"charge": 2}, {"mail": 1}]},
-  "C1 wf.runResumable": {"a": {"status": "completed", "output": {"mailed": 1}}, "b": {"status": "completed", "output": {"mailed": 1}}, "seen": [{"charge": 1}, {"charge": 2}, {"mail": 1}]},
+  "C1 gnl.runWorkflow": {"a": {"status": "completed", "output": {"mailed": 1}}, "b": {"status": "error", "error": "RunBusyError"}, "seen": [{"charge": 1}, {"mail": 1}]},
+  "C1 wf.runResumable": {"a": {"status": "completed", "output": {"mailed": 1}}, "b": {"status": "error", "error": "RunBusyError"}, "seen": [{"charge": 1}, {"mail": 1}]},
   "C2 critical": {"r1": {"status": "suspended"}, "r2": {"status": "completed", "output": {"charged": 500}}, "r3": {"status": "error", "error": "RunInputMismatchError"}},
   "C2 workKey": {"r1": {"status": "suspended"}, "r2": {"status": "completed", "output": {"charged": 500}}, "r3": {"status": "error", "error": "RunInputMismatchError"}},
-  "C3 gnl.runWorkflow canceled at a gate after a recorded step": {"r1": {"status": "suspended"}, "r2": {"status": "canceled"}, "seen": [{"s1": 1}]},
-  "C3 gnl.runWorkflow canceled at a gate that is the first step": {"r1": {"status": "suspended"}, "r2": {"status": "canceled"}, "seen": []},
-  "C3 gnl.runWorkflow failed in its second step, then canceled": {"r1": {"status": "error", "error": "Error"}, "r2": {"status": "canceled"}, "seen": [{"s1": 1}, {"s2": 1}]},
-  "C3 wf.runResumable canceled at a gate after a recorded step": {"r1": {"status": "suspended"}, "r2": {"status": "canceled"}, "seen": [{"s1": 1}]},
-  "C3 wf.runResumable canceled at a gate that is the first step": {"r1": {"status": "suspended"}, "r2": {"status": "canceled"}, "seen": []},
-  "C3 wf.runResumable failed in its second step, then canceled": {"r1": {"status": "error", "error": "Error"}, "r2": {"status": "canceled"}, "seen": [{"s1": 1}, {"s2": 1}]},
+  "C3 gnl.runWorkflow canceled at a gate after a recorded step": {"r1": {"status": "suspended"}, "r2": {"status": "error", "error": "RunCanceledError"}, "seen": [{"s1": 1}]},
+  "C3 gnl.runWorkflow canceled at a gate that is the first step": {"r1": {"status": "suspended"}, "r2": {"status": "error", "error": "RunCanceledError"}, "seen": []},
+  "C3 gnl.runWorkflow failed in its second step, then canceled": {"r1": {"status": "error", "error": "Error"}, "r2": {"status": "error", "error": "Error"}, "seen": [{"s1": 1}, {"s2": 1}, {"s2": 1}]},
+  "C3 wf.runResumable canceled at a gate after a recorded step": {"r1": {"status": "suspended"}, "r2": {"status": "error", "error": "RunCanceledError"}, "seen": [{"s1": 1}]},
+  "C3 wf.runResumable canceled at a gate that is the first step": {"r1": {"status": "suspended"}, "r2": {"status": "error", "error": "RunCanceledError"}, "seen": []},
+  "C3 wf.runResumable failed in its second step, then canceled": {"r1": {"status": "error", "error": "Error"}, "r2": {"status": "error", "error": "Error"}, "seen": [{"s1": 1}, {"s2": 1}, {"s2": 1}]},
   "C4 gnl.runWorkflow": {"r1": {"status": "completed", "output": {"charged": 1}}, "r2": {"status": "completed", "output": {"charged": 1}}, "seen": [{"charge": 1}, {"validate": 2}]},
   "C4 wf.runResumable": {"r1": {"status": "completed", "output": {"charged": 1}}, "r2": {"status": "completed", "output": {"charged": 1}}, "seen": [{"charge": 1}, {"validate": 2}]},
   "C5 a plain { build, run }": {"r1": {"status": "completed", "output": {"got": {"v": 1}}}, "r2": {"status": "completed", "output": {"got": {"v": 2}}}, "seen": [{"v": 1}, {"v": 2}]},
   "C5 its own runResumable, no engine step records": {"r1": {"status": "completed", "output": {"got": {"v": 1}}}, "r2": {"status": "completed", "output": {"got": {"v": 2}}}, "seen": [{"v": 1}, {"v": 2}]},
   "C5 the countingWorkflow shape (replays its one step from the journal)": {"r1": {"status": "completed", "output": {"done": true, "input": {"v": 1}}}, "r2": {"status": "completed", "output": {"done": true, "input": {"v": 1}}}, "seen": [{"v": 1}]},
-  "PROC registry": {"r1": {"mailed": 1}, "r2": {"mailed": 1}, "seen": [{"charge": 1}, {"charge": 2}, {"mail": 1}]},
-  "PROC standalone": {"r1": {"mailed": 1}, "r2": {"mailed": 1}, "seen": [{"charge": 1}, {"charge": 2}, {"mail": 1}]},
+  "PROC registry": {"r1": {"mailed": 1}, "r2": "ERR RunBusyError", "seen": [{"charge": 1}, {"mail": 1}]},
+  "PROC standalone": {"r1": {"mailed": 1}, "r2": "ERR RunBusyError", "seen": [{"charge": 1}, {"mail": 1}]},
   "V9 gnl.runWorkflow": {"r": {"status": "completed", "output": {"status": "completed", "output": {"c": 1}}}, "seen": [{"child": 1}]},
   "V9 wf.runResumable": {"r": {"status": "completed", "output": {"status": "completed", "output": {"c": 1}}}, "seen": [{"child": 1}]},
 };
@@ -70,7 +72,7 @@ const pin = (key: string, got: unknown) => { if (key in BASE) expect(got, `UNCHA
 // ── B86 ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 describe.each(STORES)('K-7b B86: the sentence is chosen from a read made BEFORE the call — %s', (store, make) => {
   for (const door of DOORS) {
-    it(`${door}: two calls overlapping, other input — the second is never told "returns its recorded output"`, async () => {
+    it(`${door}: two calls overlapping, other input — the second is refused as busy, never told "returns its recorded output"`, async () => {
       const j = make(); const id = `k7b14-c1-${unique()}`; const seen: unknown[] = [];
       const wf = workflow<any>()
         .then(step('charge', async (i: any) => { seen.push({ charge: i.v }); await sleep(i.delay); return { charged: i.v }; }))
@@ -86,8 +88,9 @@ describe.each(STORES)('K-7b B86: the sentence is chosen from a read made BEFORE 
       const said = w.about(id); w.restore();
       say('C1', { store, door, a, b, seen });
       pin(`C1 ${door}`, { a, b, seen });
-      expect(said.length, 'the overlapping call with other input is warned once').toBe(1);
-      expectNotFinishedSentence(said[0]!, id);
+      // 0.20: the overlapping call is refused as busy before its input is looked at; it runs nothing, so no sentence about the input
+      expect(b).toEqual({ status: 'error', error: 'RunBusyError' });
+      expect(said.some((x) => /\breturns its recorded output\b/i.test(x)), 'never told "returns its recorded output"').toBe(false);
     });
 
     it(`${door}: a finished run whose definition gained a first step, other input — not "returns its recorded output"`, async () => {
@@ -130,7 +133,7 @@ function proc(env: Record<string, string>): Promise<{ output?: unknown; warnings
 }
 describe('K-7b B86: two PROCESSES on one SQLite file overlap on one runId with other input', () => {
   for (const door of ['registry', 'standalone'] as const) {
-    it(`${door}: the second process is never told "returns its recorded output"`, async () => {
+    it(`${door}: the second process is refused as busy, never told "returns its recorded output"`, async () => {
       const dir = mkdtempSync(join(tmpdir(), 'k7b14-proc-')); dirs.push(dir);
       const id = `k7b14-p-${door}`; const SEEN = join(dir, 'seen.jsonl');
       const env = { FILE: join(dir, 'w.db'), SEEN, RUN_ID: id, DOOR: door };
@@ -142,8 +145,8 @@ describe('K-7b B86: two PROCESSES on one SQLite file overlap on one runId with o
       say('PROC', { door, r1: r1.output, r2: r2.output, seen, w1: r1.warnings?.length, w2: r2.warnings });
       pin(`PROC ${door}`, { r1: r1.output, r2: r2.output, seen });
       expect(r1.warnings, `the first process is not warned (${r1.raw})`).toEqual([]);
-      expect(r2.warnings?.length, `the second process is warned once (${r2.raw})`).toBe(1);
-      expectNotFinishedSentence(r2.warnings![0]!, id);
+      expect(r2.output, `the second process is refused as busy (${r2.raw})`).toBe('ERR RunBusyError');
+      expect((r2.warnings ?? []).some((x) => /\breturns its recorded output\b/i.test(x)), 'never told "returns its recorded output"').toBe(false);
     }, 60_000);
   }
 });
@@ -194,29 +197,45 @@ describe.each(STORES)("K-7b B88 / V5: a workflow that is not the engine's gets B
 });
 
 // ── B89 ────────────────────────────────────────────────────────────────────────────────────────────────────────────
-describe.each(STORES)('K-7b B89: a canceled run called again with other input — %s', (store, make) => {
-  const SHAPES: Array<[string, (seen: unknown[]) => any, any]> = [
-    ['failed in its second step, then canceled', (seen) => workflow<any>().then(step('s1', async (i: any) => { seen.push({ s1: i.v }); return i; })).then(step('s2', async (i: any) => { seen.push({ s2: i.v }); if (i.fail) throw new Error('boom'); return i; })), { v: 1, fail: true }],
+describe.each(STORES)('K-7b B89: a run a cancel was asked for, called again with other input — %s', (store, make) => {
+  const FAILED: [string, (seen: unknown[]) => any, any] =
+    ['failed in its second step, then canceled', (seen) => workflow<any>().then(step('s1', async (i: any) => { seen.push({ s1: i.v }); return i; })).then(step('s2', async (i: any) => { seen.push({ s2: i.v }); if (i.fail) throw new Error('boom'); return i; })), { v: 1, fail: true }];
+  const AT_A_GATE: Array<[string, (seen: unknown[]) => any, any]> = [
     ['canceled at a gate after a recorded step', (seen) => workflow<any>().then(step('s1', async (i: any) => { seen.push({ s1: i.v }); return i; })).then(waitForResume('gate')), { v: 1 }],
     ['canceled at a gate that is the first step', (seen) => workflow<any>().then(waitForResume('gate')).then(step('s2', async (i: any) => { seen.push({ s2: i?.v }); return i; })), { v: 1 }],
   ];
-  for (const door of DOORS) for (const [label, build, first] of SHAPES) {
-    it(`${door}: ${label} — "the run was canceled; no step runs for the new input"`, async () => {
-      const j = make(); const id = `k7b14-cancel-${unique()}`; const seen: unknown[] = [];
-      const wf = build(seen); const gnl = createGnl({ journal: j, workflows: { wf } as never });
-      const call = (input: any) => (door === 'gnl.runWorkflow' ? gnl.runWorkflow('wf', input, { runId: id } as never) : wf.runResumable(input, { runId: id, journal: j }));
-      const r1 = await settle(call(first));
-      await cancelWorkflowRun(j, id, 'operator');
-      const before = seen.length;
-      const r2 = await settle(call({ v: 2 }));
-      const said = w.about(id); w.restore();
-      say('C3', { store, door, label, r1, r2, seen });
-      pin(`C3 ${door} ${label}`, { r1, r2, seen });
-      expect(r2.status, 'UNCHANGED: canceled').toBe('canceled');
-      expect(seen.length, 'no step ran for the new input').toBe(before);
+  /** Runs it once, cancels it, calls it again with other input. */
+  const again = async (door: (typeof DOORS)[number], [label, build, first]: typeof FAILED) => {
+    const j = make(); const id = `k7b14-cancel-${unique()}`; const seen: unknown[] = [];
+    const wf = build(seen); const gnl = createGnl({ journal: j, workflows: { wf } as never });
+    const call = (input: any) => (door === 'gnl.runWorkflow' ? gnl.runWorkflow('wf', input, { runId: id } as never) : wf.runResumable(input, { runId: id, journal: j }));
+    const r1 = await settle(call(first));
+    await cancelWorkflowRun(j, id, 'operator');
+    const before = seen.length;
+    const r2 = await settle(call({ v: 2 }));
+    const said = w.about(id); w.restore();
+    say('C3', { store, door, label, r1, r2, seen });
+    pin(`C3 ${door} ${label}`, { r1, r2, seen });
+    return { r2, said, id, ran: seen.slice(before) };
+  };
+  for (const door of DOORS) {
+    it(`${door}: ${FAILED[0]} — the cancel changed nothing: a new attempt goes on from the failed step, warned once with the ordinary sentence`, async () => {
+      const { r2, said, id, ran } = await again(door, FAILED);
+      expect(r2.status, 'the new attempt failed as the first did, on the recorded output of s1').toBe('error');
+      expect(r2.error, 'not a canceled run').not.toBe('RunCanceledError');
+      expect(ran, 'only the step that had not completed ran, on the recorded output of the one before it').toEqual([{ s2: 1 }]);
       expect(said.length).toBe(1);
-      expectCanceledSentence(said[0]!, id);
+      expectNotFinishedSentence(said[0]!, id);
+      expect(said[0], 'nothing says the run was canceled').not.toMatch(/\bwas canceled\b/i);
     });
+    for (const shape of AT_A_GATE) {
+      it(`${door}: ${shape[0]} — refused as canceled, no step runs, no word about the input`, async () => {
+        const { r2, said, ran } = await again(door, shape);
+        expect(r2, 'refused: the run was canceled').toEqual({ status: 'error', error: 'RunCanceledError' });
+        expect(ran, 'no step ran for the new input').toEqual([]);
+        expect(said, 'the refusal is the answer: no warning about the input beside it').toEqual([]);
+      });
+    }
   }
 });
 

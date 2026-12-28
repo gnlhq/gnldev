@@ -3,30 +3,11 @@
 // come, or erased while waiting, the `suspended` count goes back to 0 and never below (db16/b18 43fb42ce: "a workflow's
 // suspension is counted in suspended_count while its wait is waiting, added and taken off in the transactions that
 // write and leave the wait"). In memory, SQLite, and every real server configured.
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { workflow, step, sleep, waitForResume, cancelWorkflowRun, getWorkflowRunStatus } from '../src/index.js';
-import { InMemoryStorage, eraseSubject, type Storage } from '../../durable/src/index.js';
-import { SqliteStorage } from '../../durable/src/sqlite-storage.js';
-import { PostgresStorage } from '../../durable/src/postgres-storage.js';
+import { eraseSubject, type Storage } from '../../durable/src/index.js';
 import { toJournal } from '../../durable/src/storage.js';
-import { mysqlStores, mongoStores, freshPostgresDatabase } from '../../durable/test/real-backends.js';
-
-const ends: Array<() => Promise<unknown>> = [];
-afterAll(async () => { for (const e of ends.reverse()) await e(); });
-
-const STORES: Array<[string, () => Promise<Storage>]> = [
-  ['in-memory', async () => new InMemoryStorage()],
-  ['sqlite', async () => new SqliteStorage(':memory:')],
-];
-const PG_URL = process.env.GNL_PG_URL;
-if (PG_URL) {
-  STORES.push(['postgres (real)', async () => {
-    const s = new PostgresStorage({ connectionString: await freshPostgresDatabase(PG_URL) });
-    ends.push(() => s.close());
-    return s;
-  }]);
-}
-for (const [name, make] of [...mysqlStores(' (real)'), ...mongoStores(' (real)')]) STORES.push([name.toLowerCase(), async () => { const s = await make(); ends.push(() => s.close()); return s; }]);
+import { STORES } from '../../durable/test/cancel-test-stores.js';
 
 type Counts = Record<string, number>;
 async function counts(storage: Storage): Promise<Counts> {
@@ -83,8 +64,8 @@ describe.each(STORES)('a waiting workflow run reads suspended — %s', (_name, m
     expect(await counts(storage)).toEqual({ canceled: 1 });
     await cancelWorkflowRun(journal as never, 'w3', { reason: 'again' });
     expect(await counts(storage)).toEqual({ canceled: 1 });
-    // Resuming a canceled run does not take the count below 0 either.
-    expect((await wf.runResumable('x', ann('w3', journal), { resume: { approval: 1 } })).status).toBe('canceled');
+    // Resuming a canceled run is refused, and does not take the count below 0 either.
+    await expect(wf.runResumable('x', ann('w3', journal), { resume: { approval: 1 } })).rejects.toMatchObject({ name: 'RunCanceledError', code: 'run_canceled', runId: 'w3' });
     expect(await counts(storage)).toEqual({ canceled: 1 });
   });
 

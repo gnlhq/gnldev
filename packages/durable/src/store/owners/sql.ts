@@ -233,6 +233,67 @@ export async function writeTombstoneIn(tx: SqlTx, keys: KeyRing, orgId: string, 
   return out;
 }
 
+/** `list`, `size` at a time. */
+const chunks = <T>(list: readonly T[], size: number): T[][] => Array.from({ length: Math.ceil(list.length / size) }, (_, n) => list.slice(n * size, (n + 1) * size));
+
+/** THE TOMBSTONES of a removed tree, one kind, one lifetime (`writeTombstoneIn` for many): new rows a page at a time; an id that bears one already is written by itself, by its rule. */
+export async function writeTombstonesIn(tx: SqlTx, keys: KeyRing, orgId: string, list: readonly TombstoneWrite[]): Promise<void> {
+  const d = tx.dialect;
+  const t = d.table('run_tombstones');
+  for (const some of chunks(list, 200)) {
+    const of = new Map(some.flatMap((w) => runDigestsOf(keys, orgId, w.runId).map((g) => [g.toString('hex'), { w, g }] as const)));
+    for (const hex of of.keys()) tx.locks.note('run_tombstones', [orgId, hex], 'exclusive');
+    const all = inList(d, [...of.values()].map((x) => x.g), 2);
+    const there = new Set((await tx.query(`SELECT run_digest FROM ${t} WHERE org_id = $1 AND run_digest IN (${all.text})`, [orgId, ...all.params])).rows.map((x) => of.get(d.readBytes(x.run_digest)!.toString('hex'))!.w));
+    for (const w of there) await writeTombstoneIn(tx, keys, orgId, w);
+    const fresh = some.filter((w) => !there.has(w));
+    if (!fresh.length) continue;
+    const params: unknown[] = [orgId];
+    const p = (v: unknown) => { params.push(v); return `$${params.length}`; };
+    const rows = fresh.map((w) => {
+      const k = keys.digest(RUN_DIGEST_TAG, orgId, w.runId);
+      const hash = w.kind === 'swept' && w.workKeyHash !== undefined ? digestBytes('workKeyHash', w.workKeyHash) : null;
+      const at = w.atMs === undefined ? d.storeNow : atMs(d, String(Math.trunc(w.atMs)));
+      return `($1, ${p(d.bindBytes(k.digest))}, ${p(w.kind)}, 'hmac-sha256', ${p(k.keyId)}, ${at}, ${w.ttlMs === undefined ? 'NULL' : d.plusMs(at, String(w.ttlMs))}, ${p(w.kind === 'swept' ? w.workScope ?? null : null)}, ${p(hash ? d.bindBytes(hash) : null)})`;
+    });
+    await tx.query(`INSERT INTO ${t} (org_id, run_digest, ${d.id('kind')}, digest_alg, key_id, ${d.id('at')}, expires_at, work_scope, work_key_hash) VALUES ${rows.join(', ')}`, params);
+  }
+}
+
+/** The fences a removal in batches held its ids by (`erased`, no expiry), turned into the tombstones it owes, now that nothing of the runs is left. */
+export async function closeTombstonesIn(tx: SqlTx, keys: KeyRing, orgId: string, list: readonly TombstoneWrite[]): Promise<void> {
+  const d = tx.dialect;
+  const plain = list.filter((w) => w.workKeyHash === undefined && w.workScope === undefined);
+  for (const some of [...chunks(plain, 200), ...list.filter((w) => !plain.includes(w)).map((w) => [w])]) {
+    const w = some[0]!;
+    const at = w.kind === 'erased' ? d.id('at') : w.atMs === undefined ? d.storeNow : atMs(d, String(Math.trunc(w.atMs)));
+    const hash = w.workKeyHash === undefined ? null : digestBytes('workKeyHash', w.workKeyHash);
+    const all = inList(d, some.flatMap((x) => runDigestsOf(keys, orgId, x.runId)), 5);
+    await tx.query(`UPDATE ${d.table('run_tombstones')} SET expires_at = ${w.ttlMs === undefined ? 'NULL' : d.plusMs(at, String(w.ttlMs))}, ${d.id('at')} = ${at}, ${d.id('kind')} = $1, work_scope = $2, work_key_hash = $3 `
+      + `WHERE org_id = $4 AND run_digest IN (${all.text}) AND ${d.id('kind')} = 'erased'`, [w.kind, w.workScope ?? null, hash ? d.bindBytes(hash) : null, orgId, ...all.params]);
+  }
+}
+
+/** The same fences deleted: a thread's retention leaves no tombstone. */
+export async function dropTombstonesIn(tx: SqlTx, keys: KeyRing, orgId: string, ids: readonly string[]): Promise<void> {
+  for (const some of chunks(ids, 200)) {
+    const all = inList(tx.dialect, some.flatMap((id) => runDigestsOf(keys, orgId, id)), 2);
+    await tx.query(`DELETE FROM ${tx.dialect.table('run_tombstones')} WHERE org_id = $1 AND run_digest IN (${all.text}) AND kind = 'erased'`, [orgId, ...all.params]);
+  }
+}
+
+/** Of `ids`, those an `erased` tombstone closes to every entry. */
+export async function fencedIn(tx: Pick<SqlEngine, 'dialect' | 'query'>, keys: KeyRing, orgId: string, ids: readonly string[]): Promise<Set<string>> {
+  const d = tx.dialect;
+  const out = new Set<string>();
+  for (const some of chunks(ids, 200)) {
+    const of = new Map(some.flatMap((id) => runDigestsOf(keys, orgId, id).map((g) => [g.toString('hex'), { id, g }] as const)));
+    const all = inList(d, [...of.values()].map((x) => x.g), 2);
+    for (const x of (await tx.query(`SELECT run_digest FROM ${d.table('run_tombstones')} WHERE org_id = $1 AND run_digest IN (${all.text}) AND ${d.id('kind')} = 'erased'`, [orgId, ...all.params])).rows) out.add(of.get(d.readBytes(x.run_digest)!.toString('hex'))!.id);
+  }
+  return out;
+}
+
 // ── extension records ────────────────────────────────────────────────────────────────────────────
 
 const recColumns = (d: SqlDialect) => ['namespace', 'record_key', 'subject_id', 'thread_id', 'run_id', 'family_root_id', d.id('value'), 'rev',

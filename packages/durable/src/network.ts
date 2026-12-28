@@ -17,7 +17,9 @@ import { toolDescriptionText } from './types.js';
 import { admitRun, UNKNOWN } from './run-identity.js';
 import type { Caller } from './identity-types.js';
 import { refuseNetworkRunNames } from './option-names.js';
-import { classifyRunError, completeRunOnStore, currentAttemptEpoch, failRunOnStore } from './outcome.js';
+import { assertNotCanceled, RunCanceledError } from './cancel.js';
+import { completeRunOnStore, currentAttemptEpoch, failRunOnStore, failsRun, leaveRunOnStore } from './outcome.js';
+import { workOn } from './process-liveness.js';
 
 /** The router's single-turn decision: either give a task to an agent OR write the final answer. */
 export type RouteDecision =
@@ -35,7 +37,7 @@ export interface NetworkTarget {
    * a run under it begins it with `child`, the network's run arguments for this step:
    * `runDurable({ ...child, journal, model, prompt: task })`. A target that runs no durable run under
    * it (a plain function) ignores both. */
-  run(task: string, nestedRunId: string, child: NetworkChildRun): Promise<{ text: string; interrupts?: Interrupt[]; status?: 'completed' | 'failed'; failed?: Array<{ tool: string; kind: string; message: string }> }>;
+  run(task: string, nestedRunId: string, child: NetworkChildRun): Promise<{ text: string; interrupts?: Interrupt[]; status?: 'completed' | 'failed'; failed?: Array<{ tool: string; kind: string; message: string }>; finishReason?: string }>;
 }
 
 /**
@@ -146,6 +148,8 @@ export interface NetworkStep {
    *  step and on steps recorded by an earlier version. */
   status?: 'completed' | 'failed';
   failed?: Array<{ tool: string; kind: string; message: string }>;
+  /** Why the sub-agent's model stopped, when it did not end its answer itself (`'length'`: the text was cut at the output limit). */
+  finishReason?: string;
 }
 
 export interface NetworkResult {
@@ -182,7 +186,7 @@ export const netKeys = {
 /** Steps-so-far digest — shared by the router prompt AND the observer's `onRouteStart` notification. */
 function summarizeHistory(history: NetworkStep[]): string {
   return history.length
-    ? history.map((h) => `[${h.i}] agent=${h.agent} task="${h.task}" → ${h.status === 'failed' ? `FAILED (${(h.failed ?? []).map((f) => `${f.tool}: ${f.message}`).join('; ')}), ` : ''}result: ${h.text}`).join('\n')
+    ? history.map((h) => `[${h.i}] agent=${h.agent} task="${h.task}" → ${h.status === 'failed' ? `FAILED (${(h.failed ?? []).map((f) => `${f.tool}: ${f.message}`).join('; ')}), ` : ''}result${h.finishReason ? ` (unfinished, finish reason '${h.finishReason}')` : ''}: ${h.text}`).join('\n')
     : '(no steps yet)';
 }
 
@@ -258,6 +262,7 @@ async function decideOnce(opts: RunNetworkOptions, history: NetworkStep[], force
   const base = routerPrompt(opts, history, force);
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) await assertNotCanceled(opts.journal, opts.runId); // the second call is new spend too
     const prompt = attempt === 0 ? base : `${base}\n\nYour previous answer was invalid (${String((lastErr as Error)?.message)}). Respond with only a single line of valid JSON.`;
     const { text } = await generateText({ model: opts.routerModel as any, prompt });
     try {
@@ -288,31 +293,45 @@ export async function runNetwork(opts: RunNetworkOptions): Promise<NetworkResult
  * A network run's ENDING, written when its loop ends (the status never lies): `completed` when the router answers (or
  * the iteration limit forces its answer), `failed` with the error when the loop throws a run failure, nothing while a
  * member waits on a person (the run stays `running`, its member reads `suspended`) or for an error that is not the
- * run's failure (a cancel, an erasure, a refused caller: their own write stands). Each ending is the store's ending
+ * run's failure (a cancel, an erasure, a refused caller: their own write stands). A RUN CANCELED WHILE IT WORKED answers
+ * `RunCanceledError`, as an agent's and a workflow's door do, whatever the loop came back with (an answer, a waiting
+ * member, a member its cascade stopped, a failure): the recorded outcome decides, read only when this call wrote no
+ * ending of its own. Each ending is the store's ending
  * transaction (`completeRun` / `failRun`: the outcome and its counts, `org_run_counts` and the daily stats, as an agent
  * run's), fenced by this entry's attempt (`attemptEpoch`, the admission's; else the run's current one, read before the
- * loop). A canceled run keeps `canceled` (the ending answers `ended`). When a concurrent re-entry moved the attempt on,
- * the ending is written at the current one: the network's frozen records, not the epoch, keep its effect once.
+ * loop). A canceled run keeps `canceled` (the ending answers `ended`). Two calls on one network run: outcome.ts says which
+ * of them ends it; a failure is written by the last one of this process to leave.
  * @internal — `runNetwork` and `gnl.runNetwork` end their run through it.
  */
-export async function endsNetworkRun(journal: Journal, runId: string, attemptEpoch: number | undefined, body: () => Promise<NetworkResult>): Promise<NetworkResult> {
-  const epoch = attemptEpoch ?? (await currentAttemptEpoch(journal, runId));
-  const end = async (write: (e: number) => Promise<string>): Promise<void> => {
-    let at = epoch ?? (await currentAttemptEpoch(journal, runId));
-    if (at === undefined) return;
-    if ((await write(at)) !== 'stale') return;
-    at = await currentAttemptEpoch(journal, runId);
-    if (at !== undefined) await write(at);
+export function endsNetworkRun(journal: Journal, runId: string, attemptEpoch: number | undefined, body: () => Promise<NetworkResult>): Promise<NetworkResult> {
+  return workOn(journal, runId, (call) => endsHeld(journal, runId, attemptEpoch, body, call));
+}
+async function endsHeld(journal: Journal, runId: string, attemptEpoch: number | undefined, body: () => Promise<NetworkResult>, call: object): Promise<NetworkResult> {
+  /** True when this call's ending is the one written. */
+  const end = async (write: (e: number) => Promise<string>, ending: 'completed' | 'failed'): Promise<boolean> => {
+    const at = attemptEpoch ?? (await currentAttemptEpoch(journal, runId));
+    return at !== undefined && (await write(at)) === ending;
   };
+  const refuseCanceled = () => refuseEndedCanceled(journal, runId);
   let result: NetworkResult;
   try {
     result = await body();
   } catch (err) {
-    if (classifyRunError(err) === 'failure') await end((e) => failRunOnStore(journal, runId, e, err));
+    if (err instanceof RunCanceledError && err.runId === runId) throw err;
+    const failed = failsRun(err, runId) && (await end((e) => failRunOnStore(journal, runId, e, err, call), 'failed'));
+    if (!failed) { await leaveRunOnStore(journal, runId, call); await refuseCanceled(); }
     throw err;
   }
-  if (result.interrupts.length === 0) await end((e) => completeRunOnStore(journal, runId, e));
+  const completed = result.interrupts.length === 0 && (await end((e) => completeRunOnStore(journal, runId, e), 'completed'));
+  if (!completed) await refuseCanceled();
   return result;
+}
+
+/** Throws `RunCanceledError` when the run's recorded outcome is `canceled`. */
+async function refuseEndedCanceled(journal: Journal, runId: string): Promise<void> {
+  const s = await scopeOf(journal, 'runNetwork');
+  if ((await s.store.reads.readRunOutcome({ ...s.at, runId }))?.status !== 'canceled') return;
+  throw new RunCanceledError(runId, (await s.store.reads.agentRunCanceled({ ...s.at, runId }))?.reason);
 }
 
 function requireAgents(opts: RunNetworkOptions): void {
@@ -341,15 +360,27 @@ export async function runNetworkAdmitted(opts: RunNetworkOptions): Promise<Netwo
     (await s.store.records.readNetworkRecord({ ...s.at, runId, key })) as { v: T } | undefined;
   const frozen = <T>(key: NetworkKey, compute: () => Promise<T>): Promise<T> =>
     s.store.records.networkRecord<T>({ ...s.at, runId, key, compute });
+  // A CANCEL STOPS THE LOOP at its next piece of NEW work (a router call, a member's run, the final answer it has just
+  // been given). A frozen record is replayed without asking, as an agent's recorded steps are: a completed run answers.
+  const notCanceled = () => assertNotCanceled(opts.journal, runId);
+  // THE ANSWER IS TOLD ONLY OF A RUN THAT IS NOT CANCELED: `onRouteDecision` ran just before and may have canceled it. Asked of
+  // a frozen answer too (an attempt that stopped before its ending), by the outcome, so a completed run's is told again.
+  const tellFinal = async (answer: string): Promise<void> => {
+    if (!obs?.onFinal) return;
+    await refuseEndedCanceled(opts.journal, runId);
+    await notify(obs.onFinal, answer);
+  };
 
   for (let i = 0; i < maxIterations; i++) {
     const routeKey: NetworkKey = { kind: 'route', iteration: i };
     const routeFromCache = (await read(routeKey)) !== undefined;
     if (obs) await notify(obs.onRouteStart, i, summarizeHistory(steps));
+    if (!routeFromCache) await notCanceled();
     const decision = await frozen(routeKey, () => decideOnce(opts, steps, null));
+    if (!routeFromCache) await notCanceled();
     if (obs) await notify(obs.onRouteDecision, i, decision, routeFromCache);
     if (decision.action === 'final') {
-      if (obs) await notify(obs.onFinal, decision.answer);
+      await tellFinal(decision.answer);
       return { runId: opts.runId, text: decision.answer, steps, iterations: i, interrupts: [] };
     }
     // If the frozen decision's agent is no longer registered, fail clearly (instead of silently drifting).
@@ -377,6 +408,9 @@ export async function runNetworkAdmitted(opts: RunNetworkOptions): Promise<Netwo
       // P2-network: a veto may have been journaled in an earlier attempt that crashed BEFORE the step
       // itself froze (the two-claim window) — replay that SAME veto instead of asking again.
       const vetoHit = await read<{ replaceResult?: string }>({ kind: 'veto', iteration: i });
+      // NOTHING IS TOLD AS STARTED AFTER A CANCEL: `onRouteDecision` ran just before and may have canceled the run. Read only
+      // for an observer that is told of a start; the member itself is asked for below, whoever listens.
+      if (obs?.onAgentStart) await notCanceled();
       let vetoed: boolean;
       let replaceResult: string | undefined;
       if (vetoHit !== undefined) {
@@ -398,6 +432,8 @@ export async function runNetworkAdmitted(opts: RunNetworkOptions): Promise<Netwo
         res = await frozen(stepKey, async () => vetoedRes); // a lost insert returns the race winner's
         if (obs) await notify(obs.onAgentFinish, i, decision.agent, { text: res.text });
       } else {
+        // The observer's answer above may have taken long, and a frozen route asked nothing: asked right before the member runs.
+        await notCanceled();
         // The step's run is the engine's: the target begins it with these marked arguments.
         const child: NetworkChildRun = minted({ runId: netKeys.nestedRunId(opts.runId, i) });
         const r = await target.run(decision.task, child.runId, child);
@@ -407,7 +443,7 @@ export async function runNetworkAdmitted(opts: RunNetworkOptions): Promise<Netwo
             interrupts: r.interrupts, suspended: { i, agent: decision.agent, task: decision.task },
           };
         }
-        const ran: Omit<NetworkStep, 'i'> = { agent: decision.agent, task: decision.task, text: r.text, ...(r.status ? { status: r.status } : {}), ...(r.failed ? { failed: r.failed } : {}) };
+        const ran: Omit<NetworkStep, 'i'> = { agent: decision.agent, task: decision.task, text: r.text, ...(r.status ? { status: r.status } : {}), ...(r.failed ? { failed: r.failed } : {}), ...(r.finishReason ? { finishReason: r.finishReason } : {}) };
         res = await frozen(stepKey, async () => ran); // a lost insert returns the race winner's
         if (obs) await notify(obs.onAgentFinish, i, decision.agent, { text: res.text });
       }
@@ -422,13 +458,16 @@ export async function runNetworkAdmitted(opts: RunNetworkOptions): Promise<Netwo
     const finalKey: NetworkKey = { kind: 'route', iteration: 'final' };
     const finalFromCache = (await read(finalKey)) !== undefined;
     if (obs) await notify(obs.onRouteStart, maxIterations, summarizeHistory(steps));
+    if (!finalFromCache) await notCanceled();
     const forced = await frozen(finalKey, () => decideOnce(opts, steps, 'final'));
+    if (!finalFromCache) await notCanceled();
     if (obs) await notify(obs.onRouteDecision, maxIterations, forced, finalFromCache);
     answer = forced.action === 'final' ? forced.answer : (steps[steps.length - 1]?.text ?? '');
-  } catch {
+  } catch (e) {
+    if (e instanceof RunCanceledError) throw e;
     answer = steps[steps.length - 1]?.text ?? '';
   }
-  if (obs) await notify(obs.onFinal, answer);
+  await tellFinal(answer);
   return { runId: opts.runId, text: answer, steps, iterations: maxIterations, stopped: 'max-iterations', interrupts: [] };
 }
 

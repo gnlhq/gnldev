@@ -14,8 +14,7 @@
 import { DetachedRuns, type DetachedRunsOptions, type ExecRecord, type Launch } from './detached.js';
 import type { Journal } from './journal.js';
 import { orgParentOf, orgScopeOf } from './organization.js';
-import { storeLiveness, type ProcessLiveness } from './process-liveness.js';
-import { JOURNAL_SOURCE } from './storage.js';
+import { storeLiveness, storeOf, type ProcessLiveness } from './process-liveness.js';
 
 export interface ScopeEntry { journal: Journal; resume: (rec: ExecRecord) => Launch | Promise<Launch> }
 interface Shared { scopes: Map<string, ScopeEntry>; runs: Promise<DetachedRuns>; anyScope?: (scope: string) => ScopeEntry | undefined }
@@ -36,8 +35,7 @@ export async function drainExecutors(): Promise<void> {
 /** The store a journal (or an organization's view of it) belongs to: one key per store, whatever wraps it. */
 function storeKey(journal: Journal): { root: Journal; key: object } {
   const root = (orgParentOf(journal) ?? journal) as Journal;
-  const key = ((root as unknown as Record<symbol, unknown>)[JOURNAL_SOURCE] as object | undefined) ?? root;
-  return { root, key };
+  return { root, key: storeOf(journal) ?? root };
 }
 
 export interface ExecutorRegistration {

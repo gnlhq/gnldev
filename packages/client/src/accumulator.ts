@@ -11,6 +11,8 @@ export interface ChatState {
   messages: ChatMessage[];
   interrupts: Interrupt[];
   runId?: string;
+  /** Why the model stopped in the last finished turn: `'length'` is an answer cut at its output limit. Cleared when a turn starts. */
+  finishReason?: string;
   /** Replay-disclosure zarfı (done frame'inden): bu turda journal'dan cevaplanan araç çağrıları —
    *  UI rozeti için makine-okur veri; model kanalına asla girmez. */
   replayedToolCalls?: Array<{ toolCallId: string; toolName?: string; status: string; origin: 'self' | 'window' }>;
@@ -43,7 +45,7 @@ export const initialChatState: ChatState = { messages: [], interrupts: [] };
  * per-turn state has to be dropped on both.
  */
 export function startTurn(state: ChatState): ChatState {
-  return { ...state, interrupts: [], replayedToolCalls: undefined, toolErrors: undefined };
+  return { ...state, interrupts: [], replayedToolCalls: undefined, toolErrors: undefined, finishReason: undefined };
 }
 
 /** Append a user message + clear pending interrupts (new turn). */
@@ -57,12 +59,13 @@ export function appendUserMessage(state: ChatState, text: string): ChatState {
  * Apply a completed (non-stream) run result: assistant text + interrupts + runId.
  * @internal — a reducer over a server response — data a newer server may extend, not options a host writes.
  */
-export function applyRunResult(state: ChatState, r: { runId: string; text?: string; interrupts?: Interrupt[]; replayedToolCalls?: ChatState['replayedToolCalls'] }): ChatState {
+export function applyRunResult(state: ChatState, r: { runId: string; text?: string; interrupts?: Interrupt[]; finishReason?: string; replayedToolCalls?: ChatState['replayedToolCalls'] }): ChatState {
   return {
     ...state,
     runId: r.runId,
     messages: r.text ? [...state.messages, { role: 'assistant', content: r.text }] : state.messages,
     interrupts: r.interrupts ?? [],
+    finishReason: r.finishReason,
     // K28 paritesi: zarf run() yüzeyinden de state'e iner; alan gelmediyse SİLİNİR (bayat rozet yasağı).
     replayedToolCalls: r.replayedToolCalls?.length ? r.replayedToolCalls : undefined,
     // A non-streaming run never sees `tool-error` (no SSE), so anything still here belongs to an
@@ -105,7 +108,7 @@ export function applyStreamEvent(state: ChatState, ev: StreamEvent): ChatState {
     case 'done':
       // Zarf SSE'den GELMEZ (server determinizm pini) — stream turu alanı yalnız TEMİZLER;
       // dolduran tek yüzey run() cevabıdır (applyRunResult).
-      return { ...state, runId: (ev.data as any).runId ?? state.runId, replayedToolCalls: undefined };
+      return { ...state, runId: (ev.data as any).runId ?? state.runId, replayedToolCalls: undefined, finishReason: (ev.data as any).finishReason };
     default:
       return state;
   }

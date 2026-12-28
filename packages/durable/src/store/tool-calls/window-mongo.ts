@@ -10,7 +10,7 @@ import { literal, mongoBytes, mongoLong, mongoTime, readMongoBigInt, readMongoBy
 import { mongoFenceUpdate, mongoFirstWins, mongoLockedRead, mongoValue } from '../sql-helpers.js';
 import { STORE_NOW, isExactTime } from '../time.js';
 import type { KeyRing } from '../keys.js';
-import { deriveStatus, mongoStatusExpr } from '../admission/rules.js';
+import { deriveStatus, mongoStatusExpr, canceledRow } from '../admission/rules.js';
 import { moveRunCountInMongo, recordRunChangeInMongo } from '../admission/mongo.js';
 import type { RunStatus } from '../admission/types.js';
 import { tombstoneCheckInMongo } from '../owners/mongo.js';
@@ -151,7 +151,7 @@ export function mongoWindow(engine: MongoEngine, keys: KeyRing): WindowImpl {
             if (!r) return undefined;
             const outcome = r.outcome ?? null;
             const suspended = readMongoWhole(r.suspended_count)!;
-            const canceled = r.canceled_at !== null && r.canceled_at !== undefined;
+            const canceled = canceledRow(r.canceled_at, outcome);
             return {
               epoch: readMongoWhole(r.attempt_epoch)!, requestRootId: r.request_root_id ?? runId, final: canceled || outcome === 'completed', nextOrd: readMongoWhole(r.next_ord)!,
               suspended, outcome, admitted: r.admitted_at !== null && r.admitted_at !== undefined, status: deriveStatus(outcome, suspended, r.admitted_at !== null && r.admitted_at !== undefined) as RunStatus, owner: { ownerKind: r.owner_kind, subjectId: r.subject_id ?? null },

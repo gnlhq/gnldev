@@ -82,6 +82,7 @@ Nothing re-sent clears it.
 | Code | Status | In one line |
 | --- | --- | --- |
 | [`run_canceled`](./run_canceled.md) | 409 | The run was canceled; a canceled run never resumes. |
+| [`run_compensated`](./run_compensated.md) | 409 | The run's side effects were undone; it never resumes. |
 
 ## The model provider failed
 
@@ -97,6 +98,18 @@ itself.
 | [`upstream_timeout`](./upstream_timeout.md) | 504 | The provider took too long. |
 | [`run_unfinished`](./run_unfinished.md) | 502 | The run's stream ended with no `finish` and nothing stopped it. |
 
+## The run's own work failed
+
+Something the run executes threw — `RUN_ERROR_CODES` in `@gnldev/durable`. REST, Studio and AG-UI print it; chat
+and A2A give the code's meaning without the error's text, which is your code's and may hold a secret. All but
+`run_inside_itself` are `resumable`: the same runId goes on from what the run recorded.
+
+| Code | Status | In one line |
+| --- | --- | --- |
+| [`run_failed`](./run_failed.md) | 500 | A tool, a workflow step or a processor failed the run, with an error no other code names. |
+| [`run_inside_itself`](./run_inside_itself.md) | 500 | A step of a workflow called the run it belongs to. |
+| [`blocked_by_processor`](./blocked_by_processor.md) | 422 | A processor refused what the run read or wrote. |
+
 ## A run stopped at a limit
 
 The engine stopped the run — `LIMIT_ERROR_CODES` in `@gnldev/durable`. Every door prints them the
@@ -105,7 +118,7 @@ re-drive the **same** runId, and the journal replays what already completed.
 
 | Code | Status | In one line |
 | --- | --- | --- |
-| [`run_limit_exceeded`](./run_limit_exceeded.md) | 422 | The run met a `limits` ceiling and stopped there. |
+| [`run_limit_exceeded`](./run_limit_exceeded.md) | 422 | The run met a ceiling (`limits`, or its step bound `maxSteps`) and stopped before its answer. |
 | [`tool_loop_detected`](./tool_loop_detected.md) | 422 | One tool, the same arguments, over and over — no progress. |
 
 ## A name the caller's scope may not use

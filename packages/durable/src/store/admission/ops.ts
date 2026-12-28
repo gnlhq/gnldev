@@ -16,7 +16,7 @@ import { digestBytes, gateId } from '../values.js';
 import { isExactTime } from '../time.js';
 import { LIMIT_COLUMNS, kindExpression, limitValue, ownerOfRow, rebuildRecord } from './rules.js';
 import type {
-  Executor,
+  ByCall, Executor, RunCall,
   AdmissionOps, Admitted, Birth, FrozenRequest, HoldKind, HoldTake, HoldTakeover, LimitsWrite, RunLimitColumns, RunListPage, RunListPlace, RunStatus, StartedBy, ThreadAccess, TurnAnswer, TurnJudge,
 } from './types.js';
 
@@ -51,6 +51,7 @@ export interface AdmitPlan {
   /** "run a swept id again" asked: `tombstonePolicy: 'ignore'` on an agent run (the raw id is checked by the rule). */
   readonly again: boolean;
   readonly executor?: Executor;
+  readonly call?: RunCall;
 }
 
 /** The run list's walk, gated. */
@@ -69,6 +70,10 @@ export interface OwnerRow {
   readonly admitted: boolean;
   /** `attempt_epoch` is 0: a run carried from 0.18 that this version has not entered yet (a run of this version is born at 1). */
   readonly carried: boolean;
+  /** The run's recorded outcome (`runs.outcome`), null when none. */
+  readonly outcome: string | null;
+  /** The run carries a cancel flag (`canceled_at` is set). */
+  readonly canceled: boolean;
   readonly ownerKind: string;
   readonly subjectId: string | null;
   readonly threadId: string | null;
@@ -123,6 +128,12 @@ function gateTake(t: HoldTake): HoldTake {
   if (!Number.isSafeInteger(t.ttlMs) || t.ttlMs <= 0) throw new StoreValueError('ttlMs', `must be a whole number of milliseconds above 0, got ${t.ttlMs}`);
   return { owner: gate('owner', t.owner), token: gate('token', t.token), ttlMs: t.ttlMs, ...(t.processId !== undefined ? { processId: gate('processId', t.processId) } : {}), ...(t.holdId !== undefined ? { holdId: gate('holdId', t.holdId) } : {}) };
 }
+
+/** The call that executes a workflow run, gated. */
+export const gateRunCall = (c: RunCall): RunCall => ({ holdId: gate('call.holdId', c.holdId), ...(c.processId !== undefined ? { processId: gate('call.processId', c.processId) } : {}), ...(c.over !== undefined ? { over: gate('call.over', c.over) } : {}) });
+
+/** The call a write is made by, gated. */
+export const gateByCall = (c: ByCall | undefined): { by?: ByCall } => (c === undefined ? {} : { by: { holdId: gate('by.holdId', c.holdId) } });
 
 function gateTakeover(t: HoldTakeover | undefined): HoldTakeover {
   if (t === undefined || t === 'expired' || t === 'never') return t ?? 'expired';
@@ -181,7 +192,7 @@ export function admissionOps(store: () => Store, impl: AdmissionImpl): Admission
         ...(dt.inputHash && i.kind === 'workflow' ? { inputHash: { hash: digestBytes('inputHash', dt.inputHash.hash), form: dt.inputHash.form } } : {}),
         ...(dt.wfInputHash !== undefined && i.kind === 'workflow' ? { wfInputHash: digestBytes('wfInputHash', dt.wfInputHash) } : {}),
         limits, writesOutcome: i.writesOutcome !== false, again: i.tombstonePolicy === 'ignore' && i.kind === 'agent',
-        ...(i.executor ? { executor: gateExecutor(i.executor) } : {}),
+        ...(i.executor ? { executor: gateExecutor(i.executor) } : {}), ...(i.call && i.kind === 'workflow' ? { call: gateRunCall(i.call) } : {}),
       };
       try {
         return await impl.admit(orgId, plan);
@@ -257,7 +268,7 @@ export function admissionOps(store: () => Store, impl: AdmissionImpl): Admission
         if (!row) return { state: 'missing' };
         return {
           state: 'owned', owner: ownerOfRow(orgId, row.ownerKind, row.subjectId), kind: kindExpression(row.kind, row.frozen.hasInput),
-          recorded: row.frozen.ownerRecorded, record: rebuildRecord({ orgId, ...row }), admitted: row.admitted, ...(row.carried ? { carried: true } : {}),
+          recorded: row.frozen.ownerRecorded, record: rebuildRecord({ orgId, ...row }), admitted: row.admitted, ...(row.carried ? { carried: true } : {}), ...(row.outcome !== null ? { outcome: row.outcome } : {}), ...(row.canceled ? { canceled: true } : {}), ...(row.frozen.wfStatus === 'paused' ? { paused: true } : {}),
         };
       } catch (error) {
         // Not knowing is not permission: a store that failed is `unreadable` (today `runOwnerOf`'s catch). A refused port is the caller's error.

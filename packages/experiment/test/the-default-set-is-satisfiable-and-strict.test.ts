@@ -46,15 +46,18 @@ describe('the default set is satisfiable and strict', () => {
     expect(r.results.every((x) => !x.pass && x.failures.length === 0 && /Not Found/.test(x.error ?? ''))).toBe(true);
   });
 
-  it('a model that never answers is stopped at timeoutMs and reported as an error, not held forever', async () => {
+  it('a model that never answers is stopped at timeoutMs and reported as run and failed (timedOut), not held forever', async () => {
     const hung = createMockModel((o: any) => new Promise((_, reject) => { o.abortSignal?.addEventListener('abort', () => reject(o.abortSignal.reason)); }));
     hung.modelId = 'hung';
     const t0 = Date.now();
     const r = await runSuite({ model: hung, scenarios: DEFAULT_SUITE.slice(0, 2), timeoutMs: 200 });
     // wall-clock bound: `timeoutMs: 200` must stop a model that never answers.
     expect(Date.now() - t0).toBeLessThan(5000);
-    expect(r.errored).toBe(2);
-    expect(r.results.every((x) => /no answer within 200 ms/.test(x.error ?? ''))).toBe(true);
+    // A time-out is a result, not a failure to ask: it ran and failed, and it is not an `error`.
+    expect(r.errored).toBe(0);
+    expect(r.timedOut).toBe(2);
+    expect(r.passRate).toBe(0);
+    expect(r.results.every((x) => !x.pass && x.timedOut === true && x.error === undefined && x.failures.length === 1 && /no answer within 200 ms/.test(x.failures[0]!))).toBe(true);
   });
 
   it('a gateway that gives up before our deadline is reported in its own words, not as our timeout', async () => {

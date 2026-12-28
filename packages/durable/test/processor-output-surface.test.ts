@@ -25,7 +25,7 @@
 // cases where the arity happens to line up would be an illusion, which is worse than a documented
 // raw field. Closing it properly needs a hook that owns step records; that is a processor-contract
 // change, not something this layer can patch.
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { tool, stepCountIs } from 'ai';
 import { z } from 'zod';
 import { InMemoryJournal } from '../src/journal.js';
@@ -87,11 +87,6 @@ const textParts = (text: string) => [
   { type: 'text-end', id: '1' },
   { type: 'finish', finishReason: 'stop', usage },
 ];
-
-async function waitFor(cond: () => boolean, ms = 1000) {
-  const t0 = Date.now();
-  while (!cond() && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 5));
-}
 
 describe('output processors reach the caller on BOTH paths (stream/generate parity)', () => {
   it('streamDurable: `await result.text` is MASKED — the field the leak was measured on', async () => {
@@ -278,27 +273,23 @@ describe('masking must not weaken anything the terminal promises already guarant
     expect(counter.out).toBe(0); // …so the output chain never ran
   });
 
-  it('a processOutput that THROWS leaves `result.text` resolving with the raw value, stream unbroken', async () => {
-    // Pre-existing stream contract: a processOutput throw is reported and swallowed (it cannot
-    // retroactively stop a stream that already flushed). Masking must not turn it into a NEW
-    // rejection path for a promise that never rejected for this reason.
+  it('a processOutput that THROWS rejects `result.text` with its error; the live stream had left already', async () => {
+    // It used to resolve with the raw value: a processor written to stop an answer did not stop it. The deltas are the
+    // part no whole-turn hook can take back; nothing that is asked for after them carries the text.
     const journal = new InMemoryJournal();
     const memory = new BasicMemory(journal);
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const exploding: Processor = { name: 'boom', processOutput: () => { throw new Error('processor bug'); } };
 
     const res = await streamDurable({
       runId: 'g3', journal, memory, threadId: 'tg3', model: createMockStreamModel(textParts(REPLY)),
-      processors: [exploding], prompt: 'question',
+      processors: [exploding], prompt: 'question', onError: () => {},
     });
     const seen: string[] = [];
     for await (const c of res.textStream) seen.push(c);
 
-    expect(seen.join('')).toBe(REPLY);             // the stream itself is untouched
-    await expect(res.text).resolves.toBe(REPLY);   // raw, not a rejection
-    await waitFor(() => warn.mock.calls.length > 0);
-    expect(warn.mock.calls.flat().join(' ')).toContain('finalization failed');
-    warn.mockRestore();
+    expect(seen.join('')).toBe(REPLY);
+    await expect(res.text).rejects.toThrow('processor bug');
+    expect((await memory.getMessages('tg3')).map((m: any) => m.role)).toEqual(['user']);
   });
 });
 

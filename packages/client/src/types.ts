@@ -1,4 +1,5 @@
 // @gnldev/client public types. Single source for Interrupt/RunSummary/JournalEntry: @gnldev/durable (type-only).
+import type { GnlRunError } from './failure.js';
 import type { Interrupt, RunSummary, JournalEntry } from '@gnldev/durable';
 export type { Interrupt, RunSummary, JournalEntry };
 
@@ -27,6 +28,8 @@ export interface RunResult {
   ok?: boolean;
   runId: string;
   text?: string;
+  /** Why the model stopped: `'stop'` when it ended its answer, `'length'` when `text` was cut at its output limit. */
+  finishReason?: string;
   interrupts: Interrupt[];
   /** Replay-disclosure zarfı (server run cevabından): bu turda journal'dan cevaplanan araçlar. */
   replayedToolCalls?: Array<{ toolCallId: string; toolName?: string; status: string; origin: 'self' | 'window' }>;
@@ -86,7 +89,7 @@ export type StreamEvent =
   | { event: 'step-finish'; data: { finishReason?: string; usage?: unknown } }
   | { event: 'tool-error'; data: { toolCallId: string; toolName: string; error: string } }
   | { event: 'raw'; data: { type: string } }
-  | { event: 'error'; data: { error: string } }
+  | { event: 'error'; data: { error: string; code?: string; runId?: string; detail?: unknown; resumable?: boolean; retryAfter?: number } }
   | { event: 'interrupt'; data: { interrupts: Interrupt[] } }
   | { event: 'done'; data: { runId: string; finishReason?: string; usage?: unknown } }
   | { event: string; data: any };
@@ -98,7 +101,8 @@ export interface StreamHandlers {
   /** P0.1: thinking-model reasoning deltas (absent handler = ignored, as before). */
   onReasoning?: (text: string) => void;
   onInterrupt?: (interrupts: Interrupt[]) => void;
-  onError?: (error: string) => void;
+  /** The run failed. `error` is the server's sentence; `failure` says the same with its code, whether to ask again, and which run. */
+  onError?: (error: string, failure: GnlRunError) => void;
   onDone?: (d: { runId: string; finishReason?: string; usage?: unknown }) => void;
   /** P0.1: catch-all for every event without a dedicated handler above (source, file, step, tool-input, raw, …). */
   onEvent?: (ev: StreamEvent) => void;

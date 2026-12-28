@@ -17,7 +17,7 @@ describe.each(STORES)('a run reaches only its own run-keyed families — %s', (_
     await seedRun(j, n, { caller: user('mallory') });
     await seedSucceededWindow(j, requestWindow(n, 'pay', 'b2b2b2b2b2b2b2b2'), 'mallory', { runId: n });
     expect((await windowOnStore(j, requestWindow(x, 'pay', 'a1a1a1a1a1a1a1a1')))?.result).toBe('alice'); // the window is there before the purge
-    await purgeRun(j, x);
+    await purgeRun(j, x, undefined, { allowUnfinished: true });
     expect({
       own: (await windowOnStore(j, requestWindow(x, 'pay', 'a1a1a1a1a1a1a1a1')))?.result,
       neighbour: (await windowOnStore(j, requestWindow(n, 'pay', 'b2b2b2b2b2b2b2b2')))?.result,
@@ -31,7 +31,7 @@ describe.each(STORES)('a run reaches only its own run-keyed families — %s', (_
     await seedModelStep(j, `net:${x}:0`, { content: [] }, { caller: user('alice'), parentRunId: x, mint: true });
     await seedModelStep(j, n, { content: [] }, { caller: user('mallory'), end: 'open' });
     await seedModelStep(j, `net:${n}:0`, { content: [] }, { caller: user('mallory'), parentRunId: n, mint: true });
-    await purgeRun(j, x);
+    await purgeRun(j, x, undefined, { allowUnfinished: true });
     expect({
       ownChild: (await j.readRun(`net:${x}:0`)).length > 0,
       neighbourChild: (await j.readRun(`net:${n}:0`)).length > 0,

@@ -1,10 +1,12 @@
 // The schema domain's MongoDB implementation (the full command set, §9e).
-import { StoreFormatError } from '../errors.js';
+import { StoreFormatError, StoreUpgradeRequiredError } from '../errors.js';
 import { forgetTablesOf } from '../scheduler/installed.js';
 import { literal, mongoLong, readMongoTime, readMongoWhole, type MongoEngine, type MongoTx } from '../mongo-engine.js';
 import { mongoFirstWins, mongoInsertIfAbsent, mongoLockedRead } from '../sql-helpers.js';
 import { STORE_NOW } from '../time.js';
 import { gateId } from '../values.js';
+import { CLASHING_TABLES, legacyName } from '../upgrade/names.js';
+import { adoptEmptyStray, refuseReplacedCore, strayTables, withRows } from '../upgrade/stray.js';
 import { readMongoSchema, type StorePackage } from './ddl.js';
 import {
   FACT_KEY_LIMIT, STORE_FORMAT, prefixEnd,
@@ -45,18 +47,43 @@ export function mongoSchemaOps(engine: MongoEngine): SchemaOps {
   return {
     async ensurePackages(packages: readonly StorePackage[]) {
       const wanted = new Set<StorePackage>(['core', ...packages]);
-      const existing = new Set<string>((await engine.db.listCollections({}, { nameOnly: true }).toArray()).map((c: Doc) => String(c.name)));
+      const live = await engine.db.listCollections().toArray() as Array<{ name: string; options?: { validator?: unknown } }>;
+      const existing = new Set<string>(live.map((c) => c.name));
+      let recorded = false;
+      // THE FORMAT BEFORE ANY COLLECTION (as the SQL stores, sql.ts): a store that records another format is refused
+      // before anything is created in it; a new database, or one whose first open was killed, records none.
+      if (existing.has('gnl_store_facts')) {
+        const fact = await facts().findOne({ fact_key: 'schema_version' });
+        const format = fact ? readMongoWhole(fact.value_number) ?? undefined : undefined;
+        if (fact && format !== STORE_FORMAT) throw new StoreFormatError(format, STORE_FORMAT);
+        recorded = fact !== null;
+      }
+      // A COLLECTION OF 0.18'S SHAPE (no validator) UNDER A NAME OF OURS (upgrade/stray.ts), in a store that records its
+      // format or beside its own renamed 0.18 collection (an upgrade's build): a 0.18 process that still ran made it, at its boot or by a write (an upsert creates its collection).
+      const clashes = (n: string) => (CLASHING_TABLES as readonly string[]).includes(n) && (recorded || existing.has(legacyName(n)));
+      const strays = new Set(live.filter((c) => clashes(c.name) && !c.options?.validator).map((c) => c.name));
+      if (recorded) refuseReplacedCore('MongoDB', [...strays]);
+      // One with rows refuses before anything is created.
+      const held = strays.size ? await withRows(engine, readMongoSchema().filter((b) => wanted.has(b.pkg) && strays.has(`gnl_${b.table}`)).map((b) => `gnl_${b.table}`)) : [];
+      const still = held.length ? await strayTables(engine) : []; // another process may have adopted one since the listing
+      if (held.some((n) => still.includes(n))) throw new StoreUpgradeRequiredError('MongoDB', held.filter((n) => still.includes(n)), false, 'written-after');
       const created: string[] = [];
       for (const block of readMongoSchema()) {
         if (!wanted.has(block.pkg)) continue;
         for (const op of block.ops) {
           if (op.op === 'createCollection') {
-            if (existing.has(op.collection)) continue;
+            if (existing.has(op.collection)) {
+              if (strays.has(op.collection)) { await adoptEmptyStray(engine, block); created.push(block.table); }
+              continue;
+            }
             try {
               await engine.db.createCollection(op.collection, op.options);
               created.push(block.table);
             } catch (e) {
               if ((e as { code?: number }).code !== NAMESPACE_EXISTS) throw e; // another creator was first
+              // …which may have been a 0.18 process's write, since the listing above.
+              const [now] = clashes(op.collection) ? await engine.db.listCollections({ name: op.collection }).toArray() : [];
+              if (now && !now.options?.validator) await adoptEmptyStray(engine, block);
             }
           } else {
             await engine.db.collection(op.collection).createIndex(op.keys, op.options); // the same index again is a no-op
@@ -126,11 +153,11 @@ export function mongoSchemaOps(engine: MongoEngine): SchemaOps {
           row = await mongoLockedRead(tx, { table: 'schema_migrations', key: { step }, mode: 'exclusive' });
         }
         const from = (row as Doc).state as StepState;
-        if (from === 'done') return { kind: 'unchanged', state: 'done' };
+        if (from === 'done' && !end.again) return { kind: 'unchanged', state: 'done' };
         const set: Doc = {
           state: literal(end.outcome),
           attempts: { $add: ['$attempts', mongoLong('attempts', 1)] },
-          detail: literal(end.detail ?? null),
+          ...(end.again && end.detail === undefined ? {} : { detail: literal(end.detail ?? null) }),
           finished_at: '$$NOW',
         };
         if (end.outcome === 'failed') set.last_error = literal(end.error ?? null);

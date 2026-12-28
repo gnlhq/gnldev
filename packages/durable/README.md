@@ -138,9 +138,15 @@ const at = s.cursor();                                 // where this reader is: 
 const again = await gnl.follow(s.runId, { after: at }); // continues right after `at`
 ```
 
+- **Only a run that exists can be followed.** Reading a follow of any other id fails with `RunNotFoundError`
+  (`run_not_found`). `gnl.stream` answers once its run exists, so its `runId` can be followed at once.
 - **Leaving does not stop it.** A closed tab, a dropped connection or a request timeout ends the
   reading; the run goes on. `abortSignal` cancels the RUN, durably, wherever it executes
   (`RunCanceledError` for its callers). A second call for a run in flight follows the same execution.
+- **A reader is told how the run ended, whoever ended it.** A run that failed, or waited for an answer, and was then
+  finished by a direct call (`resumeRun`, `runDurable`, `streamDurable`) reads finished on `gnl.run`, `gnl.stream`,
+  `gnl.follow` and `GET /runs/:id/events`: its record decides, not the event log of the earlier attempt. A follower that
+  arrives while a direct call works on the run waits for its ending, up to a minute, then gets `run_busy`: follow again.
 - **A dead process's runs are taken over; a live one's never are.** Each store has a process liveness
   — a Postgres session advisory lock, a MySQL named lock, a MongoDB connection named for the process, a Sqlite file lock (`SqliteStorage`,
   `PostgresStorage`, `MysqlStorage` and `MongoStorage` bring
@@ -174,8 +180,10 @@ const again = await gnl.follow(s.runId, { after: at }); // continues right after
   process that has handled nothing yet therefore takes over nothing: a dead process's run waits for the
   first request that reaches any live process (or for `gnl resume <runId>`); `pollMs` — how often a reader on another process reads the store (200 ms);
   `coalesceMs` — the store's segment of a streamed answer (1 s); `outcomeAskMs` — the first wait
-  before a call in doubt is put to its tool again (2 s, doubling); `onComplete` — a notice per run that
-  completed or failed, at least once, with an `id` stable across deliveries. Used directly, `journal`
+  before a call in doubt is put to its tool again (2 s, doubling); `onComplete` — a notice per ending of a
+  run (completed, failed or canceled), at least once. Its `id` names that ending
+  (`<scope>/<runId>@<when it ended>`): the same in every delivery of it, and a new one when a failed
+  run is run again and ends again, so a receiver drops repeats by `id`. Used directly, `journal`
   is where the execution records live and `journalFor(scope)` the journal a scope's runs are in.
   `heartbeatMs` (1 s, on `postgresLiveness`, `mysqlLiveness` and `mongoLiveness`) is how often a process
   proves its own session; a proof not answered within one more heartbeat is a lost session (Postgres: at
@@ -193,6 +201,9 @@ const again = await gnl.follow(s.runId, { after: at }); // continues right after
   `{ status: 'started', taskId }` and the turn goes on; the body runs as its own run
   (`task:<runId>:<toolCallId>`), and when it ends its result is written to the thread once and the
   agent is woken once (`cont:<runId>:<toolCallId>`). Both are the parent's owner's, and deleted with it.
+  A task that is canceled wakes nobody and costs no model call. The agent learns of it when the conversation
+  next takes a turn: a message on the thread, before that turn's question, says the task was canceled, why,
+  and whether its work had started.
 - **Shutting down.** `drainOnSignal()`: on SIGTERM a new run is refused (503 `draining`), the tool a
   run is executing finishes and is recorded, the queue and the scheduler take nothing new, then the
   process exits and another one continues. `gnl pending` lists what the store still has in hand —
@@ -458,7 +469,8 @@ Both causes go through one ladder:
 A person answers in `gnl pending`: "It happened" (`declareInDoubtDone`: recorded as the result, the tool is
 not run again) or "It did not happen — run it again" (`declareInDoubtNotDone`: the call runs once more as a
 new attempt). The answer covers that one attempt only: if the new attempt dies or throws, the question is
-asked again. Sending an approval again does not answer it. A gate question (guard, taint, repeat) is never
+asked again. Sending an approval again does not answer it. A workflow's side-effect step in doubt is asked in the same words
+(`stepsInDoubt`, answered with `resolveStepInDoubt` or @gnldev/workflow's `resolveWorkflowStep`), in a failed run too. A gate question (guard, taint, repeat) is never
 asked over such a call before the outcome question is answered. A run that never fails asks nothing more.
 
 **`confirm` — the tool's own first-call human gate.** For a tool consequential enough to ask a human
@@ -551,7 +563,7 @@ REST `resume`, `resumeRun`, a background task and the continuation it wakes.
 - What a process's own defaults (`createGnl({ limits })`, a `preset`) expand to applies to the runs that process
   **begins**, never to a run that already exists: a run born under `preset: 'critical'` keeps its protections when a
   process without a preset takes it over, and the other way round.
-- A host that calls the engine itself (`runDurable`, `streamDurable`, `resumeRun` with `limits`) names the run's
+- A host that calls the engine itself (`runDurable`, `streamDurable`, `resumeRun` with `limits` or `maxSteps`) names the run's
   limits: what it passes replaces the recorded ones and is recorded (the way to continue a run a limit stopped: raise
   it, resume). Calls through `createGnl` (`run`, `stream`, so REST and the other doors) can only tighten.
 - A run whose recorded limits cannot be read is refused with `RunLimitsUnreadableError` (`run_limits_unreadable`) and
@@ -592,12 +604,18 @@ REST `resume`, `resumeRun`, a background task and the continuation it wakes.
   against 220: 4 steps alone, +4; a spike 10, 10, 300, 10, 10 against 100: 3 alone, +5; a large first step 500 then 10
   against 300: 1 alone, +7; a process that crashes again and again on a cost limit of 2.50 USD at 1.50 USD a step: 2
   alone, up to +6. A limit that must hold to the step is a limit you also give `maxSteps`.
-- The step bound is recorded for the agent's `maxSteps`. A stop condition you hand `runDurable` yourself
-  (`stopWhen`) is not: pass it again on `resumeRun`, or the engine's default of 12 steps applies there.
+- **The step bound** is an agent's `maxSteps` (default 12), a sub-agent's (`createAgentTool`, default 8) or
+  `runDurable({ maxSteps })` (default 12, when you pass no `stopWhen` either). A run it stops while its model still asks for tools has no answer: it
+  fails with `RunLimitExceededError` (`run_limit_exceeded`, `detail: { kind: 'maxSteps', value, limit }`), like a run
+  another limit stopped, and a parent agent gets it as a failed call. A run whose last allowed step is its answer
+  completes. Running the same `runId` again answers the same error with no model call; to continue it, name a higher
+  bound: `resumeRun(runId, { ..., maxSteps: 40 })`. Raising the agent's `maxSteps` in your code changes new runs only.
+- A `stopWhen` you hand `runDurable` or `streamDurable` is your own stop, not a limit: the run it ends completes, with
+  `finishReason: 'tool-calls'`. It is not recorded: pass it again on `resumeRun`, or the default of 12 steps applies there.
 
 ## Streaming: catching blocked/limit protections
 
-`runDurable` **throws** when a protection fires (loop / `maxToolCalls` / duplicate-side-effect /
+`runDurable` **throws** when a protection fires (loop / `maxToolCalls` / `maxSteps` / duplicate-side-effect /
 tainted-side-effect block). `streamDurable` can't throw mid-stream — the block shows up as an internal
 sentinel in `fullStream` (kept there deliberately: `@gnldev/server` / `@gnldev/agui` post-scan `steps` and
 emit one terminal error event). As a **direct** consumer you still can't miss it:
@@ -616,8 +634,25 @@ try {
   structured breach — you decide what to show your users. It's advisory: a throw from it is swallowed.
 - `await result.text` (and the other terminal promises — `content`, `response`, `toolCalls`, …) reject
   with the same typed error `streamFinishError(steps)` would return. `steps`/`finishReason`/`usage` and
-  `fullStream` itself deliberately never reject — the post-scan contract (`streamFinishError(steps)`)
+  `fullStream` itself deliberately do not reject on a block — the post-scan contract (`streamFinishError(steps)`)
   keeps working, which is what `@gnldev/server`/`@gnldev/agui` rely on.
+- A direct `streamDurable` that a limit stopped is recorded `failed` with that limit's error, as `runDurable` records it;
+  raise the limit and run the same `runId` again.
+- An answer that did not finish is no answer: `finishReason: 'error'` with no error of its own, or a cut (no finish, or
+  one that names no reason and no usage). `runDurable`, `streamDurable`, `gnl.run` and `gnl.stream` all reject with
+  `RunUnfinishedError` (`code: 'run_unfinished'`), record the run `failed`, and ask the model again when the same `runId`
+  runs again. An answer cut by the model's length limit completes, and
+  says so: `finishReason` is `'length'`, on the result and on every door that has a place for it. A sub-agent's shortened
+  answer reaches its parent's model with `finishReason: 'length'` beside the text (absent when the answer ended by itself).
+- A run that was canceled, or whose model call failed (an error part, or only `finishReason: 'error'`), has no
+  answer in any step: its stream's last part is the error, with no `finish`, and every promise that describes
+  its end rejects with it, `steps`/`finishReason`/`usage` too. A canceled run gives one `RunCanceledError`, to
+  `onError` once; a provider that failed after the cancel is its `cause`. What finished steps used is in the
+  `finish-step` parts and `onStepFinish`.
+- A failed run is given to `onError`, never to `onFinish`, and saves nothing of its turn to the thread but the question
+  (on `runDurable` and `gnl.run` too). Running the same `runId` again brings the answer to the thread, once. Where an
+  older version already saved part of the failed turn, that part stays and the rest of the answer goes after it (a
+  store-kept memory; a memory of your own is not told a part from a whole answer, so nothing is added to it).
 
 ## Composable (any agent framework / your own loop)
 
@@ -671,11 +706,21 @@ directly holds for it, measured case by case (`test/a-sub-agent-guarantees-what-
 - **Limits are the request's.** `maxToolCalls`, `maxTokens`, `maxCostUsd` and `maxConcurrency` count the
   parent's calls, every sibling's and the child's; the hand-over to a sub-agent is not itself a call.
 - **A result the parent can branch on:** `{ status: 'completed' | 'failed' | 'suspended', text,
-  interrupts, failed? }`.
+  interrupts, failed?, finishReason? }`. `finishReason` is there when the child's model did not end its answer itself
+  (`'length'`: the text was cut at its output limit); a network's step carries it too, and its router is told.
 - **A question has its own address**, `<delegation call>/<child call>` — two sub-agents both numbering
   their calls `call_0` are two questions. Answer the `toolCallId` the run surfaced.
 - **Who, and what stops it:** the parent's caller, cancellation, timeouts, taint (both ways) and approvals
   come down with the delegation; the sub-agent's own processors, scorers, guard and sub-agents run.
+- **A run waits with the run it delegated, until it ends.** While a sub-agent waits for a person, the run above it reads
+  `suspended` too. A run that has ended reads its own ending (`failed`, `completed`, `canceled`) in every list, filter and
+  count, for agents and workflows alike, and `waitingChildren` on its summary says how many of the runs it delegated still
+  wait. Each of those is `suspended` under its own id: answer it, or cancel it, there. Retention keeps the whole tree
+  meanwhile.
+- **A failed run can be given up.** It can be started again, so what it delegated is left as it is. When nobody will, cancel
+  it: a failed run that left something open (a run that waits or works, a question, a call or a step in doubt) ends `canceled`
+  with its error kept, the cancel goes down, and it never runs again. With nothing open under it, a cancel of a run that has
+  ended changes nothing (`{ canceled: false, ended }`).
 
 ## Tools
 
@@ -905,6 +950,25 @@ whose journal cannot read a run's entries (no `readRun`) cannot tell whether tha
 failure is never attempted again there and its recorded error answers; implement `readRun` to have the new attempt.
 Input that fails the tool's schema is also a plain failure, because the body never ran. Throw
 `ToolDidNotRunError` only when it is true. A wrong claim hides a possible double effect.
+
+It speaks for the body that makes it. One that comes to a body out of another tool, an agent or a workflow it called is that one's word, so
+the outer call is asked about like after any other error: it may have done its own work before. If it had not, say so:
+`throw new ToolDidNotRunError('nothing sent', { cause })`. Write the `throw new ToolDidNotRunError(...)` in the body itself: an error made
+once for the whole module, rebuilt from its name, or made by a callback of a shared pool or queue does not count, and the call is in doubt.
+
+## Batches: the plan before the run (`createBatch`)
+
+`createBatch(journal, { tool, toolName, itemKey, … })` runs one tool over a list of items. `preflight(batchId, items)`
+writes nothing and says what is known of each item before anybody approves the list; `run(batchId, items, { planToken })`
+runs the list that plan was made for.
+
+| In the plan | The item |
+|---|---|
+| `fresh` (a count) | is in no list below. `run` starts it, unless another worker holds it, its run was canceled or its attempts are spent: the plan does not look at those, the report of `run` says them |
+| `exactRepeats` | was completed by an earlier run of this batch: `run` replays its answer |
+| `suspended` | waits for a person's decision |
+| `inDoubt` | an earlier attempt started its side effect and left no answer, so it may have happened. `run` does not execute it and reports it `in-doubt`, unless the tool's `recover()` says it did not happen. Answer it from pending work (`gnl pending`) |
+| `xidHits`, `amountMismatches` | the same business identity was handled in another channel, with the same or another amount |
 
 ## Semantic duplicate-candidate gate (`sideEffectDuplicates.semantic`)
 
@@ -1298,14 +1362,42 @@ a deletion that silently did nothing would be the worst possible failure here.
 | Call | Deletes | Reach for it when |
 |---|---|---|
 | `eraseSubject(storage, resourceId, { orgId?, erasers?, memory? })` | a PERSON, from every store the storage holds: runs, their own threads (not other people's they wrote into) with messages, observations and observational-memory records and vectors, their working memory (0.7 and 0.6 keys), cross-channel ids, lesson counters, records kept about them (`personRecordKey`), documents, owned jobs and events — plus what the `erasers` reach, and a memory kept in another storage (`memory`) | an erasure request arrives |
-| `purgeRun(journal, runId)` | one run and its nested sub-agent/workflow children | a single run must go |
+| `purgeRun(journal, runId, undefined, { allowUnfinished? })` | one run and its nested sub-agent/workflow children, whole or not at all. Refuses while one of them has not ended (`PurgeUnfinishedRunError`, naming each, its state and its last activity) unless `allowUnfinished: true` | a single run must go |
 | `purgeThread(journal, threadId, { memory?, vectors?, allowInFlight? })` | a THREAD, with its runs: every run on it (and their sub-agents), `mem:`, `om:` (observational memory's counters and memoized summaries), `sem:`, the whole `xthr:` family (dedup window, semantic records, tombstones, judge verdicts), the ownership traces naming it and its owner record (last) — plus, given them, the memory store's half (`memory`) and its observation vectors (`vectors`). Refuses while a run on it is in flight (`ThreadRunsInFlightError`) | a conversation must go (`AgentMemory.deleteThread` calls it with its own store) |
 | `purgeResource(journal, resourceId, { vectors?, memory? })` | the JOURNAL's share of a person (and, given the vector store, their documents). It does not reach the memory store or the work log | building your own erasure; for a request, use `eraseSubject` |
 | `purgeBatch(journal, batchId)` | one batch's bookkeeping | a batch must be re-run from scratch |
 | `purgeOrganization(storage, orgId, { erasers?, memory? })` | an ORGANIZATION, from every store the storage holds: its partition `org:<id>:` in the journal (runs, thread state, counters, and the tombstones and erasure fences of its swept and erased runs), the memory store (threads, messages, observations, every working memory), the vector store (documents and observation vectors), the work store, the cache and meta; its members' owned jobs and events in the root work log, and what the `erasers` reach; its registration and budget last. Keeps only the purge mark (when: the store's `organizations.purged_at`) and the root `__audit__` trail. An organization registered again under the id starts empty | a tenant leaves (Studio's `DELETE /organizations/:id` runs it, given `userErasure`) |
-| `sweepRuns(journal, { olderThanMs })` | runs whose LAST activity is older than the threshold | scheduled retention |
+| `sweepRuns(journal, { olderThanMs, keepSuspended?, keepUnfinished?, suspendedTtlMs? })` | ENDED runs older than the threshold. A run and the runs it delegated (sub-agents, workflow tools, network steps) go together, once the youngest of them is that old; until then all of them stay. A run that has not ended is kept, and its tree with it (below) | scheduled retention |
 | `sweepThreads(journal, { olderThanMs })` | threads the memory port knows, by age | scheduled retention |
 | `sweepLog(journal, ns, opts)` | durable-log entries in one namespace | a log namespace grows without bound |
+
+**A run whose fate is not known is not deleted without your word.** A run has not ended when no ending of it is
+recorded (`running`, even if its worker died months ago), when it waits (an approval, a timer, an event), or when a
+person has yet to say whether a call or a workflow step of it took effect. Its rows may be the only record of what it did.
+
+- `sweepRuns`, `createRetentionSweeper` and `gnl sweep` keep it, however old. A run that waits is counted in
+  `keptSuspended` and named in `waitingRuns` with what it, or a run it delegated, waits for: `effect` (a person has yet
+  to say whether a call or a step took effect; these come first), `approval`, `timer`, `event` or `resume`. One with no recorded
+  ending is counted in `keptUnfinished` and named in `unfinishedRuns`. Each list names at most 1,000 runs of each
+  organization; `moreWaiting` and `moreUnfinished` say there are more. Resume it, answer it or cancel it, and the next sweep takes
+  it once it is old enough.
+- **A cancel does not say what a call did.** A run that holds a call whose effect is not known (its worker died inside a
+  side effect, or a side-effecting tool threw and did not say it had not run), or a workflow's `sideEffect` step that
+  threw or was cut off and has no output and no verdict, is kept when it was canceled, when it failed, and
+  while it has not ended. One that completed gave its answer with that error in view, and goes at its normal age,
+  unless a run under it is kept: a tree goes whole. `gnl pending` answers a call while the run is open, and a workflow's step however its run
+  ended; the answer lets the run go at its age. Deleting it unanswered takes your word:
+  `keepSuspended: false` or `suspendedTtlMs` for a sweep, `allowUnfinished: true` for `purgeRun`.
+- To delete them by age, say so: `keepUnfinished: false` for the ones with no recorded ending, `keepSuspended: false`
+  for the ones that wait, or `suspendedTtlMs` to let a waiting run go after that long. A run a living process
+  still executes is never deleted, whatever you pass and however long its model call or its tool takes.
+- A run goes with every run under it or not at all, whatever its size: for every reader the whole tree is gone at one
+  moment. The remaining rows of a very large tree (over 20,000) are deleted right after; if the process dies there, the
+  next sweep finishes. A tree that could not be deleted is named in `failedTrees` with its size and the reason, and
+  the sweep goes on with the others.
+- `purgeRun` refuses such a run without `allowUnfinished: true`. `unfinishedRuns(journal, runId)` lists what it would
+  be refused for.
+- Erasing a person, a thread or an organization is an explicit request and keeps its own rules.
 
 A package that keeps a record ABOUT a person — a copy of their conversation, say — keeps it under
 `personRecordKey(resourceId, rest)` (`kept:res:<length>.<id>:<rest>`), and `eraseSubject` and
@@ -1501,6 +1593,48 @@ to confirm "it did not run" with this sentence (exported as `DID_NOT_RUN_CONFIRM
 
 Without a terminal the confirmation is stated explicitly — `gnl pending --not-done <call key> --yes` —
 or the answer is refused with the same sentence.
+
+## Upgrading a store (`gnl upgrade`)
+
+A version that changes what the store holds or accepts refuses an older store at open and names the command: `gnl upgrade`
+(or `await storage.upgrade()`). It is run once, by one process, on the production database. Back the database up first.
+
+**From 0.19: the step `format-2`.** It changes the lists of values twelve tables accept, and what a run's status says when it
+ended while a run it delegated still waits: it reads its ending (`failed`, `completed`), where 0.19 read `suspended`. What was
+counted by that word is corrected with it: the status of those runs, how many runs a parent waits for, which approvals the
+inbox lists, and the counts by status. A workflow that failed, was started again and now waits keeps reading `suspended`. No run,
+step, call, question or answer is removed, and no other value you stored is changed. Stop the 0.19
+processes or let them finish: they do not open the store again after it. A run in progress, a call in doubt and an approval
+that waits stay as they are, and hold nothing back: `gnl upgrade` lists them and exits 0 (`gnl pending` answers a call in
+doubt, before or after). A store 0.18 wrote goes straight to this version, by the steps `legacy-…`; an older one through 0.18's own `gnl upgrade`.
+
+- **Look first.** `gnl upgrade --list` writes nothing and names what would stop the step: a value outside its list, a missing
+  right, on SQLite a foreign key to a store table or a column you added to one (a server keeps such a column; the SQLite
+  table is made again, so its values belong in a table of your own). `gnl doctor` shows the same.
+- **It can be stopped and run again.** Each table is done on its own; the store's format moves last. After a kill, a refusal or a
+  lost connection the same command goes on where it was.
+- **Locks.** On Postgres a table is locked for a moment, then its rows are checked while reads and writes go on; `gnl_runs` alone is
+  written again, and reads and writes of it wait until that is done (before Postgres 17 a view that reads `gnl_runs.status` has to
+  be dropped first and made again after; `--list` names it). MySQL and
+  MariaDB copy each of the tables while writes to it wait; SQLite writes each again under the file's write lock. The step
+  waits 10 seconds for a table on the three servers: a transaction somebody left open makes it stop with a message that says
+  how to find it, instead of holding every later query behind it.
+
+**The rights it needs**, on top of reading and writing rows. A right that is missing is found before anything changes, and the
+message gives the grant:
+
+| | Needs | Grant |
+|---|---|---|
+| Postgres | to own the tables (the role that created them does) | run it as that role, or `ALTER TABLE "gnl_…" OWNER TO "app"` |
+| MySQL, MariaDB | `ALTER` on the tables | `` GRANT ALTER ON `db`.* TO 'app'@'%' `` |
+| MongoDB | `collMod` (`dbAdmin` has it, `readWrite` does not) | `db.grantRolesToUser('app', [{ role: 'dbAdmin', db: 'db' }])` |
+| SQLite | to write the file | |
+
+They may be taken back after the upgrade.
+
+**Runs 0.19 recorded keep the ending 0.19 gave them** until they run again: the upgrade does not guess. A workflow that failed without
+having waited has no `failed` status in the run list, and one stopped by `maxSteps` reads `completed` there, not `paused`.
+Runs of this version, and an old run once it runs again, have the new states.
 
 ## Production deployment notes (exactly-once preconditions)
 

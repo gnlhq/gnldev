@@ -38,7 +38,7 @@ describe('studio /semantic-guard + suspendedAt', () => {
     expect(typeof item.suspendedAt).toBe('number');
 
     // precision@suspend — v2's data gate: with no decision there is NO rate (never invented from zero)
-    expect(sg.precision).toEqual({ approved: 0, denied: 0, pending: 1, rate: null });
+    expect(sg.precision).toEqual({ approved: 0, denied: 0, pending: 1, notDecided: 0, rate: null });
 
     // sg2 is DENIED (the gate caught a real duplicate); sg3 is a new suspension → APPROVED (run it anyway)
     await runDurable({ runId: 'sg2', journal, model: model('c2', { sku: 'A', n: 2 }), tools, threadId: 'th', limits, prompt: 'x', stopWhen: stepCountIs(6), approvals: { c2: false } } as any);
@@ -46,7 +46,7 @@ describe('studio /semantic-guard + suspendedAt', () => {
     await runDurable({ runId: 'sg3', journal, model: model('c3', { sku: 'A', n: 3 }), tools, threadId: 'th', limits, prompt: 'x', stopWhen: stepCountIs(6), approvals: { c3: true } } as any);
     const sg2 = await get(api, '/semantic-guard');
     expect(sg2.totals.suspend).toBe(2);
-    expect(sg2.precision).toEqual({ approved: 1, denied: 1, pending: 0, rate: 0.5 });
+    expect(sg2.precision).toEqual({ approved: 1, denied: 1, pending: 0, notDecided: 0, rate: 0.5 });
   });
 
   it("a read-only reader (no listKeys) answers honestly, via the unavailable field", async () => {
@@ -60,7 +60,7 @@ describe('studio /semantic-guard + suspendedAt', () => {
     const sg = await get(api, '/semantic-guard');
     expect(sg.unavailable).toContain('listKeys');
     expect(sg.totals).toEqual({ suspend: 0, warn: 0 });
-    expect(sg.precision).toEqual({ approved: 0, denied: 0, pending: 0, rate: null }); // shape parity
+    expect(sg.precision).toEqual({ approved: 0, denied: 0, pending: 0, notDecided: 0, rate: null }); // shape parity
   });
 
   it("FAZ-7 (H16-d): 'semantic-judge' records are VISIBLE in the summary, with the byOrigin breakdown", async () => {

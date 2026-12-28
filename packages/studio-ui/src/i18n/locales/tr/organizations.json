@@ -55,6 +55,8 @@
   "sweepSuccess": "Süpürme bitti: {{count}} run silindi ({{entries}} kayıt)",
   "sweepError": "Süpürülemedi: {{error}}",
   "confirmSweepTitle": "{{days}} günden eski run'lar süpürülsün mü?",
+  "failedTreesBadge": "{{count}} silinemedi",
+  "keptUnfinishedBadge": "{{count}} korundu, bitişi kayıtlı değil",
   "confirmSweepDescKeep": " (askıdakiler korunur)",
   "confirmSweepDescAll": " — ASKIDAKİLER DAHİL",
   "confirmSweepDesc": "TÜM organizasyonlarda {{days}} günden eski run'ların journal kayıtları kalıcı silinir{{suffix}}. Geri alınamaz.",

@@ -4,6 +4,7 @@
 // owed endings' pick and the maintenance pass's takeover of an `ending` row (§8 "deliver a run's completion notice",
 // "park and wake the executor's record" (g)).
 import type { Scoped } from '../owners/types.js';
+import type { ByCall } from '../admission/types.js';
 import type { FinalEventInput } from '../tool-calls/types.js';
 import type { ExactTime } from '../time.js';
 import type { TurnHalf } from '../messages/types.js';
@@ -20,6 +21,8 @@ export interface CompleteRunInput extends Scoped {
   readonly attemptStart?: ExactTime;
   /** The caller's lock token, when its preset took the lock (THE ENDING PACKAGE deletes its row). */
   readonly lockToken?: string;
+  /** The call whose answer ends a workflow run: taken off the row when it is the one there. A whole answer ends the run whoever holds it. */
+  readonly by?: ByCall;
   /** The completion's message half (§3b P2): the run's thread, the user half when the write-ahead did not store it, the produced half. */
   readonly thread?: { readonly threadId: string; readonly user?: TurnHalf; readonly produced: TurnHalf; readonly taintHashes?: readonly string[] };
   /** The side rows (`call_claims`) of the run's calls by `tool_calls.call_id`, for THE CLAIM RULE (A4's not-run helpers). */
@@ -52,8 +55,15 @@ export interface CompletionRow {
   readonly holderHoldId: string | null;
   readonly attemptEpoch: number;
   readonly outcome: string | null;
+  /** The run carries a cancel (`canceled_at` is set). */
+  readonly canceled: boolean;
   readonly owedAtMs: number | null;
   readonly deliveredAtMs: number | null;
+  /**
+   * When the ending the row holds was written (`ended_at`, exact); null while the run runs. It names ONE ending: a takeover
+   * or a give-back of that ending leaves it (they move `attempt_epoch`), and an attempt that runs the run again clears it.
+   */
+  readonly endedAt: ExactTime | null;
   /** The record's other columns, as the executor reads its own run (§8 "park and wake the executor's record"). */
   readonly eventsFromSeq: number | null;
   readonly parkedReason: string | null;
@@ -72,6 +82,11 @@ export interface CompletionRow {
 /** Step (3) of "deliver a run's completion notice": (3a) the mark when delivered here, (3b) THE CLEAR, by the holder's hold. */
 export interface FinishEndingInput extends Scoped {
   readonly runId: string; readonly holdId: string; readonly delivered: boolean;
+  /**
+   * The ending that was delivered (`CompletionRow.endedAt`, read before its delivery): the mark is written only while the
+   * row still holds it. Absent: only while the run has not been started again.
+   */
+  readonly endedAt?: ExactTime;
   /** The run's final event, appended in the clear's transaction (FinalEventInput). */
   readonly finalEvent?: FinalEventInput;
 }
@@ -109,8 +124,8 @@ export interface TakeOverEndingInput extends Scoped {
   readonly holder: { readonly processId: string; readonly holdId: string };
 }
 export type TakeOverEndingAnswer =
-  /** `ended`: how the run ended, as its row says in the same transaction. */
-  | { readonly outcome: 'taken'; readonly attemptEpoch: number; readonly ended: 'completed' | 'failed' | 'canceled' }
+  /** `ended`, `endedAt`: how and when the run ended, as its row says in the same transaction (`CompletionRow.endedAt`). */
+  | { readonly outcome: 'taken'; readonly attemptEpoch: number; readonly ended: 'completed' | 'failed' | 'canceled'; readonly endedAt: ExactTime | null }
   | { readonly outcome: 'reopened' | 'cleared' | 'skipped' | 'lost' };
 
 /** The endings domain (`store.endings`). */

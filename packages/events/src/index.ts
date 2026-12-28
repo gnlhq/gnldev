@@ -10,7 +10,7 @@
 // in the same pass, and after `maxAttempts` the event is QUARANTINED (dead-letter) rather than
 // retried forever — listDeadEvents() shows it, retryDeadEvent() hands it back. Quarantine is not an
 // ack: a quarantined event is never counted as delivered, because the consumer never saw it.
-import { createPollLoop, executionGrant } from '@gnldev/durable';
+import { createPollLoop, errorTextOf, executionGrant } from '@gnldev/durable';
 import { eventsOf, EventBacklogRefusedError, ownStoreFormatOf, isStoreUpgradeRefusal } from '@gnldev/durable/events-store';
 import type { DeliveryHolder } from '@gnldev/durable/events-store';
 import { orgPrefix } from '@gnldev/durable/contract';
@@ -339,7 +339,7 @@ export function createConsumer(
       return 0;
     }
     const delay = delayFor(n, eventId); // called ONCE per failure; caller code, may throw (see delayFor)
-    const r = await ops.fail({ via: workArg, holder, maxAttempts, retryDelayMs: delay, error: String((err as any)?.message ?? err) });
+    const r = await ops.fail({ via: workArg, holder, maxAttempts, retryDelayMs: delay, error: errorTextOf(err) });
     if (r === 'lost') {
       // The hold was taken while the handler ran (a release, or another poll after an expiry), or the event was acknowledged: this
       // attempt belongs to a previous hold and may not touch the new one at all. Nothing is quarantined off it.

@@ -71,6 +71,10 @@ export type ToolJournalRecord = (
   // choke point (writeToolTerminal) rather than per call site, so a new terminal path cannot forget.
   // Inert for loop detection: applyToolOutcomeToChain reads toolName only for succeeded/reflected.
   | { status: 'denied'; output: unknown; toolName?: string; resolvedToolCallIds?: string[]; resolvedBy?: ResolvedBy[] }
+  // The duplicate policy's `skip`: the call was NOT executed because the same work was already done, and the output says so
+  // to the model. Nobody refused it, so it is not 'denied'. Everything else is as for 'denied': terminal, replayed as it is,
+  // no effect and no count of its own, never counted into the loop chain.
+  | { status: 'skipped'; output: unknown; toolName?: string; resolvedToolCallIds?: string[]; resolvedBy?: ResolvedBy[] }
   // The call was NOT executed; instead a
   // "reconsider" nudge was returned to the model as this call's tool result (see limits.ts / durable-tool.ts).
   // Terminal like 'denied' (time-travel treats it as resolved: status !== suspended/running), and the
@@ -1139,22 +1143,21 @@ export function isVersionedRecord(value: unknown): boolean {
  * copies, because four separate copies of `suspended ? 'suspended' : 'completed'` is exactly how a
  * third value silently became a second value in three of them.
  *
- * Canceled outranks even 'suspended', which is the one precedence call here that is not obvious.
- * 'suspended' is derived from tool records, and those outlive the cancel: a run canceled while it
- * waited on a human still has its suspended tool record, so it would keep advertising an approval
- * that can never be applied — runDurableGuarded (and resumeRun, which goes through it) calls
- * assertNotCanceled and refuses, and cancel.ts states there is deliberately no uncancel. Every other
- * status describes a run that could still move; a canceled one is terminally over.
+ * A RUN THAT ENDED READS ITS ENDING, whatever still waits: 'suspended' is derived from tool records, and those outlive the
+ * ending. A run canceled while it waited on a human would keep advertising an approval that can never be applied, and a
+ * failed one whose sub-agent still waits would be missing from the list where people look for failures. A failed run
+ * started again records 'running' first, so it reads 'suspended' when it waits again.
  *
  * 'running' is the write-ahead half: a run that recorded a start and never recorded an end has NOT
  * completed — saying 'completed' there was the lie the vocabulary used to force. A journal with NO
  * outcome at all (written before outcomes existed) still reads 'completed', exactly as it always did.
  * @internal — deriveRunStatus and the SQL adapters.
  */
-export const RUN_STATUS_PRECEDENCE: ReadonlyArray<{ status: Exclude<RunStatus, 'completed'>; when: 'outcome' | 'suspended' }> = [
+export const RUN_STATUS_PRECEDENCE: ReadonlyArray<{ status: RunStatus; when: 'outcome' | 'suspended' }> = [
   { status: 'canceled', when: 'outcome' },
-  { status: 'suspended', when: 'suspended' },
   { status: 'failed', when: 'outcome' },
+  { status: 'completed', when: 'outcome' },
+  { status: 'suspended', when: 'suspended' },
   { status: 'running', when: 'outcome' },
 ];
 
@@ -1167,8 +1170,7 @@ export function deriveRunStatus(suspended: boolean, outcome?: Pick<RunOutcomeRec
  * A run's status from the two things it depends on: how many of its tool records are suspended (a
  * counter that goes up and down) and its recorded outcome. What the Sqlite and Postgres adapters store
  * in `gnl_runs.status`, written with those two in the same statement. Both inputs are kept, not the
- * status alone: a run that failed and then suspended reads 'suspended' — and once the approval is
- * resolved it must read 'failed' again, which the status alone no longer says.
+ * status alone: a run whose question is answered goes on under the outcome it had.
  * @internal — the SQL adapters.
  */
 export function runStatusOf(suspendedCount: number, outcome: 'running' | 'failed' | 'canceled' | null): RunStatus {

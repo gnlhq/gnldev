@@ -302,6 +302,12 @@ stored every turn in the shared root, so those older turns are not in any organi
   `run_actor_mismatch` / `run_swept` → 409 without `resumable` (fix the id, not the request);
   `run_busy` → 409 + `Retry-After`; `retry_limit_exceeded` → 422; upstream provider failures →
   429/502/504. Malformed `messages` stays a 400 — with the header contract intact.
+- **A failed run ends its turn on an `error` chunk, never on `finish`.** Once the stream has started
+  (HTTP 200), how the run ended is read from the run itself, not only from the model's stream: a run
+  that ended `failed` (a limit such as `limits.maxToolCalls`, a block) or `canceled` ends the turn with
+  `{ type: 'error', errorText }` — `[code] message` for an error gnl authored, the masked default
+  otherwise, or your own `onError`'s text — and no `finish` chunk, so `useChat` shows an error, as REST
+  `/run` (422) and `/stream` and AG-UI do for the same run.
 
 ## Approvals round-trip (`approve` / `approvalPayload`)
 
@@ -330,13 +336,19 @@ side effect goes through the approval ladder, never a silent re-execution.
 ## Rebuilding history from the journal
 
 ```ts
-import { toUIMessages } from '@gnldev/chat-adapter';
+import { readUIMessages } from '@gnldev/chat-adapter';
 
-const messages = toUIMessages(await journal.readRun(runId));
+const messages = await readUIMessages(journal, runId);
 ```
 
 The journal is the source of truth, so a reconnecting client can rebuild the conversation without
 the server holding session state.
+
+The answer shown is the one the run returned: where an output processor changed it (a redactor), its text and not the
+model's. A run that failed or was canceled with an answer it never returned shows none. A run that has not ended, and the
+steps before the last, are shown in the model's own words: no output processor has run on a text before the turn ended.
+`toUIMessages(entries)` alone has only what the model wrote; give it the run's `returnedText` yourself, or use
+`readUIMessages`.
 
 ## Exports
 
@@ -344,6 +356,7 @@ the server holding session state.
 |---|---|
 | `createChatRoute` | A handler that runs an agent and streams UI messages |
 | `toUIMessageStream` / `toUIMessageStreamResponse` | Converts a durable stream into the UI-message wire format, masking the internal sentinels |
+| `readUIMessages` | A run's conversation as `UIMessage[]`, the user's message and the text the run returned included |
 | `toUIMessages` | Journal records → `UIMessage[]` for history reconstruction |
 | `approvalPayload` / `approve` | The approval round-trip helpers — land the decision on the SUSPENDED run (see above) |
 | `maskSentinelOutput` | The shared sentinel-masking primitive (used by both live streaming and history) |

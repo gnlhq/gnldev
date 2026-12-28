@@ -90,9 +90,12 @@ async function world(leg: Leg, slow = false) {
   /** A test's own `skipped` answers for the next takeovers (they are what a locked row answers; the store is not asked). */
   const injected = { left: 0 };
   let hooked = false;
+  /** Every store call the hook saw, in order (a cell can wait for the store to have been asked, never for a duration). */
+  const storeCalls: string[] = [];
   const hookOnce = async () => {
     if (hooked) return; hooked = true;
     await hookCalls(journal, async (c, next) => {
+      if (c.source === 'store') storeCalls.push(c.name);
       if (slow && c.source === 'store' && SLOW_CALLS.has(c.name)) await new Promise<void>((r) => setTimeout(r, SLOW_MS));
       if (c.source === 'store' && c.name === 'endings.finishEnding' && swallow.on) { swallow.n++; return 'cleared'; }
       if (c.source === 'store' && (c.name === 'endings.takeOverEnding' || c.name === 'steps.takeOver')) {
@@ -174,7 +177,7 @@ async function world(leg: Leg, slow = false) {
     if (counted.length < n) throw new Error(`only ${counted.length} of ${n} sweeps looked at the run without a skipped answer (answers ${JSON.stringify(takeoversOf(runId))}; told ${JSON.stringify(told)})`);
     return counted;
   };
-  return { journal, told, effects, toolHold, noticeHold, neverFalse, swallowFinish, slowDown, injected, expectSweeps, takeoversOf, sweepUntilTaken, sweepCounted, instance, run, drain, status, follow, waitFor, claim: (runId: string) => claimRunOwner(journal as never, runId, user('alice')) };
+  return { journal, storeCalls, told, effects, toolHold, noticeHold, neverFalse, swallowFinish, slowDown, injected, expectSweeps, takeoversOf, sweepUntilTaken, sweepCounted, instance, run, drain, status, follow, waitFor, claim: (runId: string) => claimRunOwner(journal as never, runId, user('alice')) };
 }
 
 for (const leg of LEGS) for (const slow of [false, true]) {
@@ -489,29 +492,34 @@ for (const leg of LEGS) for (const slow of [false, true]) {
       expect(await execRowOf(w.journal, runId), 'cleared').toBeUndefined();
     }, undefined, 120_000);
 
-    // Cell 8
-    legIt(leg, '8. a launch in the same live process fails, runs the id again, and that second attempt\'s stream ends with its completion not recorded: told `failed`, not `completed`', async () => {
+    // Cell 8 (decided): while the second call of the run lives, nothing is announced, and `completed` is never told for the failed attempt;
+    // when the last call leaves, the ending that stands is announced once.
+    legIt(leg, '8. a launch in the same live process fails, runs the id again: nothing is announced while the second call lives, and when it leaves the ending that stands is told once', async () => {
       const w = await world(leg, slow);
       const runId = `r-own-again-${unique()}`;
       await w.slowDown();
       const m = scripted(['fail', 'tool', 'text']);
-      const second = m.gate(2); // the second attempt is under way and stays so while the run is told
+      const second = m.gate(2); // the second attempt is under way and stays so while the launch ends
       const P = w.instance('P', () => { throw new Error('P does not resume'); });
       let bg: Promise<unknown> = Promise.resolve();
+      let launchEnded = -1;
       const launch = async (signal: AbortSignal) => {
         await w.drain(await w.run(runId, m.model, signal)); // the first attempt fails
-        bg = w.run(runId, m.model, signal); // the same id again: the run runs again (its model call is held)
+        bg = w.run(runId, m.model, signal).then((r) => w.drain(r)); // the same id again: the run runs again (its model call is held)
         await second.reached;
+        launchEnded = w.storeCalls.length;
         return { steps: Promise.resolve([]), fullStream: (async function* () { yield { type: 'start' }; yield { type: 'finish-step', finishReason: 'stop', usage: {} }; yield { type: 'finish', finishReason: 'stop', totalUsage: {} }; })() };
       };
       await P.runs.start({ runId, admit: () => w.claim(runId), launch: launch as never });
-      await w.waitFor('told', async () => w.told.length > 0);
-      const storeSays = await w.status(runId);
-      console.log(`[cell 8 ${leg.name}] told ${JSON.stringify(w.told)}; store ${storeSays}`);
-      expect(w.told.filter((x) => x.endsWith(' completed')), 'never told completed').toEqual([]);
-      expect(w.told).toEqual(['P failed']);
-      expect(storeSays, 'what is told is what the store holds').toBe('failed');
-      second.open(); await bg.then(() => undefined, () => undefined);
+      // By order: the launch has ended, and the store has been asked about the run's ending since (the delivery looked and found the run running).
+      await w.waitFor('the delivery of the launch asked the store about its ending', async () => launchEnded >= 0 && w.storeCalls.slice(launchEnded).some((n) => n.startsWith('endings.')));
+      expect(w.told, 'nothing is announced while the second call of the run lives').toEqual([]);
+      expect(await w.status(runId), 'the run is not over').not.toBe('completed');
+      second.open(); await bg;
+      await w.waitFor('the ending that stands is told', async () => w.told.length > 0);
+      expect(await w.status(runId), 'setup: the second call completed the run').toBe('completed');
+      expect(w.told, 'the ending that stands, once').toEqual(['P completed']);
+      await w.neverFalse();
     }, undefined, 120_000);
   });
 }

@@ -127,7 +127,7 @@ describe('@gnldev/scheduler — createWorkflowWaker', () => {
     expect(resumeCalls).toBe(1);
   });
 
-  it('correctness does NOT depend on the hold: even if it fails to dedupe, both resume() calls converge on the SAME journaled outcome', async () => {
+  it('correctness does NOT depend on the hold: even if it fails to dedupe, one resume() runs the run and the other is refused as busy', async () => {
     // Real store — the WORKFLOW's own step-level CAS is fully intact here; only the WAKER's hold bookkeeping is deliberately defeated
     // below (worst case: no protection at all): the store's `waker` hold is always "taken".
     const inner = new InMemoryJournal();
@@ -157,17 +157,15 @@ describe('@gnldev/scheduler — createWorkflowWaker', () => {
 
     const [ra, rb] = await Promise.all([wakerA.tick(), wakerB.tick()]);
     expect(defeated, 'setup: the hold was defeated for both wakers').toBe(2);
-    expect(ra.resumed).toBe(1); // BOTH "won" the (defeated) hold — worst case demonstrated
-    expect(rb.resumed).toBe(1);
-    // "runResumable is idempotent anyway" means the RUN'S OUTCOME is single-sourced (CAS on the
-    // step's store record) — NOT that a step's own internal side effects are magically deduped
-    // (a bare counter inside a step is not itself durable; steps with side effects must be
-    // idempotent themselves, same as everywhere else in @gnldev/workflow — see cas.test.ts). Both
-    // callers nonetheless converge on the IDENTICAL final result: the losing compute's output is
-    // discarded, the winner's journaled record is what both resume() calls return.
-    expect(results).toHaveLength(2);
-    expect(results[0]).toEqual(results[1]);
+    // BOTH "won" the (defeated) hold — worst case demonstrated — but the run lets one call in: the other call is refused as busy
+    // (one executes a run at a time), which the waker counts as busy, not as resumed and not as an error.
+    expect(ra.resumed + rb.resumed, 'one resume was let into the run').toBe(1);
+    expect(ra.busy + rb.busy, 'the other found the run executing').toBe(1);
+    expect(ra.errored + rb.errored).toBe(0);
+    // The run's outcome is single-sourced, and its step ran once: the refused call ran nothing.
+    expect(results).toHaveLength(1);
     expect(results[0]).toMatchObject({ status: 'completed' });
+    expect(computeCount).toBe(1);
   });
 
   it('resume() throwing does not kill tick(): the error is swallowed per-run, other runs in the same tick still resume, onError observes it', async () => {

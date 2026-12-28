@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Clock } from 'lucide-react';
 import { useCapabilities, useSchedulerTriggers, type SchedulerTrigger } from '../api';
 import { Spinner, EmptyState, ErrorBox, Badge, StatStrip, PageHeader, useStatusLabel } from '../components';
+import { lookOf, type Tone } from '../states';
 import { Stagger, StaggerItem } from '../motion';
 // i18n init side effect: so useTranslation still works if this view is rendered directly
 // (without App) (see src/i18n/index.ts) — main.tsx already does this, this re-guarantees it here.
@@ -53,15 +54,14 @@ export function relativeToNow(nextRunAt: number, now: number = Date.now(), t: Tx
   return diff > 0 ? t('relativeIn', { duration: formatDurationMs(diff, t) }) : t('relativeAgo', { duration: formatDurationMs(-diff, t) });
 }
 
-/** Status badge tone: failed→destructive, done→success, pending+overdue→warning (so the delay is
- *  visible), pending+on-time→muted. */
+/** Status badge tone: the state's own (`states.ts`), except that a pending trigger is quiet until it is overdue. Only a
+ *  pending trigger can be overdue: a paused one fires nothing, whatever its next time says. */
 export function statusTone(
   trigger: Pick<SchedulerTrigger, 'status' | 'nextRunAt'>,
   now: number = Date.now(),
-): 'success' | 'warning' | 'destructive' | 'muted' {
-  if (trigger.status === 'failed') return 'destructive';
-  if (trigger.status === 'done') return 'success';
-  return trigger.nextRunAt <= now ? 'warning' : 'muted';
+): Tone {
+  if (trigger.status === 'pending') return trigger.nextRunAt <= now ? 'warning' : 'muted';
+  return lookOf(trigger.status).tone;
 }
 
 // Scheduler: live table of @gnldev/scheduler triggers (READ-ONLY from the journal — see server side
@@ -95,6 +95,7 @@ export function Scheduler() {
     <StatStrip items={[
       { label: t('statSchedules'), value: String(triggers.data.length) },
       { label: t('statActive'), value: String(pending.length) },
+      { label: t('statPaused'), value: String(triggers.data.filter((tr) => tr.status === 'paused').length) },
       { label: t('statNextRun'), value: soonest != null ? relativeToNow(soonest, now, t) : '—' },
       { label: t('statFailures'), value: String(triggers.data.filter((tr) => tr.status === 'failed').length) },
     ]} />
@@ -127,8 +128,14 @@ export function Scheduler() {
                 <td className="py-1.5 pr-3">{trg.name}</td>
                 <td className="py-1.5 pr-3 text-xs">{formatSchedule(trg, t)}</td>
                 <td className="py-1.5 pr-3 text-xs">
-                  {new Date(trg.nextRunAt).toLocaleString(currentLocale(), { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })}
-                  <span className="ml-1.5 text-muted-foreground">({relativeToNow(trg.nextRunAt, now, t)})</span>
+                  {/* Only a pending trigger has a next run. A paused one keeps its place in the calendar and does
+                      not fire; one that ended has none. */}
+                  {trg.status === 'pending' ? (
+                    <>
+                      {new Date(trg.nextRunAt).toLocaleString(currentLocale(), { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                      <span className="ml-1.5 text-muted-foreground">({relativeToNow(trg.nextRunAt, now, t)})</span>
+                    </>
+                  ) : <span className="text-muted-foreground">{trg.status === 'paused' ? t('notWhilePaused') : '—'}</span>}
                 </td>
                 <td className="py-1.5 pr-3"><Badge tone="muted">{trg.misfire}</Badge></td>
                 <td className="py-1.5 pr-3">
@@ -138,6 +145,9 @@ export function Scheduler() {
                   </span>
                   {trg.status === 'failed' && trg.lastError && (
                     <div className="mt-0.5 max-w-xs truncate text-[11px] text-destructive" title={trg.lastError}>{trg.lastError}</div>
+                  )}
+                  {trg.status === 'canceled' && trg.lastError && (
+                    <div className="mt-0.5 max-w-xs truncate text-[11px] text-muted-foreground" title={trg.lastError}>{trg.lastError}</div>
                   )}
                   {/* Said, not left blank: a failed trigger with no line under it reads as "failed
                       without a recorded reason". The text is written by the host's own workflow while

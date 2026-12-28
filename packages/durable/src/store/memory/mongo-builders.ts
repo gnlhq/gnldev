@@ -15,6 +15,7 @@ import { builderLateKey, type BuilderSpend, type MemoryImpl } from './ops.js';
 import { payloadParse, lockThreadInMongo } from './mongo.js';
 import { insertIfAbsentMongo } from './mongo-copies.js';
 import type { MessageRead } from './types.js';
+import { canceledRow } from '../admission/rules.js';
 
 type Doc = Record<string, any>;
 type BuildersImpl = Pick<MemoryImpl, 'builderLimit' | 'builderStored' | 'builderClaim' | 'builderAnswer' | 'vecMemoRead' | 'vecMemoWrite' | 'recallCandidates' | 'messageSpan'>;
@@ -88,7 +89,7 @@ export function mongoBuilders(engine: MongoEngine, _keys: KeyRing): BuildersImpl
       const run = (await c('runs').findOne(and({ org_id: orgId }, { run_id: runId }))) as Doc | null;
       const det = run ? ((await c('run_details').findOne(and({ org_id: orgId }, { run_id: runId }))) as Doc | null) : null;
       if (!run || !det) return 'no-run';
-      if (run.canceled_at instanceof Date) return 'canceled';
+      if (canceledRow(run.canceled_at, run.outcome)) return 'canceled';
       const maxTokens = readMongoWhole(det.max_tokens);
       const maxCost = readMongoMoney(det.max_cost_usd);
       if (maxTokens === null && maxCost === null) return 'ok';
@@ -106,7 +107,7 @@ export function mongoBuilders(engine: MongoEngine, _keys: KeyRing): BuildersImpl
     builderClaim: (orgId, p) => tx('memory.claimBuilderStep', async (q) => {
       if (p.trigger !== null) {
         const run = await mongoLockedRead(q, { table: 'runs', key: { org_id: orgId, run_id: p.trigger }, mode: 'shared' });
-        if (!run || run.canceled_at instanceof Date) return { outcome: 'canceled' as const };
+        if (!run || canceledRow(run.canceled_at, run.outcome)) return { outcome: 'canceled' as const };
       }
       const th = await liveAt(q, orgId, p);
       if (!th) return { outcome: 'moved' as const };

@@ -45,15 +45,15 @@ eachLeg('scheduler: the rules of A8', (leg, it) => {
     expect(await runRow(s, f.runId)).toMatchObject({ held_by_owner: false });
   }));
 
-  it('F6, J3: a canceled run and a deleted run end the fire without an attempt; a one-shot becomes done', () => withScheduler(leg, async (s) => {
+  it('F6, J3: a canceled run and a deleted run end the fire without an attempt; a one-shot becomes canceled', () => withScheduler(leg, async (s) => {
     await register(s, ref(O, 'a'), oneShot(Date.now() - 5000));
     const f = await entered(s, ref(O, 'a'));
     await setRunState(s, O, f.runId, { outcome: 'canceled' });
     const b = await birth(s, f.hold);
     expect(b).toMatchObject({ kind: 'continued', decision: 'commit-canceled' });
     const c = await s.scheduler.commitFire({ ref: ref(O, 'a'), token: f.hold.token, seen: f.seen, outcome: { kind: 'canceled' } });
-    expect(c).toMatchObject({ kind: 'committed', status: 'done' });
-    expect(await triggerRow(s, ref(O, 'a'))).toMatchObject({ status: 'done', attempts: 0 });
+    expect(c).toMatchObject({ kind: 'committed', status: 'canceled' });
+    expect(await triggerRow(s, ref(O, 'a'))).toMatchObject({ status: 'canceled', attempts: 0, last_error: "the fire's run was canceled" });
 
     await register(s, ref(O, 'b'));
     const g = await entered(s, ref(O, 'b'));

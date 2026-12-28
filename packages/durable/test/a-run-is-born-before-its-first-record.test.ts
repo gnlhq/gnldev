@@ -187,8 +187,13 @@ describe('B3/B4 — an operation that continues a run, on a run that does not ex
 
   it('SIBLING — a run that exists is still canceled', async () => {
     const j = new InMemoryJournal();
-    await runDurable({ runId: 'r-yes', journal: j, model: text(), prompt: 'p' } as any);
-    await expect(cancelAgentRun(j, 'r-yes')).resolves.toBeUndefined();
+    // In flight (from inside its model's call) it is canceled; one that has ended is found too, and the answer says it ended.
+    let answer: unknown;
+    const model = createMockModel(async () => { answer = await cancelAgentRun(j, 'r-yes'); return finalTextResult('ok'); });
+    await runDurable({ runId: 'r-yes', journal: j, model, prompt: 'p' } as any).catch(() => undefined);
+    expect(answer).toEqual({ canceled: true });
+    await runDurable({ runId: 'r-ended', journal: j, model: text(), prompt: 'p' } as any);
+    await expect(cancelAgentRun(j, 'r-ended')).resolves.toEqual({ canceled: false, ended: 'completed' });
   });
 
   it('SIBLING — the executor driven without an admission writes no event log for a launch that began no run', async () => {

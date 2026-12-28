@@ -126,6 +126,40 @@ The processor pipeline is passed to `runDurable`/`createGnl` config. Pure transf
 deterministic; non-deterministic ones are journaled via `ctx.step` → same result on replay. When a
 tripwire fires, the run stops safely.
 
+### When a processor throws
+
+A `processOutput` (or `processOutputStep`) that throws fails the run, on every door: the run is recorded `failed` with the
+processor's error, `text` and every other promise about the run's end reject with it, and a stream ends with it. The
+model's text is returned nowhere, is saved to no thread, and reaches no parent agent, network, channel or A2A peer.
+Only a stream's live parts, which left before the turn ended, and the run's own record hold it.
+
+A `processInput` that throws fails the run the same way, before the model is asked.
+
+Tell a block from a bug by the error: a processor that means to block throws `ProcessorTripwire` (`err.name ===
+'ProcessorTripwire'`, with `err.processor` and `err.detail`; the run's record keeps the name). The doors answer it with
+`blocked_by_processor` (HTTP 422, not retryable; see `docs/errors`). Anything else is the processor's own failure:
+`run_failed` (HTTP 500, retryable).
+
+Running the same `runId` again does not ask the model again: its recorded answer is read back and the processors run on
+it again. A decision a processor journaled with `ctx.step` stays as it was made; a repaired processor's answer completes
+the run. `ProcessorRetry` (feedback for another try) is honored by `runDurable` only: a streamed turn has been seen, so
+`streamDurable`, `gnl.run` and `gnl.stream` fail with it. A retry that is not honored, or that ran out
+(`RetryExhaustedByProcessorError`), is a refusal of the answer: `blocked_by_processor` too.
+
+### What an output processor covers
+
+A processor's `processOutput` sees the finished turn once, as `{ text, messages }`. What it returns is what the run
+answers with, on every door: `text` of `runDurable`, `streamDurable`, `gnl.run`, `gnl.stream` and `gnl.follow`,
+`response.messages` (and `responseMessages`, and `output` when it is the answer's text) of the first two, the thread,
+a sub-agent's answer to its parent, REST `/run`, channels, A2A, and the answer of a chat rebuilt after a page reload
+(`readUIMessages`).
+
+It does not cover what the model wrote on the way there: `steps`, `content` and a structured `output`, the run's record
+and event log (Studio's run view, the earlier steps of a rebuilt chat), and **the live parts of a stream**
+(`fullStream`, `textStream`, REST `/stream`, AG-UI, chat): they leave before the turn has ended. Where a client must
+never see the raw text, answer with `gnl.run` or `/run`, not with a stream. Text the model writes before a call that
+waits for a person is not a finished output: no output processor has run on it yet.
+
 ## Limitations — an honest warning
 
 `moderationProcessor`, `promptInjectionDetector`, `piiRedactor`, and `untrustedToolContent` use **naive

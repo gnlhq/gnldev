@@ -38,7 +38,7 @@ eachLeg('system rules', (leg, it) => {
     // PL77b: no run's deletion reaches a counter (today a purge deleted the keys under `<runId>:`).
     await admitRun(r.store, '', 'run-9');
     await r.sys.incrBy({ key: 'run-9:mine', fields: { n: 1 } });
-    await r.store.cancel.purgeRun({ orgId: '', runId: 'run-9' });
+    await r.store.cancel.purgeRun({ orgId: '', runId: 'run-9', allowUnfinished: true });
     expect(await r.sys.getCounters({ key: 'run-9:mine' })).toEqual({ n: 1 });
     await r.store.close();
   });

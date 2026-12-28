@@ -68,7 +68,7 @@ describe('@gnldev/workflow P0.4 — waitForResume', () => {
 });
 
 describe('@gnldev/workflow P0.4 — cancelWorkflowRun', () => {
-  it('(d) cancels a suspended run FOREVER — resume returns canceled, again on a second attempt; canceling an already-completed run is a no-op (false)', async () => {
+  it('(d) cancels a suspended run FOREVER — a resume is refused as canceled, again on a second attempt; canceling an already-completed run is a no-op (false)', async () => {
     const journal = memJournal();
     const wf = workflow<string>().then(waitForResume('approval'));
     const ctx = { runId: 'r-d', journal };
@@ -78,15 +78,14 @@ describe('@gnldev/workflow P0.4 — cancelWorkflowRun', () => {
     const cancelled = await cancelWorkflowRun(journal, 'r-d', { reason: 'operator abort' });
     expect(cancelled).toBe(true);
 
-    const r2 = await wf.runResumable('hey', ctx, { resume: { approval: { ok: true } } });
-    expect(r2).toEqual({ status: 'canceled', stepId: 'approval', reason: 'operator abort' });
+    const refusal = { name: 'RunCanceledError', code: 'run_canceled', runId: 'r-d', reason: 'operator abort' };
+    await expect(wf.runResumable('hey', ctx, { resume: { approval: { ok: true } } })).rejects.toMatchObject(refusal);
 
     // FOREVER: a second resume attempt (even with a fresh ctx object) stays canceled.
-    const r3 = await wf.runResumable('hey', { runId: 'r-d', journal }, { resume: { approval: { ok: true } } });
-    expect(r3).toEqual({ status: 'canceled', stepId: 'approval', reason: 'operator abort' });
+    await expect(wf.runResumable('hey', { runId: 'r-d', journal }, { resume: { approval: { ok: true } } })).rejects.toMatchObject(refusal);
 
     const status = await getWorkflowRunStatus(journal, 'r-d');
-    expect(status?.status).toBe('canceled');
+    expect(status).toMatchObject({ status: 'canceled', stepId: 'approval', reason: 'operator abort' });
 
     // Canceling an already-COMPLETED run is a no-op.
     const journal2 = memJournal();
@@ -100,7 +99,7 @@ describe('@gnldev/workflow P0.4 — cancelWorkflowRun', () => {
     expect(status2?.status).toBe('completed'); // stays completed, not clobbered into 'canceled'
   });
 
-  it('(e) an aborted signal cancels BETWEEN steps and durably writes the flag — a later resume without any signal also stays canceled', async () => {
+  it('(e) an aborted signal cancels BETWEEN steps and durably writes the flag — a later call without any signal is refused as canceled', async () => {
     const journal = memJournal();
     const wf = workflow<number>()
       .then(step('a', async (n: number) => n + 1))
@@ -114,9 +113,9 @@ describe('@gnldev/workflow P0.4 — cancelWorkflowRun', () => {
     // step 'a' never actually ran — the cancel check fires BEFORE the step at that position.
     expect(await outputOf(journal, 'r-e', 'a')).toBeUndefined();
 
-    // the durable `_canceled` flag now applies even to a resume WITHOUT any signal at all.
-    const r2 = await wf.runResumable(1, ctx);
-    expect(r2.status).toBe('canceled');
+    // the durable cancel now applies even to a call WITHOUT any signal at all.
+    await expect(wf.runResumable(1, ctx)).rejects.toMatchObject({ name: 'RunCanceledError', code: 'run_canceled', runId: 'r-e', reason: 'signal' });
+    expect((await getWorkflowRunStatus(journal, 'r-e'))?.status).toBe('canceled');
     expect(await outputOf(journal, 'r-e', 'a')).toBeUndefined(); // still never ran
   });
 });

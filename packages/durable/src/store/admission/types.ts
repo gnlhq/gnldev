@@ -146,7 +146,23 @@ export type ThreadAccess = 'own' | 'sub_agent' | 'continuation';
  * or by its admission on a row that names no executor. */
 export interface Executor { readonly processId: string; readonly holdId: string; /** The run's last event before this execution. */ readonly eventsFromSeq: number }
 
+/**
+ * THE CALL THAT EXECUTES A WORKFLOW RUN (workflow-call.ts), kept on the run's row while it does (`holder_process_id`,
+ * `holder_hold_id`, with no `exec_status`: that one says a detached executor). A second call is refused while the first
+ * lives. `over`: the hold of a call judged gone, which this one takes the place of.
+ */
+export interface RunCall { readonly processId?: string; readonly holdId: string; readonly over?: string }
+
+/**
+ * THE CALL A WRITE IS MADE BY: the hold it entered the run with. A wait, a pause or a failure is written only while the run's row
+ * still names it (`taken`: another call took the run over, nothing is written), and only its own write takes it off the row, in
+ * the same statement.
+ */
+export interface ByCall { readonly holdId: string }
+
 export interface AdmitRunInput extends Scoped {
+  /** A workflow run's: the call that executes it from here. Another live-looking call on the row: `RunHeldError`, nothing written. */
+  readonly call?: RunCall;
   readonly executor?: Executor;
   readonly runId: string;
   /** Who calls (the door's caller). A new run acts for it; an existing run for its recorded owner. */
@@ -166,7 +182,7 @@ export interface AdmitRunInput extends Scoped {
   /** The caller's lock (kind `lock`): the FIRST write of the admission (variant (b)). */
   readonly lock?: HoldTake;
   readonly details?: AdmitDetails;
-  /** False for a registry-run workflow (PL58a): no `outcome` is written. Default true. */
+  /** False: no write-ahead `outcome` is written (no door passes it today; the registry's workflow door writes `running`, as the agent door). Default true. */
   readonly writesOutcome?: boolean;
   /** `'ignore'`: "run a swept id again" (an agent run on a raw id only, PL52a). */
   readonly tombstonePolicy?: 'ignore';
@@ -176,8 +192,8 @@ export interface AdmitRunInput extends Scoped {
 export interface Admitted {
   /**
    * `born`: this call inserted the `runs` row; `admitted`: it admitted a row that had only its birth record;
-   * `entered`: the run was admitted before and is entered again (a new attempt); `final`: a workflow run with a
-   * final ending, entered without a write (W12).
+   * `entered`: the run was admitted before and is entered again (a new attempt); `final`: a run with a final
+   * ending (`entersFinal`: a workflow run's, a canceled network run's, or a cancel flag over an outcome that does not say `canceled`), entered without a write (W12).
    */
   readonly outcome: 'born' | 'admitted' | 'entered' | 'final';
   /** Who the run acts for (`actingCaller`). */

@@ -9,6 +9,7 @@
 // without anyone noticing; Hono hosts mount it with `app.mount(path, handler)`, everyone else bridges
 // it (see `@gnldev/studio/node`).
 import type { Hono } from 'hono';
+import { hearRunFailures } from '@gnldev/durable';
 
 /**
  * A web-standard request handler.
@@ -68,7 +69,8 @@ export interface RouteInfo {
  * and dropping them would strip the environment from a rig that has no other way to reach it.
  */
 export function toFetchHandler(app: Hono): FetchHandler {
-  const call = (request: Request, ...rest: unknown[]) => (app.fetch as any)(request, ...rest) as Promise<Response>;
+  // Each request hears which errors the runs it drives fail with, so it answers them as the run's (@gnldev/durable run-failures.ts).
+  const call = (request: Request, ...rest: unknown[]) => hearRunFailures(() => (app.fetch as any)(request, ...rest) as Promise<Response>);
   return Object.assign(call, { fetch: call, routeTable: routeInventory(app) });
 }
 

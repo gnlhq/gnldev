@@ -130,7 +130,10 @@ export interface PlaygroundMeasure {
   failed: number;
   /** Plays that stopped at a call nothing answers, and were not settled by what they did. */
   undetermined: number;
+  /** Plays that did not finish — in no count above. */
   errored: number;
+  /** What the first play that did not finish ended with. */
+  error?: string;
   /** Right answers among the plays that ran, an undetermined one counted wrong (95% Wilson). */
   passRate: Interval;
   /** Every way the plays went: the calls in order, how often, how many of those were right. */
@@ -174,10 +177,11 @@ export async function measureAgent(opts: MeasureAgentOptions): Promise<MeasureAg
   let inputTokens = 0, outputTokens = 0, costUsd = 0, priced = true;
   const tally = (outcomes: typeof done.outcomes): PlaygroundMeasure => {
     let passed = 0, failed = 0, undetermined = 0, errored = 0;
+    let error: string | undefined;
     const paths = new Map<string, PlaygroundMeasure['paths'][number]>();
     const pending = new Map<string, { toolName: string; args: unknown }>();
     for (const o of outcomes) {
-      if (!o.ok) { errored++; continue; }
+      if (!o.ok) { errored++; error ??= o.error; continue; }
       const r = o.value;
       inputTokens += r.inputTokens; outputTokens += r.outputTokens; costUsd += r.costUsd; priced &&= r.priced;
       // An answer written on the page reads, to the judge, as a result the recording did not hold.
@@ -190,7 +194,7 @@ export async function measureAgent(opts: MeasureAgentOptions): Promise<MeasureAg
       p.count++; if (v.verdict === 'pass') p.passed++;
       paths.set(key, p);
     }
-    return { passed, failed, undetermined, errored, passRate: wilson(passed, passed + failed + undetermined), paths: [...paths.values()].sort((a, b) => b.count - a.count), pending: [...pending.values()] };
+    return { passed, failed, undetermined, errored, ...(error !== undefined ? { error } : {}), passRate: wilson(passed, passed + failed + undetermined), paths: [...paths.values()].sort((a, b) => b.count - a.count), pending: [...pending.values()] };
   };
   const measure = tally(done.outcomes.slice(0, trials));
   const compared = opts.compareTo ? tally(done.outcomes.slice(trials)) : undefined;

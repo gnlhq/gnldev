@@ -82,10 +82,10 @@ describe('provider failures reach the caller as themselves', () => {
   });
 
   it('an error that is ours keeps its own status', async () => {
-    // A plain failure inside the agent is not an upstream failure — it must not become a 502.
+    // A plain failure inside the agent is not an upstream failure (502), and not the caller's bad request (400).
     const res = await run(api(new Error('boom')), 'r4');
-    expect(res.status).toBe(400);
-    expect((await res.json() as { code?: string }).code).toBeUndefined();
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ error: 'boom', code: 'run_failed' });
   });
 });
 

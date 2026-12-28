@@ -77,6 +77,24 @@ export async function listExperiments(opts: ListExperimentsOptions): Promise<Exp
   return out;
 }
 
+/**
+ * The runs the candidate was asked for and gave no answer to (a time-out, a model error). They count against it: it did
+ * not do that work. A run with nothing recorded to replay says nothing about the candidate and is told apart by the one
+ * sentence `replayCounterfactual` refuses it with, which is all a kept record holds.
+ */
+const unanswered = (e: ExperimentRecord) => e.errors.filter((x) => !x.error.includes('no recorded input for run'));
+const heldUp = (e: ExperimentRecord) => e.summary.replayed > 0 && e.summary.diverged === 0 && e.summary.missedCallRuns === 0 && unanswered(e).length === 0;
+const candidateOf = (e: ExperimentRecord) => `${e.model}${e.keepLast !== undefined ? ` + old output left out after ${e.keepLast} steps` : ''}`;
+/** What kept a replay from holding up, in words, with the first unanswered run named. */
+function shortfall(e: ExperimentRecord): string {
+  const silent = unanswered(e);
+  return [
+    e.summary.diverged ? `did different work in ${e.summary.diverged}` : '',
+    e.summary.missedCallRuns ? `skipped a call in ${e.summary.missedCallRuns}` : '',
+    silent.length ? `gave no answer in ${silent.length} (${silent[0]!.runId}: ${silent[0]!.error})` : '',
+  ].filter(Boolean).join(', ') || 'had no run to replay';
+}
+
 const pct = (v: number | null | undefined) => (v === null || v === undefined || !Number.isFinite(v) ? '—' : `${Math.round(v * 100)}%`);
 const usd = (v: number) => (v >= 1 ? `$${v.toFixed(2)}` : `$${v.toFixed(4)}`);
 
@@ -121,20 +139,32 @@ export function renderReport(input: { agent: string; diagnosis: AgentDiagnosis; 
     for (const e of experiments) {
       const s = e.summary;
       const cost = s.priced ? pct(s.costRatio) : `${s.candidateTokens.toLocaleString('en-US')} vs ${s.recordedTokens.toLocaleString('en-US')} tokens`;
-      L.push(`| ${new Date(e.at).toISOString().slice(0, 16).replace('T', ' ')} | ${e.model}${e.keepLast !== undefined ? ` + old output left out after ${e.keepLast} steps` : ''} | ${s.replayed}${e.errors.length ? ` (+${e.errors.length} not replayed)` : ''} | ${s.diverged} (${pct(s.divergenceRate)}) | ${s.missedCallRuns} | ${cost} |`);
+      const silent = unanswered(e).length, unreadable = e.errors.length - silent;
+      L.push(`| ${new Date(e.at).toISOString().slice(0, 16).replace('T', ' ')} | ${candidateOf(e)} | ${s.replayed}${silent ? ` (+${silent} no answer)` : ''}${unreadable ? ` (+${unreadable} not replayable)` : ''} | ${s.diverged} (${pct(s.divergenceRate)}) | ${s.missedCallRuns} | ${cost} |`);
     }
     L.push('');
   }
   L.push('## Recommendation', '');
-  const clean = experiments.filter((e) => e.summary.replayed > 0 && e.summary.diverged === 0 && e.summary.missedCallRuns === 0);
+  // A candidate is judged by its newest replay: an older one that held up does not outweigh a newer one that did not.
+  const newest = new Map<string, ExperimentRecord>();
+  for (const e of experiments) {
+    const seen = newest.get(candidateOf(e));
+    if (!seen || seen.at < e.at) newest.set(candidateOf(e), e);
+  }
+  const clean = [...newest.values()].filter(heldUp);
   if (clean.length === 0) {
     L.push(experiments.length === 0
       ? 'Run a replay with a cheaper model before changing anything.'
       : 'No candidate has yet done the same work on every replayed run. Keep the current setting, or replay more runs with another candidate.', '');
+    for (const e of newest.values()) L.push(`- ${candidateOf(e)}: of ${e.summary.replayed + unanswered(e).length} runs it was asked for, it ${shortfall(e)}.`);
+    if (newest.size) L.push('');
   } else {
     const best = clean.slice().sort((a, b) => (a.summary.priced && b.summary.priced ? a.summary.costRatio - b.summary.costRatio : a.summary.candidateTokens - b.summary.candidateTokens))[0]!;
-    const replayed = clean.filter((e) => e.model === best.model).reduce((n, e) => n + e.summary.replayed, 0);
-    L.push(`**${best.model}** did the same work as the recorded runs in every one of ${replayed} replayed run${replayed === 1 ? '' : 's'}${best.summary.priced ? `, at ${pct(best.summary.costRatio)} of the recorded cost` : ''}.`);
+    const kept = experiments.filter((e) => candidateOf(e) === candidateOf(best));
+    const replayed = kept.filter(heldUp).reduce((n, e) => n + e.summary.replayed, 0);
+    L.push(`**${best.model}**${candidateOf(best).slice(best.model.length)} did the same work as the recorded runs in every one of ${replayed} replayed run${replayed === 1 ? '' : 's'}${best.summary.priced ? `, at ${pct(best.summary.costRatio)} of the recorded cost` : ''}.`);
+    const fell = kept.filter((e) => !heldUp(e));
+    if (fell.length) L.push('', `Earlier replays of it did not hold up: ${fell.map((e) => `${new Date(e.at).toISOString().slice(0, 10)} it ${shortfall(e)}`).join('; ')}.`);
     if (!best.summary.priced) {
       L.push('', `What it would save is not known: a model it was compared with is not in the price table. It used ${best.summary.candidateTokens.toLocaleString('en-US')} tokens where the recorded runs used ${best.summary.recordedTokens.toLocaleString('en-US')} — compare the two models' prices per token at your provider.`);
     }

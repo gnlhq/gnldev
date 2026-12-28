@@ -14,7 +14,7 @@ import { TREE, countRows, tombOf, tree } from './fixture.js';
 
 interface Path { readonly name: string; readonly op: string; call(s: Store, o: string): Promise<unknown> }
 const PATHS: readonly Path[] = [
-  { name: 'purge a run', op: 'cancel.purgeRun', call: (s, o) => s.cancel.purgeRun({ orgId: o, runId: 'p' }) },
+  { name: 'purge a run', op: 'cancel.purgeRun', call: (s, o) => s.cancel.purgeRun({ orgId: o, runId: 'p', allowUnfinished: true }) },
   { name: "an erasure's run batch", op: 'cancel.eraseRuns', call: (s, o) => s.cancel.eraseRuns({ orgId: o, runIds: ['p'] }) },
 ];
 

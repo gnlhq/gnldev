@@ -69,7 +69,7 @@ describe.each([
     await mark('r-10');
     expect(await markOf(journal, 'r-1', 'produced')).toBe('done');
 
-    await purgeRun(journal, 'r-1');
+    await purgeRun(journal, 'r-1', undefined, { allowUnfinished: true });
 
     expect(await markOf(journal, 'r-1', 'user')).toBeUndefined();
     expect(await markOf(journal, 'r-1', 'produced')).toBeUndefined();
@@ -115,7 +115,7 @@ describe.each([
       expect([id, l.model !== undefined, l.tool !== undefined, l.input !== undefined, l.limits]).toEqual([id, true, true, true, true]);
     }
 
-    await purgeRun(journal, 'conv');
+    await purgeRun(journal, 'conv', undefined, { allowUnfinished: true });
 
     // The target is gone…
     const gone = await left(journal, 'conv');
@@ -131,7 +131,7 @@ describe.each([
     const before = await left(journal, 'solo');
     expect([before.model !== undefined, before.tool !== undefined, before.input !== undefined, before.limits]).toEqual([true, true, true, true]);
 
-    const deleted = await purgeRun(journal, 'solo');
+    const deleted = await purgeRun(journal, 'solo', undefined, { allowUnfinished: true });
 
     expect(deleted).toBeGreaterThanOrEqual(1);
     const after = await left(journal, 'solo');

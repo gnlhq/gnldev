@@ -19,7 +19,8 @@ import { createUIMessageStreamResponse } from 'ai';
 import type { AsyncIterableStream, StreamTextResult, UIMessage, UIMessageChunk, UIMessageStreamOptions } from 'ai';
 import { maskSentinelOutput } from './sentinel-mask.js';
 import { refuseMisspelledNames, optionNames } from '@gnldev/options';
-import { endAnswerOf, endUserError, upstreamWire, clientFeedOf, requireOptionalPeer } from '@gnldev/durable';
+import { endAnswerOf, endUserError, upstreamWire, clientFeedOf, requireOptionalPeer, errorOf, RunCanceledError } from '@gnldev/durable';
+import type { RunEnding } from '@gnldev/durable';
 
 /** A `data-gnl-interrupt` chunk's payload — one entry per newly-masked suspend in this transform call.
  * FAZ-2: `runId` (when the caller provided one) is the approval ADDRESS — without it the client's
@@ -29,6 +30,37 @@ import { endAnswerOf, endUserError, upstreamWire, clientFeedOf, requireOptionalP
 export interface GnlInterruptData {
   interrupts: Array<{ toolCallId: string; toolName: string; args: unknown; reason?: string; runId?: string }>;
 }
+
+/**
+ * The error text for a run that ended as a failure, or stopped at an error a person must settle, or `undefined` when it did
+ * neither. Asked once, after the
+ * native chunk stream has closed.
+ *
+ * WHY THE WIRE NEEDS IT. The native chunk stream is the model's stream: it ends on `finish` as soon as the
+ * model's last step does. How the RUN ended is decided after that — a limit read from the steps
+ * (`maxToolCalls`), a block, a cancel — and is journaled as the run's ending (`failed`/`canceled`). A
+ * followed run puts that ending on its stream as an `error` part only when no `finish` came before it, so a
+ * run stopped by a limit reached `useChat` as `{type:'finish', finishReason:'tool-calls'}` with no error:
+ * a finished turn, while the journal said `failed` and every other door (REST `/run` 422, REST `/stream`,
+ * AG-UI) ended on an error. Asking the run's own ending (`FollowedRun.ended`, the same record the other
+ * readers use) covers every failed ending, not one limit.
+ */
+type EndingCheck = () => Promise<string | undefined>;
+
+/** The failed (or stopped) ending of `result`, rendered by `onError` — undefined when `result` cannot say how its run ended. */
+function endingCheckOf(result: unknown, onError: (error: unknown) => string): EndingCheck | undefined {
+  // Read only after the stream closed: on a followed run `ended` reads the log the stream just consumed.
+  if (!result || typeof result !== 'object' || !('ended' in result)) return undefined;
+  return async () => {
+    const end = (await (result as { ended: Promise<RunEnding | undefined> }).ended.catch(() => undefined));
+    // A pause that carries an error is one no reply in this chat answers (a call whose effect may have happened, a retry the
+    // engine holds back): the turn did not finish, and `gnl.run` throws that same error for it. A question asked is no error.
+    if (!end || (end.state !== 'failed' && end.state !== 'canceled' && !end.error)) return undefined;
+    return onError(end.error ? errorOf(end.error) : end.state === 'canceled' ? new RunCanceledError(runIdOf(result)) : new Error(`run ended ${end.state}`));
+  };
+}
+
+const runIdOf = (result: unknown): string => String((result as { runId?: unknown }).runId ?? 'unknown');
 
 /**
  * Wraps a native `UIMessageChunk` stream with sentinel masking:
@@ -44,10 +76,37 @@ export interface GnlInterruptData {
  * itself carries only `toolCallId`, not `toolName` — see the UIMessageChunk union in ai@5's .d.ts) so the
  * masked suspend payload can still report which tool is awaiting approval.
  */
-function maskSentinelChunks(runId?: string): TransformStream<UIMessageChunk, UIMessageChunk> {
+function maskSentinelChunks(runId?: string, ending?: EndingCheck): TransformStream<UIMessageChunk, UIMessageChunk> {
   const toolNames = new Map<string, string>();
+  // See EndingCheck: the `finish` chunk waits until the run's ending is known.
+  let heldFinish: UIMessageChunk | undefined;
+  // ONE ERROR ENDS THE TURN. Once an `error` chunk is out, no `finish` and no second `error` follow it, from
+  // whichever source. A followed run can put its ending on the stream twice — the run's own `run_canceled` error
+  // part and then its `canceled` status — and a cancel during the last step puts the error BEFORE the model's
+  // `finish`. The SDK's chat core stops at the first error (its onError throws), but a reader that only reports
+  // (`readUIMessageStream` with an `onError`) is called once per error chunk and still applies a later `finish`.
+  let sawError = false;
   return new TransformStream<UIMessageChunk, UIMessageChunk>({
+    async flush(controller) {
+      if (sawError) return;
+      if (ending) {
+        const text = await ending();
+        if (text !== undefined) {
+          controller.enqueue({ type: 'error', errorText: text });
+          return; // and no `finish`: a failed turn is not a finished one
+        }
+      }
+      if (heldFinish) controller.enqueue(heldFinish);
+    },
     transform(chunk, controller) {
+      if (chunk.type === 'error' || chunk.type === 'finish') {
+        if (sawError) return; // see sawError
+        if (chunk.type === 'error') sawError = true;
+      }
+      if (ending && chunk.type === 'finish') {
+        heldFinish = chunk;
+        return;
+      }
       if (
         (chunk.type === 'tool-input-start' || chunk.type === 'tool-input-available' || chunk.type === 'tool-input-error') &&
         'toolName' in chunk
@@ -180,7 +239,10 @@ export function toUIMessageStream<UI_MESSAGE extends UIMessage = UIMessage>(
   // PipeThrough on a WHATWG ReadableStream keeps async-iterability (verified: Node's native
   // ReadableStream implements Symbol.asyncIterator; ai's own AsyncIterableStream helper relies on the
   // same `pipeThrough(new TransformStream())` pattern — see ai/dist/index.mjs's createAsyncIterableStream).
-  return nativeStream.pipeThrough(maskSentinelChunks(runId)) as AsyncIterableStream<UIMessageChunk>;
+  // The run's ENDING, not only the model's stream (see EndingCheck): a failed run's turn ends on an `error`
+  // chunk, written by the same `onError` the native stream uses for its own errors.
+  const ending = endingCheckOf(result, native.onError);
+  return nativeStream.pipeThrough(maskSentinelChunks(runId, ending)) as AsyncIterableStream<UIMessageChunk>;
 }
 
 /**

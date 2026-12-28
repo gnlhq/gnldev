@@ -103,3 +103,74 @@ describe('the gate refuses to decide on a degenerate measurement', () => {
       .toMatchObject({ ok: true, active: 1 });
   });
 });
+
+/**
+ * A suite passes when every case finished. Averages alone hid it: a case that crashed counts as 0 in them, and a
+ * lenient threshold clears the rest.
+ */
+describe('the gate and the cases that did not finish', () => {
+  type Case = { caseId: string; output: string; scores: Record<string, { score: number }>; error?: string };
+  const ok = (caseId: string, score = 1): Case => ({ caseId, output: 'ok', scores: { accuracy: { score } } });
+  const crashed = (caseId: string, error: string): Case => ({ caseId, output: '', scores: {}, error });
+  const TIMED_OUT = 'eval case timed out after 1000ms';
+
+  /** Promotes version 1 of `writer` over a suite with these cases; what the gate answered, what is live, what the audit holds. */
+  async function promote(cases: Array<Case | undefined>, gate: { minAvg?: number } = { minAvg: 0.5 }, aggregate?: Record<string, number>) {
+    const mean = cases.reduce((a, c) => a + (c?.scores.accuracy?.score ?? 0), 0) / cases.length; // as `evalDataset` averages
+    const app = createStudioApi({
+      allowOpenAccess: true, reader: new InMemoryJournal(), evalGate: { datasetId: 'basic', ...gate },
+      datasets: { list: () => [{ id: 'basic', cases: cases.length }], run: () => ({ datasetId: 'basic', cases: cases as Case[], aggregate: aggregate ?? { accuracy: mean } }) },
+    });
+    await post(app, '/managed-agents', { name: 'writer', model: 'm/1' });
+    const res = await post(app, '/managed-agents/writer/promote', { version: 1 });
+    const body = await res.json() as any;
+    const active = ((await (await call(app, '/managed-agents')).json()) as any).agents[0].active;
+    const audit = ((await (await call(app, '/audit?action=agent.gate')).json()) as any).items.map((i: any) => i.detail);
+    return { status: res.status, body, active, audit };
+  }
+
+  it('one of five crashed and the average clears the threshold: 412, the case is named with its reason, nothing goes live', async () => {
+    const r = await promote([ok('c1'), ok('c2'), ok('c3'), ok('c4'), crashed('c5', TIMED_OUT)]);
+    expect(r.status).toBe(412);
+    expect(r.body).toMatchObject({ aggregate: { accuracy: 0.8 }, minAvg: 0.5, unfinished: [{ caseId: 'c5', reason: TIMED_OUT }] });
+    expect(r.body.error).toContain(`case c5: did not finish — ${TIMED_OUT}`);
+    expect(r.active).toBeNull();
+    expect(r.audit).toEqual([expect.objectContaining({ passed: false, unfinished: ['c5'] })]);
+  });
+
+  it('a low average and a crashed case are both told', async () => {
+    const r = await promote([ok('c1', 0.4), crashed('c2', 'boom'), crashed('c3', '')]);
+    expect(r.status).toBe(412);
+    expect(r.body.error).toContain('accuracy=0.13<0.5');
+    expect(r.body.unfinished).toEqual([{ caseId: 'c2', reason: 'boom' }, { caseId: 'c3', reason: '' }]); // an empty error is an error
+    expect(r.active).toBeNull();
+  });
+
+  it('a suite stopped before every case ran: 412, each case that did not run is named', async () => {
+    const cases: Array<Case | undefined> = new Array(3); // as a suite stopped by its signal leaves them
+    cases[0] = ok('c1');
+    const r = await promote(cases, { minAvg: 0 });
+    expect(r.status).toBe(412);
+    expect(r.body.unfinished.map((u: any) => u.caseId)).toEqual(['#2', '#3']);
+    expect(r.active).toBeNull();
+  });
+
+  it('every case finished and clears it: promoted, and the audit names no unfinished case', async () => {
+    const r = await promote([ok('c1'), ok('c2', 0.5)], { minAvg: 0.75 });
+    expect(r.status).toBe(200);
+    expect(r.active).toBe(1);
+    expect(r.audit).toEqual([expect.objectContaining({ passed: true, aggregate: { accuracy: 0.75 } })]);
+    expect(r.audit[0]).not.toHaveProperty('unfinished');
+  });
+
+  it.each([80, 1.01, -0.1, Number.NaN])('a threshold of %s is no threshold of a score from 0 to 1: refused, nothing goes live', async (minAvg) => {
+    const r = await promote([ok('c1')], { minAvg });
+    expect(r.status).toBe(500);
+    expect(r.body.error).toMatch(/number from 0 to 1/);
+    expect(r.active).toBeNull();
+  });
+
+  it.each([0, 1])('the ends of the range are thresholds: %s', async (minAvg) => {
+    expect((await promote([ok('c1')], { minAvg })).status).toBe(200);
+  });
+});

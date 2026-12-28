@@ -14,6 +14,7 @@
 // record never runs again) is asserted by "if a record already exists, compute never runs" below.
 import { describe, it, expect, beforeAll } from 'vitest';
 import { workflow, step, retry, RetryExhaustedError } from '../src/index.js';
+import { RunBusyError } from '../../durable/src/index.js';
 import { InMemoryStorage, toJournal } from '../../durable/src/index.js';
 import { SqliteStorage } from '../../durable/src/sqlite-storage.js';
 import { scopeOf } from '../../durable/src/store-scope.js';
@@ -46,29 +47,31 @@ beforeAll(async () => {
 });
 
 describe.each(STORES)('@gnldev/workflow — CAS (multi-worker exactly-once) — %s', (_name, make) => {
-  it('two concurrent runs store ONE result; the loser returns the winner\'s result', async () => {
+  it('two concurrent runs store ONE result: the second call is refused as busy, the step ran once', async () => {
     const journal = toJournal(make());
     let runs = 0;
+    let opened!: () => void; const entered = new Promise<void>((r) => { opened = r; });
+    let release!: () => void; const gate = new Promise<void>((r) => { release = r; });
     const s = step<number, { seq: number }>('is', async () => {
       runs++;
+      opened();
+      await gate;
       return { seq: runs };
     });
     const wf = workflow<number>().then(s);
 
-    const [a, b] = await Promise.all([
-      wf.run(1, { runId: 'cas1', journal }),
-      wf.run(1, { runId: 'cas1', journal }),
-    ]);
-
-    // Both sides may have computed (race window) but only ONE result is stored and BOTH sides return that result
-    // (the loser discards its own, reads the winner's).
-    expect(runs).toBe(2); // the window really opened (compute ran twice — test precondition)
-    expect(a).toEqual(b); // single source of truth: both return the winner's record
+    const first = wf.run(1, { runId: 'cas1', journal });
+    await entered; // the first call is inside the step
+    const second = await wf.run(1, { runId: 'cas1', journal }).then(() => 'ran', (e) => e);
+    expect(second).toBeInstanceOf(RunBusyError); // refused, nothing written
+    release();
+    const a = await first;
+    expect(runs).toBe(1);
     const row = await stepRow(journal, 'cas1', 'is');
     expect(row).toMatchObject({ state: 'succeeded', output: { value: a } }); // the stored record = the returned value
     // Replay: while a record exists, compute never runs.
     expect(await wf.run(1, { runId: 'cas1', journal })).toEqual(a);
-    expect(runs).toBe(2);
+    expect(runs).toBe(1);
   });
 
   it('if a record already exists, compute never runs', async () => {
@@ -81,7 +84,7 @@ describe.each(STORES)('@gnldev/workflow — CAS (multi-worker exactly-once) — 
     expect(runs).toBe(1);
   });
 
-  it('retry counter: the store counts consumed attempts, and a crash-resume reads them (it does not retry again)', async () => {
+  it('retry counter: the store counts consumed attempts; starting a FAILED run again gives them back', async () => {
     const journal = toJournal(make());
     let runs = 0;
     const failing = step('is', async () => { runs++; throw new Error(`error #${runs}`); });
@@ -91,8 +94,10 @@ describe.each(STORES)('@gnldev/workflow — CAS (multi-worker exactly-once) — 
     expect(runs).toBe(3);
     expect(await stepRow(journal, 'rc1', 'is')).toMatchObject({ attempts: 3 }); // in the store's attempts count
 
+    // the run failed: its next start is a new try, three attempts again (never more than `attempts` per start)
     await wf.run(1, { runId: 'rc1', journal }).catch(() => {});
-    expect(runs).toBe(3);
+    expect(runs).toBe(6);
+    expect(await stepRow(journal, 'rc1', 'is')).toMatchObject({ attempts: 3 });
   });
 });
 
@@ -114,23 +119,24 @@ describe('@gnldev/workflow — CAS: what a 0.18 store holds, upgraded', () => {
     expect(runs).toBe(1);
   });
 
-  it('regression: a carried-in counter plus resumes — repeated resumes do NOT add extra attempts (bug: each resume added +1 real run)', async () => {
+  it('regression: a carried-in counter is read once by the crash resume; each restart of the FAILED run then has attempts of its own', async () => {
     expect(await stepRow(old.journal, 'rc3', 'is'), 'the upgrade carried the counter in').toMatchObject({ attempts: 2 });
     let runs = 0;
     const failing = step('is', async () => { runs++; throw new Error(`error #${runs}`); });
     const wf = workflow<number>().then(retry(failing, { attempts: 3 }));
 
-    // "Resume 1": 2 carried + policy.attempts=3 → only 1 attempt should remain, then exhaust.
+    // The run was never ended (a crash): 2 carried + policy.attempts=3 → only 1 attempt remains, then exhaust.
     const err1 = await wf.run(1, as18('rc3')).catch((e) => e);
     expect(err1).toBeInstanceOf(RetryExhaustedError);
-    expect(runs).toBe(1); // exactly ONE additional real run
+    expect(runs).toBe(1); // exactly ONE additional real run: the carried counter was not added again
 
-    // "Resume 2" and "Resume 3": the counter already appears exhausted — the step must NOT run again.
+    // The run now reads failed: every start gives the step its three attempts back, no more, no fewer.
     const err2 = await wf.run(1, as18('rc3')).catch((e) => e);
-    const err3 = await wf.run(1, as18('rc3')).catch((e) => e);
     expect(err2).toBeInstanceOf(RetryExhaustedError);
+    expect(runs).toBe(4);
+    const err3 = await wf.run(1, as18('rc3')).catch((e) => e);
     expect(err3).toBeInstanceOf(RetryExhaustedError);
-    expect(runs).toBe(1); // total still 1 after 3 resumes (would have been 3 with the bug)
-    expect(await stepRow(old.journal, 'rc3', 'is')).toMatchObject({ attempts: 3 }); // 2 carried + 1 real, not growing with the resumes
+    expect(runs).toBe(7);
+    expect(await stepRow(old.journal, 'rc3', 'is')).toMatchObject({ attempts: 3 }); // never above the policy
   });
 });
