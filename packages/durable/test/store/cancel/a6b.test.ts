@@ -26,7 +26,7 @@ type Gate = { name: string; start(s: RecordedStore['store'], o: string, e: numbe
 const GATES: readonly Gate[] = [
   { name: 'the model step\'s claim', start: (s, o, e, n) => s.steps.claimModelStep({ orgId: o, runId: 'p', step: n, attemptEpoch: e, holdId: `h${n}` }), started: (a) => a.outcome === 'taken' },
   { name: 'the wait', start: (s, o, e, n) => s.steps.suspendStep({ orgId: o, runId: 'p', attemptEpoch: e, waitKey: `w${n}` }), started: (a) => a.outcome === 'waiting' },
-  { name: 'the question', start: (s, o, e, n) => s.toolCalls.askPerson({ orgId: o, runId: 'p', attemptEpoch: e, call: facts('p', `q${n}`), pass: 'before-claim', kind: 'approval' as never, needs: 'approve', questionId: `q${n}`, prompt: { ok: '?' }, sentinel: { __gnl_suspend: { toolCallId: `q${n}` } } } as never), started: (a) => a.outcome === 'asked' },
+  { name: 'the question', start: (s, o, e, n) => s.toolCalls.askPerson({ orgId: o, runId: 'p', attemptEpoch: e, call: facts('p', `q${n}`), pass: 'before-claim', kind: 'confirm', needs: 'confirm', questionId: `q${n}`, prompt: { ok: '?' }, sentinel: { __gnl_suspend: { toolCallId: `q${n}` } }, denialReason: 'no' } as never), started: (a) => a.outcome === 'asked' },
 ];
 
 eachLeg('cancel: A6b', (leg, it) => {
@@ -35,6 +35,7 @@ eachLeg('cancel: A6b', (leg, it) => {
       const r = await openRecorded(await leg.fresh());
       const s = r.store;
       const cancel = (o: string) => () => s.cancel.cancelRun({ orgId: o, runId: 'p' });
+      expect(g.started(await g.start(s, 'live', await admitRun(s, 'live', 'p'), 1)), 'on a run nobody canceled it starts').toBe(true);
       await admitRun(s, 'scratch', 'p');
       const N = await statementsOf(r, 'cancel.cancelRun', cancel('scratch'));
       for (let n = 1; n <= N; n++) {
@@ -55,7 +56,7 @@ eachLeg('cancel: A6b', (leg, it) => {
     const e = await admitRun(s, WO, 'r1');
     const k = xthr('th1');
     const a = await took(s, wcall('r1', e, 't1'), k);
-    await s.cancel.purgeRun({ orgId: WO, runId: 'r1' });
+    await s.cancel.purgeRun({ orgId: WO, runId: 'r1', allowUnfinished: true });
     expect(await tombOf(s, WO, 'r1')).toBe('erased');
     await s.toolCalls.endWindow({ orgId: WO, call: wcall('r1', e, 't1'), key: k, owner: ANN, stamp: a, ending: { state: 'succeeded', result: 'A', argsHash: k.digest } });
     for (const t of ['runs', 'tool_calls', 'run_changes']) expect(await countRows(s, t, { org_id: WO, run_id: 'r1' }), t).toBe(0);
@@ -70,7 +71,7 @@ eachLeg('cancel: A6b', (leg, it) => {
     const k = xthr('th1');
     const a = await took(s, wcall('r1', e, 't1'), k);
     await age(s, WO, 'r1', 3_600_000);
-    await s.cancel.sweepRuns({ orgId: WO, olderThanMs: 60_000, tombstoneTtlMs: 86_400_000, mode: 'delete' });
+    await s.cancel.sweepRuns({ orgId: WO, olderThanMs: 60_000, keepUnfinished: false, tombstoneTtlMs: 86_400_000, mode: 'delete' });
     expect(await tombOf(s, WO, 'r1')).toBe('swept');
     await s.toolCalls.endWindow({ orgId: WO, call: wcall('r1', e, 't1'), key: k, owner: ANN, stamp: a, ending: { state: 'succeeded', result: 'A', argsHash: k.digest } });
     await s.toolCalls.endWindowPass({ orgId: WO, ended: [{ key: k, runId: 'r1' }] });
@@ -79,7 +80,7 @@ eachLeg('cancel: A6b', (leg, it) => {
 
   it('BL23: a score count skips a run deleted before it, and a run deleted by retention while its ending is owed gets no notice', () => withFreshStore(leg, async (s) => {
     await admitRun(s, 'o', 'gone');
-    await s.cancel.purgeRun({ orgId: 'o', runId: 'gone' });
+    await s.cancel.purgeRun({ orgId: 'o', runId: 'gone', allowUnfinished: true });
     expect(await s.metrics.countRunScores({ orgId: 'o', runId: 'gone', scores: { q: 1 } })).toBe('no-run');
     const e = await admitRun(s, 'o', 'owed');
     await setRunState(s, 'o', 'owed', { execStatus: 'released' });
@@ -111,7 +112,7 @@ eachLeg('cancel: A6b', (leg, it) => {
 
   it('the run sweep ends with the tombstone sweep, as today: an erasure fence past the horizon is turned `swept` and counted', () => withFreshStore(leg, async (s) => {
     await admitRun(s, 'o', 'r');
-    await s.cancel.purgeRun({ orgId: 'o', runId: 'r' });
+    await s.cancel.purgeRun({ orgId: 'o', runId: 'r', allowUnfinished: true });
     await new Promise((res) => setTimeout(res, 20));
     const out = await s.cancel.sweepRuns({ orgId: 'o', olderThanMs: 1, tombstoneTtlMs: 86_400_000 });
     expect(out).toMatchObject({ fencesSwept: 1, keptNoTs: 0 });

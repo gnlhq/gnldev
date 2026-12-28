@@ -17,7 +17,7 @@ import { workflow, step } from '@gnldev/workflow';
 import { InMemoryStorage, toJournal, type Storage } from '../src/index.js';
 import { SqliteStorage } from '../src/sqlite-storage.js';
 import { PostgresStorage } from '../src/postgres-storage.js';
-import { runDurable } from '../src/run.js';
+import { runDurable, streamDurable } from '../src/run.js';
 import { createGnl } from '../src/registry.js';
 import { createMockModel, finalTextResult } from './mock.js';
 import { countJournal, countPgStatements, isLivenessHeartbeat } from './k7b/cost.js';
@@ -32,7 +32,7 @@ const model = () => createMockModel(async () => finalTextResult('ANSWER'));
 const pay = () => workflow<{ amount: number }>().then(step('charge', async (i: { amount: number }) => ({ charged: i.amount })));
 
 type Cost = { reads: number; writes: number; journal?: { reads: number; writes: number }; store?: { reads: number; writes: number; tx: number } };
-type Scenario = 'agent-fresh' | 'agent-same' | 'agent-diff-1st' | 'agent-diff-2nd' | 'wf-fresh' | 'wf-same' | 'wf-diff-1st';
+type Scenario = 'agent-fresh' | 'stream-fresh' | 'gnl-run-fresh' | 'gnl-stream-fresh' | 'agent-same' | 'agent-diff-1st' | 'agent-diff-2nd' | 'wf-fresh' | 'wf-same' | 'wf-diff-1st';
 
 /** Per store, per scenario: the base the tip may not exceed. */
 // POSTGRES — MEASURED on the base (2cf7b992), three runs identical (`.impl/t-k7b-cost-base-1..3.log`): statements the server
@@ -51,14 +51,29 @@ type Scenario = 'agent-fresh' | 'agent-same' | 'agent-diff-1st' | 'agent-diff-2n
 // (in-memory and sqlite are the same store: the K7B-COST line prints the parts), and are the bound a later change may not exceed:
 //   agent-fresh 36/37 = S 36/25/12      agent-same 26/15 = S 26/11/4     wf-fresh 22/25 = J 1/0 + S 21/17/8
 //   wf-same 20/15 = J 1/0 + S 19/9/6    wf-diff-1st 20/15 = J 1/0 + S 19/9/6     (agent-diff-1st 27/15, agent-diff-2nd 26/15: not asserted)
+// WF-FRESH 22/27 (+2 writes) SINCE 98abc295, the registry door records its workflow run `running` at the entry. MEASURED by statement
+// text, the old door reproduced by handing the store's admission `writesOutcome: false`: reads and BEGIN/COMMIT unchanged, the run's one
+// INSERT carries the outcome, and the two new writes are two upserts of the organization's run counter (`gnl_org_run_counts`: the ending
+// moves the run from `running` to `completed`), as k7b12-workflow-healthy-path-cost.test.ts names them.
+// POSTGRES WF-FRESH 17/27: the 17/25 measured on 221dff78 (below) plus those same two upserts, which every engine sends. REASONED from the
+// statement text on SQLite, NOT yet measured on a Postgres server: it awaits the server run's confirmation.
 // POSTGRES: restated in store units from the server run of 221dff78 (db16/t18 HEAD, which includes the db16/b18 store): agent-fresh 29/44,
 // agent-same 21/22, agent-diff-1st 22/22 (not asserted), agent-diff-2nd 21/22 (not asserted), wf-fresh 17/25, wf-same 16/15, wf-diff-1st 16/15.
 // Every read of an agent start is accounted (aa900fea: the run's own tombstone and its call rows are read once each; the fresh
 // reads that remain each serve a later moment of the attempt).
+// A HEALTHY RUN TO ITS ANSWER, THROUGH EVERY AGENT DOOR (agent-fresh, stream-fresh, gnl-run-fresh, gnl-stream-fresh; in-memory and
+// sqlite): a canceled run's answer is told by the write of the ending itself, so a run nobody canceled asks nothing more. MEASURED on
+// the source before that rule (d939d691^) and after it (5267fd24), three runs each, all identical: agent-fresh 26/34, stream-fresh
+// 27/34, gnl-run-fresh 75/76, gnl-stream-fresh 74/74. agent-fresh is held to what it costs now, no longer to 36/37, whose slack
+// hid ten reads. Postgres: the three new paths are printed, and not asserted until measured on a server.
+// gnl-stream-fresh reads one more since fbbb810d (74 -> 75, both stores): "text" is what the output processors returned, and
+// that is read once from the run's record after its end; the events it is followed by hold the model's own text. Accepted.
+// Its writes are 74 -> 76 with the same change, and no write is new: ".text" now resolves one read later, so the run's two trailing
+// writes fall inside the counting window instead of just after it. gnl-run-fresh, which always waited for them, is 76 too.
 const BASE: Record<string, Partial<Record<Scenario, Cost>>> = {
-  'in-memory': { 'agent-fresh': { reads: 36, writes: 37 }, 'agent-same': { reads: 26, writes: 15 }, 'wf-fresh': { reads: 22, writes: 25 }, 'wf-same': { reads: 20, writes: 15 }, 'wf-diff-1st': { reads: 20, writes: 15 } },
-  sqlite: { 'agent-fresh': { reads: 36, writes: 37 }, 'agent-same': { reads: 26, writes: 15 }, 'wf-fresh': { reads: 22, writes: 25 }, 'wf-same': { reads: 20, writes: 15 }, 'wf-diff-1st': { reads: 20, writes: 15 } },
-  postgres: { 'agent-fresh': { reads: 29, writes: 44 }, 'agent-same': { reads: 21, writes: 22 }, 'wf-fresh': { reads: 17, writes: 25 }, 'wf-same': { reads: 16, writes: 15 }, 'wf-diff-1st': { reads: 16, writes: 15 } },
+  'in-memory': { 'agent-fresh': { reads: 26, writes: 34 }, 'stream-fresh': { reads: 27, writes: 34 }, 'gnl-run-fresh': { reads: 75, writes: 76 }, 'gnl-stream-fresh': { reads: 75, writes: 76 }, 'agent-same': { reads: 26, writes: 15 }, 'wf-fresh': { reads: 22, writes: 27 }, 'wf-same': { reads: 20, writes: 15 }, 'wf-diff-1st': { reads: 20, writes: 15 } },
+  sqlite: { 'agent-fresh': { reads: 26, writes: 34 }, 'stream-fresh': { reads: 27, writes: 34 }, 'gnl-run-fresh': { reads: 75, writes: 76 }, 'gnl-stream-fresh': { reads: 75, writes: 76 }, 'agent-same': { reads: 26, writes: 15 }, 'wf-fresh': { reads: 22, writes: 27 }, 'wf-same': { reads: 20, writes: 15 }, 'wf-diff-1st': { reads: 20, writes: 15 } },
+  postgres: { 'agent-fresh': { reads: 29, writes: 44 }, 'agent-same': { reads: 21, writes: 22 }, 'wf-fresh': { reads: 17, writes: 27 }, 'wf-same': { reads: 16, writes: 15 }, 'wf-diff-1st': { reads: 16, writes: 15 } },
 };
 
 async function measureAll(kind: string, storage: Storage, counter: () => { start(): void; stop(): Cost }, wrap: (j: unknown) => unknown): Promise<Record<Scenario, Cost>> {
@@ -78,6 +93,13 @@ async function measureAll(kind: string, storage: Storage, counter: () => { start
     await at('wf-fresh', () => gnl.runWorkflow('pay', { amount: 1 }, { runId: wid } as never));
     await at('wf-same', () => gnl.runWorkflow('pay', { amount: 1 }, { runId: wid } as never));
     await at('wf-diff-1st', () => gnl.runWorkflow('pay', { amount: 2 }, { runId: wid } as never));
+    // After the paths above, so what a registry run still settles behind its answer is in none of their windows.
+    // The executor's sweeper ticks every second and reads the store each time: a tick inside a window adds reads that no path asked
+    // for (gnl-run-fresh 75 -> 77 under load). It is held (`sweepMs: 0`) so the count is the path's own; the number is not loosened.
+    const agents = createGnl({ journal: j as never, agents: { a: { model: model() } } as never, detached: { sweepMs: 0 } } as never);
+    await at('stream-fresh', async () => (await streamDurable({ journal: j, model: model(), runId: `${id}-s`, prompt: 'A' } as never)).text);
+    await at('gnl-run-fresh', () => agents.run('a', { runId: `${id}-g`, prompt: 'A' } as never));
+    await at('gnl-stream-fresh', async () => (await agents.stream('a', { runId: `${id}-gs`, prompt: 'A' } as never)).text);
     return out;
   } finally { w.restore(); }
 }
@@ -132,7 +154,7 @@ describe.each(CASES)('K-7b: run start cost — %s', (kind, make) => {
     }
     // Printed after the warning capture is off (it replaces console.log too).
     process.stdout.write(`K7B-COST ${JSON.stringify({ store: kind, ...got })}\n`);
-    for (const s of ['agent-fresh', 'agent-same', 'wf-fresh', 'wf-same', 'wf-diff-1st'] as const) {
+    for (const s of ['agent-fresh', 'stream-fresh', 'gnl-run-fresh', 'gnl-stream-fresh', 'agent-same', 'wf-fresh', 'wf-same', 'wf-diff-1st'] as const) {
       const base = BASE[kind]?.[s];
       if (!base) continue; // not yet measured for this store
       expect(got[s].reads, `${kind} ${s}: reads (base ${base.reads})`).toBeLessThanOrEqual(base.reads);

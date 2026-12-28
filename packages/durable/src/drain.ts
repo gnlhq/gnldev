@@ -10,7 +10,7 @@
 //   · when nothing is left in hand the drain resolves, and the process exits.
 // Nothing is written to the store to say "shutting down": the flag is the process's, and a process
 // that dies instead of draining is the crash path every promise already covers.
-import { beginDrain, heldWorkSettled } from './process-liveness.js';
+import { beginDrain, heldWorkSettled, owedGiveBacksSettled, stopWaitingForOwed } from './process-liveness.js';
 import { drainExecutors } from './executors.js';
 import { pollLoopsIdle } from './polling.js';
 import { refuseUnknownNames } from '@gnldev/options';
@@ -30,7 +30,7 @@ export interface DrainOptions {
 
 /**
  * Drains this process: stops taking work and waits for the work in hand — runs (released at their next
- * boundary), queue jobs, scheduler fires. `{ drained: true }` when nothing is left; `{ drained: false }`
+ * boundary), queue jobs, scheduler fires, and the calls on workflow runs a store that was away has not taken off yet. `{ drained: true }` when nothing is left; `{ drained: false }`
  * when the deadline passed first — what is still running is left to the crash path (another process
  * takes it over once this one is gone). Idempotent: a second call waits for the same thing.
  */
@@ -43,11 +43,12 @@ export async function drainProcess(opts: DrainOptions = {}): Promise<{ drained: 
     timer = setTimeout(() => resolve(false), deadlineMs);
     (timer as { unref?: () => void }).unref?.();
   });
-  const done = Promise.all([drainExecutors(), pollLoopsIdle(), heldWorkSettled()]).then(() => true as const);
+  const done = Promise.all([drainExecutors(), pollLoopsIdle(), heldWorkSettled()]).then(owedGiveBacksSettled).then(() => true as const);
   try {
     return { drained: await Promise.race([done, late]) };
   } finally {
     clearTimeout(timer);
+    stopWaitingForOwed();
   }
 }
 

@@ -3,7 +3,7 @@
 // that crashed being averaged in as a 0 that a lenient mean still passes.
 import { describe, it, expect } from 'vitest';
 import { checkEvalThresholds, assertEvalThresholds, EvalThresholdError } from '../src/thresholds.js';
-import type { EvalDatasetResult } from '../src/dataset.js';
+import { evalDataset, type EvalDatasetResult } from '../src/dataset.js';
 
 const result = (cases: Array<{ id: string; s?: Record<string, number>; error?: string }>): EvalDatasetResult => {
   const names = [...new Set(cases.flatMap((c) => Object.keys(c.s ?? {})))];
@@ -56,5 +56,53 @@ describe('a suite is held to its thresholds', () => {
       '  nope: no scorer by this name in the suite (a misspelled name would otherwise pass unchecked)',
     ].join('\n'));
     expect(() => assertEvalThresholds(r, { faith: 0.8 })).not.toThrow();
+  });
+});
+
+describe('a suite without thresholds is still held to "every case finished"', () => {
+  it('an unfinished case fails it when thresholds are left out, empty or set', () => {
+    const crashed = result([{ id: 'a', s: { faith: 1 } }, { id: 'c', error: 'boom' }]);
+    const want = [{ scorer: '*', rule: 'case-error', caseId: 'c', reason: 'boom' }];
+    expect(checkEvalThresholds(crashed).failures).toEqual(want);
+    expect(checkEvalThresholds(crashed).pass).toBe(false);
+    expect(checkEvalThresholds(crashed, {}).failures).toEqual(want);
+    expect(checkEvalThresholds(crashed, { faith: 0.1 }).failures).toEqual(want);
+    expect(() => assertEvalThresholds(crashed)).toThrow(EvalThresholdError);
+  });
+
+  it('a suite whose cases all finished passes without thresholds, even at a score of 0', () => {
+    const low = result([{ id: 'a', s: { faith: 0 } }, { id: 'b', s: { faith: 0 } }]);
+    expect(checkEvalThresholds(low)).toEqual({ pass: true, failures: [] });
+    expect(() => assertEvalThresholds(low)).not.toThrow();
+  });
+});
+
+describe('a suite that measured nothing has not passed', () => {
+  it('a mean that is not a number clears no threshold, not even 0', () => {
+    const r: EvalDatasetResult = { ...result([{ id: 'a', s: { faith: 1, tone: 1 } }]), aggregate: { faith: Number.NaN, tone: 1 } };
+    expect(checkEvalThresholds(r, { faith: 0, tone: 0 })).toEqual({ pass: false, failures: [{ scorer: 'faith', rule: 'mean', want: 0, got: Number.NaN }] });
+    expect(() => assertEvalThresholds(r, { faith: 0 })).toThrow(/faith: mean NaN < 0\.000/);
+  });
+
+  it('a case whose score is not a number falls short of `every`', () => {
+    const r = result([{ id: 'a', s: { faith: 1 } }, { id: 'b', s: { faith: Number.NaN } }]);
+    expect(checkEvalThresholds(r, { faith: { every: 0 } }).failures).toEqual([{ scorer: 'faith', rule: 'every', want: 0, got: Number.NaN, caseId: 'b', reason: 'r-b' }]);
+  });
+
+  it.each([1, 2])('a suite stopped by its signal before every case ran fails, and names each case that did not run (%i at once)', async (concurrency) => {
+    const stop = new AbortController();
+    const ran: string[] = [];
+    const cases = ['a', 'b', 'c', 'd'].map((id) => ({ id, input: id }));
+    const stopped = await evalDataset({
+      dataset: { id: 'd1', cases }, concurrency, signal: stop.signal,
+      run: async (input) => { ran.push(input); if (ran.length === concurrency) stop.abort(); return 'out'; },
+      scorers: [{ name: 'faith', score: () => ({ score: 1 }) }],
+    });
+    expect(ran).toEqual(['a', 'b'].slice(0, concurrency)); // the rest never started
+    const unrun = [1, 2, 3, 4].slice(concurrency).map((n) => ({ scorer: '*', rule: 'case-error', caseId: `#${n}`, reason: 'the suite was stopped before this case ran' }));
+    expect(checkEvalThresholds(stopped)).toEqual({ pass: false, failures: unrun });
+    // A threshold the cases that ran do clear changes nothing.
+    expect(checkEvalThresholds(stopped, { faith: { every: 1 } })).toEqual({ pass: false, failures: unrun });
+    expect(() => assertEvalThresholds(stopped)).toThrow(/case #4: did not finish — the suite was stopped before this case ran/);
   });
 });

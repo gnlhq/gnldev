@@ -81,7 +81,7 @@ describe.each(STORE_LEGS)('purgeRunCore on a real run — $name', (leg) => {
     const keep = shape(await journal.readRun('rm-keep'), 'rm-keep');
     expect((await journal.listRuns()).map((r: any) => r.runId).sort()).toEqual(['rm-gone', 'rm-keep']);
 
-    const deleted = await purgeRunCore({ storage } as any, DurableSrc, 'rm-gone');
+    const deleted = await purgeRunCore({ storage } as any, DurableSrc, 'rm-gone', true);
     expect(deleted).toBeGreaterThan(0);
 
     expect(await journal.readRun('rm-gone')).toEqual([]);

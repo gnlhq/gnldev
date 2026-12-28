@@ -30,7 +30,7 @@ const settleNotRun = (w: World, runId: string) => withStorage(w, async (s) => {
   if (!call) return 'not-listed';
   return String(await declareInDoubtNotDone(s.runs, call, { by: 'k12-test' }));
 });
-const erase = (w: World, runId: string) => withStorage(w, (s) => purgeRun(s.runs, runId));
+const erase = (w: World, runId: string) => withStorage(w, (s) => purgeRun(s.runs, runId, undefined, { allowUnfinished: true })); // a run whose call's outcome nobody knows
 
 for (const kind of ['sqlite', 'pg'] as const) {
   describe.skipIf(kind === 'pg' && !PG)(`semantic records keep their meaning (${kind})`, () => {

@@ -519,6 +519,7 @@ export const NOT_A_BIRTH: Record<string, string> = {
   'gnl.cancel': 'stops a run already started (its cancel record) — writes nothing a run is born from; the door decides who may',
   admitThreadRun: 'the thread gate',
   decideRun: 'a decision', runOwnerOf: 'a reading', runTargetOf: 'a reading', isRealRun: 'a reading', runCompensated: 'a reading', summarizeRun: 'a reading', runIdOfKey: 'key parsing', runRecordOf: 'key parsing', runEventKey: 'key building', runRecordKey: 'key building (run-id grammar)', runRecordPrefix: 'key building (run-id grammar)', runIdFamilyOf: 'id parsing (run-id grammar)',
+  runLeftOpen: 'a reading (does a canceled or failed run still hold something open); writes nothing',
   runIdentity: 'builds an identity value', forkRunId: 'derives an id',
   runBusyMessage: 'an error message', streamFinishError: 'an error helper',
   cancelAgentRun: 'stops a run (REST/studio cancel op)', cancelPendingRun: 'stops a run (gnl pending: cancelAgentRun through the run\'s scope)', compensateRun: 'unwinds a run (studio op)', purgeRun: 'erasure',

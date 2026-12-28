@@ -2,6 +2,8 @@
 // a published install cannot. This guard closes the hole: every workspace package whose non-test sources import `@gnldev/durable`
 // (the root entry or any subpath, in any import form) declares it in its own package.json, in
 // `dependencies` or `peerDependencies`. `devDependencies` alone does not count: a source file ships.
+// ONE NARROW CASE: a package nobody can import (no main, module, exports, types or bin: it publishes a bundle, such as the
+// Studio's web app) ships no source file to resolve anything, the code being inside the bundle, so `devDependencies` is enough there.
 import { describe, it, expect } from 'vitest';
 import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -21,7 +23,15 @@ interface PackageUnderCheck {
 
 function isDurable(spec: string): boolean { return spec === DURABLE || spec.startsWith(`${DURABLE}/`); }
 
-/** Packages that import durable in some source but declare it in neither `dependencies` nor `peerDependencies`. */
+/** A package another package can import or run: it names an entry (`main`, `module`, `exports`, `types`) or a command (`bin`). */
+function isImportable(manifest: PackageUnderCheck['manifest']): boolean {
+  return ['main', 'module', 'exports', 'types', 'bin'].some((k) => manifest[k] !== undefined);
+}
+
+/**
+ * Packages that import durable in some source but declare it in neither `dependencies` nor `peerDependencies`; one nobody can
+ * import (`isImportable`) may declare it in `devDependencies` instead.
+ */
 export function undeclaredDurableUsers(pkgs: readonly PackageUnderCheck[]): string[] {
   const out: string[] = [];
   for (const p of pkgs) {
@@ -29,7 +39,8 @@ export function undeclaredDurableUsers(pkgs: readonly PackageUnderCheck[]): stri
     const users = Object.entries(p.sources).filter(([file, src]) => importHitsOf(src, file).some((h) => isDurable(h.from))).map(([file]) => file);
     if (users.length === 0) continue;
     const declared = (['dependencies', 'peerDependencies'] as const).some((k) => typeof p.manifest[k] === 'object' && DURABLE in (p.manifest[k] as Record<string, string>));
-    if (!declared) out.push(`${p.name} (imports ${DURABLE} in ${users[0]}${users.length > 1 ? ` and ${users.length - 1} more` : ''})`);
+    const built = !isImportable(p.manifest) && typeof p.manifest.devDependencies === 'object' && DURABLE in (p.manifest.devDependencies as Record<string, string>);
+    if (!declared && !built) out.push(`${p.name} (imports ${DURABLE} in ${users[0]}${users.length > 1 ? ` and ${users.length - 1} more` : ''})`);
   }
   return out;
 }
@@ -75,7 +86,16 @@ describe('a workspace package that imports @gnldev/durable declares it', () => {
       expect(undeclaredDurableUsers([fake({ name: '@gnldev/fake' }, IMPORT)])).toHaveLength(1);
     });
     it('flags a user that lists durable in devDependencies only', () => {
-      expect(undeclaredDurableUsers([fake({ devDependencies: { [DURABLE]: 'workspace:*' } }, IMPORT)])).toHaveLength(1);
+      expect(undeclaredDurableUsers([fake({ main: 'dist/index.js', devDependencies: { [DURABLE]: 'workspace:*' } }, IMPORT)])).toHaveLength(1);
+    });
+    it('flags a package that can be imported and lists durable in devDependencies only, whichever entry it names', () => {
+      for (const entry of [{ main: 'dist/index.js' }, { module: 'dist/index.mjs' }, { exports: { '.': './dist/index.js' } }, { types: 'dist/index.d.ts' }, { bin: { fake: 'bin/fake.js' } }]) {
+        expect(undeclaredDurableUsers([fake({ ...entry, devDependencies: { [DURABLE]: 'workspace:*' } }, IMPORT)]), JSON.stringify(entry)).toHaveLength(1);
+      }
+    });
+    it('flags a package nobody can import that lists durable nowhere', () => {
+      expect(undeclaredDurableUsers([fake({ files: ['dist'] }, IMPORT)])).toHaveLength(1);
+      expect(undeclaredDurableUsers([fake({ files: ['dist'], devDependencies: { react: '^18.0.0' } }, IMPORT)])).toHaveLength(1);
     });
     it('flags a user through every import form', () => {
       const forms = [
@@ -87,6 +107,9 @@ describe('a workspace package that imports @gnldev/durable declares it', () => {
         `declare const require: (m: string) => any;\nexport const x = require('@gnldev/durable');`,
       ];
       for (const src of forms) expect(undeclaredDurableUsers([fake({}, src)]), src).toHaveLength(1);
+    });
+    it('accepts durable in devDependencies for a package nobody can import (a bundle only)', () => {
+      expect(undeclaredDurableUsers([fake({ files: ['dist'], devDependencies: { [DURABLE]: 'workspace:*' } }, IMPORT)])).toEqual([]);
     });
     it('accepts dependencies and peerDependencies, and ignores a package that never imports durable', () => {
       expect(undeclaredDurableUsers([fake({ dependencies: { [DURABLE]: '^0.18.0' } }, IMPORT)])).toEqual([]);

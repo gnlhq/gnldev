@@ -1,6 +1,8 @@
 // Every row of every table a store holds, as one line of text each (`<table>|<column>=<value> ¦ ...`), on whichever engine
 // it is. Buffers are decoded as text (a text VARBINARY column on MySQL/MariaDB arrives as a Buffer: shown bare, as a text column is), so a person's id or a run id shows in any column, binary ones included. Shared by the
-// tests that prove an id is nowhere in the store (an erasure, a sweep, a reserved-key door).
+// tests that prove an id is nowhere in the store (an erasure, a sweep, a reserved-key door), or that nothing was written.
+// MongoDB's `fence` is left out, and only there: it is not data but that store's row lock. A read SQL takes `FOR UPDATE`
+// (which leaves no trace in the row) adds 1 to it (src/store/sql-helpers.ts MONGODB'S FOR UPDATE), and nothing reads it.
 import { scopeOf } from '../src/store-scope.js';
 import { engineOf } from '../src/store/port.js';
 import type { MongoEngine } from '../src/store/mongo-engine.js';
@@ -19,7 +21,7 @@ export async function everyRowAsText(given: object): Promise<string[]> {
   for (const table of [...(await tablesOf(e as never))].sort()) {
     const rows: Array<Record<string, unknown>> = e.family === 'sql'
       ? (await e.query(`SELECT * FROM ${e.dialect.table(table)}`, [])).rows
-      : (await (e as MongoEngine).coll(table).find({}).toArray()).map(({ _id, ...r }: any) => r);
+      : (await (e as MongoEngine).coll(table).find({}).toArray()).map(({ _id, fence, ...r }: any) => r);
     for (const r of rows) out.push(`${table}|${Object.entries(r).map(([k, v]) => `${k}=${typeof v === 'string' ? v : Buffer.isBuffer(v) ? v.toString('utf8') : show(v)}`).join(' ¦ ')}`);
   }
   return out;

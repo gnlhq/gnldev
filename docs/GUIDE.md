@@ -611,8 +611,8 @@ const wf = workflow<Order>()
 await wf.run(order, { runId: 'wf-42', journal });
 ```
 Every step is written to the journal → if the process crashes midway, completed steps are
-skipped. Even `retry`'s attempt counter lives in the journal: after a crash, the "3 attempts
-allowed" budget isn't reset.
+skipped. Even `retry`'s attempt counter lives in the journal: a crash doesn't give the "3 attempts
+allowed" back. Starting a run that has *failed* again does: `attempts` count per start of the run.
 
 ### 7.7 Quality measurement (evals)
 
@@ -961,13 +961,17 @@ stateDiagram-v2
     Deleted2 --> [*]
 ```
 
-- **`sweepRuns({ olderThanMs })`** — the sweeper: permanently deletes runs whose last activity is
-  older than the threshold. Safe defaults: **suspended** runs (awaiting approval) and records
-  whose timestamp can't be read are NOT deleted — the "don't throw away pending work" principle.
+- **`sweepRuns({ olderThanMs })`** — the sweeper: permanently deletes ended runs older than the
+  threshold. Safe defaults: **suspended** runs (awaiting approval) and runs with **no recorded ending**
+  (`running`, though the worker may be long gone) are NOT deleted — the "don't throw away pending work"
+  principle. Both are named in the result: the first in `waitingRuns`, with what each waits for, the second in
+  `unfinishedRuns`: cancel or resume them, or pass `keepUnfinished: false` to delete the second kind by age.
+  A run with a call or a workflow step whose effect nobody knows is among the first, canceled or failed too; one that completed is deleted
+  at its normal age.
   You hook this up to a cron (scheduled job); it can also be set up from within GNL itself via
   `@gnldev/scheduler`.
 - **`purgeRun(runId)`** — targeted deletion (for GDPR "right to be forgotten"): erases ALL traces
-  of a run and is **recursive** (recursive: it also processes children, and children of
+  of a run (one that has not ended only with `allowUnfinished: true`) and is **recursive** (recursive: it also processes children, and children of
   children) — sub-agent journals are never orphaned no matter how deep:
 
 ```mermaid
@@ -1081,7 +1085,8 @@ Tuesday: developer changed the model (gpt-4o → claude-sonnet), server came bac
 | **The prompt / system instructions** | The input is written to the journal on the first call, FIRST-WRITE-WINS: even if you pass a different prompt on resume, the original in the journal takes precedence (`resumeRun` reads the input from the journal). The run finishes with the question it started with. |
 | **A tool's code** | Recorded tool calls are returned from the journal (the tool body is NOT re-executed — whatever the old code returned, that's what you get). New calls run with the new code. |
 | **Removing a tool entirely** | Recorded calls work fine (from the journal). If the model tries to call the now-missing tool in a NEW step, you get the normal "tool not found" error — that's a consequence of the design change, not of the framework. |
-| **Other agent settings** (maxSteps, guard, sub-agent list...) | The recorded portion is fixed; new steps use the new settings. |
+| **The agent's `maxSteps`** | Recorded with the run: a run that exists keeps the bound it was born with. `resumeRun(runId, { ..., maxSteps })` replaces it for that run. |
+| **Other agent settings** (guard, sub-agent list...) | The recorded portion is fixed; new steps use the new settings. |
 | **The network router** | Routing decisions are frozen via CAS → resume follows the same path; a new router CANNOT change past decisions. |
 
 ### 12.3 Drift protection: what if a mismatch is detected?

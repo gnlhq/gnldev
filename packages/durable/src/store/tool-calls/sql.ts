@@ -12,12 +12,12 @@
 // person's "it did not run" sets `declared_not_done`; an erasure removes the row. ONE COLUMN IS FREE,
 // `concluded_dead_at` (today's `concludedDead`): the holder's own writes land over it, and its renewal clears it.
 import { createHash, randomUUID } from 'node:crypto';
-import { firstWinsInsert, lockedRead, render } from '../sql-helpers.js';
+import { firstWinsInsert, lockedRead, render, whileRunIs } from '../sql-helpers.js';
 import type { Row, SqlDialect, SqlEngine, SqlTx } from '../sql-dialect/dialect.js';
 import { STORE_NOW } from '../time.js';
 import { nanoToMoney } from '../values.js';
 import { moveRunCountIn, recordRunChangeIn } from '../admission/sql.js';
-import { deriveStatus } from '../admission/rules.js';
+import { deriveStatus, canceledRow } from '../admission/rules.js';
 import { atMs } from '../steps/sql.js';
 import { tombstoneCheckIn } from '../owners/sql.js';
 import type { KeyRing } from '../keys.js';
@@ -34,7 +34,7 @@ import {
 import type { SideKey, SideOutcome } from './side-types.js';
 import { ANSWERS, callHasRun, CHAIN_CAS_ATTEMPTS, LISTED, countable, historyOver, isSeatOnly, jsonText, mergedProvenance, nextAttempt, nextChain, payloadJson, payloadRead, sameAsSettled, seatFlip } from './rules.js';
 import type { CountersRead, RequestTotals, RunCounters } from './types.js';
-import type { CompClaimAnswer, CompensationRow, AnswerAnswer, AskAnswer, CallEnding, CallRow, CallState, ClaimAnswer, EndAnswer, LateReport, LoopChain, RunAnswer, RunCallRow, QuestionKind, QuestionRow, RunTaintRow, SeatState, SettleCallAnswer, ThreadTaintRow } from './types.js';
+import type { CompClaimAnswer, CompensationRow, AnswerAnswer, AskAnswer, CallEnding, CallRow, CallState, ClaimAnswer, DecideCallInput, EndAnswer, LateReport, LoopChain, RunAnswer, RunCallRow, QuestionKind, QuestionRow, RunTaintRow, SeatState, SettleCallAnswer, ThreadTaintRow } from './types.js';
 import { runIdFamilyOf, runRecordPrefix } from '../../run-id-grammar.js';
 
 const isMysql = (d: SqlDialect) => d.name === 'mysql' || d.name === 'mariadb';
@@ -91,7 +91,7 @@ async function runIn(tx: SqlTx, orgId: string, runId: string, mode: 'shared' | '
   if (!r) return undefined;
   const outcome = d.readText(r.outcome);
   const suspended = d.readInt(r.suspended_count)!;
-  const canceled = r.canceled_at !== null && r.canceled_at !== undefined;
+  const canceled = canceledRow(r.canceled_at, outcome);
   // THE FINAL ENDING (§4.1's one test): the cancel flag, or a completed outcome.
   return {
     epoch: d.readInt(r.attempt_epoch)!, final: canceled || outcome === 'completed', canceled, compensated: r.compensated_at !== null && r.compensated_at !== undefined, nextOrd: d.readInt(r.next_ord)!, suspended, outcome, admitted: r.admitted_at !== null && r.admitted_at !== undefined, status: deriveStatus(outcome, suspended, r.admitted_at !== null && r.admitted_at !== undefined),
@@ -302,7 +302,7 @@ export function sqlToolCalls(engine: SqlEngine, keys: KeyRing): ToolCallsImpl {
    * A decision written over no record (the call's FIRST WRITE: its row inserted with `result` in the same statement and
    * `ord = runs.next_ord + 1`) or over the row as read; its own lists. Its `ord`.
    */
-  const decideIn = async (q: SqlTx, orgId: string, run: RunState, runId: string, row: CallRow | undefined, call: GatedFacts, set: { state: 'reflected' | 'denied'; result: string | null }): Promise<number> => {
+  const decideIn = async (q: SqlTx, orgId: string, run: RunState, runId: string, row: CallRow | undefined, call: GatedFacts, set: { state: DecideCallInput['state']; result: string | null }): Promise<number> => {
     const ord = row?.ord ?? run.nextOrd + 1;
     const values = { state: set.state, result: set.result, settled_at: STORE_NOW, resolved_call_ids: jsonText([call.toolCallId]), resolved_by: jsonText([{ runId, toolCallId: call.toolCallId }]) };
     if (!row) await firstWinsInsert(q, { table: 'tool_calls', key: { org_id: orgId, call_id: call.callId }, values: newCallValues(q, runId, call, { ...values, claim_epoch: d.bindInt(0), ord: d.bindInt(ord) }) });
@@ -704,7 +704,7 @@ export function sqlToolCalls(engine: SqlEngine, keys: KeyRing): ToolCallsImpl {
     async listRunCalls(orgId, runId): Promise<RunCallRow[]> {
       // On `tool_calls_run (org_id, run_id)`; the rows whole, with THE WINDOW REFERENCE.
       const r = await engine.query(
-        `SELECT ${callCols(d).join(', ')}, window_pointed, source_scope_kind, source_scope_id, source_tool_name FROM ${t('tool_calls')} WHERE org_id = $1 AND run_id = $2`,
+        `SELECT ${callCols(d).join(', ')}, window_pointed, source_scope_kind, source_scope_id, source_tool_name FROM ${t('tool_calls')} WHERE org_id = $1 AND run_id = $2${whileRunIs(d)}`,
         [orgId, runId],
       );
       return r.rows.map((x) => {

@@ -172,18 +172,25 @@ for (const [name, make] of adapters) {
 
     it('a cancel does not relabel a run that had already ended', async () => {
       const journal = await make();
-      await runDurable({ runId: 'finished', journal, model: good, prompt: 'x' } as any);
+      const first: any = await runDurable({ runId: 'finished', journal, model: good, prompt: 'x' } as any);
       await runDurable({ runId: 'broke', journal, model: dead, prompt: 'x' } as any).catch(() => {});
-      // The common misclick: the run finished a second before the operator hit cancel. The FLAG still
-      // lands (no future resume), but the outcome says how the run ENDED, and this one ended by
-      // completing — its output is sitting right there in the timeline. Same for the 401.
-      await cancelAgentRun(journal, 'finished', { reason: 'too late' });
-      await cancelAgentRun(journal, 'broke', { reason: 'too late' });
+      // The common misclick: the run finished a second before the operator hit cancel. The outcome says how
+      // the run ENDED, and this one ended by completing — its output is sitting right there in the timeline.
+      // Same for the 401. There is nothing left to stop, so the cancel changes nothing and says how the run ended.
+      expect(await cancelAgentRun(journal, 'finished', { reason: 'too late' })).toEqual({ canceled: false, ended: 'completed' });
+      expect(await cancelAgentRun(journal, 'broke', { reason: 'too late' })).toEqual({ canceled: false, ended: 'failed' });
       expect(await statusOf(journal, 'finished')).toBe('completed');
       expect(await statusOf(journal, 'broke')).toBe('failed');
-      // The refusal is in force regardless of what the status says.
-      await expect(runDurable({ runId: 'finished', journal, model: good, prompt: 'x' } as any))
-        .rejects.toBeInstanceOf(RunCanceledError);
+      // Nor does it forbid running either again: the completed run gives its recorded result, no model asked
+      // (`dead` would throw), exactly as it would without the cancel.
+      expect(first.text).toBe('ok');
+      const again: any = await runDurable({ runId: 'finished', journal, model: dead, prompt: 'x' } as any);
+      expect(again.text).toBe(first.text);
+      expect(await statusOf(journal, 'finished')).toBe('completed');
+      // The failed one starts a new attempt, and that attempt's ending is the run's.
+      const retried: any = await runDurable({ runId: 'broke', journal, model: good, prompt: 'x' } as any);
+      expect(retried.text).toBe('ok');
+      expect(await statusOf(journal, 'broke')).toBe('completed');
     });
 
   });

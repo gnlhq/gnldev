@@ -169,10 +169,17 @@ export const releasedAfterFailure = (toolName: string, releasedAt: number) => ({
 /** The answers today's consumers accept (`isAnswer`): the record's lists are appended only over these. */
 export const WINDOW_ANSWERS: ReadonlySet<IdemState> = new Set(['succeeded', 'denied', 'reflected']);
 
+/**
+ * A WINDOW'S ANSWER BY ITS CALL'S NAME: a duplicate the policy skipped is `denied` on the window's row, whose list of states has
+ * no `skipped`; its output says which it is. The call's own row (the mirror) and every record read from the window say `skipped`.
+ */
+export const callStateOf = <S extends IdemState>(state: S, result: unknown): S | 'skipped' =>
+  state === 'denied' && typeof result === 'object' && result !== null && (result as { __gnl_skipped?: unknown }).__gnl_skipped === true ? 'skipped' : state;
+
 /** A mirror's columns from a record as stamped (§4.4 THE MIRROR: NOT `answers`, `overruled_answer`, `side_records`). */
 export function mirrorCols(r: Pick<WindowRow, 'state' | 'result' | 'error' | 'attempts' | 'idempotencyKey' | 'ranBy' | 'resolvedCallIds' | 'resolvedBy' | 'didNotRun' | 'declaredNotDone' | 'priorFailure' | 'declaredBy' | 'declaredNote'> & { sideEffect?: boolean | null; declaredAt?: ExactTime | typeof STORE_NOW | null }): Record<string, unknown> {
   return {
-    state: r.state, result: r.result ?? null, error: r.error ?? null, attempt: r.attempts ?? null, idempotency_key: r.idempotencyKey ?? null,
+    state: callStateOf(r.state, r.result), result: r.result ?? null, error: r.error ?? null, attempt: r.attempts ?? null, idempotency_key: r.idempotencyKey ?? null,
     ran_by_run_id: r.ranBy?.runId ?? null, ran_by_tool_call_id: r.ranBy?.toolCallId ?? null, ...lists(r.resolvedCallIds, r.resolvedBy),
     did_not_run: r.didNotRun ?? null, declared_not_done: r.declaredNotDone ?? null, prior_failure: r.priorFailure ?? null, declared_by: r.declaredBy ?? null,
     declared_at: r.declaredAt ?? null, declared_note: r.declaredNote ?? null, settled_at: r.state === 'suspended' ? null : STORE_NOW,

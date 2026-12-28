@@ -4,7 +4,7 @@ import { listWorkflowStepRows, runRecordKey, runRecordPrefix, readRunInput, read
 import { Hono, type Context } from 'hono';
 import { toFetchHandler, type FetchHandler } from './handler.js';
 import { verifyA2ARequest } from '@gnldev/a2a';
-import { createGnl, agentVisibleToOrg, withOrg, withOrgStorage, scopeConfigToOrg, assertMemorySplitsByOrganization, withSubjectJournal, withSubjectMemory, threadOwnerOf, type ThreadOwnership, isOrganizationRegistered, checkBudget, getOrgUsage, budgetsEnforceable, toJournal, asReaderJournal, appendAuditLine, endAnswerOf, withRunHandle, type RunEndAnswer, effectsRanIn, requestRefusal, limitValueProblem, REQUEST_ERROR_CODES, assertRootThreadId, orgPrefix, withRootScope, sealRequestContext, sealFieldsOf, fingerprintAgent, recordAgent, approveAgent, blockAgent, isAgentServable, listAgentRegistry, describeProtections, formatProtections, teachingError, resolveWorkIdentity, runOwnerOf, decideRunAccess, decideDoorRunAccess, runNotFound, userIdOf, type Caller, type RunDecision, type RunOwner, type RawJournal, type RequestContext, readJsonObject, isRunCursor, pageRunsFromArray, isRunRecorded } from '@gnldev/durable';
+import { createGnl, agentVisibleToOrg, errorTextOf, withOrg, withOrgStorage, scopeConfigToOrg, assertMemorySplitsByOrganization, withSubjectJournal, withSubjectMemory, threadOwnerOf, type ThreadOwnership, isOrganizationRegistered, checkBudget, getOrgUsage, budgetsEnforceable, toJournal, asReaderJournal, appendAuditLine, endAnswerOf, withRunHandle, type RunEndAnswer, effectsRanIn, requestRefusal, limitValueProblem, REQUEST_ERROR_CODES, assertRootThreadId, orgPrefix, withRootScope, sealRequestContext, sealFieldsOf, fingerprintAgent, recordAgent, approveAgent, blockAgent, isAgentServable, listAgentRegistry, describeProtections, formatProtections, teachingError, resolveWorkIdentity, runOwnerOf, readRunOutcome, WORKFLOW_RUN_STATUSES, decideRunAccess, decideDoorRunAccess, runNotFound, userIdOf, type Caller, type RunDecision, type RunOwner, type RawJournal, type RequestContext, readJsonObject, isRunCursor, pageRunsFromArray, isRunRecorded } from '@gnldev/durable';
 import type { CreateGnlConfig, Journal, JournalReader, BudgetLimit, UsageCostCache, RunLimits, ResolvedWorkIdentity, WorkScopeKind, StreamSurface as DurableStreamSurface, StreamSurfaceInput } from '@gnldev/durable';
 import { makeGate, normalizeAuth, bindsIdentity, principalOf, isPlatformAdmin, callerKind, subjectIdProblem, actorIdOf, engineCallerOf, answererOf, markRefusal, settleDecision, decisionNotRecorded, type AuthProvider, type ReadWriteAuth, type Principal, type PrincipalKind, type RefusalReason, refuseMisplacedOptions, doorOptionKeys, printProtections } from '@gnldev/auth';
 // P0.4 @gnldev/workflow is zero-dependency (see its package.json) — depending on it
@@ -100,7 +100,7 @@ function identityOrError(
     // The gate's refusals are teaching sentences (both-identities, missing address) — 400 with the
     // engine's own words, because re-wording them here is how two surfaces end up explaining the
     // same rule differently.
-    return { error: String((e as { message?: string })?.message ?? e) };
+    return { error: errorTextOf(e) };
   }
 }
 
@@ -136,7 +136,7 @@ async function priorWork(journal: RawJournal, runId: string, known?: RunOwner): 
   if (rec.prompt !== undefined || rec.messages !== undefined) return true;
   if (o.kind !== 'workflow') return false;
   try {
-    // The run's workflow status on the store (B8): suspended, completed, canceled or forked.
+    // The run's workflow status on the store (B8): whichever it is, the run has started or was forked.
     if ((await getWorkflowRunStatus(journal, runId)) !== undefined) return true;
     // A step that left an output with no status after it (a run that died mid-flight before its first suspend): its
     // recorded step rows on the store.
@@ -629,8 +629,8 @@ function listAgentMeta(config: CreateGnlConfig, callerOrgId?: string): AgentMeta
  * A run's ending as the REST door answers it — rendered from @gnldev/durable#endAnswerOf, THE one mapping
  * from "how this run ended" to status, code and body (limits 422, caller conflicts 409 / "not your run" 404,
  * blocked and waiting-for-an-operator runs 409, a canceled run 409 `run_canceled`, request refusals 400/503,
- * provider failures 429/502/504). This door only writes it. Undefined: an error of the host's own — the
- * caller falls through to the generic 400.
+ * provider failures 429/502/504, the run's own work or its store 500). This door only writes it. Undefined: no run ended with it, the
+ * error is about the request — the caller falls through to the generic 400.
  */
 async function endResponse(c: Context, e: unknown, workKey?: string, run?: { runId: string; journal: Journal }): Promise<Response | undefined> {
   const raw = endAnswerOf(e, workKey);
@@ -1280,7 +1280,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
       // deployment's fault, not the caller's: it goes to `app.onError`, which answers it as every door
       // does (`requestRefusal`). What remains is an organization id that cannot be one — the caller's.
       if (requestRefusal(e)) throw e;
-      return { error: String(e?.message ?? e), status: 400 };
+      return { error: errorTextOf(e), status: 400 };
     }
   }
 
@@ -1593,7 +1593,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
       // The correlation handle rides on refusals too: a caller who named work and got a 409 has no
       // other way to learn which run it collided with. Not on `run_not_found`: there is no run to
       // correlate, and the gate's answer for the same case carries none.
-      const res = await endResponse(c, e, declared, { runId, journal: rawOf(s).journal as Journal }) ?? c.json({ error: String(e?.message ?? e) }, 400);
+      const res = await endResponse(c, e, declared, { runId, journal: rawOf(s).journal as Journal }) ?? c.json({ error: errorTextOf(e) }, 400);
       return endAnswerOf(e)?.hidden ? res : stampRunHeaders(res, runId);
     }
   });
@@ -1692,7 +1692,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
       // wants to badge it should not have to infer it from prose. Additive; absent on fresh work.
       return c.json({ ok: true, runId: body.runId, text: r.text, interrupts: r.interrupts, finishReason: r.finishReason, ...((r as { replayedToolCalls?: unknown[] }).replayedToolCalls?.length ? { replayedToolCalls: (r as { replayedToolCalls?: unknown[] }).replayedToolCalls } : {}) });
     } catch (e: any) {
-      return await endResponse(c, e, undefined, { runId: String(body.runId), journal: rawOf(s).journal as Journal }) ?? c.json({ error: String(e?.message ?? e) }, 400);
+      return await endResponse(c, e, undefined, { runId: String(body.runId), journal: rawOf(s).journal as Journal }) ?? c.json({ error: errorTextOf(e) }, 400);
     }
   });
 
@@ -1814,7 +1814,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     try {
       return c.json(await listAgentRegistry(registryJournal));
     } catch (e: any) {
-      return c.json({ error: String(e?.message ?? e) }, 501);
+      return c.json({ error: errorTextOf(e) }, 501);
     }
   });
 
@@ -1894,7 +1894,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
       try {
         input = await surface.decode(parsed.body ?? {}, c.req.raw);
       } catch (e: any) {
-        return c.json({ error: String(e?.message ?? e) }, 400);
+        return c.json({ error: errorTextOf(e) }, 400);
       }
       return streamDoor(c, name, { ...input }, ({ result, runId, threadId }) => surface.encode(result, { runId, threadId, c }));
     });
@@ -2003,7 +2003,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
       });
     } catch (e: any) {
       // As on `/run`: `run_not_found` names no run, so it carries no correlation header.
-      const res = await endResponse(c, e, declared, { runId, journal: rawOf(s).journal as Journal }) ?? c.json({ error: String(e?.message ?? e) }, 400);
+      const res = await endResponse(c, e, declared, { runId, journal: rawOf(s).journal as Journal }) ?? c.json({ error: errorTextOf(e) }, 400);
       return endAnswerOf(e)?.hidden ? res : stampRunHeaders(res, runId);
     }
     // `__gnlPriorRun` is streamDurable's own answer to the replay question (run.ts), so the streamed
@@ -2138,7 +2138,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
       const effective = (result as { runId?: string }).runId ?? runId;
       return effective ? stampRunHeaders(res, effective) : res;
     } catch (e: any) {
-      const res = await endResponse(c, e, declared) ?? c.json({ error: String(e?.message ?? e) }, 400);
+      const res = await endResponse(c, e, declared) ?? c.json({ error: errorTextOf(e) }, 400);
       return runId && !endAnswerOf(e)?.hidden ? stampRunHeaders(res, runId) : res;
     } finally {
       if (wfKey) unregisterInflight(wfKey, ctrl);
@@ -2157,10 +2157,8 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     const statusRaw = c.req.query('status');
     let status: WorkflowRunStatus['status'] | undefined;
     if (statusRaw != null) {
-      if (statusRaw !== 'suspended' && statusRaw !== 'completed' && statusRaw !== 'canceled') {
-        return c.json({ error: `invalid status '${statusRaw}' (expected 'suspended', 'completed', or 'canceled')` }, 400);
-      }
-      status = statusRaw;
+      status = WORKFLOW_RUN_STATUSES.find((s) => s === statusRaw);
+      if (status === undefined) return c.json({ error: `invalid status '${statusRaw}' (expected one of ${WORKFLOW_RUN_STATUSES.join(', ')})` }, 400);
     }
     // WHOSE workflow runs — `/runs` next door does exactly this, and the two lists were reachable
     // with the SAME credential: the gate went onto the agent-run inventory and this one was left
@@ -2191,15 +2189,16 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
       }
       return c.json(mine);
     } catch (e: any) {
-      return c.json({ error: String(e?.message ?? e) }, 501);
+      return c.json({ error: errorTextOf(e) }, 501);
     }
   });
 
   /**
    * P0.4: durably cancels a workflow run — reaches it on OTHER workers at its next step boundary (the
-   * run's cancel flag is checked before EVERY step by runResumable), terminal (a canceled run refuses to
-   * resume forever). Visibility: the run has a workflow status on the store — none
-   * means the run doesn't exist IN THIS SCOPE (cross-org 404, same no-existence-leak pattern as
+   * run's cancel flag is checked before EVERY step by run and runResumable), terminal (a canceled run refuses to
+   * resume forever). Visibility: the run is a workflow run in this scope (a workflow status on the store, or a
+   * workflow run's row executing before its first suspend) — anything else answers as a run that doesn't exist
+   * IN THIS SCOPE (cross-org 404, same no-existence-leak pattern as
    * agentGate/`/runs/:id/cancel`). ALSO aborts any in-flight controller registered for this workflow run
    * (the `wf:`-namespaced bucket registered by POST /workflows/:name/run above) — best-effort, same
    * multi-worker honesty caveat as `/runs/:id/cancel`.
@@ -2217,10 +2216,13 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     // Existence from the raw instance, as on `/runs/:id/cancel`: a stranger's run is the ownership 403
     // below, like every write — the view would turn it into a 404.
     const raw = rawOf(s).journal;
-    // VISIBLE when the run has a workflow status in this scope (B8: a suspend writes its status and its wait in one
-    // transaction, so a suspended run always has one).
-    const status = await getWorkflowRunStatus(raw, runId);
-    if (status === undefined) return runNotFoundResponse(c);
+    // VISIBLE when the run is a workflow run in this scope: it has a workflow status (B8: a suspend writes its status
+    // and its wait in one transaction, so a suspended run always has one), or it is a workflow run's row with none yet
+    // (a run executing before its first suspend, canceled at its next step boundary; or one that ended, answered below).
+    if ((await getWorkflowRunStatus(raw, runId)) === undefined) {
+      const o = await runOwnerOf(raw as RawJournal, runId);
+      if (o.state !== 'owned' || o.kind !== 'workflow') return runNotFoundResponse(c);
+    }
     // Same expectation-check as the agent-run cancel next door — a workflow run carries an owner for
     // the same reason and stopping one is the same act.
     {
@@ -2231,14 +2233,24 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     const resourceDenied = await resourceGate(c, principalOf(c.req.raw), { type: 'workflow', id: runId }, 'cancel');
     if (resourceDenied) return resourceDenied;
     // A WRITE decided on the truth: the raw journal, never the caller's view (whose reads hide rows).
-    const cancelled = await cancelWorkflowRun(raw, runId, {});
-    const wfKey = 'wf:' + inflightKey(s, runId);
-    const set = inflight.get(wfKey);
-    if (set) for (const ctrl of set) ctrl.abort();
+    let cancelled: boolean;
+    try {
+      cancelled = await cancelWorkflowRun(raw, runId, {});
+    } catch (e) {
+      // A workflow run's row that has not started and holds no workflow record yet is not a workflow run to cancel.
+      if ((e as { name?: unknown } | null)?.name === 'RunNotFoundError') return runNotFoundResponse(c);
+      throw e;
+    }
+    // A run that had already ENDED (completed or failed) is not rewritten: nothing was written, nothing is aborted, and
+    // the answer names the ending the run's own outcome records.
+    if (cancelled) {
+      const set = inflight.get('wf:' + inflightKey(s, runId));
+      if (set) for (const ctrl of set) ctrl.abort();
+    }
     await audit(c, s.orgId, 'workflow.cancel', runId, { cancelled });
-    return c.json(cancelled
-      ? { ok: true, cancelled: true }
-      : { ok: true, cancelled: false, note: 'run already completed' });
+    if (cancelled) return c.json({ ok: true, cancelled: true });
+    const ended = (await readRunOutcome(raw as never, runId))?.status;
+    return c.json({ ok: true, cancelled: false, note: `run already ${ended === 'failed' ? 'failed' : 'completed'}` });
   });
 
   /**
@@ -2330,10 +2342,12 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
   /**
    * Cancels a run, in whichever process executes it (@gnldev/durable `gnl.cancel`): the durable cancel
    * record — which every executor obeys, and which refuses every later resume — and the holder told to
-   * read it now. The answer says which of the two happened: `cancel: 'delivered'` (it executed in THIS
-   * process and was stopped now) or `cancel: 'recorded'` (it executes in another process, which stops it at
-   * its next event — at once when the processes share a signal — or nowhere). The `?durable=` switch is
-   * gone: an in-process-only cancel stopped nothing a load balancer had sent elsewhere, and said `ok`.
+   * read it now. The answer says which happened: `cancel: 'delivered'` (it executed in THIS process and
+   * was stopped now), `cancel: 'recorded'` (it executes in another process, which stops it at its next
+   * event — at once when the processes share a signal — or nowhere), or `cancel: 'none'` with `ended`
+   * (the run had already ended, `completed` or `failed`: nothing was changed, nothing was stopped). The
+   * `?durable=` switch is gone: an in-process-only cancel stopped nothing a load balancer had sent
+   * elsewhere, and said `ok`.
    */
   app.post('/runs/:id/cancel', async (c) => {
     if (!(await allowP(c.req.raw, 'run:cancel'))) return deny(c.req.raw, 'write');
@@ -2362,6 +2376,11 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
     const resourceDenied = await resourceGate(c, principalOf(c.req.raw), { type: 'run', id: runId }, 'cancel');
     if (resourceDenied) return resourceDenied;
     const cancel = await s.gnl.cancel(runId, { reason: 'api-cancel' });
+    // A run that had already ENDED is not rewritten: nothing was recorded, and the answer names the ending.
+    if (typeof cancel === 'object') {
+      await audit(c, s.orgId, 'run.cancel', runId, { cancel: 'none', ended: cancel.ended });
+      return c.json({ ok: true, cancel: 'none', ended: cancel.ended, note: `run already ${cancel.ended}: nothing was changed` });
+    }
     await audit(c, s.orgId, 'run.cancel', runId, { cancel });
     return c.json(cancel === 'delivered'
       ? { ok: true, cancel }

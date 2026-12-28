@@ -10,6 +10,8 @@ import { inheritRunOwner, birthGate } from './run-identity.js';
 import { scopeOf } from './store-scope.js';
 import { effectivePricingTable } from './pricing.js';
 import { decodeStepRecord } from './step-record.js';
+import { finishReasonText } from './sdk-compat.js';
+import { WORKFLOW_RUN_STATUSES } from './store/workflow/rules.js';
 import type { Journal, JournalReader, JournalEntry } from './journal.js';
 
 export interface ReconstructedState {
@@ -91,6 +93,14 @@ export function settleModelContent(value: unknown): any[] {
     // 'error', 'source', 'file') carries no conversation content and is dropped on purpose.
   }
   return out;
+}
+
+/** Why a recorded model step stopped, from either path's record (`'length'`, `'stop'`, …); undefined when it does not say. */
+export function modelStepFinishReason(value: unknown): string | undefined {
+  const v = value as { finishReason?: unknown; parts?: unknown } | undefined;
+  if (v?.finishReason !== undefined) return finishReasonText(v.finishReason);
+  if (!Array.isArray(v?.parts)) return undefined;
+  return finishReasonText((v!.parts as any[]).find((p) => p?.type === 'finish')?.finishReason);
 }
 
 /**
@@ -335,15 +345,17 @@ export async function forkRun(
 // Studio's core does not import @gnldev/workflow: its workflow-run list, cancel and fork doors call the store's
 // workflow domain through these, on the request's store-made view (its organization; a view with no port is refused).
 
+export { WORKFLOW_RUN_STATUSES };
+
 /** One row of Studio's workflow-run list (the store's status of the run, its work key and owner kind). */
 export interface WorkflowRunRow {
   runId: string;
-  status: 'suspended' | 'completed' | 'canceled' | 'forked';
+  status: (typeof WORKFLOW_RUN_STATUSES)[number];
   stepId?: string;
   waitId?: string;
   reason?: unknown;
   workflowName?: string;
-  forkedFrom?: { runId: string; fromStepId: string };
+  forkedFrom?: { runId: string; fromStepId?: string };
   workKey?: string;
   updatedAt: number;
   suspendSeq: number;
@@ -373,7 +385,8 @@ export async function cancelWorkflowRunFromStudio(journal: object, runId: string
 /**
  * "fork a workflow run from Studio": the source (a run of another kind is not found), the fork's birth to the source's
  * owner under the workflow's name (its id the caller's, or the engine's pick, through THE RUN-ID GATE), the kept steps'
- * rows copied. No status is written: the fork is run by the caller. @internal
+ * rows copied, its status `forked` until it runs (the one fork, `store/workflow/paths.ts`). A `newRunId` that already
+ * names a run is refused (`ForkDestinationError`). @internal
  */
 export async function forkWorkflowRunFromStudio(
   journal: Journal,

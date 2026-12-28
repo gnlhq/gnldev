@@ -11,7 +11,7 @@ import { runEpochOf } from './call-row.js';
 import { moneyOfUsd } from './store/steps/rules.js';
 import type { StepClaim, StepSpend } from './store/steps/types.js';
 import { effectivePricingTable } from './pricing.js';
-import { AttemptLost } from './attempt.js';
+import { AttemptLost, stepLost } from './attempt.js';
 import { stampFormat, upgradeFormat } from './format.js';
 import { enforceStepLimits } from './limits.js';
 import { assertNotCanceled } from './cancel.js';
@@ -162,7 +162,7 @@ async function acquireModelClaim(
       await assertNotCanceled(ctx.journal, ctx.runId);
       throw new Error(`@gnldev/durable: run '${ctx.runId}' has ended; model step ${step} was NOT called`);
     }
-    if (out.outcome === 'no-run') throw new AttemptLost(runKeys.model(ctx.runId, step)); // the run went away under this attempt (an erasure)
+    if (out.outcome === 'no-run') throw new AttemptLost(runKeys.model(ctx.runId, step), ctx.runId); // the run went away under this attempt (an erasure)
     if (out.outcome !== 'busy') continue;
     if (exclusive) {
       throw new RunBusyError(`model step '${runKeys.model(ctx.runId, step)}' is being processed by another worker (claim ${out.claim.attempts}, ttl ${ttlMs}ms)`);
@@ -214,7 +214,7 @@ async function answerOnStore(ctx: DurableCtx, s: StoreScope, step: number, claim
   // Won: the same transaction settled this attempt's claim, where it still stood.
   if (out.outcome === 'won' || out.outcome === 'own') return { lost: false, settled: out.outcome === 'won', recorded: record };
   // The run went away under this attempt (an erasure): its spend went to the request's late report.
-  if (out.outcome === 'run-deleted' || out.recorded === undefined) throw new AttemptLost(key);
+  if (out.outcome === 'run-deleted' || out.recorded === undefined) throw new AttemptLost(key, ctx.runId);
   return { lost: true, settled: false, recorded: upgradeFormat(out.recorded, key) };
 }
 
@@ -437,7 +437,7 @@ export function asGenerateRecord(hit: unknown): unknown {
 }
 
 /**
- * Whether a model's stream stopped without saying it finished. Read from what the provider sent, below
+ * Whether a model's stream (or a whole answer, given as its `finish` part) stopped without saying it finished. Read from what the provider sent, below
  * the AI SDK: the SDK gives a cut stream a `finish` of its own (`other`) above this recorder, so what it
  * reports upward cannot tell a cut from an ending.
  *
@@ -595,6 +595,10 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
         // The answer enters GNL here: every tool call gets its GNL id BEFORE the step is journaled (the
         // record carries it, a replay returns the record as it stands and renames nothing — records of
         // an older version keep the ids they were written with).
+        // An answer that did not finish is no answer, as on the stream path (`flush` below): none is recorded, the call failed.
+        const reason = (raw as { finishReason?: { unified?: unknown } }).finishReason;
+        if (reason?.unified === 'error') throw new RunUnfinishedError(ctx.runId, step, undefined, 'error');
+        if (reason !== undefined && endedUnfinished([{ type: 'finish', finishReason: reason, usage: raw.usage }], v2)) throw new RunUnfinishedError(ctx.runId, step, undefined, 'answer');
         const mint = stepMinter(ctx.runId, step);
         const generated = Array.isArray(raw.content) ? { ...raw, content: raw.content.map((part) => renameAnswerPart(part, mint)) } : raw;
         // H13: format stamp (a copy — _v does not leak into result). The step is answered once: an
@@ -730,7 +734,7 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
             try {
               const written = await copyOnStore(ctx, s, myStep, claimed, stampFormat({ parts: parts.slice(), rest, partial: true, estimatedInputTokens, ...configuredModelId }));
               if (!written) {
-                controller.error(new AttemptLost(runKeys.model(ctx.runId, myStep)));
+                controller.error(stepLost(ctx.runId, myStep));
                 return;
               }
             } catch (err) {
@@ -779,7 +783,7 @@ export function withDurableModel(model: LanguageModelV4, ctx: DurableCtx, opts?:
           const final = stampFormat({ parts, rest, ...configuredModelId });
           const answered = await answerOnStore(ctx, s, myStep, claimed, final);
           if (!answered.settled) await settleModelClaim(ctx, s, myStep, claimed, 'succeeded');
-          if (answered.lost) throw new AttemptLost(runKeys.model(ctx.runId, myStep));
+          if (answered.lost) throw stepLost(ctx.runId, myStep);
           // SAME post-hoc check as generate (see wrapGenerate) — the step is already journaled.
           if (ctx.limits) await enforceStepLimits(ctx.journal as unknown as JournalReader, ctx.runId, ctx.limits, {}, ctx.identity ? requestOf(ctx.identity) : ctx.runId, 'after', final);
         },

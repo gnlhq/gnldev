@@ -29,6 +29,11 @@ export const notesOf = (kind: Kind): any => JSON.parse(readFileSync(join(FIXTURE
 
 export interface Store { kind: Kind; db?: string; env: { STORE: string; URL: string; DB?: string }; drop(): Promise<void> }
 export const st = stores({ req: fromDurable, pgUrl: PG_URL, mysqlUrl: MYSQL_URL, mongoUrl: MONGO_URL, prefix: 'k7a_r3u' });
+/**
+ * A raw MySQL / MariaDB connection of a test. `timezone: 'Z'`: the store keeps its times in DATETIME columns, in UTC, and the driver
+ * reads such a value in the machine's local zone unless it is told otherwise (an hour off on a machine at UTC+1).
+ */
+export const mysqlConnect = (url: string): Promise<any> => fromDurable('mysql2/promise').createConnection({ uri: url, timezone: 'Z' });
 const opened: any[] = [];
 const byStorage = new WeakMap<object, Store>();
 /** Closes every storage this file opened, then drops every store. */
@@ -65,6 +70,8 @@ export async function dump(s: any): Promise<{ rows: Record<string, string>; mark
   const rows: Record<string, string> = {};
   let marker: string | undefined;
   const valueOf = (text: string): string => JSON.stringify((JSON.parse(text) as { json?: unknown }).json);
+  // MySQL and MariaDB keep text in VARBINARY/LONGBLOB columns, and the driver hands those back as Buffers: text, not hex.
+  const text = (v: unknown): string => (v instanceof Uint8Array ? Buffer.from(v).toString('utf8') : String(v));
   const present = (e: unknown): boolean => !/no such table|does not exist|doesn't exist|ns not found/i.test(String((e as Error)?.message ?? e));
   if (store.kind === 'sqlite') {
     const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
@@ -80,16 +87,22 @@ export async function dump(s: any): Promise<{ rows: Record<string, string>; mark
       marker = (await c.query("SELECT v FROM gnl_meta WHERE k = 'run_tombstones_current'")).rows[0]?.v;
     } catch (e) { if (present(e)) throw e; } finally { await c.end(); }
   } else if (store.kind === 'mysql') {
-    const c = await fromDurable('mysql2/promise').createConnection(store.env.URL);
+    const c = await mysqlConnect(store.env.URL);
     try {
-      for (const r of (await c.query('SELECT `key` AS k, value FROM gnl_run_journal ORDER BY `key`'))[0] as Array<{ k: string; value: string }>) rows[r.k] = valueOf(String(r.value));
-      marker = ((await c.query("SELECT v FROM gnl_meta WHERE k = 'run_tombstones_current'"))[0] as Array<{ v: string }>)[0]?.v;
+      for (const r of (await c.query('SELECT `key` AS k, value FROM gnl_run_journal ORDER BY `key`'))[0] as Array<{ k: string; value: string }>) rows[text(r.k)] = valueOf(text(r.value));
+      const m = ((await c.query("SELECT v FROM gnl_meta WHERE k = 'run_tombstones_current'"))[0] as Array<{ v: unknown }>)[0]?.v;
+      marker = m === undefined || m === null ? undefined : text(m);
     } catch (e) { if (present(e)) throw e; } finally { await c.end(); }
   } else {
     const c = new (fromDurable('mongodb').MongoClient)(store.env.URL);
     try {
       const db = c.db(store.env.DB!);
-      for (const r of await db.collection('gnl_run_journal').find({}).sort({ _id: 1 }).toArray()) rows[String(r._id)] = valueOf(String(r.value));
+      // 0.18's MongoDB store keeps a journal record's value in the field `v` (mongo-storage.js `journalDoc`: { _id, run, kind, suspended, v, ts, owner, orec, ord }),
+      // not in `value` as its SQL tables do. A document with no text there is a record read wrong, never one to skip.
+      for (const r of await db.collection('gnl_run_journal').find({}).sort({ _id: 1 }).toArray()) {
+        if (typeof r.v !== 'string') throw new Error(`dump: the journal document ${String(r._id)} has no text in \`v\` (fields: ${Object.keys(r).join(', ')})`);
+        rows[String(r._id)] = valueOf(r.v);
+      }
       marker = (await db.collection('gnl_meta').findOne({ _id: 'run_tombstones_current' as never }))?.v;
     } finally { await c.close(); }
   }
@@ -119,7 +132,22 @@ export function mismatches(v018: Record<string, Answer>, now: Record<string, Ans
 
 // ── the store's rows (the upgrade moves 0.18's records into them; 0.18's journal rows it moved are deleted) ──────────────────
 
-/** Raw rows of one of the store's tables (`gnl_<short>`; MongoDB: the collection), binary columns as hex. */
+/**
+ * One row as the MySQL driver returns it: every VARBINARY / BLOB value is a Buffer, though MySQL and MariaDB store the store's
+ * ids, kinds and texts that way. A column the schema declares fixed `BINARY(n)` (a digest, an HMAC) is binary: hex, as on the
+ * other engines. Every other Buffer is text (UTF-8, strict: a value that is not valid UTF-8 throws, it is never guessed).
+ * `binaryColumns` comes from the column's declared type (`information_schema`), not from what the bytes look like.
+ */
+export function mysqlRow(row: Record<string, unknown>, binaryColumns: ReadonlySet<string>): Record<string, unknown> {
+  const strict = new TextDecoder('utf-8', { fatal: true });
+  return Object.fromEntries(Object.entries(row).map(([k, v]) => {
+    if (typeof v === 'bigint') return [k, Number(v)];
+    if (!(v instanceof Uint8Array)) return [k, v];
+    return [k, binaryColumns.has(k) ? Buffer.from(v).toString('hex') : strict.decode(v)];
+  }));
+}
+
+/** Raw rows of one of the store's tables (`gnl_<short>`; MongoDB: the collection), binary columns as hex (MySQL: by declared type, see `mysqlRow`). */
 export async function storeRows(store: Store, short: string): Promise<Array<Record<string, unknown>>> {
   try { return await storeRowsOrThrow(store, short); } catch (e) {
     // A store the upgrade has not created yet has no such table: no rows.
@@ -140,8 +168,13 @@ async function storeRowsOrThrow(store: Store, short: string): Promise<Array<Reco
     try { return (await c.query(`SELECT * FROM gnl_${short}`)).rows.map(norm); } finally { await c.end(); }
   }
   if (store.kind === 'mysql') {
-    const c = await fromDurable('mysql2/promise').createConnection(store.env.URL);
-    try { return ((await c.query(`SELECT * FROM gnl_${short}`))[0] as Array<Record<string, unknown>>).map(norm); } finally { await c.end(); }
+    const c = await mysqlConnect(store.env.URL);
+    try {
+      const rows = (await c.query(`SELECT * FROM gnl_${short}`))[0] as Array<Record<string, unknown>>;
+      const typed = (await c.query("SELECT column_name AS n FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND data_type = 'binary'", [`gnl_${short}`]))[0] as Array<{ n: unknown }>;
+      const binary = new Set(typed.map((x) => (x.n instanceof Uint8Array ? Buffer.from(x.n).toString('utf8') : String(x.n))));
+      return rows.map((r) => mysqlRow(r, binary));
+    } finally { await c.end(); }
   }
   const c = new (fromDurable('mongodb').MongoClient)(store.env.URL);
   try { return (await c.db(store.env.DB!).collection(`gnl_${short}`).find({}).toArray()).map((r: any) => norm(r)); } finally { await c.close(); }
@@ -177,6 +210,21 @@ export function tombstoneMismatches(sweptKeys: Record<string, string>, rows: Arr
 /** The store a storage of this file's `open` is on. */
 export const storeOf = (s: any): Store => { const x = byStorage.get(s); if (!x) throw new Error('storeOf: not opened by `open`'); return x; };
 
+/** The key a table has in `wholeStore`: Postgres names it with its schema. */
+export const wholeStoreName = (kind: Kind, table: string): string => (kind === 'pg' ? `public.${table}` : table);
+
+/** MongoDB: every index of every collection, `<collection>.<index>` (elsewhere none: a table's indexes are not listed). */
+export async function mongoIndexes(store: Store): Promise<string[]> {
+  if (store.kind !== 'mongo') return [];
+  const c = new (fromDurable('mongodb').MongoClient)(store.env.URL);
+  try {
+    const db = c.db(store.env.DB!);
+    const out: string[] = [];
+    for (const { name } of await db.listCollections().toArray()) for (const i of await db.collection(name).listIndexes().toArray()) out.push(`${name}.${i.name}`);
+    return out.sort();
+  } finally { await c.close(); }
+}
+
 /** Every row of every table of the store (MongoDB: every collection), as one comparable text: what an older process must not change. */
 export async function wholeStore(store: Store): Promise<string> {
   const text = (v: unknown) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? String(x) : x instanceof Uint8Array ? Buffer.from(x).toString('hex') : x && typeof x === 'object' && (x as any).type === 'Buffer' && Array.isArray((x as any).data) ? Buffer.from((x as any).data).toString('hex') : x));
@@ -197,7 +245,7 @@ export async function wholeStore(store: Store): Promise<string> {
       for (const { t } of ts) out[t] = sorted((await c.query(`SELECT * FROM ${t.split('.').map((x: string) => `"${x}"`).join('.')}`)).rows);
     } finally { await c.end(); }
   } else if (store.kind === 'mysql') {
-    const c = await fromDurable('mysql2/promise').createConnection(store.env.URL);
+    const c = await mysqlConnect(store.env.URL);
     try {
       const ts = (await c.query('SELECT table_name AS t FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = \'BASE TABLE\' ORDER BY 1'))[0] as Array<{ t: string }>;
       for (const { t } of ts) out[t] = sorted((await c.query(`SELECT * FROM \`${t}\``))[0] as unknown[]);

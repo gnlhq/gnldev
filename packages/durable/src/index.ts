@@ -7,7 +7,7 @@ export { isRunCursor, pageRunsFromArray, type RunOrder } from './run-cursor.js';
 export { JOURNAL_FORMAT_VERSION, JournalFormatError, registerFormatUpgrade, stampFormat, upgradeFormat, isVersionedKey } from './format.js';
 export { acquireRunLock } from './run-lock.js';
 export type { RunLock } from './run-lock.js';
-export { reconstructState, forkRun, beginFork, settleModelContent, listWorkflowRunRows, cancelWorkflowRunFromStudio, forkWorkflowRunFromStudio, workflowStepOutputOf, listWorkflowStepRows, workflowRunStatusOf, type WorkflowRunRow } from './time-travel.js';
+export { reconstructState, forkRun, beginFork, settleModelContent, modelStepFinishReason, listWorkflowRunRows, cancelWorkflowRunFromStudio, forkWorkflowRunFromStudio, workflowStepOutputOf, listWorkflowStepRows, workflowRunStatusOf, WORKFLOW_RUN_STATUSES, type WorkflowRunRow } from './time-travel.js';
 export { appendLog, listLog, countLog, consumeOnce } from './durable-log.js';
 export type { LogItem } from './durable-log.js';
 export type { ReconstructedState, ReconstructSeed, ForkResult } from './time-travel.js';
@@ -40,11 +40,11 @@ export { DEFAULT_PRICING, priceFor, costOf, PRICING_KEY, readPricing, readPricin
 export { usageAndCostFromModelValue, modelRecordFacts } from './cost.js';
 export type { ModelPricing, PricingDoc } from './pricing.js';
 export {
-  DivergenceError, RunBusyError, SideEffectRetryBlockedError, RetryLimitExceededError, OutcomeUnknownError, ToolDidNotRunError, DuplicateMarkerContendedError,
+  DivergenceError, RunBusyError, RunInsideItselfError, SideEffectRetryBlockedError, RetryLimitExceededError, OutcomeUnknownError, ToolDidNotRunError, DuplicateMarkerContendedError,
   SuiteVersionMismatchError, RunThreadMismatchError, RunTargetMismatchError, ThreadRunsInFlightError,
   RunInputMismatchError, RunActorMismatchError, RunOwnerMismatchError, RunNotFoundError, ThreadOwnerMismatchError, IdempotencyOwnerMismatchError, VectorOwnerConflictError, VectorFilterError, VectorDimensionError, RunSweptError, RunUnfinishedError, RunLimitsUnreadableError, InvalidLimitsError, LimitsRecordContendedError, BatchPlanMismatchError, AmbiguousApprovalKeyError, ApprovalNotPermittedError, AdoptionConflictError, AdoptionBlockedError, MemoryNotSplittableError,
   CALLER_CONFLICT_CODES, callerConflictCode, callerConflictAnswer, OWNERSHIP_CONFLICT_CODES, publicConflictDetail, FOREIGN_PARTY_DETAIL_FIELDS,
-  BLOCKED_ERROR_CODES, FINISHED_ERROR_CODES, blockedErrorCode, endAnswerOf, withRunHandle, endUserError, upstreamRunHandle, type RunEndAnswer, upstreamFailure, upstreamWire, safeUpstreamUrl, safeUpstreamBody, UPSTREAM_ERROR_CODES, LIMIT_ERROR_CODES,
+  BLOCKED_ERROR_CODES, FINISHED_ERROR_CODES, blockedErrorCode, RUN_ERROR_CODES, endAnswerOf, publicEndingOf, withRunHandle, endUserError, upstreamRunHandle, type RunEndAnswer, upstreamFailure, upstreamWire, safeUpstreamUrl, safeUpstreamBody, maskSecrets, errorTextOf, UPSTREAM_ERROR_CODES, LIMIT_ERROR_CODES,
   RESERVED_ID_ERROR_CODES, VISIBILITY_ERROR_CODES, APPROVAL_ERROR_CODES, runNotFound, REQUEST_ERROR_CODES, ADOPTION_ERROR_CODES, DRAIN_ERROR_CODES, UPGRADE_ERROR_CODES, UpgradeRequiredError, requestRefusal,
   // The HTTP status of every wire code, for a client or a door that maps a code to a response.
   WIRE_ERROR_STATUS,
@@ -60,7 +60,7 @@ export type { AssertSuiteConsistentOptions } from './suite-consistency.js';
 export { StepTimeoutError, withTimeout } from './timeout.js';
 export { argsHash, stableStringify } from './hash.js';
 export { mintCallId, providerIdOf, isGnlCallId, sameCall, restoreProviderIds } from './call-identity.js';
-export { scoreSample, runScoreSample, scorerFingerprint, scoreRunMemoized, inputText, assertDistinctScorerNames, memoizeScoring } from './scoring.js';
+export { scoreSample, runScoreSample, readRunOutputOf, scorerFingerprint, scoreRunMemoized, inputText, assertDistinctScorerNames, memoizeScoring } from './scoring.js';
 export type { FingerprintedScorer } from './scoring.js';
 export type { ScoreSampleFields } from './scoring.js';
 // The run-identity primitive (docs/RUNID-WORKKEY-HEYET-KARARI.md §3-§4). Exported on its own, ahead
@@ -139,14 +139,15 @@ export { durableProcessorStep, createProcessorCtx, ProcessorTripwire, recordProc
 // D4-retry turn-level retry-with-feedback ladder (see run.ts).
 export { ProcessorRetry, RetryExhaustedByProcessorError } from './processor.js';
 export { recordIncident, readIncidents } from './incidents.js';
-export { readRunInput, readRunMemoryContext } from './store-run-view.js';
+export { readRunInput, readRunAnswer, readRunMemoryContext } from './store-run-view.js';
+export { hearRunFailures } from './run-failures.js';
 export { readRunOutcome, completeRunOnStore, failRunOnStore, currentAttemptEpoch, isRunFailure, attemptEndOf } from './outcome.js';
 export { executionGrant, ExecutionRevokedError, revokedWhy, continuesElsewhere, type ExecutionGrant, type RevokeWhy, type UnheededText } from './execution-grant.js';
 export { acquireLease, releaseLease, readLease } from './lease.js';
 export type { Lease } from './lease.js';
 export type { RunIncident } from './incidents.js';
 export type { Processor, ProcessorInput, ProcessorOutput, ProcessorCtx, ProcessorToolResult, ProcessorToolError, ProcessorReport, ProcessorStepInput, ProcessorStepOverride, ProcessorStepOutput } from './processor.js';
-export { createAgentTool } from './agent-tool.js';
+export { createAgentTool, outcomeQuestionOf } from './agent-tool.js';
 export type { AgentToolConfig } from './agent-tool.js';
 export { createGnl, agentVisibleToOrg, sealRequestContext, serverIdentityOf, GNL_RESOURCE_ID_KEY, GNL_ORG_ID_KEY, GNL_THREAD_ID_KEY, GNL_STAFF_KEY } from './registry.js';
 // Package #5: the HTTP surfaces resolve the SAME tuple the doors resolve, because they need the id
@@ -179,8 +180,11 @@ export { threadOwnerOf, admitThreadRun, threadOwnerKey, threadSeenKey, THREAD_RE
 export { ownedName, ownerOfName, assertSystemName, ownedPrefix, ownerIdProblem, assertOwnerId, OwnerIdError, RESERVED_OWNER_PREFIXES } from './owned-name.js';
 export { eraseSubject, subjectRuns, findErasures, assertRootWorkForErasure, type EraseOptions, type EraseReport, type SubjectEraser, type SubjectRun, type ErasureReceipt } from './erase.js';
 export { attachVectorStore, detachVectorStore, attachedVectorStore, VectorStoreErasureError, type AttachVectorStoreOptions } from './attached-vectors.js';
-export { purgeRun, isRealRun, purgeThread, purgeThreadState, purgeResource, purgeBatch, purgeOrganization, purgeCrossRunClaims, type PurgeCrossRunClaimsOptions, sweepRuns, previewSweepRuns, sweepLog, sweepThreads, listOrphanThreadState, createRetentionSweeper } from './retention.js';
-export type { LogSweepTarget, RetentionSweeperOptions, RetentionSweepSummary, RetentionSweeper, OrganizationErasureReport } from './retention.js';
+export { purgeRun, unfinishedRuns, isRealRun, purgeThread, purgeThreadState, purgeResource, purgeBatch, purgeOrganization, purgeCrossRunClaims, type PurgeCrossRunClaimsOptions, sweepRuns, previewSweepRuns, sweepLog, sweepThreads, listOrphanThreadState, createRetentionSweeper } from './retention.js';
+export { PurgeUnfinishedRunError, describeUnfinished } from './store/errors.js';
+export { waitingChildrenText } from './states.js';
+export type { SweepFailure, UnfinishedRun, WaitingRun, WaitsFor } from './store/cancel/types.js';
+export type { PurgeRunOptions, LogSweepTarget, RetentionSweeperOptions, RetentionSweepSummary, RetentionSweeper, OrganizationErasureReport } from './retention.js';
 export { recordIdemConflict, readIdemLedger } from './idem-ledger.js';
 export { semKey, SEM_TEMPLATE_VERSION } from './semantic-dup.js';
 export type { SemanticDupConfig, SemanticIdentity, SemDupRecord, GrayCandidate } from './semantic-dup.js';
@@ -243,7 +247,7 @@ export { refused } from './call-outcome.js';
 export { compensateRun, assertNotCompensated, runCompensated, CompensatedRunError } from './compensation.js';
 export type { CompensationEntry, CompensationReport, SharedEffect } from './compensation.js';
 // P2-cancel durable cross-worker agent-run cancel — see cancel.ts.
-export { cancelAgentRun, agentRunCanceled, assertNotCanceled, RunCanceledError } from './cancel.js';
+export { cancelAgentRun, runLeftOpen, agentRunCanceled, assertNotCanceled, RunCanceledError, type AgentRunCancel } from './cancel.js';
 export { RunErasedError, orgPurgedAt, registerOrganizationOnStore, listOrganizationsOnStore } from './erasure-fence.js';
 export { appendAuditLine, readAuditPage, type AuditLine, type AuditTargetKind, type AuditItem, type AuditPage } from './audit-trail.js';
 // "Same id, different content" — the one warning the queue and the MCP door call (run-input-warning.ts). @internal
@@ -281,12 +285,12 @@ export type { StreamSurface, StreamSurfaceInput } from './stream-surface.js';
 export { readJsonObject, callerMessagesProblem, CallerSystemMessageError, type JsonObjectBody } from './request-body.js';
 // Detached execution: a run started by a caller, executed apart from it, followed by anyone from a
 // cursor, continued by another process when its own is gone (detached.ts, run-events.ts, process-liveness.ts).
-export { DetachedRuns, DrainingError, LivenessRequiredError, pgRunSignal, newRunId, type ExecRecord, type Launch, type LaunchEnd, type RunSignal, type DetachedRunsOptions, type StartState, type Started, type StartRequest } from './detached.js';
+export { DetachedRuns, DrainingError, LivenessRequiredError, pgRunSignal, newRunId, type ExecRecord, type Launch, type LaunchEnd, type RunSignal, type DetachedRunsOptions, type StartState, type Started, type StartRequest, type RunCancelAnswer } from './detached.js';
 export { formatCursor, parseCursor, readCursor, InvalidCursorError, type RunCursor } from './run-events.js';
-export { RUN_EVENT_VERSION, encodePart, decodeEvent, errorData, errorOf, type ErrorData } from './event-codec.js';
+export { RUN_EVENT_VERSION, encodePart, decodeEvent, errorData, errorOf, recordedFailure, type ErrorData } from './event-codec.js';
 export { executorFor, drainExecutors } from './executors.js';
 export { drainProcess, drainOnSignal, DRAIN_DEADLINE_MS, type DrainOptions, type DrainOnSignalOptions } from './drain.js';
-export { pendingWork, effectsRanIn, recoverInDoubt, recoverEndedRunCall, type EndedCallRecovery, recoverErasedClaim, type ErasedClaimRecovery, type ErasedClaimKey, type ErasedClaimInDoubt, declareInDoubtDone, declareInDoubtNotDone, DID_NOT_RUN_CONFIRMATION, cancelPendingRun, type PendingWork, type InDoubtCall, type RunningWork, type AwaitingApproval } from './pending-work.js';
+export { pendingWork, outcomeQuestionsOf, effectsRanIn, recoverInDoubt, recoverEndedRunCall, type EndedCallRecovery, recoverErasedClaim, type ErasedClaimRecovery, type ErasedClaimKey, type ErasedClaimInDoubt, declareInDoubtDone, declareInDoubtNotDone, DID_NOT_RUN_CONFIRMATION, cancelPendingRun, resolveStepInDoubt, stepsInDoubt, stepBlocks, type PendingWork, type InDoubtCall, type InDoubtStep, type RunningWork, type AwaitingApproval } from './pending-work.js';
 export { followedRun, type FollowedRun, type RunEnding } from './followed-run.js';
 export { appendRunEvent, readRunEvents, lastRunEvent, endsFollow, runEventKey, type RunEvent, type RunState } from './run-events.js';
 export {
@@ -306,3 +310,4 @@ export { requireOptionalPeer, importOptionalPeer } from './optional-peer.js';
 
 /** @internal — the whole-record operations of a handle's store, for evals, optimizer, lab and Studio (also the `./records-store` subpath). */
 export { recordsOf, type RecordsStore, type PersonRecordRow } from './records-store.js';
+export { checkEvalThresholds, describeEvalFailure, type EvalSuiteScores, type EvalThreshold, type EvalThresholdFailure } from './eval-thresholds.js';

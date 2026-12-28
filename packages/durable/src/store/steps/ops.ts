@@ -7,7 +7,8 @@ import type { Store } from '../port.js';
 import { landing } from '../landing.js';
 import { digestBytes, gateId, money, payloadText, type Money } from '../values.js';
 import type { RunCostOptions } from '../../cost.js';
-import type { HoldTake } from '../admission/types.js';
+import type { ByCall, HoldTake } from '../admission/types.js';
+import { gateByCall } from '../admission/ops.js';
 import type { ExactTime } from '../time.js';
 import { totalOf, waitKindOf } from './rules.js';
 import { gateFinalEvent } from '../tool-calls/ops.js';
@@ -32,7 +33,7 @@ export interface SuspendPlan {
   readonly wakeAtMs: number | null; readonly park?: ParkInput;
 }
 export interface TakeOverPlan { readonly runId: string; readonly seenEpoch: number; readonly dead: string | null; readonly holder: ExecHolder; readonly mode: 'dead' | 'released' | 'none' | 'parked' }
-export interface FailPlan { readonly runId: string; readonly attemptEpoch: number; readonly error: OutcomeError; readonly attemptStart?: ExactTime; readonly lockToken?: string }
+export interface FailPlan { readonly runId: string; readonly attemptEpoch: number; readonly error: OutcomeError; readonly attemptStart?: ExactTime; readonly lockToken?: string; readonly by?: ByCall }
 export interface ResumePlan { readonly runId: string; readonly holder?: ExecHolder; readonly lock?: HoldTake }
 
 /** What sql.ts and mongo.ts implement, with the organization resolved and every id gated. */
@@ -216,7 +217,7 @@ export function stepsOps(store: () => Store, impl: StepsImpl): StepsOps {
     async failRun(i) {
       const { orgId } = at(i, 'failRun', true);
       return impl.fail(orgId, {
-        runId: gate('runId', i.runId), attemptEpoch: whole('attemptEpoch', i.attemptEpoch, 1), error: gateError(i.error),
+        runId: gate('runId', i.runId), attemptEpoch: whole('attemptEpoch', i.attemptEpoch, 1), error: gateError(i.error), ...gateByCall(i.by),
         ...(i.attemptStart ? { attemptStart: i.attemptStart } : {}), ...(i.lockToken !== undefined ? { lockToken: gate('lockToken', i.lockToken) } : {}),
       });
     },

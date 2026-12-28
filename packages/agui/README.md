@@ -278,7 +278,7 @@ for each are in [`docs/errors`](../../docs/errors).
 | `text-delta` (subsequent) | `TEXT_MESSAGE_CONTENT` | |
 | `tool-call` | `TOOL_CALL_START` + `TOOL_CALL_ARGS` + `TOOL_CALL_END` | Arguments in a SINGLE delta (not streaming in GNL, arrives COMPLETE) |
 | `tool-result` | `TOOL_CALL_RESULT` | `messageId = ${toolCallId}:result` |
-| `error` | `RUN_ERROR` | `code` is carried; `detail`, if present, goes into `rawEvent` |
+| `error` | `RUN_ERROR` | The last event of a run that failed or was canceled. `code` is carried, and so are `runId`, `retry`, `retryAfter` and `resumable` when the run's error has them; `detail`, if present, goes into `rawEvent` |
 | `interrupt` (HITL/suspend) | `CUSTOM {name:'gnl.interrupt', value:{interrupts}}` | **UNCERTAIN mapping** — we're not sure whether AG-UI core has a dedicated event type for HITL; moved to the spec's `CUSTOM` escape hatch |
 | `done` | `RUN_FINISHED` | `result: {finishReason, usage}` — we're not sure whether this field exists in the official spec (best-effort) |
 
@@ -286,9 +286,9 @@ If `tool-call`/`tool-result`/`interrupt`/`error`/`done` arrives while a text mes
 `TEXT_MESSAGE_END` is written first (same state machine).
 
 ## How it works
-`pipeAguiStream` keeps a small, independent copy of the fullStream-reading loop from `pipeAgentStream` in
-`@gnldev/server/sse.ts` — it converts to the GNL `{event,data}` shape and
-passes it to `toAguiEvents`. AG-UI SSE frames carry only a `data:` field (the type is inside the JSON) — the
+`pipeAguiStream` reads the run through `agentStreamEvents` (`@gnldev/durable`), as `@gnldev/server`'s `/stream` does, and
+passes each `{event,data}` to `toAguiEvents`. A run that failed or was canceled ends with one `RUN_ERROR`; no
+`RUN_FINISHED` follows it. AG-UI SSE frames carry only a `data:` field (the type is inside the JSON) — the
 `event:` field is not used.
 
 ## Known limits

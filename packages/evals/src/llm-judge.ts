@@ -34,6 +34,32 @@ function hasContext(sample: ScoreSample): boolean {
 }
 
 /**
+ * The score in a judge's reply, or `undefined` when it carries none. The first `SCORE:` (or `SCORE =`) followed by a
+ * number decides, in Markdown emphasis or not (`**SCORE:** 0.8`, `**SCORE**: **0.8**`); one rule reads that number and the rest of its line (up to the line break):
+ *
+ * - the number is a plain decimal within 0 and 1, inclusive (`1`, `0`, `.5`, `0.75`, `1.0`);
+ * - the rest of the line is accepted when it is empty, punctuation, words with no digit (`0.8 (mostly
+ *   faithful)`), or a denominator of exactly one, in parentheses or not (`0.8/1`, `0.8/1.0`, `1/1`,
+ *   `0.9 out of 1.0`, `1 of 1`, `0.5 (out of 1)`);
+ * - the rest of the line is refused when it holds any other digit (`2/10`, `1 of 10`, `3 out of 5`,
+ *   `1 (on a 1-10 scale)`, and the comma decimal `0,8`) or `%`, `percent`, `pt(s)`, `point(s)`
+ *   (`15%`, `1 percent`, `1 point out of 10`).
+ *
+ * A number is never clamped: `1.5`, `7` and every refused reply carry no score.
+ */
+function readJudgeScore(text: string): number | undefined {
+  const m = /SCORE[*_`]*\s*[:=][*_`\s]*([0-9]*\.?[0-9]+)([^\n]*)/i.exec(text);
+  if (!m) return undefined;
+  const n = parseFloat(m[1]!);
+  if (!Number.isFinite(n) || n < 0 || n > 1) return undefined;
+  const rest = m[2]!;
+  if (/%|percent|(?<![a-z])(?:pts?|points?)(?![a-z])/i.test(rest)) return undefined;
+  // A denominator of exactly one is the scale the judge was asked for; take it out, then no digit may remain.
+  const withoutOne = rest.replace(/(?:\/\s*|(?:out\s+)?of\s+)1(?:\.0+)?(?!\d|\.\d)/i, '');
+  return /\d/.test(withoutOne) ? undefined : n;
+}
+
+/**
  * LLM-judge scorer: asks the model to score the output 0.0–1.0 against `rubric`.
  * When called via `scoreRun`, it's memoized in the journal → the SAME score on resume (no duplicate
  * judge call).
@@ -62,10 +88,15 @@ export function llmJudge(opts: LlmJudgeOptions): Scorer {
       parts.push('Respond ONLY in this format:\nSCORE: <number between 0.0-1.0>\nREASON: <brief justification>');
       const prompt = parts.join('\n\n');
       const { text } = await generateText({ model: opts.model, prompt });
-      const sm = /SCORE:\s*([0-9]*\.?[0-9]+)/i.exec(text);
-      const rm = /REASON:\s*([\s\S]*)/i.exec(text);
-      const raw = sm ? parseFloat(sm[1]!) : 0;
-      return { score: Math.max(0, Math.min(1, Number.isFinite(raw) ? raw : 0)), reason: rm?.[1]?.trim() };
+      const rm = /REASON[*_`]*\s*[:=][*_`]*\s*([\s\S]*)/i.exec(text);
+      const judgeReason = rm?.[1]?.trim();
+      const score = readJudgeScore(text);
+      if (score === undefined) {
+        const excerpt = text.trim().replace(/\s+/g, ' ').slice(0, 120);
+        const own = `judge reply carried no score between 0.0 and 1.0: "${excerpt}"`;
+        return { score: 0, reason: judgeReason ? `${own}; judge's reason: ${judgeReason}` : own };
+      }
+      return { score, reason: judgeReason };
     },
   };
 }

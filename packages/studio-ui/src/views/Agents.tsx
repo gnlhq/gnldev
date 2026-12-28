@@ -20,19 +20,18 @@ export interface GateScoreRow { scorer: string; score: number; threshold: number
  * it to ALL scorers in `aggregate` — so passing scorers show up in the table too. Pure function:
  * tested as long as the server's text format doesn't change.
  */
-export function parseGateScores(message: string, aggregate: Record<string, number>): GateScoreRow[] {
+export function parseGateScores(message: string, aggregate: Record<string, number>, minAvg?: number): GateScoreRow[] {
   const failing = new Map<string, number>();
   const re = /([^\s,=]+)=([\d.]+)<([\d.]+)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(message))) failing.set(m[1], Number(m[3]));
-  const fallbackThreshold = failing.size ? [...failing.values()][0] : 0.5;
+  const fallbackThreshold = minAvg !== undefined ? minAvg : failing.size ? [...failing.values()][0] : 0.5;
   return Object.entries(aggregate)
-    .map(([scorer, score]) => ({
-      scorer,
-      score,
-      threshold: failing.get(scorer) ?? fallbackThreshold,
-      passed: !failing.has(scorer),
-    }))
+    .map(([scorer, score]) => {
+      const threshold = failing.get(scorer) ?? fallbackThreshold;
+      // Held to the threshold here too: an average that is not a number is in neither the message nor a pass.
+      return { scorer, score, threshold, passed: !failing.has(scorer) && score >= threshold };
+    })
     .sort((a, b) => a.scorer.localeCompare(b.scorer));
 }
 
@@ -95,7 +94,7 @@ function VersionPanel({ rec, canManage, evalGate, onChanged, onEdit, onDelete }:
 }) {
   const { t } = useTranslation('agents');
   const [busy, setBusy] = useState<number | null>(null);
-  const [gateFail, setGateFail] = useState<{ message: string; rows: GateScoreRow[] } | null>(null);
+  const [gateFail, setGateFail] = useState<{ message: string; rows: GateScoreRow[]; unfinished: UnfinishedCase[] } | null>(null);
   // FLOW-11: promote/rollback used to fire the API call on click, with no confirmation — a single
   // misclick in a dense version list would immediately re-point prod at an untested draft (every new
   // run picks up the new model/system prompt until someone notices and rolls back). Gated behind a
@@ -119,7 +118,7 @@ function VersionPanel({ rec, canManage, evalGate, onChanged, onEdit, onDelete }:
       // API-05: 412 (eval gate BLOCKED) carries `aggregate` (scorer→score) in the JSON body —
       // ApiError now keeps the whole parsed body, not just `.error`, so this reads straight off it.
       if (e instanceof ApiError && e.status === 412 && e.body?.aggregate && typeof e.body.aggregate === 'object') {
-        setGateFail({ message: e.message, rows: parseGateScores(e.message, e.body.aggregate as Record<string, number>) });
+        setGateFail({ message: e.message, rows: parseGateScores(e.message, e.body.aggregate as Record<string, number>, typeof e.body.minAvg === 'number' ? e.body.minAvg : undefined), unfinished: Array.isArray(e.body.unfinished) ? e.body.unfinished as UnfinishedCase[] : [] });
       }
       toast.error(t('promoteFailedToast', { message: errMessage(e) }));
     } finally {
@@ -190,15 +189,18 @@ function VersionPanel({ rec, canManage, evalGate, onChanged, onEdit, onDelete }:
           </div>
         );
       }); })()}
-      {gateFail && <GateFailureTable message={gateFail.message} rows={gateFail.rows} />}
+      {gateFail && <GateFailureTable message={gateFail.message} rows={gateFail.rows} unfinished={gateFail.unfinished} />}
     </div>
   );
 }
 
+/** A case of the suite that did not finish (`POST …/promote`'s 412). */
+interface UnfinishedCase { caseId: string; reason?: string }
+
 /** Promote 412 (eval gate BLOCKED) — rich score table: scorer + score + threshold + pass/fail.
     Rows that fail the threshold are highlighted with a destructive badge (makes "why the promote was
     blocked" clear). */
-function GateFailureTable({ message, rows }: { message: string; rows: GateScoreRow[] }) {
+function GateFailureTable({ message, rows, unfinished }: { message: string; rows: GateScoreRow[]; unfinished: UnfinishedCase[] }) {
   const { t } = useTranslation('agents');
   return (
     <div className="rounded-md border border-destructive/40 bg-destructive/5 p-2.5">
@@ -216,13 +218,21 @@ function GateFailureTable({ message, rows }: { message: string; rows: GateScoreR
           {rows.map((r) => (
             <tr key={r.scorer} className="border-t border-border/50">
               <td className="py-1 pr-2 font-mono">{r.scorer}</td>
-              <td className="py-1 pr-2 font-mono">{r.score.toFixed(2)}</td>
+              <td className="py-1 pr-2 font-mono">{Number.isFinite(r.score) ? r.score.toFixed(2) : '—'}</td>
               <td className="py-1 pr-2 font-mono text-muted-foreground">≥ {r.threshold.toFixed(2)}</td>
               <td className="py-1"><Badge tone={r.passed ? 'success' : 'destructive'}>{r.passed ? t('gatePassed') : t('gateFailed')}</Badge></td>
             </tr>
           ))}
         </tbody>
       </table>
+      {unfinished.length > 0 && (
+        <div className="mt-2 text-[11px]">
+          <div className="font-medium text-destructive">{t('gateUnfinished', { count: unfinished.length })}</div>
+          <ul className="mt-0.5 space-y-0.5">
+            {unfinished.map((c) => <li key={c.caseId} className="break-words"><span className="font-mono">{c.caseId}</span>{c.reason && <span className="text-muted-foreground">: {c.reason}</span>}</li>)}
+          </ul>
+        </div>
+      )}
     </div>
   );
 }

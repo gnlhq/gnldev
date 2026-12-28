@@ -216,7 +216,7 @@ const server = createServer(async (req, res) => {
       // Erasure from THIS process while the run may execute in another: a person, or one run.
       const b = await body(req);
       if (b.kind === 'subject') await eraseSubject(storage as any, b.subject);
-      else await purgeRun(journal as any, b.runId);
+      else await purgeRun(journal as any, b.runId, undefined, { allowUnfinished: true });
       res.writeHead(200).end('{}');
       return;
     }

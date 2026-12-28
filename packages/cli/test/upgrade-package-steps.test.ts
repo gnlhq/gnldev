@@ -251,14 +251,15 @@ describe('work in hand holds back only what is not safe beside the earlier versi
     expect(process.exitCode ?? 0).toBe(0);
   });
 
-  it('with only the store\'s own steps to run, the store is upgraded, then the work in hand is asked and blocks the rest (exit 2, "further")', async () => {
+  it('with only the store\'s own steps to run, the store is upgraded and the upgrade is complete: exit 0, the work in hand listed as information', async () => {
     const { storage, refused } = await oldStore();
     blocked();
     await run([], storage);
     expect(await refused(), 'the store steps ran first').toBe(false);
     expect(settle).toHaveBeenCalledTimes(1);
-    expect(plain()).toMatch(/Not upgraded further: work in hand blocks it/);
-    expect(process.exitCode).toBe(2);
+    expect(plain()).toMatch(/Done: every step this version needs has run/);
+    expect(plain()).not.toMatch(/Not upgraded/);
+    expect(process.exitCode ?? 0).toBe(0);
   });
 
   it('--only that leaves the store\'s other steps out holds the rest: the work in hand cannot be read yet (exit 2), the other steps stay pending', async () => {
@@ -324,6 +325,16 @@ describe('gnl doctor', () => {
     expect(plain()).toMatch(/upgrade steps registered\s+fakeA\/step1, fakeA\/cleanup/);
     expect(plain()).toMatch(/upgrade pending[\s\S]*fakeA\/step1[\s\S]*fakeA\/cleanup.*waits for every process of the earlier version/);
     expect(ranCount('fakeA/step1')).toBe(0);
+  });
+
+  it('names the indexes a 0.18 process left on this version\'s tables, and does not fail for them', async () => {
+    const storage = new SqliteStorage(join(dir, 'runs.db'));
+    // What a MongoDB store's dry run answers for them (the store's side: durable/test/store/upgrade/stray-018.test.ts S7).
+    storage.upgrade = (async () => ({ steps: [{ name: 'legacy-rename', description: 'moves the old tables', pending: true, ran: false, detail: { leftIndexes: ['gnl_runs_updated', 'gnl_threads_res'] } }] })) as never;
+    loadConfig.mockResolvedValue({ storage, agents: {} });
+    await doctorCommand.run({ argv: ['--config', configFile()] });
+    expect(plain()).toMatch(/upgrade pending[\s\S]*legacy-rename[\s\S]*left by a 0\.18 process on this version's tables, slows every write: +gnl_runs_updated, gnl_threads_res/);
+    expect(process.exitCode).toBeUndefined();
   });
 
   it('shows a debt with no registered step and the line to add, and fails', async () => {

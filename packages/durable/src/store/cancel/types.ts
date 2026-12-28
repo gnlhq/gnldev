@@ -26,6 +26,8 @@ export interface CancelRunInput extends Scoped {
   readonly runId: string;
   /** Free JSON, as today's `{ at, reason? }` (`cancel.ts:57`). */
   readonly reason?: unknown;
+  /** The caller knows of a call that works on the run now: a run recorded `failed` is then canceled too (its flag; it keeps that outcome). */
+  readonly working?: boolean;
   /** The side rows of the runs' calls the cascade cancels (THE CLAIM RULE of THE ENDING PACKAGE). */
   readonly sides?: SidesByRun;
   /** The cascade's batch: the direct children one transaction cancels (default 100). */
@@ -41,12 +43,14 @@ export interface CascadeReport {
 export type CancelRunAnswer =
   | {
     readonly outcome: 'canceled';
-    /** STEP 1 wrote the flag (false: an earlier cancel's flag stood, first wins, and this call went to STEP 2). */
+    /** STEP 1 wrote the flag (false: the outcome was already `canceled`, or an earlier cancel's flag stood, first wins; nothing written, and this call went to STEP 2). */
     readonly flagged: boolean;
     /** STEP 1 wrote the ending by R5 (`outcome = canceled`): the run's outcome was open. */
     readonly ended: boolean;
     readonly cascade: CascadeReport;
   }
+  /** The run had ENDED before this call (its outcome read under its lock), `completed`, or `failed` with nothing left open under it: nothing was written. */
+  | { readonly outcome: 'ended'; readonly ending: 'completed' | 'failed' }
   | { readonly outcome: 'no-run' };
 
 /** The maintenance pass's cancel cascade: the PENDING runs (`canceled_at` set, `cancel_cascade_at` NULL), each finished. */
@@ -63,7 +67,32 @@ export interface PurgeRunInput extends Scoped {
   readonly sides?: SidesByRun;
   /** `tombstoneTtlMs`: the `erased` tombstones expire that long after the purge (absent: never). */
   readonly tombstoneTtlMs?: number;
+  /** Delete the tree although a run of it is unfinished (`unfinishedRuns`); absent: refused (`PurgeUnfinishedRunError`). */
+  readonly allowUnfinished?: boolean;
 }
+
+/** A run whose fate is not known: it started and no ending is recorded, it waits, or a call or a step of it has an effect nobody has told. */
+export interface UnfinishedRun {
+  readonly runId: string;
+  /** Its status, or `unrecorded`: started by an older version that recorded no outcome. An ended one is here for its `unknownEffects`. */
+  readonly state: RunStatus | 'unrecorded';
+  /** `runs.last_activity_at`, display milliseconds. */
+  readonly lastActivity: number;
+  /** Its calls (a workflow's steps) whose effect is not known: a person has yet to say whether it happened. */
+  readonly unknownEffects: number;
+  /** What `unknownEffects` counts are a workflow's steps. Absent for calls, and when there is none. */
+  readonly workflow?: true;
+}
+
+/**
+ * What a kept run waits for: a person's word on whether a call or a step took effect (`effect`), an approval, a timer, an event, or
+ * someone to resume it (`resume`: a workflow's own wait, or a question already answered).
+ */
+export type WaitsFor = 'effect' | 'approval' | 'timer' | 'event' | 'resume';
+
+/** A run the sweep keeps because it waits, with everything it and the delegated runs under it that wait are waiting for (`effect` first). */
+export interface WaitingRun { readonly runId: string; readonly waitsFor: readonly WaitsFor[] }
+
 export interface PurgeRunAnswer {
   /** The runs deleted, children first (empty: no such run). */
   readonly deleted: readonly string[];
@@ -71,6 +100,12 @@ export interface PurgeRunAnswer {
 
 /** `runTree`: the runs children first, and those of them an owner holds (`held_by_owner`: "purge a run" refuses the tree). */
 export interface RunTreeAnswer { readonly runs: readonly string[]; readonly held: readonly string[] }
+
+/**
+ * Who the store says holds a run: `host`, the processes that took it in hand (`run_holds` kind `host`); `executor`, the one that executes it
+ * detached; `call`, the call that executes a workflow run (admission `RunCall`).
+ */
+export interface RunHolders { readonly runId: string; readonly host: readonly string[]; readonly executor?: string; readonly call?: { readonly processId?: string; readonly holdId: string } }
 
 /** The retention sweep's options (§4.1; today `SweepOptions`, `sweepRuns`, `retention.ts:629`). */
 export interface SweepRunsInput extends Scoped {
@@ -82,10 +117,23 @@ export interface SweepRunsInput extends Scoped {
   readonly keepSuspended?: boolean;
   /** …until its last activity is at least this old. */
   readonly suspendedTtlMs?: number;
+  /**
+   * A run that started, waits on nothing and has no recorded ending (`running`, or no outcome at all) is kept however old
+   * it is, and its tree with it (default true): both modes. False: it goes by the mode as any never-ended run.
+   */
+  readonly keepUnfinished?: boolean;
+  /**
+   * Which of these runs a living process holds (the engine's answer: the store keeps who holds a run, not who is alive).
+   * Asked with each tree about to be taken, right before; one of them held keeps the tree, under every other option.
+   */
+  readonly living?: (runs: readonly RunHolders[]) => Promise<ReadonlySet<string>>;
   /** The `swept` tombstones' lifetime (`tombstoneTtlMs`); absent: they never expire (today's `SweepOptions.tombstoneTtlMs`). */
   readonly tombstoneTtlMs?: number;
   readonly sides?: SidesByRun;
-  /** The most runs one pick reads (default 1,000). */
+  /**
+   * The most runs one pick TAKES (default 1,000): each is deleted with its delegated runs, or ended. A run it keeps does
+   * not count, so runs that are kept never stop a later one from being reached; one pass reads each due run once.
+   */
   readonly limit?: number;
   /** The ages' clock in epoch milliseconds (today's `SweepOptions.now`); absent: the store's clock. */
   readonly now?: number;
@@ -97,6 +145,9 @@ export interface SweepRunsInput extends Scoped {
   readonly beforeRemove?: (runIds: readonly string[]) => Promise<void>;
 }
 
+/** A tree the sweep could not remove (or a run it could not end): its top, the runs in it, and the error's message. */
+export interface SweepFailure { readonly runId: string; readonly runs: number; readonly reason: string }
+
 /** Today's `SweepResult`, in the new store's terms. */
 export interface SweepRunsResult {
   /** The candidates the picks read (today's `scanned`: the runs looked at). */
@@ -106,6 +157,15 @@ export interface SweepRunsResult {
   /** The never-ended runs `"end-first"` ended this pass (a later pass deletes them). */
   readonly ended: readonly string[];
   readonly keptSuspended: number;
+  /** The runs `keptSuspended` counts, at most `limit`: those with an effect in doubt first. */
+  readonly waitingRuns: readonly WaitingRun[];
+  /** A run that waits was kept and is not named. Absent otherwise. */
+  readonly moreWaiting?: true;
+  /** The runs past the horizon kept for want of a recorded ending (`keepUnfinished`): how many, and which. At most `limit`. */
+  readonly keptUnfinished: number;
+  readonly unfinishedRuns: readonly string[];
+  /** There is one more that is not named. Absent otherwise. */
+  readonly moreUnfinished?: true;
   /** Today's `keptNoTs`: always 0 here, every `runs` row carries its times. */
   readonly keptNoTs: number;
   /** Erasure fences past the horizon turned `swept` (absent when 0, as today). */
@@ -114,9 +174,13 @@ export interface SweepRunsResult {
   readonly tombstonesSwept?: number;
   /** THE GHOST SKIP (PL107c): runs whose `owner_recorded` is false, never deleted. Absent when empty, as today. */
   readonly skippedGhosts?: readonly string[];
+  /** The trees whose removal failed, each with its size and the reason: kept whole, tried again by the next pass; no other run was held up by them. (Of a large tree already deleted, whose last rows were not: the reason says so, and the next pass deletes them.) At most `limit`. Absent when empty. */
+  readonly failedTrees?: readonly SweepFailure[];
+  /** There is one more that is not named. Absent otherwise. */
+  readonly moreFailed?: true;
   /** Runs held by an owner (`held_by_owner`), left out of the pick (BL7). */
   readonly skippedHeld: number;
-  /** Orphan `run_details` rows deleted (no `runs` row, older than the horizon; BL22). */
+  /** Orphan `run_details` rows deleted (no `runs` row, older than the horizon; BL22), those a large removal that did not finish left behind among them. */
   readonly orphans: number;
 }
 
@@ -139,6 +203,12 @@ export interface SweepPreviewResult {
   /** The never-ended runs `"end-first"` would end (a later pass deletes them). */
   readonly wouldEnd: readonly SweepPreviewRun[];
   readonly keptSuspended: number;
+  /** As the sweep's, these too. */
+  readonly waitingRuns: readonly WaitingRun[];
+  readonly moreWaiting?: true;
+  readonly keptUnfinished: number;
+  readonly unfinishedRuns: readonly string[];
+  readonly moreUnfinished?: true;
   /** Always 0, as the sweep's: every `runs` row carries its times. */
   readonly keptNoTs: number;
   readonly skippedHeld: number;
@@ -164,16 +234,20 @@ export interface CancelOps {
   /** "cancel": STEP 1 (the flag, the ending by R5), then STEP 2 for the run and every delegated descendant, level by level. */
   cancelRun(i: CancelRunInput): Promise<CancelRunAnswer>;
   /** STEP 2 alone, for a run whose flag is set (a cancel written inside another transaction calls it right after its commit). */
+  /** Whether a FAILED run left something open at it or under it (paths.ts `openUnderPath`), plain: a cancel of it is then accepted. False for any other run. */
+  openUnder(i: Scoped & { readonly runId: string }): Promise<boolean>;
   runCascade(i: Scoped & { readonly runId: string; readonly sides?: SidesByRun; readonly batchSize?: number }): Promise<CascadeReport>;
   /** The maintenance pass's cancel cascade (the fallback after a crash): every PENDING run's STEP 2 to its end. */
   passCascades(i: CascadePassInput): Promise<{ readonly finished: readonly string[] }>;
-  /** "purge a run": the run and every descendant, children first, each in its own transaction with its `erased` tombstone. */
+  /** "purge a run": the run and every descendant in one transaction, each with its `erased` tombstone; refused over a held run, and over an unfinished one without `allowUnfinished`. */
   purgeRun(i: PurgeRunInput): Promise<PurgeRunAnswer>;
   /**
    * The run and every descendant, whatever its kind, children first, as "purge a run" would remove them (a plain read;
    * empty when the store holds no such run): what the engine deletes of them outside the store first.
    */
   runTree(i: Scoped & { readonly runId: string }): Promise<RunTreeAnswer>;
+  /** The unfinished runs of the run's tree, children first (a plain read): what `purgeRun` refuses it for without `allowUnfinished`. */
+  unfinishedRuns(i: Scoped & { readonly runId: string }): Promise<UnfinishedRun[]>;
   /** The retention sweep of the port's organization. */
   sweepRuns(i: SweepRunsInput): Promise<SweepRunsResult>;
   /** The retention sweep's preview (ruling R3): what `sweepRuns` with the same input would take, nothing written. */
@@ -188,7 +262,7 @@ export interface CancelOps {
   /**
    * AN ERASURE'S RUN BATCHES (plan A13; §7 "erase a person", "purge an organization"): the runs and every descendant in
    * batches closed under descendants, one transaction each, never refused by a hold, each run with its `erased`
-   * tombstone; another owner's unfinished job on a deleted run ended `failed` in the batch (Q8). The runs deleted.
+   * tombstone; another owner's unfinished job on a deleted run ended `cancelled` in the batch (Q8). The runs deleted.
    */
   eraseRuns(i: Scoped & { readonly runIds: readonly string[]; readonly subjectId?: string; readonly sides?: SidesByRun; readonly tombstoneTtlMs?: number; readonly batchSize?: number }): Promise<string[]>;
 }

@@ -46,6 +46,7 @@ const SOURCES = [
     CALLER_CONFLICT_CODES: (cls) => `caller-conflict (${cls})`,
     BLOCKED_ERROR_CODES: (cls) => `blocked (${cls})`,
     FINISHED_ERROR_CODES: (cls) => `finished (${cls})`,
+    RUN_ERROR_CODES: (cls) => `run's own failure (${cls})`,
     UPSTREAM_ERROR_CODES: (cls) => `upstream (${cls})`,
     LIMIT_ERROR_CODES: (cls) => `limit (${cls})`,
     RESERVED_ID_ERROR_CODES: (cls) => `reserved id (${cls})`,

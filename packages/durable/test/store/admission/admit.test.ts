@@ -246,7 +246,10 @@ eachLeg('admit a run', (leg, it) => {
     }
     expect(deriveStatus(null, 0, true)).toBe('completed');
     expect(deriveStatus('canceled', 3, true)).toBe('canceled');
-    expect(deriveStatus('failed', 1, true)).toBe('suspended');
+    // A run that ended reads its own ending even while something under it waits.
+    expect(deriveStatus('failed', 1, true)).toBe('failed');
+    expect(deriveStatus('completed', 1, true)).toBe('completed');
+    expect(deriveStatus(null, 1, true)).toBe('suspended');
     // Never admitted: no outcome reads `pending`; any outcome, or a suspension, still decides as above.
     expect(deriveStatus(null, 0, false)).toBe('pending');
     expect(deriveStatus(undefined, 0, false)).toBe('pending');

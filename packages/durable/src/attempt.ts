@@ -199,9 +199,19 @@ export async function claimDupIn(
   return { won: false, cur, stored: raw, stale };
 }
 
-/** Thrown by an attempt that no longer owns its call when asked to write or start anything for it. */
+/**
+ * Thrown by an attempt that no longer owns its call when asked to write or start anything for it. A tool call answers it from
+ * the call's record (durable-tool.ts). A streamed model step cannot take back what its reader has read, so there it ends the
+ * call, naming the run (`stepLost`): the run is the other attempt's to end (outcome.ts `failRunOnStore`), and the caller is
+ * told `run_busy`.
+ */
 export class AttemptLost extends Error {
-  constructor(key: string) { super(`@gnldev/durable: the claim on ${key} is no longer this attempt's`); this.name = 'AttemptLost'; }
+  constructor(key: string, readonly runId?: string, message = `@gnldev/durable: the claim on ${key} is no longer this attempt's`) { super(message); this.name = 'AttemptLost'; }
+}
+
+/** The model step of `runId` another call answered first, as the call that lost it is told. */
+export function stepLost(runId: string, step: number): AttemptLost {
+  return new AttemptLost(`${runId}:model:${step}`, runId, `@gnldev/durable: another call works on run '${runId}' and answered its model step ${step} first; this call's own answer was discarded. The run goes on there: ask with the same runId to read how it ends`);
 }
 
 type RunningStamp = { status: 'running'; startedAt: number; attempts: number; claimTtlMs: number; idempotencyKey: string; hold?: string };

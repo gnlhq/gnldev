@@ -5,7 +5,7 @@ import { StoreValueError } from '../errors.js';
 import type { Store } from '../port.js';
 import { landing } from '../landing.js';
 import { gateId } from '../values.js';
-import { cancelPath, cascadePath, eraseRunsPath, previewSweepPath, purgePath, runTreePath, sweepPath, type CancelEngine } from './paths.js';
+import { cancelPath, cascadePath, openUnderPath, eraseRunsPath, previewSweepPath, purgePath, runTreePath, sweepPath, unfinishedRunsPath, type CancelEngine } from './paths.js';
 import type { CancelOps, CanceledBy, PreviewSweepInput, SidesByRun, SweepTombstonesResult } from './types.js';
 
 export interface CancelImpl {
@@ -44,8 +44,13 @@ export function cancelOps(store: () => Store, impl: CancelImpl): CancelOps {
   return {
     async cancelRun(i) {
       const { orgId } = at(i, 'cancelRun');
-      const out = await cancelPath(impl.engine(orgId), gateId('runId', i.runId), i.reason, sidesOf(i.sides), whole('batchSize', i.batchSize, 1, 100));
-      return out ? { outcome: 'canceled', ...out } : { outcome: 'no-run' };
+      const out = await cancelPath(impl.engine(orgId), gateId('runId', i.runId), i.reason, sidesOf(i.sides), whole('batchSize', i.batchSize, 1, 100), i.working === true);
+      if (!out) return { outcome: 'no-run' };
+      return 'already' in out ? { outcome: 'ended', ending: out.already } : { outcome: 'canceled', ...out };
+    },
+    async openUnder(i) {
+      const { orgId } = at(i, 'openUnder');
+      return openUnderPath(impl.engine(orgId), gateId('runId', i.runId));
     },
     async runCascade(i) {
       const { orgId } = at(i, 'runCascade');
@@ -64,11 +69,15 @@ export function cancelOps(store: () => Store, impl: CancelImpl): CancelOps {
     async purgeRun(i) {
       const { orgId } = at(i, 'purgeRun');
       const ttl = i.tombstoneTtlMs === undefined ? undefined : whole('tombstoneTtlMs', i.tombstoneTtlMs, 1);
-      return { deleted: await purgePath(impl.engine(orgId), gateId('runId', i.runId), sidesOf(i.sides), ttl) };
+      return { deleted: await purgePath(impl.engine(orgId), gateId('runId', i.runId), sidesOf(i.sides), ttl, 'erased', i.allowUnfinished === true) };
     },
     async runTree(i) {
       const { orgId } = at(i, 'runTree');
       return runTreePath(impl.engine(orgId), gateId('runId', i.runId));
+    },
+    async unfinishedRuns(i) {
+      const { orgId } = at(i, 'unfinishedRuns');
+      return unfinishedRunsPath(impl.engine(orgId), gateId('runId', i.runId));
     },
     async sweepRuns(i) {
       const { orgId } = at(i, 'sweepRuns');

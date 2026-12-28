@@ -339,3 +339,53 @@ describe('useChat', () => {
     await waitFor(() => expect(result.current.messages).toEqual([]));
   });
 });
+
+// `finishReason` says why the LAST FINISHED turn's model stopped: `'length'` is a message cut at its output limit. A turn that has
+// begun has no such answer yet, so the one of the turn before is gone from its first moment (the second call below is held open).
+describe('finishReason of the last finished turn', () => {
+  const answered = (n: number) => ({ runId: `run-${n}`, text: n === 1 ? 'half an ans' : 'whole', finishReason: n === 1 ? 'length' : 'stop' });
+  /** A client whose second turn stays open until `finish` is called. */
+  function twoTurns() {
+    let finish!: () => void;
+    const held = new Promise<void>((r) => { finish = r; });
+    let n = 0;
+    const next = async () => { const turn = ++n; if (turn === 2) await held; return answered(turn); };
+    return {
+      finish: () => finish(),
+      client: fakeClient({
+        run: next,
+        stream: () => (async function* () { const r = await next(); yield { event: 'text-delta', data: { text: r.text } }; yield { event: 'done', data: { runId: r.runId, finishReason: r.finishReason } }; })(),
+      }).client,
+    };
+  }
+
+  it.each(['run', 'stream'] as const)('useGnlAgent.%s(): told when the turn ends, cleared when the next begins', async (how) => {
+    const { client, finish } = twoTurns();
+    const { result } = renderHook(() => useGnlAgent(client, 'agent'));
+    expect(result.current.finishReason).toBeUndefined();
+    await act(async () => { await result.current[how]({ prompt: 'one' }); });
+    expect(result.current.finishReason).toBe('length');
+    let second!: Promise<unknown>;
+    act(() => { second = result.current[how]({ prompt: 'two' }); });
+    expect(result.current.loading).toBe(true);
+    expect(result.current.finishReason).toBeUndefined();
+    await act(async () => { finish(); await second; });
+    expect(result.current.finishReason).toBe('stop');
+    act(() => result.current.reset());
+    expect(result.current.finishReason).toBeUndefined();
+  });
+
+  it.each([['streaming', {}], ['stream: false', { stream: false }]] as const)('useChat, %s: the same', async (_how, options) => {
+    const { client, finish } = twoTurns();
+    const { result } = renderHook(() => useChat(client, 'agent', options));
+    act(() => result.current.setInput('one'));
+    await act(async () => { await result.current.send(); });
+    expect(result.current.finishReason).toBe('length');
+    act(() => result.current.setInput('two'));
+    let second!: Promise<unknown>;
+    act(() => { second = result.current.send(); });
+    expect(result.current.finishReason).toBeUndefined();
+    await act(async () => { finish(); await second; });
+    expect(result.current.finishReason).toBe('stop');
+  });
+});

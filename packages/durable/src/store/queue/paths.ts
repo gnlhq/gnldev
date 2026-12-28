@@ -30,7 +30,7 @@ import {
 } from './rules.js';
 import type {
   BatchItemPlan, BirthBatchItemAnswer, EndJobAnswer, EnqueueJobAnswer, JobEnding, JobOwnerKind, JobStatus, KeepPlace, LaneCursor, PlanBatchAnswer,
-  ReclaimJobsAnswer, RenewJobLeaseAnswer, TakeJobAnswer, TakenJob,
+  JobRunGone, ReclaimJobsAnswer, RenewJobLeaseAnswer, TakeJobAnswer, TakenJob,
 } from './types.js';
 
 /** A job's full key. */
@@ -96,6 +96,8 @@ export interface QueueTx {
   threadState(orgId: string, threadId: string): Promise<string | undefined>;
   /** THE BIRTH: the run's row upserted with `held_by_owner = true` (a new row's count and the feed). */
   birthRun(orgId: string, runId: string, caller: Caller): Promise<'born' | 'existed'>;
+  /** The run was canceled (its outcome, or a cancel flag over one that did not complete): it is never run again. */
+  runCanceled(orgId: string, runId: string): Promise<boolean>;
   /** The run's row `FOR UPDATE` (the reclaim's place for it). */
   lockRun(orgId: string, runId: string): Promise<void>;
   /** The run's last job (a finished one first, by `finished_at`, then `seq`), a plain read: its status and `last_error`; none when no job row names the run. */
@@ -358,9 +360,10 @@ export interface TakeOptions {
 }
 
 const LOST = Symbol('lost race');
+const CANCELED = Symbol('its run was canceled');
 class FullKind { constructor(readonly kind: string) {} }
 
-type TryResult = { kind: 'taken'; job: TakenJob } | { kind: 'skip' } | { kind: 'full'; of: string } | { kind: 'ended'; reason: 'run_swept' | 'run_erased' };
+type TryResult = { kind: 'taken'; job: TakenJob } | { kind: 'skip' } | { kind: 'full'; of: string } | { kind: 'ended'; reason: JobRunGone };
 
 function shuffled(ns: number[]): number[] {
   for (let i = ns.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [ns[i], ns[j]] = [ns[j]!, ns[i]!]; }
@@ -381,6 +384,8 @@ async function tryTake(e: QueueEngine, orgId: string, c: Candidate, o: TakeOptio
       const caller = callerOfJob(orgId, row.ownerKind, row.ownerKey);
       const born = await t.birthRun(orgId, row.runId, caller);
       tombstoneAnswer(row.runId, await t.tombstone(orgId, row.runId, marks.organization?.adoptedRoot ?? false), born === 'existed', false);
+      // A CANCELED RUN IS NEVER RUN AGAIN: neither is the job that is that run, whatever its handler would have called.
+      if (born === 'existed' && (await t.runCanceled(orgId, row.runId))) throw CANCELED;
       const take: LeaseTake = { owner: o.owner, ...(o.processId !== undefined ? { processId: o.processId } : {}), ...(o.holdId !== undefined ? { holdId: o.holdId } : {}), token, ttlMs: o.leaseMs };
       if ((await t.takeLease(orgId, row.runId, take)) === 'held') throw LOST;
       const limit = o.limits[row.kind];
@@ -399,11 +404,21 @@ async function tryTake(e: QueueEngine, orgId: string, c: Candidate, o: TakeOptio
     });
   } catch (err) {
     if (err === LOST) return { kind: 'skip' };
+    if (err === CANCELED) {
+      const ended = await e.tx('queue.takeJob', async (t) => {
+        const row = await t.lockJob(key);
+        if (!row || !(await t.finish(key, [c.status], 'cancelled', { lastError: 'run_canceled' }))) return false;
+        await t.endRun(orgId, row.runId, { status: 'canceled' });
+        return true;
+      });
+      return ended ? { kind: 'ended', reason: 'run_canceled' } : { kind: 'skip' };
+    }
     if (err instanceof FullKind) return { kind: 'full', of: err.kind };
     const reason = err instanceof RunErasedError ? 'run_erased' as const : (err as { name?: string })?.name === 'RunSweptError' ? 'run_swept' as const : undefined;
     if (!reason) throw err;
-    // The erased ending after a take met a tombstone: the job row only, gated by `status = :read`.
-    const ended = await e.tx('queue.takeJob', (t) => t.finish(key, [c.status], 'failed', { lastError: reason }));
+    // The ending after a take met a tombstone: the job row only, gated by `status = :read`. An erased run was deleted on
+    // purpose, so its job is `cancelled`; a swept one had work nobody asked to stop.
+    const ended = await e.tx('queue.takeJob', (t) => t.finish(key, [c.status], reason === 'run_erased' ? 'cancelled' : 'failed', { lastError: reason }));
     return ended ? { kind: 'ended', reason } : { kind: 'skip' };
   }
 }
@@ -412,7 +427,7 @@ export async function takePath(e: QueueEngine, o: TakeOptions): Promise<TakeJobA
   const b = o.lanesPerRead ?? LANES_PER_READ;
   const cMax = o.candidates ?? CANDIDATES;
   const full = new Set(Object.keys(o.limits).length ? await e.fullKinds(o.limits) : []);
-  const ended: { orgId: string; ownerKey: string; jobId: string; reason: 'run_swept' | 'run_erased' }[] = [];
+  const ended: { orgId: string; ownerKey: string; jobId: string; reason: JobRunGone }[] = [];
   let passed = 0;
   let cursor = o.cursor;
   if (!cursor) {
@@ -484,7 +499,13 @@ export async function endPath(e: QueueEngine, k: FullKey, runId: string, kind: s
     }
     let out: EndJobAnswer = row ? 'kept' : 'no-job';
     if (row?.status === 'running') {
-      if (ending.kind === 'fail') {
+      // THE JOB'S OWN RUN DECIDES (never another run its handler called): canceled, no attempt can run it again, so a
+      // failed attempt over it is its cancel, not a retry nor a dead letter.
+      const canceled = ending.kind === 'cancel' || ((ending.kind === 'fail' || ending.kind === 'retry') && (await t.runCanceled(k.orgId, row.runId)));
+      if (canceled) {
+        await t.finish(k, ['running'], 'cancelled', { lastError: ending.kind === 'cancel' || ending.kind === 'fail' ? ending.error : 'run_canceled' });
+        await t.endRun(k.orgId, row.runId, { status: 'canceled' });
+      } else if (ending.kind === 'fail') {
         await t.finish(k, ['running'], 'failed', { lastError: ending.error, ...(ending.backoffMs !== undefined ? { backoffMs: ending.backoffMs } : {}) });
         await t.endRun(k.orgId, row.runId, { status: 'failed', error: ending.error });
       } else {

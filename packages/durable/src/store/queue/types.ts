@@ -109,9 +109,12 @@ export interface TakeJobAnswer {
   /** THE SIGNAL of an empty poll: due lanes visited with nothing takeable, and the kinds found full. */
   readonly passedLanes: number;
   readonly fullKinds: readonly string[];
-  /** Jobs whose take met a tombstone, ended `failed` by the second transaction. */
-  readonly ended: readonly { readonly orgId: string; readonly ownerKey: string; readonly jobId: string; readonly reason: 'run_swept' | 'run_erased' }[];
+  /** Jobs no attempt can run, ended by the second transaction: `cancelled` when the job's own run was canceled or erased, `failed` when it was swept. */
+  readonly ended: readonly { readonly orgId: string; readonly ownerKey: string; readonly jobId: string; readonly reason: JobRunGone }[];
 }
+
+/** Why a job's own run can never run: retention swept it, a deletion erased it, or it was canceled. */
+export type JobRunGone = 'run_swept' | 'run_erased' | 'run_canceled';
 
 /** N, the queue option of THE ORDER: the started attempts that keep a job's place (default 3; `'never'`: always). */
 export type KeepPlace = number | 'never';
@@ -122,7 +125,9 @@ export type JobEnding =
   | { readonly kind: 'done' }
   /** A retry by THE ORDER (`attempts < N` keeps the place). */
   | { readonly kind: 'retry'; readonly backoffMs: number; readonly keepPlace?: KeepPlace }
-  /** A dead letter: the last attempt's failure, the holder's erased ending, `no handler: <kind>` (`last_error`). */
+  /** The job's OWN run was canceled or erased: the job ends `cancelled`, no attempt left to spend (`last_error` says why). */
+  | { readonly kind: 'cancel'; readonly error: string }
+  /** A dead letter: the last attempt's failure, `no handler: <kind>` (`last_error`). */
   | { readonly kind: 'fail'; readonly error: string; readonly backoffMs?: number }
   /** The worker gives the job back (it keeps its place, spends no attempt). */
   | { readonly kind: 'release' }
@@ -215,7 +220,14 @@ export interface BirthBatchItemInput extends Scoped {
 /** `born`: the item run's row is written now; `existed`: it was there; `gone`: the batch or the item row is gone (nothing written). */
 export type BirthBatchItemAnswer = 'born' | 'existed' | 'gone';
 
-export type BatchItemOutcome = 'done' | 'replayed' | 'skipped' | 'denied' | 'suspended' | 'failed' | 'not-run';
+/**
+ * How a run of the batch left an item: `done`, `replayed` (done before), `skipped` (a duplicate), `denied` (refused);
+ * `suspended`: it waits for an approval; `in-doubt`: its side effect may have happened and gnl cannot tell, so it waits for a
+ * person's answer (`gnl pending`) and no re-run executes it before that; `canceled`: its run was canceled before its call was
+ * answered, and never runs again; `failed`; `not-run`: this run of the batch left it without an ending (a duplicate cut the
+ * batch, another worker holds the item, or this process is stopping), and a re-run takes it up.
+ */
+export type BatchItemOutcome = 'done' | 'replayed' | 'skipped' | 'denied' | 'suspended' | 'failed' | 'not-run' | 'in-doubt' | 'canceled';
 export interface ReportBatchInput extends Scoped {
   readonly batchId: string;
   readonly items: readonly { readonly itemKey: string; readonly outcome: BatchItemOutcome; readonly detail?: string }[];

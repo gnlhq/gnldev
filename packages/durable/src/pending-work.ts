@@ -12,6 +12,7 @@
 //     scheduler fire). BLOCKS until it ends or is canceled; `--wait` waits for it. Read from what a
 //     process HOLDS — the same set its drain waits for (process-liveness.ts `heldUnits`: this process's
 //     own, and the shadows of the live others) — and from the running tool claims and executor records.
+//     A WORKFLOW'S STEP is asked the same way (`stepsInDoubt`), in a failed or canceled run too: there it does not block.
 //   · awaiting approval — a run suspended on a human's answer. Does NOT block: nothing is executing, and
 //     the new version asks the same question.
 //
@@ -25,7 +26,7 @@ import { callsFromModelSteps } from './compensation.js';
 import type { ErasedClaimAnswer, ErasedClaimKey, ErasedClaimRow, OutcomeVerdict } from './store/endings/types.js';
 import { plannedSideKeys } from './store/tool-calls/side-rules.js';
 import { attemptsInDoubt, hasSideRecords, plannedSideRecordsOf, readLaterSteps, doubtFormOf, sideRecordsDueOver } from './durable-tool.js';
-import { cancelAgentRun } from './cancel.js';
+import { cancelAgentRun, type AgentRunCancel } from './cancel.js';
 import { withCallContext, recordedIdentityOf, type GnlToolContext } from './run-identity.js';
 import { readCallOutcome } from './call-outcome.js';
 import { callIdOf, callKeyParts, declaredAttemptsOf, readCallRow, readRecordAt, recordOfRow, seenOf } from './call-row.js';
@@ -36,8 +37,14 @@ import { sideKeysOfPlan } from './side-rows.js';
 import { scopeOf, type StoreScope } from './store-scope.js';
 import { sidesOfPlan } from './side-rows.js';
 import { refuseUnknownNames } from '@gnldev/options';
-import { RECOVER_ENDED_CALL_NAMES, RECOVER_ENDED_HOW_NAMES, RECOVER_OPERATOR_NAMES, RECOVER_ERASED_CLAIM_NAMES, RECOVER_ERASED_OPERATOR_NAMES } from './option-names.js';
+import { RECOVER_ENDED_CALL_NAMES, RECOVER_ENDED_HOW_NAMES, RECOVER_OPERATOR_NAMES, RECOVER_ERASED_CLAIM_NAMES, RECOVER_ERASED_OPERATOR_NAMES, STEPS_IN_DOUBT_NAMES } from './option-names.js';
 import type { CallRow } from './store/tool-calls/types.js';
+import type { PendingStepInDoubt } from './store/reads/pending-ops.js';
+import type { Interrupt } from './guard.js';
+import type { RunStatus } from './contract/journal.js';
+import { RUN_STATE_KINDS, stateKindOf } from './states.js';
+import { encodeStepRecord } from './step-record.js';
+import { STEP_CLAIM_TTL_MS } from './store/tool-calls/doubt.js';
 
 /** A side-effecting call that started, has no outcome, and has no live process holding it. */
 export interface InDoubtCall {
@@ -60,6 +67,35 @@ export interface InDoubtCall {
   readonly record: ToolJournalRecord;
 }
 
+/**
+ * A workflow's `sideEffect` step that threw or was cut off, with no output and no verdict: whether its effect happened is not
+ * known, and the workflow never runs it again unasked. Listed whatever its run reads, unless the run completed. The answer is
+ * `resolveStepInDoubt` (@gnldev/workflow's `resolveWorkflowStep`): it happened, with what the step returned (the next step reads
+ * it), or it did not.
+ */
+export interface InDoubtStep {
+  /** The organization, or absent for the root. */
+  scope?: string;
+  runId: string;
+  /** The workflow's registered name, when the run has one. */
+  workflow?: string;
+  /** The run's status. `failed`: the answer is recorded, and the run stays failed until it is started again. */
+  runStatus: RunStatus;
+  /** The step's stored key (`wf:<step>`), which `resolveWorkflowStep` takes. */
+  stepKey: string;
+  /** The step's name: its key without the prefix. */
+  step: string;
+  /** 'running': it stopped mid-body; 'failed': its body threw after it may have reached the effect. */
+  status: 'running' | 'failed';
+  attempts: number;
+  /** The key the step was given to carry downstream (`ctx.idempotencyKey`): what to look the effect up by. */
+  idempotencyKey: string;
+  /** Its claim's start (ms since the epoch). */
+  since: number;
+  /** What the step's error said, when the run waits for this answer. */
+  message?: string;
+}
+
 export interface RunningWork {
   scope?: string;
   runId: string;
@@ -78,6 +114,8 @@ export interface AwaitingApproval {
   agent?: string;
   toolCallId?: string;
   toolName?: string;
+  /** The run that started this one, when it has already ended: this answer does not change its result (a failed one reads it when it is started again). */
+  startedBy?: { runId: string; status: RunStatus };
 }
 
 /**
@@ -92,11 +130,13 @@ export interface ErasedClaimInDoubt extends ErasedClaimRow {
 
 export interface PendingWork {
   inDoubt: InDoubtCall[];
+  /** Workflow steps in doubt. One of a run that has ended (failed, canceled) does not block. */
+  stepsInDoubt: InDoubtStep[];
   /** Erased claims in doubt (ruling NR4): settled only by the operator's `gnl calls recover --claim`. They do not block. */
   erasedClaims: ErasedClaimInDoubt[];
   running: RunningWork[];
   awaitingApproval: AwaitingApproval[];
-  /** Whether anything blocks a shutdown or an upgrade (in doubt or running). */
+  /** Whether anything blocks a shutdown or an upgrade: running, or in doubt in a run that has not ended. */
   blocking: boolean;
 }
 
@@ -155,7 +195,7 @@ type ToolEntry = { key: string; toolCallId?: string; rec: ToolJournalRecord };
  * from its own rows not twice. A journal with no store port is refused (StorePortMissingError).
  */
 export async function pendingWork(journal: Journal): Promise<PendingWork> {
-  const out: PendingWork = { inDoubt: [], erasedClaims: [], running: [], awaitingApproval: [], blocking: false };
+  const out: PendingWork = { inDoubt: [], stepsInDoubt: [], erasedClaims: [], running: [], awaitingApproval: [], blocking: false };
   // What processes hold now — a run in its model step, a job its worker runs, a fire. A run listed below
   // from its own rows (a tool body, the executor) is not listed twice.
   // Through an organization's view: that organization's units only, relative to the view (as its calls are listed).
@@ -167,11 +207,7 @@ export async function pendingWork(journal: Journal): Promise<PendingWork> {
     return [rest];
   });
   const held = new Map(units.map((u) => [`${u.scope ?? ''}\u0000${u.name}`, u] as const));
-  const isLive = async (h: { readonly processId: string | null; readonly holdId: string | null; readonly liveByAge: boolean }): Promise<boolean> => {
-    if (h.processId === null && h.holdId === null) return h.liveByAge;
-    const alive = await holderIsLive({ ...(h.processId !== null ? { proc: h.processId } : {}), ...(h.holdId !== null ? { hold: h.holdId } : {}) }, journal);
-    return alive ?? h.liveByAge;
-  };
+  const isLive = holderAsk(journal);
   for (const { scope, view } of await pendingScopesOf(journal)) {
     const s = await scopeOf(view, 'pendingWork');
     const read = await s.store.reads.pendingWork({ ...s.at, isLive });
@@ -185,6 +221,7 @@ export async function pendingWork(journal: Journal): Promise<PendingWork> {
         ...(c.input !== undefined ? { input: c.input } : {}), record,
       });
     }
+    for (const x of read.stepsInDoubt) out.stepsInDoubt.push(stepOf(x, scope));
     for (const r of read.running) {
       held.delete(`${scope ?? ''}\u0000${r.runId}`);
       out.running.push({ ...at(r), what: r.what, ...(r.holder !== undefined ? { holder: r.holder } : {}), ...(r.since !== undefined ? { since: r.since } : {}) });
@@ -193,7 +230,7 @@ export async function pendingWork(journal: Journal): Promise<PendingWork> {
       const holderAlive = c.holder === null ? false : await isLive({ processId: c.holder.processId, holdId: c.holder.holdId, liveByAge: c.liveByAge });
       out.erasedClaims.push({ ...(scope !== undefined ? { scope } : {}), ...c, holderAlive });
     }
-    for (const a of read.awaitingApproval) out.awaitingApproval.push({ ...at(a), ...(a.toolCallId !== undefined ? { toolCallId: a.toolCallId } : {}), ...(a.toolName !== undefined ? { toolName: a.toolName } : {}) });
+    for (const a of read.awaitingApproval) out.awaitingApproval.push({ ...at(a), ...(a.toolCallId !== undefined ? { toolCallId: a.toolCallId } : {}), ...(a.toolName !== undefined ? { toolName: a.toolName } : {}), ...(a.startedBy ? { startedBy: a.startedBy } : {}) });
   }
   for (const u of held.values()) {
     out.running.push({
@@ -201,8 +238,63 @@ export async function pendingWork(journal: Journal): Promise<PendingWork> {
       ...(u.holder !== undefined ? { holder: u.holder } : {}), ...(u.since !== undefined ? { since: u.since } : {}),
     });
   }
-  out.blocking = out.inDoubt.length > 0 || out.running.length > 0;
+  out.blocking = out.inDoubt.length > 0 || out.running.length > 0 || out.stepsInDoubt.some(stepBlocks);
   return out;
+}
+
+/** A step as the journal's caller names it: its organization `scope` where the listing names one. */
+function stepOf(x: PendingStepInDoubt, scope: string | undefined): InDoubtStep {
+  const { scope: _own, ...rest } = x;
+  return { ...(scope !== undefined ? { scope } : {}), ...rest, step: x.stepKey.slice('wf:'.length) };
+}
+
+/**
+ * The workflow steps in doubt this journal reaches, in one read (`pendingWork` lists them too, with all else a store has in
+ * hand): of one run with `runId`. An organization's view: that organization's alone; the root journal: the root's.
+ */
+export async function stepsInDoubt(journal: Journal, opts: { runId?: string } = {}): Promise<InDoubtStep[]> {
+  refuseUnknownNames('stepsInDoubt', opts, STEPS_IN_DOUBT_NAMES);
+  const s = await scopeOf(journal, 'stepsInDoubt');
+  return (await s.store.reads.stepsInDoubt({ ...s.at, ...(opts.runId !== undefined ? { runId: opts.runId } : {}) })).map((x) => stepOf(x, undefined));
+}
+
+/** Whether a step in doubt holds back a shutdown or an upgrade: its run has not ended, so another version would go on with it. */
+export const stepBlocks = (s: Pick<InDoubtStep, 'runStatus'>): boolean => stateKindOf(RUN_STATE_KINDS, s.runStatus) === 'running' || stateKindOf(RUN_STATE_KINDS, s.runStatus) === 'waiting';
+
+/**
+ * A PERSON'S ANSWER on a workflow step in doubt, as @gnldev/workflow's `resolveWorkflowStep` records it: `{ kind: 'landed',
+ * output }`: it happened, `output` is what the step returned and the next step reads it (`undefined` for a step that returns
+ * nothing, said on purpose); `{ kind: 'never-fired' }`: it did not happen, the next start of the run runs the step again. True when
+ * it was written; false, writing nothing, when the step is not in doubt any more or its claim may still be at work.
+ */
+export async function resolveStepInDoubt(journal: Journal, step: Pick<InDoubtStep, 'scope' | 'runId' | 'stepKey'>, verdict: { kind: 'landed'; output: unknown } | { kind: 'never-fired' }): Promise<boolean> {
+  if (verdict.kind === 'landed' && !('output' in verdict)) throw new TypeError(`@gnldev/durable: resolveStepInDoubt: "it happened" needs the step's output, which the next step reads: give { kind: 'landed', output }, with output undefined for a step that returns nothing. Nothing was written.`);
+  const s = await scopeOf(await viewOf(journal, step.scope), 'resolveStepInDoubt');
+  if (!(await s.store.reads.stepsInDoubt({ ...s.at, runId: step.runId })).some((x) => x.stepKey === step.stepKey)) return false;
+  return s.store.workflow.resolveStep({ ...s.at, runId: step.runId, stepKey: step.stepKey, claimTtlMs: STEP_CLAIM_TTL_MS, verdict: verdict.kind === 'landed' ? { kind: 'landed', output: encodeStepRecord(verdict.output) } : { kind: 'never-fired' } });
+}
+
+/** Whether a claim's holder is alive: the process liveness of its holder, else its age by the store's clock. */
+const holderAsk = (journal: Journal) => async (h: { readonly processId: string | null; readonly holdId: string | null; readonly liveByAge: boolean }): Promise<boolean> => {
+  if (h.processId === null && h.holdId === null) return h.liveByAge;
+  const alive = await holderIsLive({ ...(h.processId !== null ? { proc: h.processId } : {}), ...(h.holdId !== null ? { hold: h.holdId } : {}) }, journal);
+  return alive ?? h.liveByAge;
+};
+
+/**
+ * The questions a run waits on that no approval answers: for each call whose effect may or may not have happened, "did it
+ * happen?" (`outcome`, a person's answer in `gnl pending`; `isOutcomeQuestion`). Such a run reads `running` in every list; a
+ * door that says what a run waits for asks this. Empty for any other run, one that executes now included.
+ */
+export async function outcomeQuestionsOf(journal: Journal, runId: string): Promise<Interrupt[]> {
+  const s = await scopeOf(journal, 'outcomeQuestionsOf');
+  const read = await s.store.reads.pendingWork({ ...s.at, runId, isLive: holderAsk(journal) });
+  if (read.running.length > 0) return [];
+  return read.inDoubt.map((c) => ({
+    toolCallId: c.toolCallId, toolName: c.toolName, args: c.input,
+    reason: `'${c.toolName}' started and its result is not known: its effect may have happened. Did it?`,
+    outcome: { key: c.listed.mode === 'call' ? runKeys.tool(c.runId, c.toolCallId) : windowKeyText(c.listed.key) },
+  }));
 }
 
 /**
@@ -645,9 +737,10 @@ async function sideRecordsAfterNotRun(journal: Journal, call: InDoubtCall): Prom
   await s.store.toolCalls.sidesAfterNotRun({ ...s.at, runId, callId: callIdOf(runId, wake), sides: [], laterStep: true, wake });
 }
 
-/** Cancels the run a pending item belongs to (durably: a process executing it stops at its next boundary). *
+/** Cancels the run a pending item belongs to (durably: a process executing it stops at its next boundary); a run that
+ * had already ended is not rewritten, and the answer says so (`AgentRunCancel`).
  * @internal — `gnl pending`'s action; a host cancels with `cancelAgentRun`.
  */
-export async function cancelPendingRun(journal: Journal, item: { scope?: string; runId: string }, reason?: string): Promise<void> {
-  await cancelAgentRun(await viewOf(journal, item.scope), item.runId, reason ? { reason } : {});
+export async function cancelPendingRun(journal: Journal, item: { scope?: string; runId: string }, reason?: string): Promise<AgentRunCancel> {
+  return cancelAgentRun(await viewOf(journal, item.scope), item.runId, reason ? { reason } : {});
 }

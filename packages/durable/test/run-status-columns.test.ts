@@ -292,7 +292,16 @@ const FAN1 = `agent:fan:${mintCallId('p1', 'fan', 1, 0)}`;
  * other run, count and listing is 19b94c3f's answer unchanged.
  */
 const NEVER_STARTED = new Set(['done-fork']);
+// A run that ended `failed` while a call of its own still waits: 19b94c3f read it `suspended`; it reads its own ending now.
+const ENDED_OVER_A_WAIT = new Set(['fsr', 'bat', 'tko']);
 function today(snap: Snapshot): Snapshot {
+  snap = JSON.parse(JSON.stringify(snap)) as Snapshot;
+  for (const id of ENDED_OVER_A_WAIT) {
+    if (snap.runs[id] !== 'suspended') continue;
+    snap.runs[id] = 'failed';
+    snap.counts.suspended = (snap.counts.suspended ?? 0) - 1; snap.counts.failed = (snap.counts.failed ?? 0) + 1;
+    snap.byStatus.suspended = snap.byStatus.suspended!.filter((x) => x !== id); snap.byStatus.failed = [...(snap.byStatus.failed ?? []), id];
+  }
   const runs = Object.fromEntries(Object.entries(snap.runs).map(([id, st]) => [id, NEVER_STARTED.has(id) ? 'pending' as RunStatus : st]));
   const moved = Object.keys(snap.runs).filter((id) => NEVER_STARTED.has(id));
   const counts: Record<string, number> = { ...snap.counts };
@@ -352,16 +361,18 @@ if (CAPTURE) {
 }
 
 describe.skipIf(CAPTURE !== undefined || !A2)('Q2/Q3: the status rule is one table', () => {
-  it('runStatusOf is deriveRunStatus of (count > 0, outcome); a completed outcome decides like none', () => {
+  it('runStatusOf is deriveRunStatus of (count > 0, outcome); an ended run reads its own ending whatever still waits under it', () => {
     const truth: Array<[number, 'running' | 'failed' | 'canceled' | null, RunStatus]> = [
       [0, null, 'completed'], [0, 'running', 'running'], [0, 'failed', 'failed'], [0, 'canceled', 'canceled'],
-      [1, null, 'suspended'], [1, 'running', 'suspended'], [1, 'failed', 'suspended'], [1, 'canceled', 'canceled'],
-      [2, null, 'suspended'], [2, 'failed', 'suspended'], [2, 'canceled', 'canceled'],
+      [1, null, 'suspended'], [1, 'running', 'suspended'], [1, 'failed', 'failed'], [1, 'canceled', 'canceled'],
+      [2, null, 'suspended'], [2, 'failed', 'failed'], [2, 'canceled', 'canceled'],
     ];
     for (const [n, oc, want] of truth) expect(J.runStatusOf(n, oc), `${n} ${oc}`).toBe(want);
-    for (const s of [false, true]) expect(J.deriveRunStatus(s, { status: 'completed' })).toBe(J.deriveRunStatus(s, null));
-    // (`storedOutcomeOf('completed') === null` went with the journal's own columns: the store keeps `completed` as the outcome,
-    // and its generated `status` column decides it like none: the SQL cell below.)
+    // A completed outcome ends the run like a failed one: it reads `completed` even when a delegated run still waits (no outcome at all is
+    // still `completed` when nothing waits, `suspended` when something does).
+    for (const s of [false, true]) expect(J.deriveRunStatus(s, { status: 'completed' })).toBe('completed');
+    expect(J.deriveRunStatus(true, null)).toBe('suspended');
+    expect(J.deriveRunStatus(false, null)).toBe('completed');
   });
 
   for (const [name, make] of BACKENDS) {
@@ -375,7 +386,7 @@ describe.skipIf(CAPTURE !== undefined || !A2)('Q2/Q3: the status rule is one tab
           await seedRun(b.storage.runs, runId);
           await storeSql(b, (d) => `UPDATE ${d.table('runs')} SET suspended_count = $2, outcome = $3 WHERE run_id = $1`, [runId, n, oc]);
           const [row] = await storeSql(b, (d) => `SELECT status FROM ${d.table('runs')} WHERE run_id = $1`, [runId]);
-          expect(row.status, `${n} ${oc}`).toBe(J.runStatusOf(n, oc === 'completed' ? null : oc));
+          expect(row.status, `${n} ${oc}`).toBe(oc === 'completed' ? 'completed' : J.runStatusOf(n, oc));
         }
       }
     });
@@ -389,7 +400,8 @@ describe.skipIf(CAPTURE !== undefined || !A2)('Q2/Q3: the status rule is one tab
     await seedRun(j, 'h2');
     for (const r of ['h1', 'h2']) await askOn(j, r, 'c1');
     const before = await storedOnStore(b);
-    expect([before.h1!.status, before.h1!.suspended]).toEqual(['suspended', 1]);
+    // h1 ended `failed` over a call that waits: it reads its own ending, the counter still says 1.
+    expect([before.h1!.status, before.h1!.suspended]).toEqual(['failed', 1]);
     expect([before.h2!.status, before.h2!.suspended]).toEqual(['suspended', 1]);
     for (const r of ['h1', 'h2']) await resolveOn(j, r, 'c1');
     const after = await storedOnStore(b);

@@ -14,7 +14,7 @@ export const CREATE_STUDIO_RUNNER_OPTS_NAMES = optionNames<NonNullable<Parameter
 export const BASIC_AUTH_NAMES = optionNames<NonNullable<Parameters<typeof import('./auth.js').basicAuth>[0]>>()(['user', 'pass']);
 type Bag<K extends keyof StudioApiOptions> = Exclude<NonNullable<StudioApiOptions[K]>, (...args: never[]) => unknown>;
 const ORG_NAMES = optionNames<Bag<'org'>>()(['resolve']);
-export const RETENTION_NAMES = optionNames<Bag<'retention'>>()(['olderThanMs', 'keepSuspended', 'auditOlderThanMs', 'suspendedTtlMs', 'tombstoneTtlMs']);
+export const RETENTION_NAMES = optionNames<Bag<'retention'>>()(['olderThanMs', 'keepSuspended', 'keepUnfinished', 'auditOlderThanMs', 'suspendedTtlMs', 'tombstoneTtlMs']);
 const BUDGETS_NAMES = optionNames<Bag<'budgets'>>()(['default', 'perOrg']);
 const ALERTS_NAMES = optionNames<Bag<'alerts'>>()(['webhook', 'timeoutMs']);
 const EVAL_GATE_NAMES = optionNames<Bag<'evalGate'>>()(['datasetId', 'minAvg']);

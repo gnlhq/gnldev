@@ -29,7 +29,10 @@ const r = await evalDataset({
 
 ## API
 - Rule-based scorers: `exactMatch`, `contains`, `regexScore`, `embeddingSimilarity`
-- `llmJudge({ model, rubric })` — general-purpose LLM judge (parses SCORE/REASON)
+- `llmJudge({ model, rubric })` — general-purpose LLM judge (parses SCORE/REASON). Only a plain number from 0 to 1 is a
+  score, optionally followed by words or a denominator of exactly one (`0.8/1.0`, `0.9 out of 1`); `**SCORE:** 0.8` and `SCORE = 0.8` are read too. A reply on another scale
+  (`2/10`, `1 of 10`, `15%`, `1 percent`, `3 out of 10`, `0,8`, `7`) or with no score gets 0 and a `reason` that says
+  the judge's reply carried no score between 0.0 and 1.0 and quotes it; a number is never clamped into the range.
 - Ready-made LLM-judge scorers (thin factories wrapping `llmJudge`, take `{ model }`): `faithfulness`,
   `hallucination`, `answerRelevancy`, `toxicity`, `bias`, `completeness`, `contextPrecision`,
   `toneConsistency`. For all of them, a higher SCORE = better. The ones that need context
@@ -75,10 +78,11 @@ npx gnl eval            # ✓ / ✗ per suite, each scorer's mean and its thresh
 ```
 
 A number is the least mean; `{ every }` is the least score of each case; `{ mean, every }` both. A suite
-also fails when a case does not finish (its 0 is not averaged into a pass), and when a threshold names a
+also fails when a case does not finish (its 0 is not averaged into a pass) — with or without `thresholds`; a suite
+that has none is held to just that — and when a threshold names a
 scorer the suite does not have — a misspelled name would otherwise never close the gate. In a test
 instead of the CLI, `assertEvalThresholds(result, thresholds)` throws an `EvalThresholdError` that lists
-each shortfall; `checkEvalThresholds` returns `{ pass, failures }`.
+each shortfall; `checkEvalThresholds` returns `{ pass, failures }`; both take the thresholds as optional.
 
 ## How it works
 Since scores are written to the journal, the eval suite is idempotent; long suites continue after a crash,

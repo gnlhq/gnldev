@@ -102,7 +102,7 @@ for (const [name, make] of LISTINGS) {
         const p1 = await l.list(q);
         const shown = p1.items.map((r) => r.runId);
         const gone = [shown[3]!, before[4]!, shown[0]!];
-        for (const id of gone) await purgeRun(l.journal, id);
+        for (const id of gone) await purgeRun(l.journal, id, undefined, { allowUnfinished: true });
         expect(await rest(l, q, p1.nextCursor)).toEqual(before.slice(5));
       });
 
@@ -113,7 +113,7 @@ for (const [name, make] of LISTINGS) {
         const before = (await l.list({ order, limit: 1000 })).items.map((r) => r.runId);
         const p1 = await l.list(q);
         const shown = p1.items.map((r) => r.runId);
-        for (const id of [shown[3]!, before[4]!]) await purgeRun(l.journal, id);
+        for (const id of [shown[3]!, before[4]!]) await purgeRun(l.journal, id, undefined, { allowUnfinished: true });
         await seed(l, ['n1', 'n2']);
         const after = await rest(l, q, p1.nextCursor);
         const seen = [...shown, ...after];

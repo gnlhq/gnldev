@@ -1,7 +1,7 @@
-import { generateText, streamText, stepCountIs } from 'ai';
+import { generateText, streamText } from 'ai';
 import { createHash, randomUUID } from 'node:crypto';
 import { memoryScopeOf, sameStoreScope, scopeOf, type StoreScope } from './store-scope.js';
-import { producedHalfKey, userHalfKey, type FreezeValues, type TurnHalf } from './store/messages/types.js';
+import { producedHalfKey, producedRestKey, userHalfKey, type FreezeValues, type TurnHalf } from './store/messages/types.js';
 import { ThreadNotLiveError, refuseKeyValueJournal } from './store/errors.js';
 import { madeKindOf } from './store/link.js';
 import type { AnswerAnswer, RunCallRow } from './store/tool-calls/types.js';
@@ -14,15 +14,16 @@ import type { StreamTextResult } from 'ai';
 import { withDurableModel } from './durable-model.js';
 import { durableTools, owesOutcomeQuestion } from './durable-tool.js';
 import { CLAIM_TTL_MS, claimIsLive, journalNow } from './liveness.js';
-import { RunDrainedError, holdWhile, bindOwnLiveness } from './process-liveness.js';
+import { RunDrainedError, isDraining, holdWhile, bindOwnLiveness, heldByAnotherCall } from './process-liveness.js';
 import { acquireRunLock } from './run-lock.js';
 import { assertMayAnswer, answererOfCaller, startedByOf, needsOfSuspend, type Answerer, type AnsweredAs, type Approvers, type OpenQuestion, type QuestionNeeds } from './approval-authority.js';
-import { AmbiguousApprovalKeyError, RunBusyError, runBusyMessage, SideEffectRetryBlockedError, RetryLimitExceededError, OutcomeUnknownError, RunThreadMismatchError, RunInputMismatchError, RunActorMismatchError, RunOwnerMismatchError, RunSweptError, ThreadOwnerMismatchError } from './errors.js';
+import { hearRunFailures, runFailedWith } from './run-failures.js';
+import { BLOCKED_ERROR_CODES, LIMIT_ERROR_CODES, RunUnfinishedError, AmbiguousApprovalKeyError, RunBusyError, runBusyMessage, SideEffectRetryBlockedError, RetryLimitExceededError, OutcomeUnknownError, RunThreadMismatchError, RunInputMismatchError, RunActorMismatchError, RunOwnerMismatchError, RunSweptError, ThreadOwnerMismatchError } from './errors.js';
 import { admitThreadRun } from './thread-owner.js';
 import { UNKNOWN, callerFromResourceId, callerOf, userIdOf, user, runIdentity, runOwnerOf, requestOf, actingCaller, assertRunTarget, runOwnerRefusal, ownerLabel, refuseSweptRunId, type Caller, type RunIdentity, type RunOwner, engineBorn } from './run-identity.js';
 import { withMintOf, assertRunIdSafe, runRecordKey, isDerivedRunId } from './run-id-grammar.js';
 import { warnSameIdDifferentContentAfter, agentRunKind, type IdNamedBy } from './run-input-warning.js';
-import { argsHash, rawInputFingerprint, type WorkScope, type WorkScopeKind } from './hash.js';
+import { argsHash, rawInputFingerprint, stableStringify, type WorkScope, type WorkScopeKind } from './hash.js';
 import { recordIdemConflict } from './idem-ledger.js';
 import { createProcessorCtx, composePrepareStep, composeOnStepFinish, durableProcessorStep, ProcessorRetry, RetryExhaustedByProcessorError, type StepHookFailure } from './processor.js';
 import { loadReplayCache, runKeys, assertJournalGuarantees, nestedAgentRunId } from './journal.js';
@@ -43,7 +44,7 @@ import type { Processor, ProcessorCtx, ProcessorInput, ProcessorOutput } from '.
 import type { ModelInput, ToolSet } from './types.js';
 import { DuplicateSideEffectError, RunLimitExceededError, TaintedSideEffectError, ToolLoopDetectedError } from './limits.js';
 import { assertNotCompensated, CompensatedRunError } from './compensation.js';
-import { assertNotCanceled } from './cancel.js';
+import { assertNotCanceled, RunCanceledError } from './cancel.js';
 import { together } from './store/together.js';
 import { assertNotErased, erasureBaseline, runErasedSince, RunErasedError } from './erasure-fence.js';
 import { readRunTombstone, sweptRunRefusal } from './run-tombstone.js';
@@ -55,11 +56,12 @@ import type { RunLimits } from './limits.js';
 import type { LanguageModelV4 } from '@ai-sdk/provider';
 import { systemText, finishReasonText, producedMessages, type InstructionsLike } from './sdk-compat.js';
 import { importOptionalPeer } from './optional-peer.js';
-import { completeRunOnStore, failRunOnStore, classifyRunError, isRunFailure, readRunOutcome } from './outcome.js';
+import { completeRunOnStore, failRunOnStore, leaveRunOnStore, leftToNobody, lostAttempt, classifyRunError, isRunFailure, readRunOutcome } from './outcome.js';
 import { recordedInputProblem, type InputOrigin } from './request-body.js';
 import { refuseUnknownNames } from '@gnldev/options';
 import { refuseDurableArgNames, refuseRunLimitNames, RESUME_NAMES } from './option-names.js';
-import { LIMITS_LOST, PROTECTION_FIELDS, canon, protectionsOfRecord, stepBound, stepBoundOf, tightenLimits, type CallProtections, type RunProtections } from './recorded-protections.js';
+import { assertStepBound } from './limit-values.js';
+import { LIMITS_LOST, PROTECTION_FIELDS, canon, markStepBoundBreach, protectionsOfRecord, stepBound, stepBoundBreachOf, stepBoundOf, tightenLimits, type CallProtections, type RunProtections } from './recorded-protections.js';
 
 type GenerateTextOptions = Parameters<typeof generateText>[0];
 type StreamTextOptions = Parameters<typeof streamText>[0];
@@ -204,6 +206,14 @@ export type RunDurableArgs = GenerateTextOptions & {
   /** W1 (opt-in): per-run cost cap + loop detection. If not provided, no check runs. */
   limits?: RunLimits;
   /**
+   * The run's step bound: after this many model steps the run stops, and when its model still asked for tools there it
+   * fails with `RunLimitExceededError` (`detail.kind: 'maxSteps'`). Default 12. Recorded with the run; given on a run
+   * that exists it REPLACES the recorded bound, as `limits` does: raise it and call again with the same runId, and the
+   * run continues after its recorded steps. `stopWhen` is the other kind of stop: a condition of your own, which ends
+   * the run completed.
+   */
+  maxSteps?: number;
+  /**
    * Y1/Y3 (opt-in): external call timeouts + claim TTL. `modelStepMs` applies to every model step
    * (up to the first byte in streaming), `toolMs` applies to every tool execute (tool.timeoutMs
    * overrides per-tool); on timeout, StepTimeoutError flows through the existing failed/retry paths.
@@ -264,6 +274,14 @@ export type StreamDurableArgs = StreamTextOptions & {
   schemaCompat?: boolean | ToolSchemaRuleLike[];
   /** W1 (opt-in): per-run cost cap + loop detection. If not provided, no check runs. */
   limits?: RunLimits;
+  /**
+   * The run's step bound: after this many model steps the run stops, and when its model still asked for tools there it
+   * fails with `RunLimitExceededError` (`detail.kind: 'maxSteps'`). Default 12. Recorded with the run; given on a run
+   * that exists it REPLACES the recorded bound, as `limits` does: raise it and call again with the same runId, and the
+   * run continues after its recorded steps. `stopWhen` is the other kind of stop: a condition of your own, which ends
+   * the run completed.
+   */
+  maxSteps?: number;
   /** §5.3 (opt-in): model-step exclusivity — same semantics as runDurable (see RunDurableArgs). */
   exclusiveModelStep?: { ttlMs?: number };
   /**
@@ -526,13 +544,23 @@ function hasLimitExceeded(part: any): boolean {
  * leak to the client, the breach is converted into an SSE `error` event ({code, detail}). This is
  * why it is EXPORTED.
  */
-export function limitBreachFromSteps(steps: any[]): { kind: 'loop' | 'maxToolCalls' | 'duplicateSideEffect' | 'taintedSideEffect'; message: string; detail: any } | undefined {
+export function limitBreachFromSteps(steps: any[]): { kind: 'loop' | 'maxToolCalls' | 'maxSteps' | 'duplicateSideEffect' | 'taintedSideEffect'; message: string; detail: any } | undefined {
   for (const step of steps ?? []) {
     for (const part of step.content ?? []) {
       if (hasLimitExceeded(part)) return part.output.__gnl_limit_exceeded;
     }
+    const bound = stepBoundBreachOf(step);
+    if (bound) return bound;
   }
   return undefined;
+}
+
+/** Whether something in `step` stopped the run before its answer: a suspended call, a limit, a block. */
+function stepStopsRun(step: any): boolean {
+  return stepBoundBreachOf(step) !== undefined || stoppedByCall(step);
+}
+function stoppedByCall(step: any): boolean {
+  return Array.isArray(step?.content) && step.content.some((p: any) => hasSuspend(p) || hasLimitExceeded(p) || hasBlocked(p));
 }
 
 // K1: durable-tool's block sentinel (SideEffectRetryBlocked/RetryLimit/RunBusy) — since the AI SDK
@@ -556,14 +584,16 @@ export function blockedFromSteps(steps: any[]): { toolCallId: string; toolName: 
 }
 
 // K1: sentinel's code → the original typed error (whatever durable-tool would have thrown outside the loop).
-function errorFromBlocked(b: { code: string; message: string; detail?: any }): Error {
+export function errorFromBlocked(b: { code: string; message: string; detail?: any }): Error {
   if (b.code === 'SideEffectRetryBlockedError') return new SideEffectRetryBlockedError(b.message, b.detail);
   if (b.code === 'RetryLimitExceededError') return new RetryLimitExceededError(b.message, b.detail);
   if (b.code === 'OutcomeUnknownError') return new OutcomeUnknownError(b.message, b.detail);
   // A worker already inside the loop when the operator
   // condemned the run — durable-tool refuses the NEW side effect via this sentinel (see the gate there).
   if (b.code === 'CompensatedRunError') return new CompensatedRunError(b.detail?.runId ?? 'unknown');
-  return new RunBusyError(b.message);
+  if (b.code === 'RunBusyError') return new RunBusyError(b.message);
+  // A refusal this version does not know keeps its name: called busy, it asked for the same call again, for ever.
+  return Object.assign(new Error(b.message), { name: b.code, detail: b.detail });
 }
 
 /**
@@ -602,15 +632,28 @@ export function streamFinishError(steps: any[]): Error | undefined {
 }
 
 /**
+ * The error of a stream stopped by something no answer continues: a limit, a call past its retries. A block that waits
+ * (a person's answer, a call's outcome, a call another attempt holds) is none: the run waits. The code is the wire's.
+ */
+function stoppedForGood(steps: any[]): Error | undefined {
+  const blocked = blockedFromSteps(steps);
+  if (blocked && blocked.code !== 'RetryLimitExceededError') return undefined;
+  const limit = blocked ? undefined : limitBreachFromSteps(steps);
+  const err = streamFinishError(steps);
+  if (!err || !(blocked || limit)) return undefined;
+  return Object.assign(err, { code: blocked ? BLOCKED_ERROR_CODES.RetryLimitExceededError : limit!.kind === 'loop' ? LIMIT_ERROR_CODES.toolLoopDetected : LIMIT_ERROR_CODES.runLimitExceeded });
+}
+
+/**
  * (b): the normalized breach handed to `StreamDurableArgs.onBlocked`. ONE shape for both
  * sentinel families, REUSING the existing kinds: a limit sentinel keeps its `kind`
- * ('loop' | 'maxToolCalls' | 'duplicateSideEffect' | 'taintedSideEffect'); a durable-tool block
+ * ('loop' | 'maxToolCalls' | 'duplicateSideEffect' | 'taintedSideEffect'), a run stopped at its step bound is 'maxSteps'; a durable-tool block
  * sentinel uses its error `code` as the kind ('SideEffectRetryBlockedError' | 'RetryLimitExceededError' |
  * 'CompensatedRunError' | 'RunBusyError'). `message`/`detail` are the sentinel's RAW fields — nothing
  * user-facing is invented here.
  */
 export interface StreamBreach {
-  kind: 'loop' | 'maxToolCalls' | 'duplicateSideEffect' | 'taintedSideEffect' | (string & {});
+  kind: 'loop' | 'maxToolCalls' | 'maxSteps' | 'duplicateSideEffect' | 'taintedSideEffect' | (string & {});
   message: string;
   detail?: unknown;
 }
@@ -641,14 +684,41 @@ const STREAM_BREACH_REJECT_PROPS = new Set([
   'totalUsage', 'response', 'providerMetadata',
 ]);
 
+// THE PROMISES THAT DESCRIBE THE RUN'S END: those above, and the ones a limit or a block leaves readable. A stream that
+// ended with an error rejects every one of them with THAT error (`RunEndingGate.promises`): what they would resolve to
+// is what a finished run says, or nothing at all (`finishReason: 'other'`, a usage of undefined counts). `steps` too,
+// though each step in it did finish: canceled in its last call, a run's `steps` are a completed run's to the letter.
+// What the finished steps did and used is told where nothing claims the run ended: the `finish-step` parts,
+// `onStepFinish`, the run's records. Not here: `request` and `warnings`, which say what was asked, not how it ended.
+const STREAM_END_PROPS = new Set([...STREAM_BREACH_REJECT_PROPS, 'finishReason', 'rawFinishReason', 'usage', 'steps', 'finalStep', 'responseMessages', 'output', 'experimental_output']);
+
 /**
  * Second job of the same Proxy (see guardStreamTerminalPromises): hand the OUTPUT-PROCESSED value to
  * the caller instead of the model's raw one, for the two properties the processor contract actually
  * covers. Receives the already-resolved raw value plus the run's steps; returns what the getter
- * resolves with. Must never reject — a masking failure falls back to the raw value (the processor
- * chain's own errors are reported by streamDurable's onFinish, which owns them).
+ * resolves with, and rejects with what the processor chain threw.
  */
 type TerminalMask = (prop: string, value: unknown, steps: any[]) => Promise<unknown>;
+
+/** `responseMessages` as the output processors returned it: the turn's messages are theirs, what came before the turn's steps stays. */
+const messagesProcessed = (value: unknown, steps: readonly any[], processed: unknown): unknown =>
+  Array.isArray(value) && Array.isArray(processed)
+    ? [...value.slice(0, value.length - steps.reduce((n, s) => n + (s?.response?.messages?.length ?? 0), 0)), ...processed]
+    : value;
+
+/**
+ * The members of a generated result that say the same `{text, messages}` view under another name: `responseMessages`, and
+ * `output` when it is the answer's text (no structured output was asked for). A structured `output` is parsed from the
+ * model's own text and stays raw, as `steps` and `content` do.
+ */
+function sameViewProcessed(result: any, pout: ProcessorOutput): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (Array.isArray(result.responseMessages)) out.responseMessages = messagesProcessed(result.responseMessages, result.steps ?? [], pout.messages);
+  let output: unknown;
+  try { output = result.output; } catch { /* the library's "no output was generated": left as it is */ }
+  if (typeof output === 'string') out.output = pout.text;
+  return out;
+}
 
 // Wraps the streamText result in a Proxy: the listed promise getters are gated on `steps` (which
 // resolves at the same finish point — no dependence on our own callbacks firing, so no new hang path)
@@ -674,15 +744,47 @@ async function drained(controller: TransformStreamDefaultController<unknown>): P
   while ((controller.desiredSize ?? 0) < 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 5));
 }
 
+/** What a stream result asks of its run's ending. `canceled`: the cancel it ends with, once the run knows it. */
+interface RunEndingGate {
+  /** Waits for the ending's write: rejects with the store's refusal, or with the run's cancel. */
+  recorded(): Promise<void>;
+  canceled(): RunCanceledError | undefined;
+  /** The error the run failed with, of a run nobody canceled (once its stream has ended). */
+  failure(): { error: unknown } | undefined;
+  /**
+   * What the result's promises reject with, or undefined. Known before the caller's `onFinish`/`onError` is called: one
+   * that awaits a promise of the result it was handed is answered (the stream itself ends only after that callback).
+   */
+  promises(): Promise<{ error: unknown } | undefined>;
+}
+
 /** The ending's answer: undefined when recorded (or no ending to wait for), else the store's error, marked. */
 async function endingAnswer(ending: () => Promise<void>): Promise<unknown> {
   try {
     await ending();
     return undefined;
   } catch (e) {
-    if (typeof e === 'object' && e !== null) endingRefusals.add(e);
+    if (typeof e === 'object' && e !== null && !(e instanceof RunCanceledError)) endingRefusals.add(e);
     return e ?? new Error('the run\'s ending was not recorded');
   }
+}
+
+/** A stream that breaks (it throws, no last part) breaks for its reader once the run's ending is recorded: with its cancel, if that is how it ended. */
+function brokenOnceRecorded(stream: ReadableStream<unknown>, ending: RunEndingGate): ReadableStream<unknown> {
+  const reader = stream.getReader();
+  return new ReadableStream<unknown>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      } catch (error) {
+        await endingAnswer(ending.recorded);
+        controller.error(ending.canceled() ?? error);
+      }
+    },
+    cancel: (reason) => reader.cancel(reason),
+  }, { highWaterMark: 0 });
 }
 
 /**
@@ -691,20 +793,42 @@ async function endingAnswer(ending: () => Promise<void>): Promise<unknown> {
  * ends. Refused: they never go out; an `error` part with the store's error goes out instead, and the stream then ends
  * with that error (`hard`, a caller's `fullStream`) or closes (`soft`, the source the result's own helpers read — their
  * output is ended with the error by `tailGated`, the outermost layer, so no layer between drops the error part).
+ * A run CANCELED while it streamed ends the same way, with `RunCanceledError`; only its `finish` is kept back, its last
+ * step did finish. ONE ENDING: an `error` part waits here too, until what follows it, because the run learns whether it
+ * is canceled only while that part is handled; of a canceled run it is not sent (the step that found the cancel, a
+ * provider that failed after it), the cancel's own is, last. A run that FAILED: its `error` part is the last one too, once,
+ * after the `finish-step` the model's stream closed with; its `finish` is not sent, it did not finish.
  */
-function partsGated(stream: ReadableStream<unknown>, ending: () => Promise<void>, hard: boolean): ReadableStream<unknown> {
+function partsGated(stream: ReadableStream<unknown>, ending: RunEndingGate, hard: boolean): ReadableStream<unknown> {
   let held: unknown[] = [];
-  return stream.pipeThrough(new TransformStream<unknown, unknown>({
+  let errorSent = false;
+  const typeOf = (part: unknown) => (part as { type?: unknown } | null)?.type;
+  const sendHeld = (controller: TransformStreamDefaultController<unknown>, parts: unknown[]) => {
+    for (const h of parts) {
+      if (typeOf(h) === 'error') { if (ending.canceled()) continue; errorSent = true; }
+      controller.enqueue(h);
+    }
+    held = [];
+  };
+  return brokenOnceRecorded(stream, ending).pipeThrough(new TransformStream<unknown, unknown>({
     transform(chunk, controller) {
-      const type = (chunk as { type?: unknown } | null)?.type;
-      if (type === 'finish' || type === 'finish-step') { held.push(chunk); return; }
-      for (const h of held) controller.enqueue(h);
-      held = [];
+      const type = typeOf(chunk);
+      if (type === 'finish' || type === 'finish-step' || type === 'error') { held.push(chunk); return; }
+      sendHeld(controller, held);
       controller.enqueue(chunk);
     },
     async flush(controller) {
-      const refused = await endingAnswer(ending);
-      if (refused === undefined) { for (const h of held) controller.enqueue(h); return; }
+      const refused = await endingAnswer(ending.recorded);
+      const failed = refused === undefined ? ending.failure() : undefined;
+      if (failed) {
+        const error = errorSent ? [] : [held.find((h) => typeOf(h) === 'error') ?? { type: 'error', error: failed.error }];
+        sendHeld(controller, [...held.filter((h) => typeOf(h) === 'finish-step'), ...error]);
+        return;
+      }
+      if (refused === undefined) { sendHeld(controller, held); return; }
+      // What an error of the run's own had already let out is not kept back by the ending's refusal.
+      if (refused instanceof RunCanceledError) sendHeld(controller, held.filter((h) => typeOf(h) !== 'finish'));
+      else sendHeld(controller, held.slice(0, held.map(typeOf).lastIndexOf('error') + 1));
       controller.enqueue({ type: 'error', error: refused });
       if (!hard) return;
       await drained(controller);
@@ -718,7 +842,7 @@ function partsGated(stream: ReadableStream<unknown>, ending: () => Promise<void>
  * ends with the store's error once what it holds is read. `sseDone`: a response body, whose closing `data: [DONE]`
  * (the model library's clean end of a chat stream) is not sent for a run whose ending was refused.
  */
-function tailGated(stream: ReadableStream<unknown>, ending: () => Promise<void>, sseDone = false): ReadableStream<unknown> {
+function tailGated(stream: ReadableStream<unknown>, ending: RunEndingGate, sseDone = false): ReadableStream<unknown> {
   let last: unknown;
   let has = false;
   const isDone = (c: unknown) => (typeof c === 'string' ? c : c instanceof Uint8Array ? new TextDecoder().decode(c) : '').trim() === 'data: [DONE]';
@@ -729,7 +853,7 @@ function tailGated(stream: ReadableStream<unknown>, ending: () => Promise<void>,
       last = chunk; has = true;
     },
     async flush(controller) {
-      const refused = await endingAnswer(ending);
+      const refused = await endingAnswer(ending.recorded);
       if (has && !(refused !== undefined && isDone(last))) controller.enqueue(last);
       if (refused === undefined) return;
       await drained(controller);
@@ -739,7 +863,7 @@ function tailGated(stream: ReadableStream<unknown>, ending: () => Promise<void>,
 }
 
 /** A `Response` whose body is `tailGated`, the status and headers kept. */
-function responseGated(made: Response, ending: () => Promise<void>): Response {
+function responseGated(made: Response, ending: RunEndingGate): Response {
   if (!made.body) return made;
   return new Response(tailGated(made.body, ending, true) as ReadableStream<Uint8Array>, { status: made.status, statusText: made.statusText, headers: made.headers });
 }
@@ -773,7 +897,7 @@ function pipeResponse(made: Response, res: NodeResponseLike): void {
  * THE RUN'S ENDING). The model library's own helpers build them, reading the `soft` part stream (`this.stream`); the
  * gate wraps only what they hand out. `null`: not one of them.
  */
-function streamMember(target: any, prop: string, receiver: any, ending: () => Promise<void>): unknown {
+function streamMember(target: any, prop: string, receiver: any, ending: RunEndingGate): unknown {
   // The result as its own helpers see it: `this.stream` is the soft part stream (made only for a member that reads it).
   const soft = (): any => new Proxy(target, {
     get(t: any, p, r) {
@@ -800,7 +924,7 @@ function streamMember(target: any, prop: string, receiver: any, ending: () => Pr
   }
 }
 
-function guardStreamTerminalPromises<T extends object>(raw: T, mask?: TerminalMask, ending?: () => Promise<void>): T {
+function guardStreamTerminalPromises<T extends object>(raw: T, mask?: TerminalMask, ending?: RunEndingGate): T {
   const cache = new Map<string, Promise<unknown>>();
   return new Proxy(raw, {
     get(target: any, prop, receiver) {
@@ -810,15 +934,22 @@ function guardStreamTerminalPromises<T extends object>(raw: T, mask?: TerminalMa
         const member = streamMember(target, prop, receiver, ending);
         if (member !== null) return member;
       }
-      if (typeof prop === 'string' && STREAM_BREACH_REJECT_PROPS.has(prop)) {
+      if (typeof prop === 'string' && STREAM_END_PROPS.has(prop)) {
         let gated = cache.get(prop);
         if (!gated) {
           gated = (async () => {
-            const [value, steps] = await Promise.all([Reflect.get(target, prop, target), target.steps]);
+            const breachRejects = STREAM_BREACH_REJECT_PROPS.has(prop);
+            const masked = mask !== undefined && (prop === 'responseMessages' || prop === 'output'); // read by the mask, readable on a block
+            const read = Promise.all([Reflect.get(target, prop, target), breachRejects || masked ? target.steps : undefined]);
+            read.catch(() => { /* thrown below, once the ending is known */ });
+            // The run's ending, once known, comes before what the steps say: canceled, a write the store refused, the
+            // error it failed with (whichever step that was: a late failure has steps behind it, not an answer).
+            const ended = await ending?.promises();
+            if (ended) throw ended.error;
+            const [value, steps] = await read;
+            if (!breachRejects) return masked && !streamFinishError(steps ?? []) ? await mask(prop, value, steps ?? []) : value;
             const err = streamFinishError(steps ?? []);
             if (err) throw err;
-            // The run's ending, once written: a write the store refused rejects the terminal promise (the caller is told).
-            if (ending) await ending();
             return mask ? await mask(prop, value, steps ?? []) : value;
           })();
           gated.catch(() => { /* pre-handled — the rejection is delivered to whoever awaits the getter */ });
@@ -846,18 +977,60 @@ function lastUserText(messages: any[]): string | undefined {
   return undefined;
 }
 
-// Combine stopWhen with the suspend detector: when a tool is suspended, the loop stops.
-function composeStopWhen(stopWhen: any, stepHookFailure?: StepHookFailure): any[] {
-  const base = stopWhen ?? stepCountIs(12);
-  const suspendStop = ({ steps }: any) => {
-    const last = steps[steps.length - 1];
-    return Array.isArray(last?.content) && last.content.some((p: any) => hasSuspend(p) || hasLimitExceeded(p) || hasBlocked(p));
+/**
+ * The caller's callback for the end (`onEnd`, or `onFinish`, its older name), taken out of the options: the engine calls it,
+ * once the run's end is known. Left there, an `onEnd` stood in the engine's own finish callback's place in the model
+ * library, and the run's end was written by nobody.
+ */
+function takeFinishCallback(options: any): ((ev: any) => unknown) | undefined {
+  const own = options.onEnd ?? options.onFinish;
+  delete options.onEnd;
+  delete options.onFinish;
+  return own;
+}
+
+/** The processors' per-step hook, before the caller's own step callback (`onStepEnd`, or `onStepFinish`, its older name). */
+function setStepHook(options: any, onStep: (step: any) => Promise<void>): void {
+  const own = options.onStepEnd ?? options.onStepFinish;
+  delete options.onStepEnd;
+  options.onStepFinish = own ? async (step: any) => { await onStep(step); await own(step); } : onStep;
+}
+
+/** The engine's step bound for a run that was given neither a bound nor a stop condition. */
+const DEFAULT_MAX_STEPS = 12;
+
+/**
+ * When the loop stops: at a suspended or refused call, at a step hook's failure, at the caller's own `stopWhen`, or at
+ * the run's step bound (its agent's `maxSteps`, `maxSteps` of the call, or the default).
+ *
+ * ONLY THE BOUND IS A LIMIT. A `stopWhen` is the developer's deliberate stop and the run it ends is complete. The bound
+ * is asked last: it is a breach only when nothing else stopped the run at that step. The model library asks at all only
+ * when the loop would go on (the step's calls are answered), so a run whose last allowed step is its answer never gets here.
+ */
+function composeStopWhen(runId: string, stopWhen: any, stepHookFailure?: StepHookFailure): (opts: any) => Promise<boolean> {
+  const given: any[] = stopWhen === undefined || stopWhen === null ? [stepBound(DEFAULT_MAX_STEPS)] : Array.isArray(stopWhen) ? stopWhen : [stopWhen];
+  const bounds = given.filter((f) => stepBoundOf(f) !== undefined);
+  const own = given.filter((f) => stepBoundOf(f) === undefined);
+  return async (opts) => {
+    const last = opts.steps[opts.steps.length - 1];
+    // A per-step hook that threw must end the loop even though the SDK swallowed the throw — without
+    // this the run keeps stepping and finishes successfully, which is the opposite of what a blocking
+    // processor asked for.
+    if (stoppedByCall(last) || stepHookFailure?.error !== undefined) return true;
+    if ((await Promise.all(own.map((f) => f(opts)))).some(Boolean)) return true;
+    const hit = bounds.find((f) => f(opts));
+    if (!hit) return false;
+    const limit = stepBoundOf(hit)!;
+    markStepBoundBreach(last, {
+      kind: 'maxSteps',
+      message:
+        `@gnldev/durable: run '${runId}' reached its step bound (maxSteps: ${limit}) while its model still asked for tools, so it has no ` +
+        `final answer. Every finished step is recorded. To continue it, resume the same runId with a higher \`maxSteps\` ` +
+        `(resumeRun, runDurable or streamDurable: it replaces the recorded bound).`,
+      detail: { kind: 'maxSteps', value: opts.steps.length, limit },
+    });
+    return true;
   };
-  // A per-step hook that threw must end the loop even though the SDK swallowed the throw — without
-  // this the run keeps stepping and finishes successfully, which is the opposite of what a blocking
-  // processor asked for.
-  const hookStop = () => stepHookFailure?.error !== undefined;
-  return [...(Array.isArray(base) ? base : [base]), suspendStop, hookStop];
 }
 
 /**
@@ -1234,7 +1407,7 @@ export async function resolveApprovals(
  * olabilir ve bayatlığı yerel saatle ölçmek onu saat kaymasının fonksiyonu yapardı.
  */
 export function hasRunProbe(journal: Journal, runId: string, claimTtlMs?: number): (toolCallId: string) => Promise<boolean> {
-  const decided = (rec: { status?: string } | undefined) => rec?.status === 'succeeded' || rec?.status === 'denied' || rec?.status === 'reflected' || rec?.status === 'refused';
+  const decided = (rec: { status?: string } | undefined) => rec?.status === 'succeeded' || rec?.status === 'denied' || rec?.status === 'skipped' || rec?.status === 'reflected' || rec?.status === 'refused';
   return async (toolCallId) => {
     // The call's record where it is kept: a call-mode call's row in the store (`readCallOf`), a window call's mirror.
     const rec = (await readRecordAt(journal, runKeys.tool(runId, toolCallId))).rec as { status?: string; startedAt?: number; claimTtlMs?: number } | undefined;
@@ -2758,7 +2931,12 @@ async function runResumeGates(
   // Return value dropped on purpose — `rest` is NOT touched here. A throw (ProcessorTripwire, or any
   // other) propagates to runDurable's outer catch and stamps the run 'failed', which is exactly what
   // the same throw does on attempt 1.
-  for (const p of gates) await p.processInput!(pin, gateCtx);
+  for (const p of gates) await ofTheRun(() => p.processInput!(pin, gateCtx));
+}
+
+/** What an input processor throws is the run's own failure, as what an output processor throws is: not the caller's bad request. */
+async function ofTheRun<T>(work: () => T | Promise<T>): Promise<T> {
+  try { return await work(); } catch (err) { throw runFailedWith(err); }
 }
 
 async function applyInputProcessors(
@@ -2787,7 +2965,8 @@ async function applyInputProcessors(
   for (const p of processors) {
     if (!p.processInput) continue;
     const before = pin.messages;
-    pin = await p.processInput(pin, procCtx);
+    const given = pin;
+    pin = await ofTheRun(() => p.processInput!(given, procCtx));
     if (tracked !== undefined && Array.isArray(before) && Array.isArray(pin.messages)) {
       tracked = trackIncomingSpan(before, pin.messages, tracked);
     }
@@ -3126,9 +3305,14 @@ async function dropIncomingIfAppendedEarlier(
  * `thread`): the user half when the write-ahead did not store it, then the produced half, each its batch first wins,
  * in the completion's own transaction. A completion racing the thread's purge is refused whole (`thread-not-live`), as
  * a fenced attempt's. Undefined for any other memory: its append runs before (`appendCompletion`).
+ *
+ * `overFailed`: this attempt entered a run recorded `failed`. "complete" writes the produced half with the outcome, so one
+ * that is there already is what an older version's stream saved of the turn that failed. It stays as it was written, and
+ * what the answer has beyond it goes after it, a batch of its own. (A developer's own memory has no such record: its half
+ * is marked done, the whole answer's and a part's alike, so nothing is added there.)
  */
 async function completionThread(
-  memory: Memory, journal: Journal, runId: string, threadId: string, incoming: any[], incomingStored: boolean, produced: any[], limits: RunLimits | undefined,
+  memory: Memory, journal: Journal, runId: string, threadId: string, incoming: any[], incomingStored: boolean, produced: any[], limits: RunLimits | undefined, overFailed: boolean,
 ): Promise<{ threadId: string; user?: TurnHalf; produced: TurnHalf; taintHashes?: string[] } | undefined> {
   const kept = await storeKeptFor(memory, journal);
   if (!kept) return undefined;
@@ -3137,25 +3321,23 @@ async function completionThread(
   return {
     threadId, ...(taintHashes ? { taintHashes } : {}),
     ...(needIncoming ? { user: { batchKey: userHalfKey(runId), messages: await kept.rows(incoming) } } : {}),
-    produced: { batchKey: producedHalfKey(runId), messages: await kept.rows(produced) },
+    produced: await producedHalf(kept, journal, runId, threadId, produced, overFailed),
   };
 }
 
-/**
- * The halves of a turn that ends with no "complete" (a stream that errored): each by the write-ahead's fenced path,
- * its batch first wins. Today's stream stores an errored turn's messages too; this keeps that.
- */
-async function appendHalvesHeld(journal: Journal, runId: string, attemptEpoch: number, t: { threadId: string; user?: TurnHalf; produced: TurnHalf; taintHashes?: string[] }): Promise<boolean> {
-  const s = await scopeOf(journal, 'writeAhead');
-  let wrote = false;
-  for (const half of [t.user, t.produced]) {
-    if (!half || half.messages.length === 0) continue;
-    // The stamp rides with the first half written (a half already stored writes no thread update).
-    const a = await s.store.messages.writeAhead({ ...s.at, runId, attemptEpoch, threadId: t.threadId, user: half, ...(t.taintHashes && !wrote ? { taintHashes: t.taintHashes } : {}) });
-    if (a.outcome === 'thread-not-live' || a.outcome === 'stale' || a.outcome === 'ended' || a.outcome === 'no-run') return wrote;
-    wrote ||= a.outcome === 'stored';
-  }
-  return wrote;
+/** The produced half "complete" appends; over a failed turn's saved part, the rest of the answer (see `completionThread`). */
+async function producedHalf(kept: StoreKept, journal: Journal, runId: string, threadId: string, produced: any[], overFailed: boolean): Promise<TurnHalf> {
+  const messages = await kept.rows(produced);
+  const whole = { batchKey: producedHalfKey(runId), messages };
+  if (!overFailed) return whole;
+  const s = await scopeOf(journal, 'readTurnBatch');
+  const saved = await s.store.messages.readTurnBatch({ ...s.at, threadId, batchKey: whole.batchKey });
+  if (!saved || saved.seqTo < saved.seqFrom) return whole;
+  const rows = (await s.store.messages.readMessages({ ...s.at, threadId, fromSeq: saved.seqFrom })).filter((m) => m.seq <= saved.seqTo);
+  const said = (m: { role: string; content: unknown } | undefined) => m && stableStringify([m.role, m.content]);
+  let same = 0;
+  while (same < rows.length && same < messages.length && said(rows[same]) === said(messages[same])) same++;
+  return same === messages.length ? whole : { batchKey: producedRestKey(runId), messages: messages.slice(same) };
 }
 
 /**
@@ -3298,7 +3480,7 @@ async function runGenerateWithRetryLadder(
   runId: string,
   /** Carries an error a per-step hook threw and the SDK swallowed — see composeOnStepFinish. */
   stepHookFailure: StepHookFailure = {},
-): Promise<{ result: any; interrupts: Interrupt[]; produced?: any[]; rawText?: unknown }> {
+): Promise<{ result: any; interrupts: Interrupt[]; produced?: any[]; changed?: boolean }> {
   const usedByProcessor: Record<string, number> = {};
   let attempt = 0;
 
@@ -3353,9 +3535,9 @@ async function runGenerateWithRetryLadder(
     // 8.7 Output processors: run ONLY on a completed run (not suspended) — same as before D4-retry,
     // now with a catch for ProcessorRetry.
     if (procCtx && interrupts.length === 0) {
-      const rawText = (result as any).text;
+      const changedBy = outputWatch((result as any).text, producedMessages(result));
       let pout: ProcessorOutput = {
-        text: rawText,
+        text: (result as any).text,
         messages: producedMessages(result),
         result,
       };
@@ -3371,6 +3553,7 @@ async function runGenerateWithRetryLadder(
       result = shadowProps(result, {
         text: pout.text,
         response: { ...(result as any).response, messages: pout.messages },
+        ...sameViewProcessed(result, pout),
       });
       // …and hand the processed messages back EXPLICITLY, because the shadow above cannot carry them
       // to the memory append. `producedMessages` reads `result.steps[].response.messages` FIRST (AI SDK
@@ -3402,7 +3585,7 @@ async function runGenerateWithRetryLadder(
       // Closing this properly needs a hook that owns step/content records — a processor-contract
       // change, not a patch here. Until then the honest statement belongs where the user reads it:
       // the processor's own docs (@gnldev/processors piiRedactor).
-      return { result, interrupts, produced: pout.messages, rawText };
+      return { result, interrupts, produced: pout.messages, changed: changedBy(pout) };
     }
 
     return { result, interrupts };
@@ -3447,13 +3630,21 @@ export async function runDurable(args: RunDurableArgs): Promise<DurableResult> {
   await bindOwnLiveness(args.journal);
   // Held by the process until it settles: a drain waits for it, and `pendingWork` lists it — from this
   // process, or from the store's shadow in any other (process-liveness.ts `holdWhile`).
-  return holdWhile(() => runDurableHeld(args), typeof args.runId === 'string' ? { journal: args.journal, name: args.runId, what: 'the run is executing' } : undefined);
+  const call = {}; // this call alone, whatever object its arguments are (two calls may share one)
+  return holdWhile(() => runDurableHeld(args, call), typeof args.runId === 'string' ? { journal: args.journal, name: args.runId, what: 'the run is executing', call } : undefined);
 }
 
 /** What one attempt learns at its admission, read by its failure path: whether it was admitted, and when it began. */
-interface Admission { admitted: boolean; epoch?: number }
+interface Admission { admitted: boolean; epoch?: number; /** This call, as its hold names it (`HandFace.call`). */ call?: object }
 
-async function runDurableHeld(args: RunDurableArgs): Promise<DurableResult> {
+/**
+ * THE ANSWER OF A RUN CANCELED WHILE THIS CALL EXECUTED IT: `RunCanceledError`, whatever the attempt came back with (an
+ * answer, a question, another error). Its record says `canceled`, and the door that ran it says the same, as `gnl.run`
+ * does. The ending's own write tells it for free: a healthy run is not asked. Asked only where no ending of this attempt
+ * was written: the write was refused, the run waits on a person, or the error is not the run's failure. What the model
+ * produced stays in the run's records.
+ */
+async function runDurableHeld(args: RunDurableArgs, call: object): Promise<DurableResult> {
   // The failure half of the run's outcome record. The success half is written at the completion choke
   // point inside runDurableInner, where "did it actually finish" is already established (a suspended
   // run returns normally with interrupts and must NOT be recorded as completed).
@@ -3464,7 +3655,7 @@ async function runDurableHeld(args: RunDurableArgs): Promise<DurableResult> {
   // the run's: recording it wrote `failed` under a run the caller had no right to touch. Measured by
   // the conformance registry: with the owner record unreadable, another user's call rejected with
   // EIO and still stamped the owner's run `failed`. An unreadable owner is not written through.
-  const admission: Admission = { admitted: false };
+  const admission: Admission = { admitted: false, call };
   // What this attempt knows of its run's deletion when it starts (erasure-fence.ts) — compared at every
   // later check, and once more after the attempt's last write (below).
   const erasure = await erasureBaseline(args.journal, parentOf(args));
@@ -3474,17 +3665,52 @@ async function runDurableHeld(args: RunDurableArgs): Promise<DurableResult> {
   } catch (err) {
     if (!admission.admitted) throw err;
     const kind = classifyRunError(err);
-    // "fail" on the store for THIS attempt's epoch: a fenced-out attempt (another executor entered the run since) writes
-    // nothing, so the survivor's verdict stands; a store that refuses the write fails the call with its own error.
-    if ((kind === 'failure' || kind === 'contended') && admission.epoch !== undefined && admission.epoch >= 1) await failRunOnStore(args.journal, args.runId, admission.epoch, err);
+    // "fail" on the store, by who may end the run (`failRunOnStore`); a store that refuses the write fails the call with its own error.
+    const wrote = (kind !== 'not-a-failure' || lostAttempt(err, args.runId)) && admission.epoch !== undefined && admission.epoch >= 1 ? await failRunOnStore(args.journal, args.runId, admission.epoch, err, call) : undefined;
     if (await settleErasedRun(args.journal, args.runId, erasure, appendsOf(args))) throw err instanceof RunErasedError ? err : new RunErasedError(args.runId);
-    throw err;
+    throw wrote === 'failed' ? err : (await canceledInstead(args.journal, args.runId, err)) ?? err;
   }
   // AFTER the attempt's last write: a run deleted while it ran is deleted again — the turn it appended to
   // its thread too — and its answer, a deleted person's, is not handed on (erasure-fence.ts).
   if (await settleErasedRun(args.journal, args.runId, erasure, appendsOf(args))) throw new RunErasedError(args.runId);
+  // A run that waits on a person wrote no ending that could tell a cancel: asked here, outside the failure path.
+  if (out.interrupts.length > 0) await assertNotCanceled(args.journal, args.runId);
   return out;
 }
+
+/**
+ * The cancel an attempt that threw `err` answers with, or undefined: `err` itself when it is this run's cancel, else the
+ * run's cancel record. A record that cannot be read leaves the attempt's own error to stand. A failure the cancel stands
+ * in for (the provider's, after the cancel) is its `cause`.
+ */
+async function canceledInstead(journal: Journal, runId: string, err: unknown): Promise<RunCanceledError | undefined> {
+  if (err instanceof RunCanceledError && err.runId === runId) return err;
+  try {
+    await assertNotCanceled(journal, runId);
+  } catch (e) {
+    if (e instanceof RunCanceledError) {
+      if (err !== undefined && isRunFailure(err)) Object.defineProperty(e, 'cause', { value: err, enumerable: false, configurable: true, writable: true });
+      return e;
+    }
+  }
+  return undefined;
+}
+
+/** Whether this attempt left the run to another ending: canceled (`ended`), or to another attempt, whose run may be canceled (`stale`, `lost`). */
+/** Whether a loop that ended with this finish reason stopped with tool calls to go on from: not the run's whole answer. */
+const stoppedEarly = (finishReason: unknown): boolean => finishReasonText(finishReason) === 'tool-calls';
+
+/**
+ * Whether the output processors changed what the model produced, its text or its messages, told from what it was before them (one may
+ * change the messages it is handed). Such a run's returned text is stored: its model records no longer say what was returned.
+ */
+function outputWatch(text: unknown, messages: unknown): (out: ProcessorOutput) => boolean {
+  const print = (v: unknown): string | undefined => { try { return stableStringify(v); } catch { return undefined; } };
+  const before = print(messages);
+  return (out) => String(out.text ?? '') !== String(text ?? '') || before === undefined || print(out.messages) !== before;
+}
+
+const endedByAnother = (wrote: string): boolean => wrote === 'ended' || wrote === 'stale' || wrote === 'lost';
 
 /** A read started now and awaited below: its failure is the await's to throw, never an unhandled rejection before it. */
 function settledLater<T>(p: Promise<T>): Promise<T> { p.catch(() => undefined); return p; }
@@ -3625,7 +3851,7 @@ function protectionFields(p: RunProtections): Record<string, unknown> {
 
 /** What a run begun by this call is born with: everything the call and its process give it. */
 function birthProtections(args: Record<string | symbol, any>): RunProtections {
-  const maxSteps = stepBoundOf(args.stopWhen);
+  const maxSteps = args.maxSteps ?? stepBoundOf(args.stopWhen);
   return {
     limits: args.limits ?? {},
     ...(args.toolPolicy ? { toolPolicy: args.toolPolicy } : {}),
@@ -3664,6 +3890,8 @@ export async function resolveProtections(journal: Journal, runId: string, args: 
   // resume. A call that came through the registry (`CALL_PROTECTIONS`: `gnl.run`/`stream`, so REST, the doors, a
   // takeover) may only tighten.
   const override = args[CALL_PROTECTIONS] === undefined && call.limits !== undefined;
+  // The step bound the same way: `maxSteps` is named by such a call only (an agent's comes as its `stopWhen`, a process's value).
+  const namedBound = args.maxSteps as number | undefined;
   const processBound = stepBoundOf(args.stopWhen);
   // The run's limit columns (§4.2; today the record's protection fields): written by its admission when the run had
   // none (`limits_source = 'birth'`), and by a tightening or an override under `limits_version` (compare-and-set).
@@ -3688,7 +3916,7 @@ export async function resolveProtections(journal: Journal, runId: string, args: 
       ...(pick('toolPolicy') ? { toolPolicy: pick('toolPolicy')! } : {}),
       ...(pick('exclusiveModelStep') ? { exclusiveModelStep: pick('exclusiveModelStep')! } : {}),
       ...(pick('replayDisclosure') ? { replayDisclosure: pick('replayDisclosure')! } : {}),
-      ...((inRecord?.maxSteps ?? processBound) !== undefined ? { maxSteps: (inRecord?.maxSteps ?? processBound)! } : {}),
+      ...((namedBound ?? inRecord?.maxSteps ?? processBound) !== undefined ? { maxSteps: (namedBound ?? inRecord?.maxSteps ?? processBound)! } : {}),
     };
     // The record as it must read: the recorded values, tightened. Compared as text, so a run that nothing tightened writes nothing.
     const next = protectionFields(held);
@@ -3696,7 +3924,7 @@ export async function resolveProtections(journal: Journal, runId: string, args: 
     const changed = !inRecord || PROTECTION_FIELDS.some((f) => canon(next[f]) !== canon(stored[f]));
     if (changed && inRecord) {
       const w = await s.store.admission.writeRunLimits({
-        ...s.at, runId, limits: limitColumnsOf(next as never), source: override ? 'override' : 'tightened',
+        ...s.at, runId, limits: limitColumnsOf(next as never), source: override || namedBound !== undefined ? 'override' : 'tightened',
         ...(cols?.limitsVersion !== undefined ? { expectedVersion: cols.limitsVersion } : {}),
       });
       if (w.outcome === 'stale') {
@@ -3934,7 +4162,7 @@ export async function admitAgentRun(args: StreamDurableArgs): Promise<void> {
   // that ended canceled with its ending (detached.ts `endedCanceled`) — one with no ending in the log is
   // refused by the launch (`assertNotCanceled` at the entry of the run).
   await assertNotErased(args.journal, args.runId, await erasureBaseline(args.journal, parentOf(args)));
-  const { journal, runId, guard: _g, approvals: _a, answerer: _an2, approvers: _ap2, memory: _m, threadId: _t, resourceId: _r, caller: _c, channel: _ch, agentName: _an, workKey: _wk, workScope: _ws, replay: _rp, lock: _l, processors: _p, schemaCompat: _sc, limits: _li, exclusiveModelStep: _e, replayCacheMaxBytes: _rc, toolPolicy: _tp, timeouts: _to, strictInput: _si, conflictLedger: _cl, tombstonePolicy: _tb, actor: _ac, auditOnReject: _ar, replayDisclosure: _rd, questionText: _qt, model: _mo, tools: _tl, stopWhen: _sw, onBlocked: _ob, origin: _or, trustRecordedInput: _tr, ...rest } =
+  const { journal, runId, guard: _g, approvals: _a, answerer: _an2, approvers: _ap2, memory: _m, threadId: _t, resourceId: _r, caller: _c, channel: _ch, agentName: _an, workKey: _wk, workScope: _ws, replay: _rp, lock: _l, processors: _p, schemaCompat: _sc, limits: _li, maxSteps: _ms, exclusiveModelStep: _e, replayCacheMaxBytes: _rc, toolPolicy: _tp, timeouts: _to, strictInput: _si, conflictLedger: _cl, tombstonePolicy: _tb, actor: _ac, auditOnReject: _ar, replayDisclosure: _rd, questionText: _qt, model: _mo, tools: _tl, stopWhen: _sw, onBlocked: _ob, origin: _or, trustRecordedInput: _tr, ...rest } =
     args as StreamDurableArgs & Record<string, any>;
   // Asked, not entered: a run that exists is not admitted again here (its attempt is the launch's own admission), so
   // an executor attaching a caller never moves the attempt of the run that executes (THE FREEZE is that attempt's).
@@ -3945,7 +4173,7 @@ async function runDurableInner(args: RunDurableArgs, admission: Admission, erasu
   // `workKey`/`workScope` are pulled OUT of `rest` deliberately: `rest` is both the frozen input and
   // the option bag handed to `generateText`, so a declared name left in it would travel to the
   // provider as an unknown request field and land in `:input` twice under two different meanings.
-  const { journal, runId, guard, approvals, answerer, approvers, memory, threadId, resourceId: _declaredResourceId, caller: declaredCaller, channel, agentName, workKey, workScope, replay, lock: _lock, processors, schemaCompat, limits: _givenLimits, exclusiveModelStep: _givenExclusive, replayCacheMaxBytes, toolPolicy: _givenToolPolicy, timeouts, strictInput, conflictLedger, tombstonePolicy, actor, auditOnReject, replayDisclosure: _givenDisclosure, questionText, model, tools, stopWhen: _givenStopWhen, origin, trustRecordedInput, ...rest } =
+  const { journal, runId, guard, approvals, answerer, approvers, memory, threadId, resourceId: _declaredResourceId, caller: declaredCaller, channel, agentName, workKey, workScope, replay, lock: _lock, processors, schemaCompat, limits: _givenLimits, maxSteps: _givenBound, exclusiveModelStep: _givenExclusive, replayCacheMaxBytes, toolPolicy: _givenToolPolicy, timeouts, strictInput, conflictLedger, tombstonePolicy, actor, auditOnReject, replayDisclosure: _givenDisclosure, questionText, model, tools, stopWhen: _givenStopWhen, origin, trustRecordedInput, ...rest } =
     args as RunDurableArgs & Record<string, any>;
   // `model` is already a model object here — string ids are resolved in normalizeEntryArgs.
   // ONE read of `:input`, shared by the ownership check, the adoption and persistInput below (see
@@ -4088,7 +4316,7 @@ async function runDurableInner(args: RunDurableArgs, admission: Admission, erasu
     // §5.3 + Y1: exclusiveModelStep/stepTimeoutMs flow into withDurableModel as opt-in (identical to before if not provided).
     model: withDurableModel(model as LanguageModelV4, ctx,
       (exclusiveModelStep || timeouts?.modelStepMs) ? { exclusiveStep: exclusiveModelStep, stepTimeoutMs: timeouts?.modelStepMs } : undefined),
-    stopWhen: composeStopWhen(stopWhen, stepHookFailure),
+    stopWhen: composeStopWhen(runId, stopWhen, stepHookFailure),
   };
   if (effectiveTools) options.tools = durableTools(effectiveTools, ctx);
   // P2-step: per-step processor hooks (common per-step-processor parity, v1) — bridged to the AI SDK's own per-iteration
@@ -4099,7 +4327,7 @@ async function runDurableInner(args: RunDurableArgs, admission: Admission, erasu
     // The holder is read by the stop condition below: AI SDK 7 swallows a throw from onStepFinish,
     // so a processor that blocks a run only takes effect if WE notice and stop.
     const onStep = composeOnStepFinish(processors as Processor[], procCtx, stepHookFailure);
-    if (onStep) options.onStepFinish = onStep;
+    if (onStep) setStepHook(options, onStep);
   }
   // Replay-disclosure (opt-in): the wrapper composes over whatever prepareStep exists (or none).
   if (replayDisclosure === 'explain') {
@@ -4108,11 +4336,17 @@ async function runDurableInner(args: RunDurableArgs, admission: Admission, erasu
   // The attempt note (always on): a call that succeeded after more than one attempt is told to the next step.
   options.prepareStep = withAttemptNote(options.prepareStep, ctx);
 
+  // The caller's finish callback waits for the run's end: the model library calls it when the model is done, before the output
+  // processors, and a run they refuse did not finish.
+  const ownFinish = takeFinishCallback(options);
+  let finished: { ev: any } | undefined;
+  if (ownFinish) options.onFinish = (ev: any) => { finished = { ev }; };
+
   // D4-retry: generateText + finishError/suspend handling + the output-processor gate, wrapped in the
   // bounded retry-with-feedback ladder (see runGenerateWithRetryLadder above for the full contract —
   // includes the K1/W1 sentinel-to-error conversion and the 8.7 output-processor pass, byte-for-
   // byte unchanged for a run with no ProcessorRetry-throwing processor).
-  const { result: ladderResult, interrupts, produced: processedProduced, rawText } = await runGenerateWithRetryLadder(options, processors, procCtx, journal, runId, stepHookFailure);
+  const { result: ladderResult, interrupts, produced: processedProduced, changed: outputChanged } = await runGenerateWithRetryLadder(options, processors, procCtx, journal, runId, stepHookFailure);
   let result = ladderResult;
 
   // A run DELETED while its last step ran writes none of what follows (erasure-fence.ts): its turn's
@@ -4128,6 +4362,9 @@ async function runDurableInner(args: RunDurableArgs, admission: Admission, erasu
   // thanks to the pending marker, a legitimate retry with the SAME runId retries the append (see the
   // memory self-heal tests).
   let completedThread: Awaited<ReturnType<typeof completionThread>>;
+  // STOPPED BEFORE THE ANSWER (the caller's own `stopWhen`, its last step's tool calls still to go on from): the run's ending only when
+  // no other call goes on with it (outcome.ts `completeRunOnStore`).
+  const stoppedBy = stoppedEarly((result as any).finishReason) ? admission.call : undefined;
   if (memory && threadId && interrupts.length === 0) {
     // PRODUCED only — `incoming` was already persisted pre-model by writeAheadIncoming (or was found
     // already stored by the tail-dedupe); re-appending it here would duplicate the turn.
@@ -4140,8 +4377,8 @@ async function runDurableInner(args: RunDurableArgs, admission: Admission, erasu
     // see the note at the end of the ladder), otherwise the SDK's, exactly as before.
     const produced = processedProduced ?? producedMessages(result);
     // A store-kept memory's turn goes into "complete" below (§3b P2); any other memory's is appended here.
-    completedThread = await completionThread(memory, journal, runId, threadId, incoming, incomingStored, produced, limits);
-    if (!completedThread) await appendCompletion(memory, journal, runId, attemptEpoch, threadId, incoming, incomingStored, produced, limits);
+    completedThread = await completionThread(memory, journal, runId, threadId, incoming, incomingStored, produced, limits, priorOutcome?.status === 'failed');
+    if (!completedThread && !(stoppedBy && (await heldByAnotherCall(journal, runId, stoppedBy)))) await appendCompletion(memory, journal, runId, attemptEpoch, threadId, incoming, incomingStored, produced, limits);
   }
 
   if (interrupts.length === 0) {
@@ -4150,8 +4387,12 @@ async function runDurableInner(args: RunDurableArgs, admission: Admission, erasu
     // records no longer say what the caller got), and the ending's counts (usage, daily stats) once per run. Inside the
     // `interrupts.length === 0` branch, so a suspended run is not recorded as finished. A refused write throws.
     const returnedText = String((result as any).text ?? '');
-    await completeRunOnStore(journal, runId, attemptEpoch, { output: { text: returnedText, processed: processedProduced !== undefined && returnedText !== String(rawText ?? '') }, ...(completedThread ? { thread: completedThread } : {}) });
+    const wrote = await completeRunOnStore(journal, runId, attemptEpoch, { output: { text: returnedText, processed: outputChanged === true }, ...(completedThread ? { thread: completedThread } : {}), ...(stoppedBy ? { stoppedBy } : {}) });
+    // Canceled during the last step (the model call, an output processor): the write says so, and so does the answer.
+    if (endedByAnother(wrote)) await assertNotCanceled(journal, runId);
   }
+  // (What it throws is its own, as in the model library.)
+  if (ownFinish && finished) { try { await ownFinish(finished.ev); } catch { /* not the run's */ } }
 
   return Object.assign(result, { interrupts, ...(ctx.replayLog?.length ? { replayedToolCalls: ctx.replayLog } : {}) });
 }
@@ -4176,6 +4417,8 @@ export interface ResumeAgentConfig {
    * `toolPolicy`. The whole protection set must survive resume; pass the SAME config the original run used.
    */
   limits?: RunLimits;
+  /** The run's step bound: replaces the recorded one (see RunDurableArgs.maxSteps). Raise it to continue a run its bound stopped. */
+  maxSteps?: number;
   /** K5: resume must not silently drop the disclosure policy the original run used. */
   replayDisclosure?: 'explain' | 'silent';
   /** The developer's sentence for a repeat question (see question-text.ts); the default when absent or when it answers undefined. */
@@ -4241,7 +4484,7 @@ export interface ResumeAgentConfig {
  */
 type DurableOwnKey = Exclude<keyof RunDurableArgs, keyof GenerateTextOptions>;
 const RESUME_POLICY = {
-  journal: 'set', runId: 'set', approvals: 'set', limits: 'set',
+  journal: 'set', runId: 'set', approvals: 'set', limits: 'set', maxSteps: 'forward',
   threadId: 'from-input', resourceId: 'from-input', caller: 'set', agentName: 'from-input',
   workKey: 'from-input', workScope: 'from-input', // frozen in `:input`; the gates read them from there
   origin: 'from-input', // a resume is the host's call; the record keeps who supplied the input
@@ -4273,6 +4516,7 @@ export async function resumeRun(
 ): Promise<DurableResult> {
   refuseUnknownNames('resumeRun', opts, RESUME_NAMES);
   refuseRunLimitNames('resumeRun: limits', opts.limits);
+  assertStepBound('resumeRun', opts.maxSteps);
   // The run's record, rebuilt from its store rows (§9g.1 (1b)): its frozen input, thread, owner and agent.
   const recOwner = await runOwnerOf(opts.journal as never, runId);
   if (recOwner.state === 'unreadable') throw recOwner.error;
@@ -4398,6 +4642,8 @@ export async function streamDurable(args: StreamDurableArgs): Promise<StreamText
   // copy), or with a refusal before it began. It used to end on the reader's callbacks (onFinish, onError,
   // onAbort): a reader that cancelled or never read fired none, and the run stayed "executing" for the
   // life of the process — a drain never finished and `gnl pending` listed a run nothing executed (R2-4).
+  // Its claims and its hand name this process, as runDurable's do: another process sees that this call works on the run.
+  await bindOwnLiveness(args.journal);
   const run: StreamRun = {};
   let handOut!: (r: Promise<StreamTextResult<any, any, any>>) => void;
   const handed = new Promise<StreamTextResult<any, any, any>>((r) => (handOut = r));
@@ -4406,7 +4652,7 @@ export async function streamDurable(args: StreamDurableArgs): Promise<StreamText
     handOut(started);
     await started;
     await run.ended;
-  }, { journal: args.journal, name: args.runId, what: 'the run is executing' }).catch(() => undefined);
+  }, { journal: args.journal, name: args.runId, what: 'the run is executing', call: run }).catch(() => undefined);
   return handed;
 }
 
@@ -4418,12 +4664,15 @@ interface StreamRun { ended?: Promise<void> }
  * does — reads it, cancels it, or never reads it (the reader gets a copy: the result tees its stream for
  * every reader, `fullStream`/`textStream`). Every callback of the run (onFinish, onError, onAbort) is
  * awaited inside the stream before it closes, so the end of this read is the end of the run's completion
- * too. Its failure is the run's, already recorded by onError: this read only marks the end.
+ * too. A stream that BREAKS (cut by the provider, stopped by a limit its recorder threw) calls none of them: `broke` ends
+ * the run with the error it broke with.
  */
-async function driveRun(stream: AsyncIterable<unknown>): Promise<void> {
+async function driveRun(stream: AsyncIterable<unknown>, broke: (err: unknown) => Promise<void>): Promise<void> {
   try {
     for await (const _ of stream) { /* the run's progress, not its reader's */ }
-  } catch { /* the run's failure: recorded by its onError, rejected to its reader; here only its end */ }
+  } catch (err) {
+    try { await broke(err); } catch (e) { console.warn('@gnldev/durable: the ending of a run whose stream broke could not be recorded:', e); }
+  }
 }
 
 async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promise<StreamTextResult<any, any, any>> {
@@ -4440,7 +4689,7 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   await gates;
   // Same reason as runDurableInner: the declared name leaves `rest` before `rest` becomes both the
   // frozen input and the `streamText` option bag.
-  const { journal, runId, guard, approvals, answerer, approvers, memory, threadId, resourceId: _declaredResourceId, caller: declaredCaller, channel, agentName, workKey, workScope, replay, lock, processors, schemaCompat, limits: _givenLimits, exclusiveModelStep: _givenExclusive, replayCacheMaxBytes, toolPolicy: _givenToolPolicy, timeouts, strictInput, conflictLedger, tombstonePolicy, actor, auditOnReject, replayDisclosure: _givenDisclosure, questionText, model, tools, stopWhen: _givenStopWhen, onBlocked, origin, trustRecordedInput, ...rest } =
+  const { journal, runId, guard, approvals, answerer, approvers, memory, threadId, resourceId: _declaredResourceId, caller: declaredCaller, channel, agentName, workKey, workScope, replay, lock, processors, schemaCompat, limits: _givenLimits, maxSteps: _givenBound, exclusiveModelStep: _givenExclusive, replayCacheMaxBytes, toolPolicy: _givenToolPolicy, timeouts, strictInput, conflictLedger, tombstonePolicy, actor, auditOnReject, replayDisclosure: _givenDisclosure, questionText, model, tools, stopWhen: _givenStopWhen, onBlocked, origin, trustRecordedInput, ...rest } =
     args as StreamDurableArgs & Record<string, any>;
   // (a): opt-in run-lock — acquire BEFORE the setup work (reject a concurrent stream/run of the
   // same runId with RunBusyError). Released on stream finish/error (see the onFinish/onError wrappers).
@@ -4488,19 +4737,28 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   // throw or reject, and each used to strand the just-acquired lock until TTL: a thread-mismatch
   // told the caller to fix the id with a 409 while run_busy blocked the CORRECT retry for the whole
   // TTL. TTL is the crash insurance, not the wiring for a known exit.
+  let admitted = false;
+  let admittedEpoch = 0;
+  let ownWork = (_err: unknown): boolean => false;
   try {
-    return await afterAcquire();
+    return await hearRunFailures((failed) => { ownWork = failed; return afterAcquire(); });
   } catch (err) {
-    await releaseStreamLock();
-    throw err;
+    // THE RUN WAS ADMITTED AND FAILED in its setup, as runDurable records it: a direct call's for any failure, or the run would read
+    // `running` with nobody on it. With an executor, or on a run that waits, only when the failure is the run's own (a processor
+    // refused the input, or broke on it): for any other the executor gives the run back and starts it again, and the question stays.
+    let wrote: string | undefined;
+    try { if (admitted && admittedEpoch >= 1 && ((isRunFailure(err) && ownWork(err)) || ((classifyRunError(err) !== 'not-a-failure' || lostAttempt(err, runId)) && (await leftToNobody(journal, runId))))) wrote = await failRunOnStore(journal, runId, admittedEpoch, err, run); } finally { await releaseStreamLock(); }
+    throw admitted && wrote !== 'failed' ? (await canceledInstead(journal, runId, err)) ?? err : err;
   }
 
   async function afterAcquire(): Promise<StreamTextResult<any, any, any>> {
   // ONE read of `:input`, shared with persistInput below — parity with runDurableInner. Read + asserted
   // BEFORE runStarted/resolveApprovals — see assertThreadOwnership's own doc (K2/K3 hardening).
   const { entry, frozenInput, caller, resourceId, identity, rawInputHash, startedBy, attemptEpoch, priorOutcome: admittedOver, born } = await admitAgentEntry(journal, runId, args, rest);
+  admitted = true;
+  admittedEpoch = attemptEpoch;
   await inheritDelegatorTaint(journal, runId, identity);
-  // What the run is held to is what its record says (see runDurableInner): read before the run is admitted.
+  // What the run is held to is what its record says (see runDurableInner).
   const { limits, toolPolicy, exclusiveModelStep, replayDisclosure, stopWhen, held } = await resolveProtections(journal, runId, args as Record<string | symbol, any>);
   // RESUME-GATE probe — the stream twin of runDurableInner's, and it matters MORE here: this is the
   // path chat/agui use, so an at-least-once redelivery of a finished turn arrives on this line.
@@ -4614,7 +4872,7 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
     // §5.3 + Y1: SAME opt-in flow as runDurableInner (see the note there).
     model: withDurableModel(model as LanguageModelV4, ctx,
       (exclusiveModelStep || timeouts?.modelStepMs) ? { exclusiveStep: exclusiveModelStep, stepTimeoutMs: timeouts?.modelStepMs } : undefined),
-    stopWhen: composeStopWhen(stopWhen, stepHookFailure),
+    stopWhen: composeStopWhen(runId, stopWhen, stepHookFailure),
   };
   if (effectiveTools) options.tools = durableTools(effectiveTools, ctx);
   // P2-step: SAME per-step hook bridging as runDurableInner (parity contract — see the note there).
@@ -4625,7 +4883,8 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
     // The holder is read by the stop condition below: AI SDK 7 swallows a throw from onStepFinish,
     // so a processor that blocks a run only takes effect if WE notice and stop.
     const onStep = composeOnStepFinish(processors as Processor[], procCtx, stepHookFailure);
-    if (onStep) options.onStepFinish = onStep;
+    // Not on the step a provider broke half way once the run is known canceled: runDurable has no such step.
+    if (onStep) setStepHook(options, async (step: any) => { if (!canceled) await onStep(step); });
   }
   // Replay-disclosure (opt-in): the wrapper composes over whatever prepareStep exists (or none).
   if (replayDisclosure === 'explain') {
@@ -4633,9 +4892,10 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   }
   // The attempt note (always on): a call that succeeded after more than one attempt is told to the next step.
   options.prepareStep = withAttemptNote(options.prepareStep, ctx);
-  // Stream finish: output processors (only messages being persisted) + idempotent memory append
-  // (marker; stream/non-stream do not double-write, replay-safe). ProcessorTripwire blocks the append
-  // but cannot retroactively stop the stream — use an input processor for moderation in streaming.
+  // Stream finish: output processors + idempotent memory append (marker; stream/non-stream do not
+  // double-write, replay-safe). AN OUTPUT PROCESSOR THAT THROWS FAILS THE RUN, as runDurable: nothing goes to the
+  // thread, the promises reject with its error and the stream ends with it. The live parts are out by then — use an
+  // input processor for moderation in streaming.
   // SUSPEND PARITY (audit): IF the run IS SUSPENDED (suspend/limit/block sentinel), completion side
   // effects are NOT processed — same principle as runDurableInner. The old behavior wrote the half
   // conversation to memory and locked the marker → once resume completed, the FINAL answer never made
@@ -4653,6 +4913,7 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   // was written to avoid. The lazy view here is the way out: if onFinish never runs, the getter
   // computes the pass itself from the result's own promises.
   let outputPass: Promise<ProcessorOutput | undefined> | undefined;
+  let outputChanged = false;
   const outputProcessed = (view: () => Promise<any>): Promise<ProcessorOutput | undefined> => {
     outputPass ??= (async () => {
       if (!procCtx) return undefined;
@@ -4660,14 +4921,16 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
       // SUSPEND PARITY with runDurableInner: a suspended/blocked turn is not a finished output, so
       // the chain does not run on it (and the caller gets the raw value, as it does today).
       const stepsArr: any[] = ev?.steps ?? [];
-      if (stepsArr.some((s: any) => Array.isArray(s?.content) && s.content.some((p: any) => hasSuspend(p) || hasLimitExceeded(p) || hasBlocked(p)))) return undefined;
+      if (stepsArr.some(stepStopsRun)) return undefined;
+      const changedBy = outputWatch(ev?.text, producedMessages(ev));
       let pout: ProcessorOutput = { text: ev?.text ?? '', messages: producedMessages(ev), result: ev };
       for (const p of processors as Processor[]) {
         if (p.processOutput) pout = await p.processOutput(pout, procCtx);
       }
+      outputChanged = changedBy(pout);
       return pout;
     })();
-    outputPass.catch(() => { /* pre-handled — both awaiters have their own catch (warn / raw fallback) */ });
+    outputPass.catch(() => { /* told to whoever awaits it */ });
     return outputPass;
   };
 
@@ -4676,14 +4939,48 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   endingWritten.catch(() => { /* read by the executor (`__gnlEnding`) and by a direct caller's terminal promises */ });
   // Whether the stream's finish callback ran: only then is there an ending to wait for (an errored stream has none).
   let finishStarted = false;
+  // THE CANCEL this stream ends with (runDurableHeld's rule): found by one of its steps, or by its ending's write.
+  let canceled: RunCanceledError | undefined;
+  let toldCanceled = false;
+  // THE ERROR this stream ended with, of a run nobody canceled: given to `onError`, sent as the stream's `error` part.
+  let failure: { error: unknown } | undefined;
+  // Whether how the run ended is settled, before the stream itself has closed (`RunEndingGate.promises`).
+  let concluded = false;
+  let unrecorded: { error: unknown } | undefined; // the store's refusal of a failure told through `onError`
+  let conclude!: () => void;
+  // Ends the run whose stream broke with no callback of the model library's (`driveRun`).
+  let streamBroke!: (err: unknown) => Promise<void>;
+  const conclusion = new Promise<void>((resolve) => { conclude = () => { concluded = true; resolve(); }; });
   {
     // Set by the onError wrapper below; also derived from the finish event itself, because some
     // providers surface a mid-stream failure only as finishReason:'error' without an error part.
     let streamFailed = false;
+    let failureRecorded = false;
     // Released by a draining process (process-liveness.ts): the run is neither finished nor failed —
     // another process continues it, so nothing of its completion is written here.
     let drained = false;
-    const prevOnFinish = options.onFinish;
+    const prevOnFinish = takeFinishCallback(options);
+    const prevOnError = options.onError;
+    /** The caller's `onError`, given the run's cancel: once, whatever found it, and never a second error beside it. */
+    const tellCanceled = async () => {
+      if (toldCanceled) return;
+      toldCanceled = true;
+      conclude();
+      if (prevOnError) await prevOnError({ error: canceled });
+    };
+    // HOW AN ATTEMPT OF THIS STREAM ENDS, the one order for every way it does: the write of its ending, the run's lock given back
+    // whether or not the store took that write (kept, it refused every retry with RunBusyError until its time ran out), and
+    // what was written into a run deleted meanwhile deleted again (erasure-fence.ts; the stream has already been delivered).
+    // A write the store refused is handed back, to be told after all of it.
+    const endAttempt = async (write?: () => Promise<string | undefined>): Promise<{ wrote?: string; refused?: { error: unknown } }> => {
+      const out: { wrote?: string; refused?: { error: unknown } } = {};
+      if (write) { try { out.wrote = await write(); } catch (err) { out.refused = { error: err }; } }
+      await releaseStreamLock();
+      try { await settleErasedRun(journal, runId, erasure, appendsOf({ memory, threadId })); } catch (err) {
+        console.warn(`@gnldev/durable: '${runId}' was deleted while it streamed, and what it wrote since could not be deleted again:`, err);
+      }
+      return out;
+    };
     options.onFinish = async (ev: any) => {
       // THE ENDING'S WRITE, told to the executor that drives this stream (detached.ts `__gnlEnding`): it publishes the
       // run's `completed` only once this write is in the store, and a write the store refused fails it too.
@@ -4694,7 +4991,15 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
       try { await finishStream(ev); endingSettled.resolve(); } catch (e) { endingSettled.reject(e); }
     };
     const finishStream = async (ev: any) => {
-      if (drained) { await releaseStreamLock(); if (prevOnFinish) await prevOnFinish(ev); return; }
+      if (drained) { await releaseStreamLock(); conclude(); return; } // `onError` was given the RunDrainedError
+      // THE RUN IS KNOWN TO BE CANCELED (one of its steps found it): what it had produced is no output. As runDurable,
+      // whose call has thrown by here: no output processor runs on it, and none of it goes to the thread, processed or
+      // not. It stays in the run's records. The cancel wrote the ending.
+      if (canceled) {
+        await endAttempt();
+        await tellCanceled();
+        throw canceled;
+      }
       const stepsArr: any[] = ev?.steps ?? [];
       // (b): visibility callback — a block/limit sentinel at stream finish → hand the caller
       // the RAW structured breach. Advisory: a throw is swallowed with a console.warn (same policy as
@@ -4708,42 +5013,43 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
           }
         }
       }
-      const pending = stepsArr.some((s: any) =>
-        Array.isArray(s?.content) && s.content.some((p: any) => hasSuspend(p) || hasLimitExceeded(p) || hasBlocked(p)));
+      // A STEP HOOK OF A PROCESSOR THREW: the model library swallows it (composeOnStepFinish) and the loop only stopped. Raised
+      // before the sentinels are read, as in runDurable's ladder: the hook asked for the run to stop.
+      if (stepHookFailure.error !== undefined) failure ??= { error: stepHookFailure.error };
+      const pending = failure === undefined && stepsArr.some(stepStopsRun);
       // Parity with runDurableInner: a run DELETED while its last step streamed writes none of its
       // completion — not its messages into the thread, not its usage or metrics (erasure-fence.ts). A
       // read that FAILS is not "not deleted" either: as runDurableInner's throw does, it writes none of
-      // the completion and records the run failed (it was read as "not deleted", and the turn's messages
+      // the completion and the run fails with it (it was read as "not deleted", and the turn's messages
       // went into a thread the deletion may just have taken). The settle below reads again.
       let erased = false;
-      let fenceUnread: unknown;
+      let ending: (() => Promise<string | undefined>) | undefined; // the write of this attempt's ending, none for a run that waits or is gone
       if (!pending) {
-        try { erased = await runErasedSince(journal, runId, erasure); } catch (err) { fenceUnread = err ?? new Error('fence read failed'); }
+        try { erased = await runErasedSince(journal, runId, erasure); } catch (err) {
+          console.warn(`@gnldev/durable: '${runId}' could not read whether it was deleted while it streamed, so its completion was not written (no messages, usage or metrics) and it is recorded failed:`, err);
+          failure ??= { error: err ?? new Error('fence read failed') };
+        }
       }
-      if (fenceUnread !== undefined) {
-        console.warn(`@gnldev/durable: '${runId}' could not read whether it was deleted while it streamed, so its completion was not written (no messages, usage or metrics) and it is recorded failed:`, fenceUnread);
-        try { await failRunOnStore(journal, runId, attemptEpoch, fenceUnread); } catch { /* the settle below still runs */ }
-      } else if (!pending && !erased) {
-        // The output this stream RETURNED, written by its "complete" below (I:27).
-        let streamOutput: { text: string; processed: boolean } | undefined;
+      // A FAILURE TOLD ONLY AS THE FINISH REASON is a failure like one with an error part: the stream ends with an error
+      // and the promises reject with it (`RunEndingGate.failure`).
+      // finishReasonText, NOT ===: AI SDK 7 made finishReason an object ({unified, raw}), so the
+      // string comparison is permanently false and a failed stream is journaled as a SUCCESS —
+      // the worst possible lie for a durability engine to tell.
+      const endedInError = streamFailed || finishReasonText(ev?.finishReason) === 'error'
+        || stepsArr.some((st: any) => finishReasonText(st?.finishReason) === 'error');
+      if (!pending && !erased && endedInError) failure ??= { error: new RunUnfinishedError(runId, Math.max(stepsArr.length - 1, 0), undefined, 'error') };
+      // The output this stream RETURNS, written by its "complete" below (I:27): what `await result.text` answers
+      // (maskTerminal reads the same pass). A ProcessorRetry fails the run too — the caller has seen the turn, so it is
+      // not streamed again: runDurable is the entry for a processor that needs retry-with-feedback.
+      let processed: ProcessorOutput | undefined;
+      if (!pending && !erased && failure === undefined) {
+        try { processed = await outputProcessed(async () => ev); } catch (err) { failure = { error: err }; }
+      }
+      if (!pending && !erased && failure === undefined) {
+        const returnedText = String((processed ? processed.text : ev?.text) ?? '');
+        const stoppedBy = stoppedEarly(ev?.finishReason) ? run : undefined; // (runDurableInner's rule)
         let streamThread: Awaited<ReturnType<typeof completionThread>>;
         try {
-          let produced: any[] = producedMessages(ev);
-          if (procCtx) {
-            // NOTE (deliberate limitation): a ProcessorRetry thrown here is NOT retried — unlike
-            // runDurableInner's retry ladder, this fires AFTER the stream has already flushed to the
-            // client, so "let the model try again" would mean re-streaming a turn the caller already
-            // saw — a different contract we deliberately do not contort this into. It is caught by the
-            // catch below like any other processOutput throw (console.warn, stream itself not broken).
-            // Use runDurable/generateText for a processor that needs retry-with-feedback.
-            const pout = await outputProcessed(async () => ev);
-            if (pout) produced = pout.messages;
-            // What `await result.text` returns (maskTerminal reads the same pass) — see completeRunOnStore's output.
-            const returnedText = String((pout ? pout.text : ev?.text) ?? '');
-            streamOutput = { text: returnedText, processed: returnedText !== String(ev?.text ?? '') };
-          } else {
-            streamOutput = { text: String(ev?.text ?? ''), processed: false };
-          }
           if (memory && threadId) {
             // TWO-PHASE MARKER — SAME pattern/parity as runDurableInner (see claimMemoryAppend).
             // Here INSIDE a try/catch (below) → if append throws, the marker stays 'pending': the
@@ -4751,45 +5057,44 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
             // made VISIBLE via console.warn but the stream is NOT BROKEN (streamText's own contract).
             // PRODUCED only — `incoming` went in pre-model via writeAheadIncoming. Shared with
             // runDurableInner so the two paths cannot drift.
-            streamThread = await completionThread(memory, journal, runId, threadId, incoming, incomingStored, produced, limits);
-            if (!streamThread) await appendCompletion(memory, journal, runId, attemptEpoch, threadId, incoming, incomingStored, produced, limits);
+            const produced = processed ? processed.messages : producedMessages(ev);
+            streamThread = await completionThread(memory, journal, runId, threadId, incoming, incomingStored, produced, limits, priorOutcome?.status === 'failed');
+            if (!streamThread && !(stoppedBy && (await heldByAnotherCall(journal, runId, stoppedBy)))) await appendCompletion(memory, journal, runId, attemptEpoch, threadId, incoming, incomingStored, produced, limits);
           }
         } catch (err) {
           // NO silent swallowing (audit): history could not be written for this run — surface it, don't break the stream.
-          console.warn(`@gnldev/durable: '${runId}' stream memory/processor finalization failed — conversation history may be incomplete:`, err);
+          console.warn(`@gnldev/durable: '${runId}' stream memory finalization failed — conversation history may be incomplete:`, err);
         }
-        // Parity with runDurableInner: inside the completed branch only, so a suspended stream is not
-        // recorded as finished. NOT on an errored stream: onFinish fires after onError, and the
-        // success write here was measured OVERWRITING the failure the error path had just recorded —
-        // ["failed","completed"], final record completed — on the SSE/chat path of all places.
-        // finishReasonText, NOT ===: AI SDK 7 made finishReason an object ({unified, raw}), so the
-        // string comparison is permanently false and a failed stream is journaled as a SUCCESS —
-        // the worst possible lie for a durability engine to tell.
-        const endedInError = streamFailed || finishReasonText(ev?.finishReason) === 'error'
-          || stepsArr.some((st: any) => finishReasonText(st?.finishReason) === 'error');
-        // ONE store transaction each (B5-S2): "complete" with the returned output and the ending's counts, or "fail".
-        // A store-kept memory's turn: in "complete"; an errored stream has no "complete", its halves go by the fenced
-        // write-ahead path (today's stream stores an errored turn's messages too).
-        if (streamThread && endedInError) {
-          try {
-            await appendHalvesHeld(journal, runId, attemptEpoch, streamThread);
-          } catch (err) {
-            console.warn(`@gnldev/durable: '${runId}' stream memory finalization failed — conversation history may be incomplete:`, err);
-          }
-        }
-        if (!endedInError) {
-          await completeRunOnStore(journal, runId, attemptEpoch, { ...(streamOutput ? { output: streamOutput } : {}), ...(streamThread ? { thread: streamThread } : {}) });
-        }
-        else await failRunOnStore(journal, runId, attemptEpoch, new Error(String(ev?.finishReason ?? 'stream error')));
+        // ONE store transaction (B5-S2): "complete" with the returned output, the turn's messages and the ending's counts.
+        ending = () => completeRunOnStore(journal, runId, attemptEpoch, { output: { text: returnedText, processed: outputChanged }, ...(streamThread ? { thread: streamThread } : {}), ...(stoppedBy ? { stoppedBy } : {}) });
+      } else if (failure !== undefined && !failureRecorded && !erased) {
+        // A FAILED TURN SAVES NOTHING TO THE THREAD but the question, stored before the model ran: the same run again
+        // brings its answer, once.
+        const { error } = failure;
+        ending = async () => { const w = await failRunOnStore(journal, runId, attemptEpoch, error, run); return w === 'yielded' ? 'ended' : w; };
       }
-      // (a): the stream has finished (completed OR suspended) → release the run-lock so a resume
-      // can proceed. Token-fenced + idempotent: a no-op if the lock was already taken over/released.
-      await releaseStreamLock();
-      // After the attempt's last write (erasure-fence.ts) — parity with runDurable. The stream has
-      // already been delivered; what it wrote into a run deleted meanwhile is deleted again.
-      try { await settleErasedRun(journal, runId, erasure, appendsOf({ memory, threadId })); } catch (err) {
-        console.warn(`@gnldev/durable: '${runId}' was deleted while it streamed, and what it wrote since could not be deleted again:`, err);
+      // STOPPED BY A LIMIT, or by a call whose retries are used up: nothing continues this run by itself, so it failed, as
+      // runDurable records it. Its steps still tell it to who reads them, and `onFinish` is called (the post-scan contract).
+      const stop = pending ? stoppedForGood(stepsArr) : undefined;
+      if (stop) ending = () => failRunOnStore(journal, runId, attemptEpoch, stop, run);
+      const { wrote, refused } = await endAttempt(ending);
+      if (refused) {
+        // The run ends failed for its caller: `onError` is given what it ended with, once.
+        if (!streamFailed && prevOnError) await prevOnError({ error: refused.error });
+        throw refused.error;
       }
+      // A CANCELED RUN DOES NOT FINISH (runDurableHeld's rule): its text may be out already, its end is the cancel. The
+      // caller's `onError` is given it, never its `onFinish`. A run that waits wrote no ending that could tell: asked.
+      if (!erased && (pending || (wrote !== undefined && endedByAnother(wrote)))) {
+        try { await assertNotCanceled(journal, runId); } catch (e) { if (!(e instanceof RunCanceledError)) throw e; canceled = e; }
+      }
+      if (canceled) {
+        await tellCanceled();
+        throw canceled;
+      }
+      conclude();
+      // A FAILED RUN DOES NOT FINISH either: the caller's `onError` is given its error, once.
+      if (failure !== undefined) { if (!streamFailed && prevOnError) await prevOnError({ error: failure.error }); return; }
       if (prevOnFinish) await prevOnFinish(ev);
     };
     // (a): also release on a stream error (onFinish may not fire on the error path). release()
@@ -4797,17 +5102,32 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
     // the run: the engine reads the run's stream to its end (`driveRun`), so one of these fires.
     // Previously wrapped ONLY when a lock existed, so an unlocked stream that failed recorded nothing
     // and read back as 'completed'. Now always wrapped; the release stays conditional.
-    const prevOnError = options.onError;
     options.onError = async (ev: any) => {
       const err = (ev as { error?: unknown })?.error ?? ev;
       streamFailed = true; // onFinish still fires after an error — it must not record a success over this
       if (err instanceof RunDrainedError) drained = true;
-      if (isRunFailure(err)) await failRunOnStore(journal, runId, attemptEpoch, err);
-      await releaseStreamLock();
-      try { await settleErasedRun(journal, runId, erasure, appendsOf({ memory, threadId })); } catch (e) {
-        console.warn(`@gnldev/durable: '${runId}' was deleted while it streamed, and what it wrote since could not be deleted again:`, e);
-      }
+      const { wrote, refused } = await endAttempt(isRunFailure(err) || lostAttempt(err, runId) ? () => failRunOnStore(journal, runId, attemptEpoch, err, run) : undefined);
+      unrecorded = refused; // the finish callback, when one comes, writes it again; else the promises tell it
+      if (refused) console.warn(`@gnldev/durable: the failure of '${runId}' could not be recorded:`, refused.error);
+      if (wrote !== 'failed') canceled ??= await canceledInstead(journal, runId, err);
+      if (canceled) return tellCanceled();
+      failure ??= { error: err };
+      if (wrote === 'failed') { failureRecorded = true; conclude(); } // recorded; else the finish callback, or the stream's end, settles it
       if (prevOnError) await prevOnError(ev);
+    };
+    /** Stopped from outside: this attempt writes no ending of its own, only the one another call of the run left to it. */
+    const endStopped = async () => {
+      const { refused } = await endAttempt(async () => { await leaveRunOnStore(journal, runId, run); return undefined; });
+      if (refused) console.warn(`@gnldev/durable: how '${runId}' ended could not be recorded:`, refused.error);
+    };
+    streamBroke = async (err) => {
+      if (finishStarted || streamFailed) return; // told by its callback
+      // Stopped from outside (the caller's signal, a process shutting down, whose run another continues): no failure of the run.
+      if (options.abortSignal?.aborted !== true && !isDraining()) { await options.onError({ error: err }); return; }
+      await endStopped();
+      canceled ??= await canceledInstead(journal, runId, undefined);
+      if (canceled) await tellCanceled();
+      conclude();
     };
     // (a): release on ABORT too — AI SDK 7 fires `onAbort` (NOT onFinish/onError) when the caller's
     // AbortSignal trips mid-stream, so "TTL reclaims on abandonment" was covering a path that is not
@@ -4816,8 +5136,10 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
     // derives the SAME runId and ate 409 run_busy until the TTL expired.
     const prevOnAbort = (options as any).onAbort;
     (options as any).onAbort = async (ev: any) => {
-      await releaseStreamLock();
-      try { await settleErasedRun(journal, runId, erasure, appendsOf({ memory, threadId })); } catch { /* the stream was aborted; the deletion's own fence still stops a resume */ }
+      await endStopped();
+      canceled ??= await canceledInstead(journal, runId, undefined);
+      if (canceled) await tellCanceled(); // what the stream ends with; `onAbort` says the caller's signal fired
+      conclude();
       if (prevOnAbort) await prevOnAbort(ev);
     };
   }
@@ -4842,22 +5164,16 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   // already saw byte-by-byte. Use an INPUT processor, or runDurable, if the delta stream itself must
   // never carry it.
   const maskTerminal: TerminalMask = async (prop, value, steps) => {
-    if (prop !== 'text' && prop !== 'response') return value;
-    let pout: ProcessorOutput | undefined;
-    try {
-      pout = await outputProcessed(async () => ({
-        text: await Promise.resolve(Reflect.get(rawStream, 'text', rawStream)).catch(() => ''),
-        steps,
-        response: await Promise.resolve(Reflect.get(rawStream, 'response', rawStream)).catch(() => undefined),
-      }));
-    } catch {
-      // The chain threw (tripwire/retry/bug). onFinish reports it; here the ONLY other option is to
-      // reject a promise that has never rejected for this reason, so the raw value is returned —
-      // identical to the behaviour before masking existed, never worse.
-      return value;
-    }
+    if (prop !== 'text' && prop !== 'response' && prop !== 'responseMessages' && !(prop === 'output' && typeof value === 'string')) return value;
+    // A chain that threw rejects the promise with its error (the run failed with it): the raw value is never the answer.
+    const pout = await outputProcessed(async () => ({
+      text: await Promise.resolve(Reflect.get(rawStream, 'text', rawStream)).catch(() => ''),
+      steps,
+      response: await Promise.resolve(Reflect.get(rawStream, 'response', rawStream)).catch(() => undefined),
+    }));
     if (!pout) return value; // no processors, or a suspended/blocked turn — unchanged
-    if (prop === 'text') return typeof pout.text === 'string' ? pout.text : value;
+    if (prop === 'text' || prop === 'output') return typeof pout.text === 'string' ? pout.text : value;
+    if (prop === 'responseMessages') return messagesProcessed(value, steps, pout.messages);
     return value && typeof value === 'object' ? { ...(value as any), messages: pout.messages } : value;
   };
 
@@ -4867,10 +5183,22 @@ async function streamDurableHeld(args: StreamDurableArgs, run: StreamRun): Promi
   rawStream = streamText(options);
   // The run's own reader, taken before the caller gets its copy: the run reaches its end — and its
   // callbacks fire — whether the caller reads, cancels, or never reads (streamDurable holds until then).
-  run.ended = driveRun(rawStream.fullStream);
+  run.ended = driveRun(rawStream.fullStream, streamBroke);
   // A terminal promise waits for the run's own reader to end (its finish callback has then run), then for the ending's
   // write when the stream finished: a refused write rejects it with the store's error.
-  const endingOfRun = async () => { await run.ended?.catch(() => {}); if (finishStarted) await endingWritten; };
+  // A canceled run whose stream had no finish callback (it failed before a step, it was aborted) ends with its cancel too.
+  const endingOfRun: RunEndingGate = {
+    recorded: async () => { await run.ended?.catch(() => {}); if (finishStarted) await endingWritten; if (canceled) throw canceled; },
+    canceled: () => canceled,
+    failure: () => failure,
+    promises: async () => {
+      const recorded = endingAnswer(endingOfRun.recorded);
+      await Promise.race([conclusion, recorded]);
+      if (canceled) return { error: canceled };
+      const refused = concluded ? undefined : await recorded;
+      return refused === undefined ? unrecorded ?? failure : { error: refused };
+    },
+  };
   const guarded = guardStreamTerminalPromises(rawStream, procCtx ? maskTerminal : undefined, endingOfRun);
   // FAZ-7: the replay signal HTTP layers asked for (X-Gnl-Idempotency-Status) — true when this runId
   // had frozen input before this call (a resume/replay), false on a fresh run. A plain property on

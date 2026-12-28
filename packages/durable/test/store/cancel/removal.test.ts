@@ -33,7 +33,7 @@ eachLeg('cancel: purge a run and retention', (leg, it) => {
     const e = await tree(s, O);
     await claimed(s, O, 'p.c1', e['p.c1']!, facts('p.c1', 't1'));
     await setRunState(s, O, 'p.c1.g', { outcome: 'completed' });
-    const out = await s.cancel.purgeRun({ orgId: O, runId: 'p' });
+    const out = await s.cancel.purgeRun({ orgId: O, runId: 'p', allowUnfinished: true });
     expect(out.deleted).toEqual(['p.c1.g', 'p.c1', 'p.c2', 'p.t', 'p']);
     for (const id of TREE) expect(await tombOf(s, O, id)).toBe('erased');
     expect(await leftRows(s, O, TREE)).toEqual(NONE_LEFT);
@@ -56,11 +56,11 @@ eachLeg('cancel: purge a run and retention', (leg, it) => {
     await admitRun(s, O, 'r1', { tombstonePolicy: 'ignore' });
   }));
 
-  it('`"end-first"` ends a never-ended run past the horizon (the flag by retention, its cascade) and a later pass deletes it; `"delete"` deletes it at once', () => withFreshStore(leg, async (s) => {
+  it('asked for the unfinished too, `"end-first"` ends a never-ended run past the horizon (the flag by retention, its cascade) and a later pass deletes it; `"delete"` deletes it at once', () => withFreshStore(leg, async (s) => {
     await admitRun(s, O, 'old');
     await child(s, O, 'old.c', 'old', 'old');
     await age(s, O, 'old', H);
-    const first = await sweep(s);
+    const first = await sweep(s, { keepUnfinished: false });
     expect(first).toMatchObject({ ended: ['old'], purged: [] });
     expect(await rowOf(s, 'runs', { org_id: O, run_id: 'old' }, { outcome: 'text', canceled_by: 'text', cancel_reason: 'json' })).toEqual({ outcome: 'canceled', canceled_by: 'retention', cancel_reason: { json: { kind: 'abandoned', by: 'retention' } } });
     expect(await rowOf(s, 'runs', { org_id: O, run_id: 'old.c' }, { canceled_by: 'text' })).toEqual({ canceled_by: 'parent' });
@@ -68,7 +68,7 @@ eachLeg('cancel: purge a run and retention', (leg, it) => {
     expect((await sweep(s)).purged).toEqual(['old.c', 'old']);
     await admitRun(s, O, 'gone');
     await age(s, O, 'gone', H);
-    expect(await sweep(s, { mode: 'delete' })).toMatchObject({ ended: [], purged: ['gone'] });
+    expect(await sweep(s, { mode: 'delete', keepUnfinished: false })).toMatchObject({ ended: [], purged: ['gone'] });
   }));
 
   it('a held run: the purge is refused before anything is deleted (the owner named), and retention leaves it out; THE GHOST SKIP names an unstamped run', () => withFreshStore(leg, async (s) => {
@@ -76,13 +76,14 @@ eachLeg('cancel: purge a run and retention', (leg, it) => {
     await setFlag(s, O, 'p.c2', 'held_by_owner', true);
     await expect(s.cancel.purgeRun({ orgId: O, runId: 'p' })).rejects.toBeInstanceOf(RunHeldByOwnerError);
     expect(await countRows(s, 'runs', { org_id: O })).toBe(5);
-    await ended(s, 'p.c2');
+    for (const id of ['p.c1.g', 'p.c1', 'p.c2', 'p']) await ended(s, id); // every run of the tree is due: only the hold keeps it
     await admitRun(s, O, 'ghost');
     await setFlag(s, O, 'ghost', 'owner_recorded', false);
     await ended(s, 'ghost');
     expect(await sweep(s)).toMatchObject({ purged: [], skippedHeld: 1, skippedGhosts: ['ghost'] });
+    expect(await countRows(s, 'runs', { org_id: O })).toBe(6);
     await setFlag(s, O, 'p.c2', 'held_by_owner', false);
-    expect((await s.cancel.purgeRun({ orgId: O, runId: 'p' })).deleted).toHaveLength(5);
+    expect((await s.cancel.purgeRun({ orgId: O, runId: 'p', allowUnfinished: true })).deleted).toHaveLength(5); // `p.t` is still running
   }));
 
   it('a fork\'s birth record past the horizon goes with its copied rows; one that ran inside the horizon stays (PL61b, PL62d, PL64e)', () => withFreshStore(leg, async (s) => {
@@ -117,11 +118,12 @@ eachLeg('cancel: purge a run and retention', (leg, it) => {
   // THE WINDOW'S ROW AT A REMOVAL: rows 3.1–3.3 (an operator's purge) and 4.1–4.3 (retention), today's column (1).
   for (const event of ['purge', 'sweep'] as const) {
     const n = event === 'purge' ? 3 : 4;
-    const remove = async (s: Store, runId: string, root = false) => {
-      if (event === 'purge') { await s.cancel.purgeRun({ orgId: O, runId }); return; }
-      if (root) { for (const id of ['p', 'p.c']) await age(s, O, id, H); await sweep(s, { mode: 'delete' }); return; }
-      await ended(s, runId);
-      expect((await sweep(s)).purged).toEqual([runId]);
+    /** `tree`: what the sweep takes with it, each past the horizon, children first. */
+    const remove = async (s: Store, runId: string, root = false, tree: readonly string[] = [runId]) => {
+      if (event === 'purge') { await s.cancel.purgeRun({ orgId: O, runId, allowUnfinished: true }); return; }
+      if (root) { for (const id of ['p', 'p.c']) await age(s, O, id, H); await sweep(s, { mode: 'delete', keepUnfinished: false }); return; }
+      for (const id of tree) await ended(s, id);
+      expect((await sweep(s)).purged).toEqual(tree);
     };
     it(`row ${n}.1: the request rooted at the removed run (SCOPE GONE): its ROW deleted, \`running\` included`, () => withFreshStore(leg, async (s) => {
       const e = await admitRun(s, O, 'p');
@@ -134,10 +136,12 @@ eachLeg('cancel: purge a run and retention', (leg, it) => {
     }));
     it(`row ${n}.2: a request rooted elsewhere: the ROW the removed sub-agent EXECUTED deleted, one it did not left`, () => withFreshStore(leg, async (s) => {
       const e = await admitRun(s, O, 'p');
-      const ec = await child(s, O, 'p.c', 'p', 'p');
+      // A sweep takes a tree by its top: here `m`, whose own parent has no row, so the request's root `p` is outside it.
+      if (event === 'sweep') await child(s, O, 'm', 'gone', 'p');
+      const ec = await child(s, O, 'p.c', event === 'sweep' ? 'm' : 'p', 'p');
       await windowed(s, 'p.c', ec, 'w2', xreq('p', hash(2)));
       await windowed(s, 'p', e, 'w3', xreq('p', hash(3)));
-      await remove(s, 'p.c');
+      await remove(s, 'p.c', false, ['p.c', 'm']);
       expect(await row(s, xreq('p', hash(2)))).toBeUndefined();
       expect(await row(s, xreq('p', hash(3)))).toMatchObject({ state: 'succeeded' });
     }));
@@ -146,7 +150,7 @@ eachLeg('cancel: purge a run and retention', (leg, it) => {
       const ec = await child(s, O, 'p.c', 'p', 'p');
       await windowed(s, 'p.c', ec, 'w4', xthr('th-1', hash(4)));
       await windowed(s, 'p.c', ec, 'w5', xrun(hash(5)));
-      await remove(s, 'p.c');
+      await remove(s, 'p.c', false, ['p.c', 'p']);
       expect(await row(s, xthr('th-1', hash(4)))).toMatchObject({ state: 'succeeded' });
       expect(await row(s, xrun(hash(5)))).toMatchObject({ state: 'succeeded' });
     }));
@@ -169,12 +173,12 @@ eachLeg('cancel: purge a run and retention', (leg, it) => {
   }
   it('KNOWN LIMIT K1 (today\'s behaviour, not a promise): the removal of a run that executed an earlier attempt deletes THE ROW under another run\'s live body', () => withFreshStore(leg, async (s) => {
     const k = await takeover(s, false);
-    await s.cancel.purgeRun({ orgId: O, runId: 'p.c1' });
+    await s.cancel.purgeRun({ orgId: O, runId: 'p.c1', allowUnfinished: true });
     expect(await row(s, k)).toBeUndefined();
   }));
   it('KNOWN LIMIT K2 (today\'s behaviour, not a promise): the removal of a run whose attempt failed deletes the success another run wrote since', () => withFreshStore(leg, async (s) => {
     const k = await takeover(s, true);
-    await s.cancel.purgeRun({ orgId: O, runId: 'p.c1' });
+    await s.cancel.purgeRun({ orgId: O, runId: 'p.c1', allowUnfinished: true });
     expect(await row(s, k)).toBeUndefined();
   }));
 });

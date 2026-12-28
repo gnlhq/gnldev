@@ -16,7 +16,7 @@
 // transport-internal), and anything else becomes `raw {type}`: type only, payload withheld, so an
 // unknown part can neither vanish nor leak an internal payload.
 import { limitBreachFromSteps, blockedFromSteps, surfacedInterrupts } from './run.js';
-import { BLOCKED_ERROR_CODES, endAnswerOf, withRunHandle } from './errors.js';
+import { blockedCodeOf, endAnswerOf, errorTextOf, withRunHandle } from './errors.js';
 import type { Interrupt } from './guard.js';
 
 export interface AgentStreamEvent { event: string; data: unknown }
@@ -35,7 +35,7 @@ export function interruptsFromSteps(steps: any[]): Interrupt[] {
   return out;
 }
 
-const errText = (e: any) => String(e?.message ?? e);
+const errText = errorTextOf;
 
 /**
  * WHICH EVENTS REACH THE CLIENT — the one owner of that rule. The model's reasoning is its inner
@@ -84,9 +84,12 @@ async function errorEvent(error: unknown, runId: string, result: any): Promise<A
 
 export async function* agentStreamEvents(result: any, runId: string, codes: AgentStreamCodes): AsyncGenerator<AgentStreamEvent> {
   const feed = clientFeedOf(result);
+  // THE ERROR IS THE LAST THING TOLD of a run that failed or was canceled: no step end, no interrupt, no `done` and no second
+  // error after it (its promises reject with it, and so may the stream itself). The stream is still read to its end.
+  let told = false;
   try {
     for await (const part of result.fullStream) {
-      if (!reachesClient(part.type, feed)) continue;
+      if (told || !reachesClient(part.type, feed)) continue;
       switch (part.type) {
         case 'text-delta': { const text = part.text ?? part.delta ?? ''; if (text) yield { event: 'text-delta', data: { text } }; break; }
         case 'tool-call': yield { event: 'tool-call', data: { toolCallId: part.toolCallId, toolName: part.toolName, input: part.input } }; break;
@@ -108,10 +111,8 @@ export async function* agentStreamEvents(result: any, runId: string, codes: Agen
         case 'finish-step': yield { event: 'step-finish', data: { finishReason: part.finishReason, usage: part.usage } }; break;
         case 'tool-error': yield { event: 'tool-error', data: { toolCallId: part.toolCallId, toolName: part.toolName, error: errText(part.error) } }; break;
         case 'error':
+          told = true;
           yield await errorEvent(part.error, runId, result);
-          // A canceled run's `error` is its ending (followed-run.ts): what its steps still ask is no question any
-          // more, and the run is not `done` — an answer sent after the cancel was told `interrupt` + `done` after it.
-          if (part.error?.code === 'run_canceled') return;
           break;
         // The run's reader is told what it waits for (a takeover): the run's own `status` vocabulary, on the wire (followed-run.ts).
         case 'gnl-status': yield { event: 'status', data: { state: part.state } }; break;
@@ -120,6 +121,7 @@ export async function* agentStreamEvents(result: any, runId: string, codes: Agen
         default: yield { event: 'raw', data: { type: part.type } }; // never silent, never the payload
       }
     }
+    if (told) return;
     const steps = await result.steps;
     const breach = limitBreachFromSteps(steps);
     if (breach) {
@@ -128,7 +130,7 @@ export async function* agentStreamEvents(result: any, runId: string, codes: Agen
     }
     const blocked = blockedFromSteps(steps);
     if (blocked) {
-      yield { event: 'error', data: { error: blocked.message, code: BLOCKED_ERROR_CODES[blocked.code] ?? 'run_busy', detail: blocked.detail } };
+      yield { event: 'error', data: { error: blocked.message, code: blockedCodeOf(blocked.code), detail: blocked.detail } };
       return;
     }
     const interrupts = interruptsFromSteps(steps);
@@ -137,6 +139,7 @@ export async function* agentStreamEvents(result: any, runId: string, codes: Agen
     const usage = await Promise.resolve(result.usage).catch(() => undefined);
     yield { event: 'done', data: { runId, finishReason, usage } };
   } catch (e) {
+    if (told) return;
     yield await errorEvent(e, runId, result);
   }
 }

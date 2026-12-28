@@ -3,6 +3,8 @@
   "description": "Her zamanlanmış trigger'ın canlı durumu — sonraki çalışma zamanı, misfire politikası ve deneme sayısı, otomatik yenilenir.",
   "statSchedules": "Zamanlama",
   "statActive": "Aktif",
+  "statPaused": "Duraklatılan",
+  "notWhilePaused": "duraklatılmışken çalışmaz",
   "statNextRun": "Sonraki",
   "statFailures": "Hata",
   "unitDay": "g",

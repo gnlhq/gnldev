@@ -106,7 +106,7 @@ eachLeg('endings: a person\'s decisions in an ended run', (leg, it) => {
     expect(await rowOf(s, 'runs', { org_id: O, run_id: 'p-run' }, { suspended_count: 'int' })).toEqual({ suspended_count: 0 });
   }));
 
-  it('the answer\'s lock order: `runs`, the call\'s `tool_calls`, its `questions`, `request_totals`, `request_slots`, the counts, the feed last; a windowed call and a person\'s port are refused', () => withFreshStore(leg, async (s) => {
+  it('the answer\'s lock order: `runs`, the call\'s `tool_calls`, its `questions`, `request_totals`, `request_slots`, the feed last (the run ended, so no count row moves); a windowed call and a person\'s port are refused', () => withFreshStore(leg, async (s) => {
     const { e, c } = await suspendedOnOutcome(s, O);
     await s.steps.failRun({ orgId: O, runId: 'r1', attemptEpoch: e, error: { error: 'x' } });
     await ageClaim(s, O, c.callId, 3_600_000);
@@ -114,7 +114,7 @@ eachLeg('endings: a person\'s decisions in an ended run', (leg, it) => {
     try { await s.endings.answerEndedOutcome({ orgId: O, runId: 'r1', callId: c.callId, verdict: ran() }); } finally { obs.stop(); }
     const t = obs.transactions.find((x) => x.label === 'endings.answerEndedOutcome' && x.outcome === 'committed')!;
     expect(t.locks.map((l: LockEntry) => `${l.table}:${l.mode === 'shared' ? 'S' : 'X'}`)).toEqual([
-      'runs:X', 'tool_calls:X', 'questions:X', 'questions:X', 'request_totals:X', 'request_slots:X', 'org_run_counts:X', 'org_run_counts:X', 'run_changes:X',
+      'runs:X', 'tool_calls:X', 'questions:X', 'questions:X', 'request_totals:X', 'request_slots:X', 'run_changes:X',
     ]);
     const { personView, orgView } = await import('../../../src/store/views.js');
     await expect(s.endings.answerEndedOutcome({ via: personView(orgView(s, O), 'ann'), runId: 'r1', callId: c.callId, verdict: ran() })).rejects.toThrow();

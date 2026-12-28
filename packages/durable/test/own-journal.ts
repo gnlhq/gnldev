@@ -11,6 +11,9 @@ import { toJournal, withRootScope } from '../src/index.js';
 import type { Journal, JournalReader } from '../src/journal.js';
 import { scopeOf } from '../src/store-scope.js';
 import { birthOnWriteView } from '../src/store/views.js';
+import { lazyStore, linkBundled, openedStore } from '../src/bundled-store.js';
+import { StoreRunJournal } from '../src/store-handles.js';
+import { portOfGiven } from '../src/store/link.js';
 
 type Fn = (...args: any[]) => any;
 export type OwnJournal = Journal & JournalReader & Record<string, unknown>;
@@ -36,26 +39,22 @@ export function ownJournal(source: object, over: (real: Record<string, Fn>) => R
 }
 
 /**
- * ANOTHER PROCESS's journal on the same store, in this test process: what a hand-made Proxy over the store's
- * journal was, for the tests that model a second worker (cut off, frozen, dying) beside this one.
+ * ANOTHER PROCESS's journal on the same store, in this test process, for the tests that model a second worker
+ * (cut off, frozen, dying) beside this one.
  *
- * This process's claims are known by the store object they were written through (process-liveness.ts
- * `storeOf`: a held attempt is read live by every reader of THAT store here, liveness.ts `holdHere`). A Proxy
- * was another object, so its attempts were another process's; `toJournal(source)` is not (its source is the
- * same store object), so a worker built on it would be read as this process. The root scope's view
- * (`withRootScope`, store-made, the same port) is a store object of its own, so a journal over it is read as
- * another process: with no liveness of its own (`processLiveness` removed), its claims are judged by their age,
- * as the Proxy's were. It hides only organizations' rows; these tests' runs are the root's.
- *
- * ASSUMPTION (PL135 review finding 13; kararlar-ek.md test-infra note): `withRootScope(source)` resolves to a store
- * identity of its own (a different object for `storeOf`), so this process's liveness does not vouch for the claims
- * written through it. If the root-scope view ever resolved to the SAME store object, its claims would read as this
- * process's (held, alive) and the tests built on it would stop modelling another process. LIMIT: only the Journal
- * members `over` replaces are cut off, frozen or made to die; the store's own operations the engine reaches through
- * the port (admission, holds, the store's rows) still pass for the "dead" or "cut off" process.
+ * One database is one store now: every handle of an opened store (`withRootScope(source)`, `toJournal(...)`) is
+ * the SAME store object for `storeOf`, so this process's liveness vouches for the claims written through any of
+ * them. A second process is modelled by a second lazy store over the same opened store, with a journal linked to
+ * it: its store object is its own (so its claims are not this process's), its rows are the same rows. No product
+ * hook is used. With no liveness of its own (`processLiveness` removed), its claims are judged by their age.
+ * LIMIT: only the Journal members `over` replaces are cut off, frozen or made to die; the store's own operations
+ * the engine reaches through the port still pass for the "dead" or "cut off" process.
  */
 export function anotherProcess(source: object, over: (real: Record<string, Fn>) => Record<string, unknown> = () => ({})): OwnJournal {
-  return ownJournal(withRootScope(source as never), (real) => ({ ...over(real), processLiveness: undefined }));
+  const { store } = portOfGiven(source, 'another process');
+  const handle = new StoreRunJournal();
+  linkBundled(handle, lazyStore(store.kind, () => openedStore(store), false), false, { kind: 'journal' });
+  return ownJournal(withRootScope(handle as never), (real) => ({ ...over(real), processLiveness: undefined }));
 }
 
 /**

@@ -37,6 +37,7 @@
   "tokensCompare": "Tokens: recorded {{recorded}} → candidate {{candidate}}",
   "ratio": "{{pct}} of the recorded cost",
   "errorsTitle": "Could not be replayed",
+  "notReplayed": "+{{n}} with no result",
   "run": "Run",
   "divergedAt": "diverged at call {{at}} ({{tool}})",
   "same": "same calls",

@@ -15,6 +15,8 @@ import { decodeLogCursor, encodeLogCursor, planAppendMany, reportMany, VECTOR_AL
 import { writeOrg } from './store/restriction.js';
 import { VectorDimensionMismatch, VectorLabelConflictError } from './store/memory/errors.js';
 import { STAFF, user } from './contract/identity.js';
+import type { Journal } from './journal.js';
+import { beginRunIn, type BeginRunCtx, type RunBirth, type RunLease } from './run-identity.js';
 import { deserialize, serialize } from './serialize.js';
 import { madeKindOf, portOfGiven } from './store/link.js';
 import { memoryScopeOf, scopeOf, type StoreScope } from './store-scope.js';
@@ -477,8 +479,10 @@ export async function workHeldReady(work: object, set: string): Promise<Array<{ 
  * `countRuns`, `countRunsByStatus`, `listRunsChangedSince`; A14's read operations), the developer's counters
  * (`incrBy`, `getCounters`) and the store's clock (`now`) — over the store, in the handle's organization. Its key
  * methods (`get`, `put`, `putIfAbsent`, `listKeys`, `putIfMatch`, `deletePrefix`, `applyBatch`) are gone (K34).
+ * `beginRun` is the entry a package without this one starts a run through (`RunBirth`): on EVERY store, so a workflow
+ * handed `storage.runs` enters its run as one handed `toJournal(storage)` does: a failed run started again reads `running`.
  */
-export class StoreRunJournal {
+export class StoreRunJournal implements RunBirth {
   readRun(runId: string) { return withStoreEntries(this, runId, []); }
   readRunStats(runId: string) { return withStoreStats(this, runId, { entries: 0, bytes: 0 }); }
   listRuns(q?: ListQuery & Record<string, unknown>) { return runPageWithStore(this, q as never); }
@@ -488,6 +492,7 @@ export class StoreRunJournal {
   incrBy(key: string, fields: Record<string, number>) { return storeIncrBy(this, key, fields); }
   getCounters(key: string) { return storeGetCounters(this, key); }
   async now(): Promise<number> { return (await storeClockOf(this)) ?? Date.now(); }
+  beginRun(runId: string, ctx?: BeginRunCtx): Promise<RunLease> { return beginRunIn(this as unknown as Journal, runId, ctx); }
 }
 
 /**

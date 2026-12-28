@@ -9,16 +9,18 @@
 import type { KeyRing } from '../keys.js';
 import { tablesOf } from '../scheduler/installed.js';
 import type { Row, SqlDialect, SqlEngine } from '../sql-dialect/dialect.js';
+import { whileRunIs } from '../sql-helpers.js';
 import { moneyToNano, payloadOf, type Money } from '../values.js';
 import { displayMillis as displayOf, type ExactTime } from '../time.js';
-import { awaitsKeyOf, byteOrder, OPEN_STATUSES, STATUSES, type RunRow } from './rules.js';
+import { awaitsKeyOf, byClaim, byteOrder, doubtfulStep, OPEN_STATUSES, OUTCOME_WAIT, prefixUpper, STATUSES, type RunRow } from './rules.js';
+import { stepInDoubt } from '../tool-calls/doubt.js';
 import type { IdRange, InboxRow, PendingRow, ExecRow, ReadsImpl, ReadView, RunAfter, RunFilter } from './ops.js';
 import { sqlRecordReads } from './records-sql.js';
 import type { ConsumerView, InboxItem, ReadRunStatus } from './types.js';
 
 /** The SELECT list of a run's summary (`r` the run, `dt` its details joined by key). */
 function runCols(d: SqlDialect): string {
-  return `r.org_id, r.run_id, r.status, r.model_steps, r.tool_calls, r.thread_id, r.${d.id('kind')} AS ${d.id('kind')}, r.entity_name, r.subject_id, r.parent_run_id, r.family_root_id, dt.work_key, `
+  return `r.org_id, r.run_id, r.status, r.model_steps, r.tool_calls, r.thread_id, r.${d.id('kind')} AS ${d.id('kind')}, r.entity_name, r.subject_id, r.parent_run_id, r.family_root_id, r.suspended_count, r.waiting_children, dt.work_key, `
     + `${d.exactTimeRead('r.created_at')} AS created_at`;
 }
 
@@ -26,7 +28,7 @@ function runOf(d: SqlDialect, x: Row): RunRow {
   return {
     orgId: d.readText(x.org_id) ?? '', runId: d.readText(x.run_id)!, status: d.readText(x.status) as ReadRunStatus, modelSteps: d.readInt(x.model_steps)!, toolCalls: d.readInt(x.tool_calls)!,
     threadId: d.readText(x.thread_id), kind: d.readText(x.kind), entityName: d.readText(x.entity_name), subjectId: d.readText(x.subject_id),
-    parentRunId: d.readText(x.parent_run_id), familyRootId: d.readText(x.family_root_id), workKey: d.readText(x.work_key), createdAt: d.readTime(x.created_at)!,
+    parentRunId: d.readText(x.parent_run_id), familyRootId: d.readText(x.family_root_id), workKey: d.readText(x.work_key), waitingChildren: d.readInt(x.waiting_children) ?? 0, ownWaits: (d.readInt(x.suspended_count) ?? 0) - (d.readInt(x.waiting_children) ?? 0), createdAt: d.readTime(x.created_at)!,
   };
 }
 
@@ -265,6 +267,31 @@ export function sqlReads(engine: SqlEngine, _keys: KeyRing): ReadsImpl {
       );
       return r.rows.map((x) => ({ run: runOf(d, x), inputAt: d.readTime(x.input_at), endedAt: d.readTime(x.ended_at), costUsd: d.readMoney(x.cost_usd)!, totalTokens: d.readInt(x.total_tokens)! }));
     },
+    async stepsInDoubt(orgId, runId) {
+      const params = runId === undefined ? [orgId] : [orgId, runId];
+      const read = async (runs: string) => (await engine.query(
+        `SELECT r.run_id, r.status, r.entity_name, r.parent_run_id, s.step_key, s.state, s.attempts, s.claim_ttl_ms, ${d.exactTimeRead('s.claim_started_at')} AS claimed_at, ${d.exactTimeRead(d.storeNow)} AS now_at `
+        + `FROM ${t('runs')} r JOIN ${t('steps')} s ON s.org_id = r.org_id AND s.owner_kind = 'run' AND s.owner_id = r.run_id `
+        + `WHERE r.org_id = $1${runId === undefined ? '' : ' AND r.run_id = $2'} AND r.${d.id('kind')} = 'workflow' AND ${runs} AND ${stepInDoubt(d)}`, params)).rows;
+      // The open runs' index, then the runs an older version left with no outcome, which read `completed` (doubt.ts: every run that did not complete).
+      const rows = [...await read(`r.status <> 'completed'`), ...await read(`r.status = 'completed' AND r.outcome IS NULL AND r.ended_at IS NULL AND r.admitted_at IS NOT NULL`)];
+      const asked = new Map<string, unknown>();
+      const ids = [...new Set(rows.map((x) => d.readText(x.run_id)!))];
+      for (let n = 0; n < ids.length; n += 500) {
+        const some = ids.slice(n, n + 500);
+        for (const x of (await engine.query(`SELECT run_id, wait_key, ${d.jsonRead('reason')} FROM ${t('run_waits')} WHERE org_id = $1 AND run_id IN (${some.map((_, k) => `$${k + 2}`).join(', ')}) AND state = 'waiting'`, [orgId, ...some])).rows) {
+          asked.set(JSON.stringify([d.readText(x.run_id), d.readText(x.wait_key)]), payloadOrNull(d.readText(x.reason)));
+        }
+      }
+      return rows.map((x) => doubtfulStep({
+        runId: d.readText(x.run_id)!, status: d.readText(x.status) as ReadRunStatus, workflow: d.readText(x.entity_name), parentRunId: d.readText(x.parent_run_id), stepKey: d.readText(x.step_key)!, state: d.readText(x.state) as 'running' | 'failed',
+        attempts: d.readInt(x.attempts)!, claimTtlMs: d.readInt(x.claim_ttl_ms), claimedAt: displayOf(d.readTime(x.claimed_at)!), nowMs: displayOf(d.readTime(x.now_at)!),
+      }, asked)).sort(byClaim);
+    },
+    async outcomeWaits(orgId, runId) {
+      const r = await engine.query(`SELECT COUNT(*) AS n FROM ${t('run_waits')} WHERE org_id = $1 AND run_id = $2 AND state = 'waiting' AND wait_key >= $3 AND wait_key < $4`, [orgId, runId, OUTCOME_WAIT, prefixUpper(OUTCOME_WAIT)!]);
+      return d.readInt(r.rows[0]!.n) ?? 0;
+    },
     async pending(orgId) {
       const now = d.readTime((await engine.query(`SELECT ${d.exactTimeRead(d.storeNow)} AS t`)).rows[0]!.t)!;
       const params: unknown[] = [];
@@ -345,7 +372,7 @@ export function sqlReads(engine: SqlEngine, _keys: KeyRing): ReadsImpl {
     },
     async runEvents(orgId, runId, after, take, desc, before) {
       const r = await engine.query(
-        `SELECT v, seq, ${d.jsonRead('payload')}, ${d.exactTimeRead('created_at')} AS created_at FROM ${t('run_events')} WHERE org_id = $1 AND run_id = $2 AND seq > $3 `
+        `SELECT v, seq, ${d.jsonRead('payload')}, ${d.exactTimeRead('created_at')} AS created_at FROM ${t('run_events')} WHERE org_id = $1 AND run_id = $2 AND seq > $3${whileRunIs(d)} `
         + `${before !== undefined ? 'AND seq < $4 ' : ''}ORDER BY seq ${desc ? 'DESC' : 'ASC'} LIMIT ${Math.trunc(take)}`,
         before !== undefined ? [orgId, runId, d.bindInt(after), d.bindInt(before)] : [orgId, runId, d.bindInt(after)],
       );

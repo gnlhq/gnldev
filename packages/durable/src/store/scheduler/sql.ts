@@ -19,7 +19,7 @@ import { STORE_NOW, displayMillis, type ExactTime } from '../time.js';
 import { DONE_FLOOR_KEY, fireRunId, highestFire } from './rules.js';
 import { onceLocked, tablesOf } from './installed.js';
 import type { CommitSet, HeldRow, HoldValues, SchedulerEngine, SchedulerTx } from './paths.js';
-import type { SchedulerImpl } from './ops.js';
+import type { SchedulerImpl, SweptRows } from './ops.js';
 import type { BornNext, TriggerDefinition, TriggerKind, TriggerOwnerKind, TriggerRef, TriggerRow, TriggerSeen, TriggerStatus, MisfirePolicy } from './types.js';
 import { payloadOf, payloadText } from '../values.js';
 
@@ -383,8 +383,13 @@ export function sqlScheduler(engine: SqlEngine, keys: KeyRing): SchedulerImpl {
   };
   return {
     engine: schedulerEngine,
-    async sweep(orgId, status, horizonMs, onlyAt, batch) {
-      const cond = `org_id = $1 AND ${st} = $2 AND finished_at IS NOT NULL AND finished_at <= ${d.plusMs(d.storeNow, String(-Math.trunc(horizonMs)))} AND fire_token IS NULL${onlyAt ? ` AND ${d.id('kind')} = 'at'` : ''}`;
+    async sweep(orgId, status, horizonMs, which, batch) {
+      const SWEPT: Readonly<Record<SweptRows, string>> = {
+        all: '', 'one-shots': ` AND ${d.id('kind')} = 'at'`,
+        'attempts-spent': ` AND (${d.id('kind')} <> 'at' OR attempts >= max_attempts)`,
+        'one-shots-unspent': ` AND ${d.id('kind')} = 'at' AND attempts < max_attempts`,
+      };
+      const cond = `org_id = $1 AND ${st} = $2 AND finished_at IS NOT NULL AND finished_at <= ${d.plusMs(d.storeNow, String(-Math.trunc(horizonMs)))} AND fire_token IS NULL${SWEPT[which]}`;
       let n = 0;
       for (;;) {
         const k = await engine.transaction(async (q) => {
@@ -401,6 +406,10 @@ export function sqlScheduler(engine: SqlEngine, keys: KeyRing): SchedulerImpl {
         n += k.k;
         if (k.page < batch) return n;
       }
+    },
+    async readFloor() {
+      const r = await engine.query(`SELECT value_number FROM ${t('store_facts')} WHERE fact_key = $1`, [DONE_FLOOR_KEY]);
+      return r.rows[0] ? d.readInt(r.rows[0].value_number) ?? undefined : undefined;
     },
     async lowerFloor(h) {
       await engine.transaction(async (q) => {

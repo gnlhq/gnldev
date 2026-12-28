@@ -16,6 +16,11 @@ Most callers never chose that id. If you sent a `workKey`, the engine derived th
 (`run1_<digest>`), so "the same id" means **the same work, named the same way, inside the same
 scope** — a second call for a job that is already running.
 
+**A `streamDurable` call with no lock can end with it too.** Two calls may then work on one run at the same
+time. Each model step of a run is answered once, so the stream whose step the other call answered first is
+stopped: its text is not the run's answer. The run goes on in the other call, which records how it ends. If that
+call failed meanwhile, this one, the last to leave, records the run `failed`. Send the same `runId` again to read the recorded answer.
+
 ## Why
 
 The run lock exists so that one `runId` means one execution. Without it, two workers that picked up
@@ -24,6 +29,13 @@ same journal keys — and the tool records would be decided by whichever finishe
 
 So this is usually not a failure. It is the protection reporting that it declined a duplicate, which
 is what it was asked to do. Nothing ran twice, and no partial work was left behind.
+
+**A workflow run is executed by one call at a time, in every profile.** The call is named on the run's own row while it works, so a
+second one is refused from the engine, the registry, the server and the scheduler alike, across processes too. The refusal writes
+nothing, and never turns the run that works into a failed one. If the second call brought an answer to a wait
+(`resume: { approve: true }`), the answer is kept: `error.answersKept` names it, and the call at work goes on with it. Send it once.
+A call can also end with it after it worked: its process was cut off from the store for so long that another call took the run over.
+It wrote nothing over that call's work, and the finished steps of both are kept.
 
 The lock's identity is the `runId` itself. Two genuinely different jobs that happen to share one id
 are, as far as this gate can tell, one job — and when the id came from a `workKey`, "sharing one id"
@@ -49,5 +61,7 @@ stampede: every retry arrives while the first run is still holding the lock, and
 the number of retriers rather than shrinking.
 
 **If nobody is actually running it** — the holder crashed — the lock is released by its TTL
-(`lock.ttlMs`, renewed on a heartbeat while the run lives). Wait out the TTL rather than deleting
+(`lock.ttlMs`, renewed on a heartbeat while the run lives). A workflow run's call is let go as soon as the store knows its
+process is gone. If the store cannot know it (no liveness), the message says so: check that no process works on the run, then call
+`releaseWorkflowRun(journal, runId)` from `@gnldev/workflow`. Wait out the TTL rather than deleting
 the key: a lock deleted while its owner is alive is no lock at all.

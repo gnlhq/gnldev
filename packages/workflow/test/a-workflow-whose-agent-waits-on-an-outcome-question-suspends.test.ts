@@ -52,6 +52,7 @@ import { fileURLToPath } from 'node:url';
 import { getWorkflowRunStatus } from '../src/index.js';
 import { declareInDoubtDone, declareInDoubtNotDone, pendingWork, storeLiveness, livenessFor } from '../../durable/dist/index.js';
 import { PostgresStorage } from '../../durable/dist/postgres-storage.js';
+import { scopeOf } from '../../durable/dist/store-scope.js';
 import { spawnFixtureEnv } from '../../durable/test/fixtures/watchdog.js';
 import { createDatabaseSync, dropDatabaseSync, helperPool } from '../../../test/support/pg-admin.js';
 import { CREATE_EFFECTS, EFFECTS_TABLE, WORKFLOW_RUN_ID } from './fixtures/outcome-unknown-workflow-app.js';
@@ -139,6 +140,16 @@ async function declare(d: Db, call: NonNullable<ReturnType<typeof payInDoubt>>, 
   } finally { await storage.close?.().catch(() => {}); }
 }
 
+/** What the store holds as the payload delivered under `waitKey` (a key of `resume`) of the workflow run (undefined: none). */
+async function storedAnswer(d: Db, waitKey: string): Promise<{ payload: unknown } | undefined> {
+  const storage = new PostgresStorage({ connectionString: d.url });
+  (storage as any).pool?.on?.('error', () => {});
+  try {
+    const s = await scopeOf(storage.runs as any, 'the test');
+    return await s.store.workflow.readResumePayload({ ...s.at, runId: WORKFLOW_RUN_ID, waitKey });
+  } finally { await storage.close?.().catch(() => {}); }
+}
+
 async function until(d: Db, ok: (l: Look) => boolean, ms: number): Promise<Look> {
   const end = Date.now() + ms;
   let l = await look(d);
@@ -163,7 +174,11 @@ describe.skipIf(!PG_BASE)('control: a workflow whose agent step waits on an ordi
     // The approval is stored without running anything (maxSteps: 0 delivers the resume payload and stops).
     const approvals = { [t.result.reason.interrupts[0].toolCallId]: true };
     const delivered = await callWorkflow(d, { crash: 'none', confirm: true, suspendOnInterrupts: true, maxSteps: 0, resume: { approvals } });
-    expect(delivered.result?.status, JSON.stringify(delivered.result)).toBe('paused');
+    // The run waits at a later step than the ones maxSteps lets run, so the call answers `suspended`, not `paused` (runResumable's JSDoc):
+    // the status does not show the delivery, so the store is asked for it.
+    expect(delivered.result?.status, JSON.stringify(delivered.result)).toBe('suspended');
+    // `runResumable` stores one row per key of `resume`: the key is 'approvals', its payload the whole map.
+    expect(await storedAnswer(d, 'approvals'), 'the approval is stored by that call').toEqual({ payload: approvals });
     await sleep(5_000); // several waker ticks with the approval in the journal
     expect(await effects(d), 'measured: the waker does not continue an approved workflow (class ii): the caller\'s call does').toBe(0);
     expect((await look(d)).wf?.status).toBe('suspended');

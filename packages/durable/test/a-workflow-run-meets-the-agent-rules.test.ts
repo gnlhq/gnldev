@@ -102,7 +102,7 @@ describe.each(BACKENDS)('a workflow run meets the agent rules — %s', (_label, 
     const running = wf.runResumable({}, { runId: 'live', journal: j, identity: ayse('live') }, { workflowName: 'w' }).then((r) => r.status, (e) => e?.name);
     for (let i = 0; i < 100 && !(await footprint(j, 'live')).length; i++) await sleep(5);
     expect((await footprint(j, 'live')).length, 'the run has rows before the delete').toBeGreaterThan(0);
-    await purgeRun(j, 'live');
+    await purgeRun(j, 'live', undefined, { allowUnfinished: true });
     expect(await storeRunErased(j, 'live')).toBe(true);
     release();
     expect(await running).toBe('RunErasedError');

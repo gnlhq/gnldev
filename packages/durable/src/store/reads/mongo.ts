@@ -6,9 +6,10 @@
 import type { KeyRing } from '../keys.js';
 import { tablesOf } from '../scheduler/installed.js';
 import { mongoBytes, mongoLong, mongoTime, readMongoBytes, readMongoMoney, readMongoTime, readMongoWhole, type MongoEngine } from '../mongo-engine.js';
-import { moneyToNano, nanoToMoney, payloadOf } from '../values.js';
+import { moneyToNano, nanoToMoney, payloadOf, payloadOrAbsent } from '../values.js';
 import type { ExactTime } from '../time.js';
-import { awaitsKeyOf, STATUSES, type RunRow } from './rules.js';
+import { awaitsKeyOf, byClaim, doubtfulStep, OUTCOME_WAIT, prefixUpper, STATUSES, type DoubtfulStep, type RunRow } from './rules.js';
+import { doubtStepFilter } from '../tool-calls/doubt.js';
 import { inboxItem } from './sql.js';
 import { mongoRecordReads } from './records-mongo.js';
 import type { IdRange, InboxRow, PendingRow, ExecRow, ReadsImpl, ReadView, RunAfter, RunFilter } from './ops.js';
@@ -22,7 +23,7 @@ function runOf(x: Doc, workKey: string | null): RunRow {
   return {
     orgId: String(x.org_id ?? ''), runId: String(x.run_id), status: x.status as ReadRunStatus, modelSteps: readMongoWhole(x.model_steps) ?? 0, toolCalls: readMongoWhole(x.tool_calls) ?? 0,
     threadId: str(x.thread_id), kind: str(x.kind), entityName: str(x.entity_name), subjectId: str(x.subject_id), parentRunId: str(x.parent_run_id), familyRootId: str(x.family_root_id),
-    workKey, createdAt: readMongoTime(x.created_at)!,
+    workKey, waitingChildren: readMongoWhole(x.waiting_children) ?? 0, ownWaits: (readMongoWhole(x.suspended_count) ?? 0) - (readMongoWhole(x.waiting_children) ?? 0), createdAt: readMongoTime(x.created_at)!,
   };
 }
 
@@ -202,6 +203,32 @@ export function mongoReads(engine: MongoEngine, _keys: KeyRing): ReadsImpl {
         return { run: runOf(x, str(dt?.work_key)), inputAt: readMongoTime(dt?.input_at), endedAt: readMongoTime(x.ended_at), costUsd: readMongoMoney(x.cost_usd)!, totalTokens: readMongoWhole(x.total_tokens)! };
       });
     },
+    async stepsInDoubt(orgId, runId) {
+      const of: Doc[] = [{ org_id: orgId }, ...(runId === undefined ? [] : [{ run_id: runId }]), { kind: 'workflow' }];
+      const projection = { run_id: 1, status: 1, entity_name: 1, parent_run_id: 1 };
+      const runs = new Map<string, Doc>();
+      // As sql.ts: every workflow run that did not complete, those an older version left with no outcome too.
+      for (const more of [[{ status: { $ne: 'completed' } }], [{ status: 'completed' }, { outcome: null }, { ended_at: null }, { admitted_at: { $ne: null } }]] as Doc[][]) {
+        for (const x of await c('runs').find(and([...of, ...more]), { projection }).toArray()) runs.set(String(x.run_id), x);
+      }
+      const out: DoubtfulStep[] = [];
+      const ids = [...runs.keys()];
+      for (let n = 0; n < ids.length; n += 500) {
+        const steps: Doc[] = await c('steps').aggregate([{ $match: doubtStepFilter(orgId, ids.slice(n, n + 500)) }, { $project: { owner_id: 1, step_key: 1, state: 1, attempts: 1, claim_ttl_ms: 1, claim_started_at: 1, now_at: '$$NOW' } }]).toArray();
+        if (!steps.length) continue;
+        const asked = new Map<string, unknown>();
+        for (const x of await c('run_waits').find(and([{ org_id: orgId }, { run_id: { $in: [...new Set(steps.map((s) => s.owner_id))] } }, { state: 'waiting' }]), { projection: { run_id: 1, wait_key: 1, reason: 1 } }).toArray()) asked.set(JSON.stringify([x.run_id, x.wait_key]), payloadOrAbsent(x.reason) ?? null);
+        for (const s of steps) {
+          const r = runs.get(String(s.owner_id))!;
+          out.push(doubtfulStep({
+            runId: String(s.owner_id), status: r.status as ReadRunStatus, workflow: str(r.entity_name), parentRunId: str(r.parent_run_id), stepKey: String(s.step_key), state: s.state as 'running' | 'failed',
+            attempts: readMongoWhole(s.attempts) ?? 0, claimTtlMs: readMongoWhole(s.claim_ttl_ms), claimedAt: (s.claim_started_at as Date).getTime(), nowMs: (s.now_at as Date).getTime(),
+          }, asked));
+        }
+      }
+      return out.sort(byClaim);
+    },
+    outcomeWaits: (orgId, runId) => c('run_waits').countDocuments(and([{ org_id: orgId }, { run_id: runId }, { state: 'waiting' }, { wait_key: { $gte: OUTCOME_WAIT, $lt: prefixUpper(OUTCOME_WAIT)! } }])) as Promise<number>,
     async pending(orgId) {
       const t = await now();
       const w: Doc[] = [{ exec_status: { $in: ['running', 'ending', 'parked'] } }];
@@ -271,6 +298,7 @@ export function mongoReads(engine: MongoEngine, _keys: KeyRing): ReadsImpl {
       return out;
     },
     async runEvents(orgId, runId, after, take, desc, before) {
+      if (!(await c('runs').findOne({ org_id: orgId, run_id: runId }, { projection: { _id: 1 } }))) return []; // sql-helpers.ts `whileRunIs`
       const seq = before !== undefined ? { $gt: mongoLong('seq', after), $lt: mongoLong('seq', before) } : { $gt: mongoLong('seq', after) };
       const docs = await c('run_events').find(and([{ org_id: orgId }, { run_id: runId }, { seq }])).sort({ seq: desc ? -1 : 1 }).limit(take).toArray();
       return docs.map((x: Doc) => ({ v: readMongoWhole(x.v)!, seq: readMongoWhole(x.seq)!, payload: payloadOf(x.payload), at: readMongoTime(x.created_at)! }));

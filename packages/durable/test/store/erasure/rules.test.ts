@@ -67,7 +67,7 @@ eachLeg('erasure: erase a person, purge an organization', (leg, it) => {
     await s.close();
   }, 60_000);
 
-  it('Q8: a staff job on her run is ended `failed` (run_erased) by the run batch; her own job is deleted', async () => {
+  it('Q8: a staff job on her run is ended `cancelled` (run_erased) by the run batch; her own job is deleted', async () => {
     const t = await leg.fresh();
     const { store: s } = await openErasure(t);
     await runOf(s, O, `${ANN}-r`, ANN, `${ANN}-t`);
@@ -75,7 +75,7 @@ eachLeg('erasure: erase a person, purge an organization', (leg, it) => {
     await s.erasure.eraseSubject({ orgId: O, subjectId: ANN });
     // Read through the dialect: MySQL/MariaDB hold these text columns as bytes (a raw driver row has Buffers).
     const status = await rowOf(s, 'jobs', { org_id: O, job_id: 'staff-job' }, { status: 'text', last_error: 'text' });
-    expect(status).toMatchObject({ status: 'failed', last_error: 'run_erased' });
+    expect(status).toMatchObject({ status: 'cancelled', last_error: 'run_erased' });
     expect(await countRows(s, 'runs', { org_id: O, run_id: `${ANN}-r` })).toBe(0);
     await s.close();
   }, 60_000);
@@ -161,7 +161,7 @@ eachLeg('erasure: erase a person, purge an organization', (leg, it) => {
     const s1 = await t.open({ hmacKey: other, previousHmacKeys: [TEST_KEY], packages: ['queue'] });
     await s1.erasure.eraseSubject({ orgId: O, subjectId: ANN });
     await runOf(s1, O, 'r', ANN);
-    await s1.cancel.purgeRun({ orgId: O, runId: 'r' });
+    await s1.cancel.purgeRun({ orgId: O, runId: 'r', allowUnfinished: true });
     await s1.close();
     const err = await t.open({ packages: ['queue'] }).catch((x: unknown) => x);
     expect(err).toBeInstanceOf(StoreKeyUnknownError);

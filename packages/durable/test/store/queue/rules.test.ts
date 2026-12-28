@@ -105,14 +105,14 @@ eachLeg('queue rules', (leg, it) => {
     expect(await countRows(s, 'jobs', {})).toBe(0);
   }));
 
-  it('a take that meets an erased tombstone ends the job failed with run_erased, and bears no run', () => withQueue(leg, async (s) => {
+  it('a take that meets an erased tombstone ends the job cancelled with run_erased, and bears no run', () => withQueue(leg, async (s) => {
     await enqueue(s, 'j1');
     const runId = (await jobRow(s, 'j1'))!.run_id as string;
     await s.owners.writeTombstone({ orgId: O, runId, kind: 'erased' });
     const a = await take(s);
     expect(a.job).toBeUndefined();
     expect(a.ended).toEqual([{ orgId: O, ownerKey: '', jobId: 'j1', reason: 'run_erased' }]);
-    expect((await jobRow(s, 'j1'))).toMatchObject({ status: 'failed', last_error: 'run_erased' });
+    expect((await jobRow(s, 'j1'))).toMatchObject({ status: 'cancelled', last_error: 'run_erased' });
     expect(await countRows(s, 'runs', { org_id: O, run_id: runId })).toBe(0);
     // A re-enqueue of a fenced run id is refused at enqueue (K9).
     expect(await enqueue(s, 'j2', { runId }).catch((e) => e)).toBeInstanceOf(RunErasedError);
@@ -255,6 +255,7 @@ async function setPurging(s: Parameters<typeof countRows>[0], batchId: string): 
   else await e.coll('batches').updateOne({ org_id: O, batch_id: batchId }, { $set: { state: 'purging' } });
 }
 
+/** The tombstone as `purgeBatch` writes one: a keyed digest under the store's current key, no expiry while the purge is unfinished. */
 async function insertOpenTombstone(s: Parameters<typeof countRows>[0], batchId: string): Promise<void> {
   const { engineOf } = await import('../../../src/store/port.js');
   const { createHash } = await import('node:crypto');
@@ -262,9 +263,9 @@ async function insertOpenTombstone(s: Parameters<typeof countRows>[0], batchId: 
   const e = engineOf(s);
   if (e.family === 'sql') {
     const d = e.dialect;
-    await e.query(`INSERT INTO ${d.table('batch_tombstones')} (org_id, batch_digest, digest_alg, key_id, ${d.id('at')}, expires_at) VALUES ($1, $2, 'sha256', NULL, ${d.storeNow}, NULL)`, [O, d.bindBytes(g)]);
+    await e.query(`INSERT INTO ${d.table('batch_tombstones')} (org_id, batch_digest, digest_alg, key_id, ${d.id('at')}, expires_at) VALUES ($1, $2, 'hmac-sha256', $3, ${d.storeNow}, NULL)`, [O, d.bindBytes(g), s.keys.currentKeyId]);
   } else {
     const { mongoBytes } = await import('../../../src/store/mongo-engine.js');
-    await e.coll('batch_tombstones').insertOne({ org_id: O, batch_digest: mongoBytes(g), digest_alg: 'sha256', key_id: null, at: new Date(), expires_at: null });
+    await e.coll('batch_tombstones').insertOne({ org_id: O, batch_digest: mongoBytes(g), digest_alg: 'hmac-sha256', key_id: s.keys.currentKeyId, at: new Date(), expires_at: null });
   }
 }

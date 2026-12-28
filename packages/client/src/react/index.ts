@@ -5,7 +5,14 @@ import { appendUserMessage,
   startTurn, applyRunResult, applyStreamEvent, initialChatState } from '../accumulator.js';
 import type { ChatMessage, ChatState } from '../accumulator.js';
 import type { Interrupt, RunInput, RunResult } from '../types.js';
+import { runErrorOf, type GnlFailure } from '../failure.js';
 import { refuseUnknownNames, optionNames } from '@gnldev/options';
+
+/**
+ * What failed the last turn. A failure the server told carries its `code`, `retryable` and `runId` (`GnlFailure`); an error of
+ * the browser's own (the network is gone) carries none of them.
+ */
+export type AgentError = Error & Partial<GnlFailure>;
 
 export interface UseGnlAgent {
   messages: ChatMessage[];
@@ -17,8 +24,11 @@ export interface UseGnlAgent {
    */
   toolErrors: { toolCallId: string; toolName?: string; error: string }[];
   loading: boolean;
-  error: Error | null;
+  /** Why the last turn failed: `error.retryable` says whether sending it again may help, `error.runId` which run to send. */
+  error: AgentError | null;
   runId: string | undefined;
+  /** Why the model stopped in the last finished turn: `'length'` means the last message was cut at its output limit. */
+  finishReason: string | undefined;
   /** One-shot durable run. */
   run(input: RunInput): Promise<RunResult | undefined>;
   /** Streaming run (SSE) — accumulates text into messages. */
@@ -31,7 +41,7 @@ export interface UseGnlAgent {
 export function useGnlAgent(client: GnlClient, name: string): UseGnlAgent {
   const [state, setState] = useState<ChatState>(initialChatState);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<Error | null>(null);
+  const [error, setError] = useState<AgentError | null>(null);
   const lastInput = useRef<RunInput>({});
   // The engine journals WHICH entry point ran a model step and refuses a cross-entry replay
   // ("replay entry-point mismatch"): a run started via /stream cannot be resumed via /run. resume()
@@ -49,7 +59,7 @@ export function useGnlAgent(client: GnlClient, name: string): UseGnlAgent {
       lastEntry.current = 'run';
       try {
         const r = await client.run(name, input);
-        if (r.error) setError(new Error(r.error));
+        if (r.error) setError(runErrorOf(r));
         setState((s) => applyRunResult(s, r));
         return r;
       } catch (e: any) {
@@ -72,7 +82,7 @@ export function useGnlAgent(client: GnlClient, name: string): UseGnlAgent {
       try {
         for await (const ev of client.stream(name, input)) {
           setState((s) => applyStreamEvent(s, ev));
-          if (ev.event === 'error') setError(new Error((ev.data as any).error));
+          if (ev.event === 'error') setError(runErrorOf(ev.data as Partial<RunResult>));
         }
       } catch (e: any) {
         setError(e instanceof Error ? e : new Error(String(e)));
@@ -97,14 +107,14 @@ export function useGnlAgent(client: GnlClient, name: string): UseGnlAgent {
           // now-approved remainder. prompt is NOT re-appended (it is already in `messages` state).
           for await (const ev of client.stream(name, { ...lastInput.current, runId, approvals })) {
             setState((s) => applyStreamEvent(s, ev));
-            if (ev.event === 'error') setError(new Error((ev.data as any).error));
+            if (ev.event === 'error') setError(runErrorOf(ev.data as Partial<RunResult>));
           }
         } else {
           const r = await client.resume(name, runId, approvals, {
             prompt: lastInput.current.prompt,
             messages: lastInput.current.messages,
           });
-          if (r.error) setError(new Error(r.error));
+          if (r.error) setError(runErrorOf(r));
           setState((s) => applyRunResult(s, r));
         }
       } catch (e: any) {
@@ -121,7 +131,7 @@ export function useGnlAgent(client: GnlClient, name: string): UseGnlAgent {
     setError(null);
   }, []);
 
-  return { messages: state.messages, interrupts: state.interrupts, toolErrors: state.toolErrors ?? [], loading, error, runId: state.runId, run, stream, resume, reset };
+  return { messages: state.messages, interrupts: state.interrupts, toolErrors: state.toolErrors ?? [], loading, error, runId: state.runId, finishReason: state.finishReason, run, stream, resume, reset };
 }
 
 export interface UseChat {
@@ -130,7 +140,8 @@ export interface UseChat {
   setInput(v: string): void;
   send(): Promise<void>;
   loading: boolean;
-  error: Error | null;
+  /** Why the last turn failed: `error.retryable` says whether sending it again may help, `error.runId` which run to send. */
+  error: AgentError | null;
   interrupts: Interrupt[];
   /**
    * Tools that failed during the CURRENT turn (`tool-error` from the stream). Non-terminal: the run
@@ -138,6 +149,8 @@ export interface UseChat {
    * Cleared when the next user turn starts.
    */
   toolErrors: { toolCallId: string; toolName?: string; error: string }[];
+  /** Why the model stopped in the last finished turn: `'length'` means the last message was cut at its output limit. */
+  finishReason: string | undefined;
   approve(toolCallId: string, ok: boolean): Promise<void>;
   reset(): void;
 }
@@ -185,6 +198,7 @@ export function useChat(client: GnlClient, name: string, opts: UseChatOptions = 
     error: agent.error,
     interrupts: agent.interrupts,
     toolErrors: agent.toolErrors,
+    finishReason: agent.finishReason,
     approve,
     reset: agent.reset,
   };

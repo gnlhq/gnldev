@@ -5,22 +5,26 @@ import { ListChecks, RotateCcw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useJobs, useCapabilities, api, errMessage , isScopeRefused } from '../api';
 import { Spinner, EmptyState, ErrorBox, Badge, Btn, StatStrip, PageHeader, useStatusLabel , ScopeRefusedState } from '../components';
+import { jobWordOf, kindOf, lookOf, type StateKind } from '../states';
 import { toast } from '../ui';
 import { Stagger, StaggerItem } from '../motion';
 // i18n init side effect: so useTranslation still works if this view is rendered directly
 // (without App) (see src/i18n/index.ts) — main.tsx already does this, this re-guarantees it here.
 import '../i18n';
 
-// GNL console/log pattern: lime›/green✓/muted→ glyphs per status (decorative, double-coded
-// with the Badge text — doesn't rely on color+icon alone). done=done, failed=error, pending=queued.
-function tone(s: string) {
-  return s === 'done' ? 'success' : s === 'failed' ? 'destructive' : 'warning';
-}
+// Glyph per status (decorative, double-coded with the Badge text — doesn't rely on color+icon alone).
 function StatusGlyph({ s }: { s: string }) {
-  if (s === 'done') return <span aria-hidden className="text-success">✓</span>;
-  if (s === 'failed') return <span aria-hidden className="text-destructive">✗</span>;
-  return <span aria-hidden className="text-muted-foreground">→</span>;
+  const { tone, glyph } = lookOf(s);
+  const color = tone === 'success' ? 'text-success' : tone === 'destructive' || tone === 'uncertain' ? 'text-destructive' : 'text-muted-foreground';
+  return <span aria-hidden className={color}>{glyph}</span>;
 }
+
+// One card per kind of state, so every job is counted by exactly one of them (`waiting` has no job: nothing in the
+// queue waits for a person). A state this Studio does not know is counted under its own word.
+const CARDS: Record<Exclude<StateKind, 'waiting' | 'pending'>, string> = {
+  running: 'statRunning', completed: 'statCompleted', failed: 'statDeadLetter',
+  uncertain: 'statInDoubt', canceled: 'statCancelled', replaced: 'statMoved',
+};
 
 // Queue/Jobs: live table of background jobs (@gnldev/queue listJobs). Refreshes every 3s.
 export function Jobs() {
@@ -54,7 +58,8 @@ export function Jobs() {
   if (isScopeRefused(caps.data, 'queue')) return <ScopeRefusedState icon={ListChecks} what="queue" />;
   if (!jobs.data?.length) return <EmptyState icon={ListChecks} title={t('emptyTitle')} description={t('emptyDescription')} />;
 
-  const jc = (...sts: string[]) => jobs.data!.filter((j) => sts.includes(j.status)).length;
+  const kinds = jobs.data.map((j) => kindOf(j.status));
+  const unknown = [...new Set(jobs.data.map((j) => j.status).filter((x) => kindOf(x) === undefined))];
   return (
     <div className="flex h-full flex-col">
     {/* PageHeader stays a shrink-0 sibling above StatStrip — the scroll cab below it is what shrinks. */}
@@ -62,10 +67,9 @@ export function Jobs() {
       <PageHeader title={t('title')} description={t('description')} />
     </div>
     <StatStrip items={[
-      { label: t('statQueued'), value: String(jc('queued', 'pending')) },
-      { label: t('statRunning'), value: String(jc('running', 'active')) },
-      { label: t('statCompleted'), value: String(jc('completed', 'done', 'succeeded')) },
-      { label: t('statDeadLetter'), value: String(jc('dead-letter', 'dead_letter', 'failed')) },
+      { label: statusLabel(jobWordOf('pending')), value: String(kinds.filter((k) => k === 'pending').length) },
+      ...Object.entries(CARDS).map(([kind, key]) => ({ label: t(key), value: String(kinds.filter((k) => k === kind).length) })),
+      ...unknown.map((x) => ({ label: x, value: String(jobs.data!.filter((j) => j.status === x).length) })),
     ]} />
     <div className="min-h-0 flex-1 overflow-auto p-4">
       <div className="mb-2 flex items-center gap-2 text-xs text-muted-foreground">
@@ -97,15 +101,20 @@ export function Jobs() {
                 <td className="py-1.5 pr-3">
                   <span className="inline-flex items-center gap-1.5">
                     <StatusGlyph s={j.status} />
-                    <Badge tone={tone(j.status)}>{statusLabel(j.status)}</Badge>
+                    <Badge tone={lookOf(j.status).tone}>{statusLabel(jobWordOf(j.status))}</Badge>
                   </span>
+                  {/* No Retry for a job in doubt: its work may have happened, and a second run may repeat it. The
+                      row says what a person has to find out first, and where the engine's own answer is. */}
+                  {kindOf(j.status) === 'uncertain' && (
+                    <div className="mt-0.5 max-w-xs truncate text-[11px] text-muted-foreground" title={t('inDoubtTitle')}>{t('inDoubtNote')}</div>
+                  )}
                 </td>
                 <td className="py-1.5 pr-3">{j.attempts}</td>
                 {canRetry && (
                   <td className="py-1.5 pr-3">
                     {/* Only failed (dead-letter) jobs can be retried — the server enforces the same
                         rule (double-run protection), the button is only for visibility. */}
-                    {j.status === 'failed' && (
+                    {kindOf(j.status) === 'failed' && (
                       <Btn size="xs" variant="outline" disabled={busyId !== null} onClick={() => retry(j.id)}
                         title={t('retryTitle')}>
                         <RotateCcw size={11} /> {t('retryButton')}

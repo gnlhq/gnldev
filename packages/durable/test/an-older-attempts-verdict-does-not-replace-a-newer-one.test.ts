@@ -100,20 +100,45 @@ describe.each(STORES)('an older attempt\'s verdict does not replace a newer one,
     expect(await status(s, runId)).toBe('completed');
   });
 
-  it('control: an older attempt\'s late completion does not replace a newer attempt\'s failure', async () => {
-    const s = await make();
-    const runId = `v4-${unique()}`;
+  // Decided rule (`completeRunOnStore`, outcome.ts): a whole answer ends a run that another attempt recorded `failed` too (the failure was one
+  // call's, the answer is the run's), so an older attempt's late completion answers and the run reads `completed`. A completed answer and a cancel
+  // are not replaced.
+  async function twoAttempts(s: Storage, runId: string) {
     const j = s.runs as never;
-    // Attempt 1 (epoch 1) is admitted and has not ended; the run is entered again (attempt 2, epoch 2) before it does.
     const first = (await admitIn(j, { runId, caller: STAFF, kind: 'agent', newRun: true })).attemptEpoch;
     const second = (await admitIn(j, { runId, caller: STAFF, kind: 'agent' })).attemptEpoch;
     expect(second).toBeGreaterThan(first);
-    // The newer attempt fails: the run's ending is 'failed'.
+    return { j, first, second };
+  }
+
+  it('an older attempt\'s late whole answer ends a run that a newer attempt recorded failed: it answers and reads completed', async () => {
+    const s = await make();
+    const runId = `v4-${unique()}`;
+    const { j, first, second } = await twoAttempts(s, runId);
     expect(await failRunOnStore(j, runId, second, new Error('x'))).toBe('failed');
     expect(await status(s, runId)).toBe('failed');
-    // The older attempt's completion arrives late: it does not replace the newer failure.
-    expect(await completeRunOnStore(j, runId, first)).toBe('stale');
-    expect(await status(s, runId), 'the completion belongs to an older attempt').toBe('failed');
+    expect(await completeRunOnStore(j, runId, first)).toBe('completed');
+    expect(await status(s, runId)).toBe('completed');
+  });
+
+  it('an older attempt\'s late failure does not replace a completed answer', async () => {
+    const s = await make();
+    const runId = `v4b-${unique()}`;
+    const { j, first, second } = await twoAttempts(s, runId);
+    expect(await completeRunOnStore(j, runId, second)).toBe('completed');
+    expect(await failRunOnStore(j, runId, first, new Error('x'))).not.toBe('failed');
+    expect(await status(s, runId)).toBe('completed');
+  });
+
+  it('a late whole answer of an older attempt does not replace a cancel', async () => {
+    const s = await make();
+    const runId = `v4c-${unique()}`;
+    const { j, first } = await twoAttempts(s, runId);
+    const sc = await scopeOf(j, 'cancelCase');
+    await sc.store.cancel.cancelRun({ ...sc.at, runId, reason: 'stop' } as never);
+    expect(await status(s, runId)).toBe('canceled');
+    expect(await completeRunOnStore(j, runId, first)).not.toBe('completed');
+    expect(await status(s, runId)).toBe('canceled');
   });
 
   it('control: a run that failed is resumed and succeeds — it reads completed', async () => {

@@ -18,7 +18,7 @@ import type { WindowOps } from './window-types.js';
 export type { Scoped } from '../owners/types.js';
 
 /** `tool_calls.state` (§4.4). */
-export type CallState = 'running' | 'succeeded' | 'failed' | 'denied' | 'reflected' | 'refused' | 'suspended' | 'given_back' | 'canceled';
+export type CallState = 'running' | 'succeeded' | 'failed' | 'denied' | 'skipped' | 'reflected' | 'refused' | 'suspended' | 'given_back' | 'canceled';
 
 /** `tool_calls.seat_state` (§4.4): the call's seat under `maxToolCalls`. */
 export type SeatState = 'none' | 'held' | 'counted';
@@ -275,14 +275,14 @@ export type SettledEventAnswer = { readonly outcome: 'appended' | 'already' | 'l
 
 /**
  * A decision written with NO claim (§4.4 gates 3 and 4; today `decide` in `durableTool`): a guard's or a policy's
- * `denied`, the duplicate guard's `skip` (`denied`), the loop gate's `reflected`. The call's first write (its row inserted
+ * `denied`, the duplicate guard's `skip` (`skipped`: the same work was done already), the loop gate's `reflected`. The call's first write (its row inserted
  * with `ord`) or written over the row as read (`over`); its own lists; a held seat of a dead pass goes back with it.
  */
 export interface DecideCallInput extends Scoped {
   readonly runId: string;
   readonly attemptEpoch: number;
   readonly call: CallFacts;
-  readonly state: 'denied' | 'reflected';
+  readonly state: 'denied' | 'skipped' | 'reflected';
   /** Today's output of the gate, the row's `result`. */
   readonly result: unknown;
   readonly over?: SeenRow;
