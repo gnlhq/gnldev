@@ -15,7 +15,7 @@
 //
 // ORDER, NOT TIMING: a run is held inside its work by a latch, a removal before it begins, before its commit
 // (flagged-run.ts), or before a chosen statement (store/faults.ts). Old times are written on the column, on the store's clock.
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   createGnl, toJournal, runDurable, sweepRuns, previewSweepRuns, purgeRun, acquireRunLock, completeRunOnStore, withOrg, type Storage,
 } from '../src/index.js';
@@ -133,6 +133,10 @@ async function rig(make: () => Promise<Storage>) {
   const outcomes = async (...ids: string[]) => { const all = await runs(); return ids.map((id) => all[id]?.outcome ?? 'none'); };
   /** The tree is gone: no row names it, and each id's tombstone says `swept`. */
   const expectGone = async (...ids: string[]) => {
+    // A refused entry gives its `run_holds` row back in a chain after the call returned: wait for those rows by the rows
+    // themselves (a hold that never goes stays red), then compare everything as strictly as before.
+    const holds = async () => (await naming(...ids)).filter((l) => /^(gnl_)?run_holds\|/.test(l));
+    await vi.waitFor(async () => { const held = await holds(); if (held.length) throw new Error(`a hold is still there: ${held.join(' / ')}`); }, { timeout: 10_000, interval: 25 });
     expect(await naming(...ids)).toEqual([]);
     for (const id of ids) expect(await tombOf(store, org, id), id).toBe('swept');
   };

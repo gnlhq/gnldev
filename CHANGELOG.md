@@ -7,7 +7,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-## [Unreleased]
+## [0.20.0] — 2026-12-29
 
 **Breaking: a loop that runs out of rounds now fails instead of returning its last value.** `loop`, `dowhile` and `dountil` run at most
 `maxIters` rounds (100 by default). When the rounds ran out and the condition never ended the loop, the loop returned the last value as
