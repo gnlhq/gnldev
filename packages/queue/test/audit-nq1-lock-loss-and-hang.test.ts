@@ -30,7 +30,6 @@ const here = dirname(fileURLToPath(import.meta.url));
 const tsxLoader = join(dirname(createRequire(import.meta.url).resolve('tsx/package.json')), 'dist', 'loader.mjs');
 const procScript = join(here, 'fixtures', 'audit-nq1-worker-proc.ts');
 const TTL = 1_000;
-const PROXY_PORT = 42202;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const dirs: string[] = [];
 const drops: string[] = [];
@@ -55,7 +54,7 @@ const lines = (f: string) => (existsSync(f) ? readFileSync(f, 'utf8').trim().spl
 async function until(cond: () => boolean, ms: number) { const end = Date.now() + ms; while (Date.now() < end) { if (cond()) return true; await sleep(20); } return cond(); }
 
 /** A TCP proxy to the Postgres server that can be partitioned (drop + refuse) and healed. */
-function proxy(target: URL): { server: Server; partition(): void; heal(): void; url(db: string): string } {
+async function proxy(target: URL): Promise<{ server: Server; partition(): void; heal(): void; url(db: string): string }> {
   let cut = false;
   const pairs = new Set<[Socket, Socket]>();
   const server = createServer((c) => {
@@ -65,19 +64,22 @@ function proxy(target: URL): { server: Server; partition(): void; heal(): void; 
     const end = () => { c.destroy(); u.destroy(); pairs.delete(pair); };
     c.on('error', end); u.on('error', end); c.on('close', end); u.on('close', end);
     c.pipe(u); u.pipe(c);
-  }).listen(PROXY_PORT, '127.0.0.1');
+  });
+  // Port 0: the OS picks a free port (a fixed one can sit inside the ephemeral range); wait for it, fail loudly on error.
+  await new Promise<void>((res, rej) => { server.once('error', rej); server.listen(0, '127.0.0.1', () => { server.off('error', rej); res(); }); });
+  const port = (server.address() as { port: number }).port;
   return {
     server,
     partition() { cut = true; for (const [a, b] of pairs) { a.destroy(); b.destroy(); } pairs.clear(); },
     heal() { cut = false; },
-    url(db: string) { const u = new URL(db); u.hostname = '127.0.0.1'; u.port = String(PROXY_PORT); return u.toString(); },
+    url(db: string) { const u = new URL(db); u.hostname = '127.0.0.1'; u.port = String(port); return u.toString(); },
   };
 }
 
 describe.skipIf(!PG_URL)('audit NQ1 (Postgres, separate processes)', () => {
   it('N4: A loses the lease to B while its handler runs — A\'s ctx.signal aborts (lease-lost) and A, ignoring it, is warned once', async () => {
     const st = setup();
-    const px = proxy(new URL(PG_URL!));
+    const px = await proxy(new URL(PG_URL!));
     const s = await open(st.db);
     await enqueue(s.work!, 't', {});
     await s.close?.();

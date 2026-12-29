@@ -25,6 +25,7 @@ if (PG_URL) {
   }]);
 }
 const uid = () => `k3-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+const FAR_MS = 3_600_000;
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 describe.each(STORES)('k3 waker — %s', (name, make) => {
@@ -34,20 +35,21 @@ describe.each(STORES)('k3 waker — %s', (name, make) => {
     const journal = await make();
     const runId = uid();
     let afterCalls = 0;
-    const wf = workflow<Record<string, never>>()
-      .then(sleep('wake', Date.now() + 400))
+    const graph = (until: number) => workflow<Record<string, never>>()
+      .then(sleep('wake', until))
       .then(step('after', async () => { afterCalls++; if (afterCalls === 1) throw new Error('transient'); return { done: true }; }));
-    await wf.runResumable({}, { runId, journal });
-    await pause(450);
-    const waker = createWorkflowWaker({ journal, onError: () => {}, resume: (id) => wf.runResumable({}, { runId: id, journal }) });
+    const far = graph(Date.now() + FAR_MS); // the first call suspends whatever the speed; the waker resumes the same graph with a past sleep
+    const past = graph(0);
+    expect((await far.runResumable({}, { runId, journal })).status).toBe('suspended'); // the first call waited: no post-sleep step ran inside it
+    const waker = createWorkflowWaker({ journal, onError: () => {}, resume: (id) => past.runResumable({}, { runId: id, journal }) });
     const ticks = [];
-    for (let i = 0; i < 5; i++) { ticks.push(await waker.tick(Date.now() + 60_000)); await pause(5); }
+    for (let i = 0; i < 5; i++) { ticks.push(await waker.tick(Date.now() + FAR_MS + 60_000)); await pause(5); }
     const st = await getWorkflowRunStatus(journal, runId);
     console.log('[k3 R1-a1]', name, JSON.stringify({ ticks, afterCalls, status: st?.status }));
     expect(st?.status).toBe('failed');
     expect(afterCalls).toBe(1);
     expect(ticks.map((t) => t.resumed)).toEqual([1, 0, 0, 0, 0]);
-    expect(await wf.runResumable({}, { runId, journal })).toEqual({ status: 'completed', output: { done: true } });
+    expect(await past.runResumable({}, { runId, journal })).toEqual({ status: 'completed', output: { done: true } });
     expect(afterCalls).toBe(2);
   });
 
@@ -55,14 +57,15 @@ describe.each(STORES)('k3 waker — %s', (name, make) => {
     const journal = await make();
     const runId = uid();
     let afterCalls = 0;
-    const wf = workflow<Record<string, never>>()
-      .then(sleep('wake', Date.now() + 400))
+    const graph = (until: number) => workflow<Record<string, never>>()
+      .then(sleep('wake', until))
       .then(retry(step('after', async () => { afterCalls++; if (afterCalls === 1) throw new Error('transient'); return { done: true }; }), { attempts: 2 }) as never);
-    await wf.runResumable({}, { runId, journal });
-    await pause(450);
-    const waker = createWorkflowWaker({ journal, onError: () => {}, resume: (id) => wf.runResumable({}, { runId: id, journal }) });
+    const far = graph(Date.now() + FAR_MS); // the first call suspends whatever the speed; the waker resumes the same graph with a past sleep
+    const past = graph(0);
+    expect((await far.runResumable({}, { runId, journal })).status).toBe('suspended'); // the first call waited: no post-sleep step ran inside it
+    const waker = createWorkflowWaker({ journal, onError: () => {}, resume: (id) => past.runResumable({}, { runId: id, journal }) });
     const ticks = [];
-    for (let i = 0; i < 3; i++) ticks.push(await waker.tick(Date.now() + 60_000));
+    for (let i = 0; i < 3; i++) ticks.push(await waker.tick(Date.now() + FAR_MS + 60_000));
     expect((await getWorkflowRunStatus(journal, runId))?.status).toBe('completed');
     expect(afterCalls).toBe(2);
     expect(ticks.map((t) => t.resumed)).toEqual([1, 0, 0]);
@@ -72,16 +75,17 @@ describe.each(STORES)('k3 waker — %s', (name, make) => {
     const journal = await make();
     const runId = uid();
     let afterCalls = 0;
-    const wf = workflow<Record<string, never>>()
-      .then(sleep('wake', Date.now() + 400))
+    const graph = (until: number) => workflow<Record<string, never>>()
+      .then(sleep('wake', until))
       .then(step('after', async () => { afterCalls++; return { done: true }; }));
-    await wf.runResumable({}, { runId, journal });
-    await pause(450);
+    const far = graph(Date.now() + FAR_MS); // the first call suspends whatever the speed; the waker resumes the same graph with a past sleep
+    const past = graph(0);
+    expect((await far.runResumable({}, { runId, journal })).status).toBe('suspended'); // the first call waited: no post-sleep step ran inside it
     let resumeCalls = 0;
-    const resume = async (id: string) => { resumeCalls++; if (resumeCalls === 1) throw new Error('registry not ready'); return wf.runResumable({}, { runId: id, journal }); };
+    const resume = async (id: string) => { resumeCalls++; if (resumeCalls === 1) throw new Error('registry not ready'); return past.runResumable({}, { runId: id, journal }); };
     const waker = createWorkflowWaker({ journal, onError: () => {}, resume });
     const ticks = [];
-    for (let i = 0; i < 4; i++) ticks.push(await waker.tick(Date.now() + 60_000));
+    for (let i = 0; i < 4; i++) ticks.push(await waker.tick(Date.now() + FAR_MS + 60_000));
     const st = await getWorkflowRunStatus(journal, runId);
     console.log('[k3 R1-a2]', name, JSON.stringify({ ticks, resumeCalls, afterCalls, status: st?.status }));
     expect(afterCalls).toBe(1);
@@ -113,14 +117,15 @@ describe.each(STORES)('k3 waker — %s', (name, make) => {
     const org = withOrg(root as never, 'acme') as unknown as JournalLike;
     const runId = uid();
     let afterCalls = 0;
-    const wf = workflow<Record<string, never>>()
-      .then(sleep('wake', Date.now() + 400))
+    const graph = (until: number) => workflow<Record<string, never>>()
+      .then(sleep('wake', until))
       .then(step('after', async () => { afterCalls++; if (afterCalls === 1) throw new Error('transient'); return { done: true }; }));
-    await wf.runResumable({}, { runId, journal: org });
-    await pause(450);
-    const waker = createWorkflowWaker({ journal: root, orgs: ['acme'], onError: () => {}, resume: (id, _s, where) => wf.runResumable({}, { runId: id, journal: withOrg(root as never, where!.orgId) as never }) });
+    const far = graph(Date.now() + FAR_MS); // the first call suspends whatever the speed; the waker resumes the same graph with a past sleep
+    const past = graph(0);
+    expect((await far.runResumable({}, { runId, journal: org })).status).toBe('suspended'); // the first call waited: no post-sleep step ran inside it
+    const waker = createWorkflowWaker({ journal: root, orgs: ['acme'], onError: () => {}, resume: (id, _s, where) => past.runResumable({}, { runId: id, journal: withOrg(root as never, where!.orgId) as never }) });
     const ticks = [];
-    for (let i = 0; i < 5; i++) { ticks.push(await waker.tick(Date.now() + 60_000)); await pause(5); }
+    for (let i = 0; i < 5; i++) { ticks.push(await waker.tick(Date.now() + FAR_MS + 60_000)); await pause(5); }
     const st = await getWorkflowRunStatus(org, runId);
     console.log('[k3 S2]', name, JSON.stringify({ ticks, afterCalls, status: st?.status }));
     expect(st?.status).toBe('failed');
@@ -131,15 +136,16 @@ describe.each(STORES)('k3 waker — %s', (name, make) => {
     const journal = await make();
     const runId = uid();
     let afterCalls = 0;
-    const wf = workflow<Record<string, never>>()
-      .then(sleep('wake', Date.now() + 400))
+    const graph = (until: number) => workflow<Record<string, never>>()
+      .then(sleep('wake', until))
       .then(step('after', async () => { afterCalls++; await pause(200); return { done: true }; }));
-    await wf.runResumable({}, { runId, journal });
-    await pause(450);
-    const mk = () => createWorkflowWaker({ journal, onError: () => {}, resume: (id) => wf.runResumable({}, { runId: id, journal }) });
+    const far = graph(Date.now() + FAR_MS); // the first call suspends whatever the speed; the waker resumes the same graph with a past sleep
+    const past = graph(0);
+    expect((await far.runResumable({}, { runId, journal })).status).toBe('suspended'); // the first call waited: no post-sleep step ran inside it
+    const mk = () => createWorkflowWaker({ journal, onError: () => {}, resume: (id) => past.runResumable({}, { runId: id, journal }) });
     const [w1, w2] = [mk(), mk()];
-    const r = await Promise.all([w1.tick(Date.now() + 60_000), w2.tick(Date.now() + 60_000)]);
-    for (let i = 0; i < 3; i++) { await w1.tick(Date.now() + 60_000); await w2.tick(Date.now() + 60_000); }
+    const r = await Promise.all([w1.tick(Date.now() + FAR_MS + 60_000), w2.tick(Date.now() + FAR_MS + 60_000)]);
+    for (let i = 0; i < 3; i++) { await w1.tick(Date.now() + FAR_MS + 60_000); await w2.tick(Date.now() + FAR_MS + 60_000); }
     const st = await getWorkflowRunStatus(journal, runId);
     console.log('[k3 S6]', name, JSON.stringify({ r, afterCalls, status: st?.status }));
     expect(afterCalls).toBe(1);
