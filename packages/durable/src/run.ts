@@ -17,6 +17,7 @@ import { CLAIM_TTL_MS, claimIsLive, journalNow } from './liveness.js';
 import { RunDrainedError, isDraining, holdWhile, bindOwnLiveness, heldByAnotherCall } from './process-liveness.js';
 import { acquireRunLock } from './run-lock.js';
 import { assertMayAnswer, answererOfCaller, startedByOf, needsOfSuspend, type Answerer, type AnsweredAs, type Approvers, type OpenQuestion, type QuestionNeeds } from './approval-authority.js';
+import { withoutSignedReasoning } from './signed-reasoning.js';
 import { hearRunFailures, runFailedWith } from './run-failures.js';
 import { BLOCKED_ERROR_CODES, LIMIT_ERROR_CODES, RunUnfinishedError, AmbiguousApprovalKeyError, RunBusyError, runBusyMessage, SideEffectRetryBlockedError, RetryLimitExceededError, OutcomeUnknownError, RunThreadMismatchError, RunInputMismatchError, RunActorMismatchError, RunOwnerMismatchError, RunSweptError, ThreadOwnerMismatchError } from './errors.js';
 import { admitThreadRun } from './thread-owner.js';
@@ -2229,14 +2230,15 @@ async function prepareMemoryContext(
     // turn's incoming (a prior attempt write-ahead-appended it), do NOT concat it again — the model
     // would see the user message twice and writeAheadIncoming would store it twice.
     const alreadyStored = historyEndsWithIncoming(history, incoming);
-    rest.messages = alreadyStored ? [...history] : [...history, ...incoming];
+    const sent = withoutSignedReasoning(history); // after the comparisons above: a caller echoes what the thread keeps
+    rest.messages = alreadyStored ? [...sent] : [...sent, ...incoming];
     const sysPrefix = systemText(rest.system);
     if (mc.system) rest.system = [sysPrefix, mc.system].filter(Boolean).join('\n\n');
     const layoutSeed: LayoutSeed = {
       observations: (mc.provenance?.observationCount ?? 0) > 0 ? 1 : 0,
       recalled: mc.provenance?.recalled?.length ?? 0,
       recent: mc.provenance?.recentCount ?? history.length,
-      history,
+      history: sent,
       ...(mc.system ? { wm: { text: mc.system, prefix: sysPrefix } } : {}),
     };
     const provenance: MemoryContextRecord = {
@@ -2251,14 +2253,15 @@ async function prepareMemoryContext(
     };
     // `historyCount` is the history/incoming BOUNDARY inside `rest.messages` — see
     // reconcileProcessedIncoming for why the split has to be recoverable after the input processors ran.
-    return { incoming, wmTool: mc.tools, alreadyStored, provenance, historyCount: history.length, layoutSeed, ...(rid ? { adoptedResourceId: rid } : {}), ...(title !== undefined ? { title } : {}) };
+    return { incoming, wmTool: mc.tools, alreadyStored, provenance, historyCount: sent.length, layoutSeed, ...(rid ? { adoptedResourceId: rid } : {}), ...(title !== undefined ? { title } : {}) };
   }
   // Legacy path (BasicMemory / SemanticMemory) — provenance is the limited truth this path can see:
   // everything loaded counts as the recent window (no recall refs, no OM).
   const history = await memory.getMessages(threadId, { query: lastUserText(rawIncoming), resourceId: rid });
   const incoming = dropEchoedHistory(history, rawIncoming, echoCompare);
   const alreadyStored = historyEndsWithIncoming(history, incoming);
-  rest.messages = alreadyStored ? [...history] : [...history, ...incoming];
+  const sent = withoutSignedReasoning(history); // as above
+  rest.messages = alreadyStored ? [...sent] : [...sent, ...incoming];
   let wmChars: number | undefined;
   let wmSeed: LayoutSeed['wm'];
   if (memory.getWorkingMemory) {
@@ -2270,7 +2273,7 @@ async function prepareMemoryContext(
       wmChars = String(wm).length;
     }
   }
-  const layoutSeed: LayoutSeed = { observations: 0, recalled: 0, recent: history.length, history, ...(wmSeed ? { wm: wmSeed } : {}) };
+  const layoutSeed: LayoutSeed = { observations: 0, recalled: 0, recent: sent.length, history: sent, ...(wmSeed ? { wm: wmSeed } : {}) };
   // Legacy refs: plain message objects (no store seq) — seq is the array index; preview via the
   // SHARED messagePreview (memory.ts) so tool-call/tool-result rows read structurally, not as "—".
   const provenance: MemoryContextRecord = {
@@ -2282,7 +2285,7 @@ async function prepareMemoryContext(
     incomingCount: incoming.length,
     echoTrimmed: rawIncoming.length - incoming.length,
   };
-  return { incoming, alreadyStored, provenance, historyCount: history.length, layoutSeed, ...(rid ? { adoptedResourceId: rid } : {}), ...(title !== undefined ? { title } : {}) };
+  return { incoming, alreadyStored, provenance, historyCount: sent.length, layoutSeed, ...(rid ? { adoptedResourceId: rid } : {}), ...(title !== undefined ? { title } : {}) };
 }
 
 /**

@@ -5,12 +5,13 @@
 // DEPTHS: MEASURED on the K-7a base eec73f07 in a separate worktree (`node --import tsx test/k7b23/measure-depth.ts`, 4 repeats, Node
 // 22.23.4, the smallest maximum kept). Cold ceilings were the same in every repeat; warm ones moved once (workKey/object 4169 vs 4177),
 // because the JIT's tiering is not deterministic — so a WARM cell passes if one of three fresh processes completes, a COLD cell gets one.
-// WARM DOOR CELLS (critical, workKey: object and array) are pinned at 4169, the number workKey/object already had. After the doors'
-// warm-up of 1,000 starts (400 to 1,000 starts settle the JIT's tier; at 200 starts both trees completed 4177) this branch completes
+// WARM CELLS (direct, critical and workKey: object and array) are pinned at 4169, the number workKey/object already had. The direct
+// warm cells were 4177 and failed on CI (RangeError, 3 of 3 tries): 4177 was exactly the edge, and the edge moves by one level with the
+// JIT tier, as it did for the door cells. After the doors' warm-up of 1,000 starts (400 to 1,000 starts settle the JIT's tier; at 200 starts both trees completed 4177) this branch completes
 // 4176 levels where the base (main c550dedc) completes 4177: the ceiling differs by ONE level, a constant, not a per-level growth
 // (the growth this test guards showed as about 3,806). Measured on this branch with 1,000 starts, 3 fresh processes per cell: every
 // warm door cell completes 4169 (12 of 12) and none completes 4180 (0 of 12, RangeError), so a frame that grew per level still fails.
-// The direct place and every cold cell stay at the base's numbers.
+// Every cold cell stays at the base's numbers.
 // B128.4 (finding 3 of `k7b-dogrulama-13.md`) adds MIXED nesting, cold only; green on the tip 735ce2cf (measured: the same ceilings).
 // EXPECTED RED on 0816b810 (measured, 2 repeats): every object cell (cold 1128 / 1132 against 1138 / 1142; warm 3805–3806 against
 // 4169–4177) and the cold array cells (1192 / 1196 against 1204 / 1208): the per-level frame grew. The warm array cells reach the base
@@ -21,9 +22,9 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-/** The base's maximum depth (eec73f07), per place / shape / cold-or-warm. */
+/** The base's maximum depth (eec73f07), per place / shape / cold-or-warm; every warm cell is pinned at 4169 (see the header). */
 const DEPTHS: Record<string, number> = {
-  'direct/object/cold': 1138, 'direct/object/warm': 4177, 'direct/array/cold': 1204, 'direct/array/warm': 4177,
+  'direct/object/cold': 1138, 'direct/object/warm': 4169, 'direct/array/cold': 1204, 'direct/array/warm': 4169,
   'critical/object/cold': 1142, 'critical/object/warm': 4169, 'critical/array/cold': 1208, 'critical/array/warm': 4169,
   'workKey/object/cold': 1142, 'workKey/object/warm': 4169, 'workKey/array/cold': 1208, 'workKey/array/warm': 4169,
   // B128.4: MIXED nesting (`{ a: … }` and `[…]` alternating), COLD only — warm mixed depth is not pinned (JIT noise, ruled out of

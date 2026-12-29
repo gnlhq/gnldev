@@ -7,7 +7,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
-## [0.20.0] — 2026-12-29
+## [0.20.0] — 2026-12-30
+
+**A conversation with a Claude model that thinks goes on after its first message.** Claude signs its reasoning, and the signature holds
+only while everything before it in the conversation is unchanged. A thread's memory sent the signed notes of earlier turns back, so once
+anything before them had changed (working memory in the system prompt, for example), the API refused the whole request ("Invalid
+`signature` in `thinking` block") and every later message of the thread failed. An earlier turn's signed or redacted reasoning is no
+longer sent to the model, on any memory (`BasicMemory`, `AgentMemory`, `SemanticMemory`). The thread still keeps it, answers and tool
+results go as before, the steps of one run still pass their notes on, and other providers' reasoning is untouched. A thread that
+already fails works again with its next new message.
 
 **Breaking: a loop that runs out of rounds now fails instead of returning its last value.** `loop`, `dowhile` and `dountil` run at most
 `maxIters` rounds (100 by default). When the rounds ran out and the condition never ended the loop, the loop returned the last value as
