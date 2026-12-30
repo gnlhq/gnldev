@@ -9,13 +9,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.20.0] — 2026-12-30
 
-**A conversation with a Claude model that thinks goes on after its first message.** Claude signs its reasoning, and the signature holds
-only while everything before it in the conversation is unchanged. A thread's memory sent the signed notes of earlier turns back, so once
-anything before them had changed (working memory in the system prompt, for example), the API refused the whole request ("Invalid
-`signature` in `thinking` block") and every later message of the thread failed. An earlier turn's signed or redacted reasoning is no
-longer sent to the model, on any memory (`BasicMemory`, `AgentMemory`, `SemanticMemory`). The thread still keeps it, answers and tool
-results go as before, the steps of one run still pass their notes on, and other providers' reasoning is untouched. A thread that
-already fails works again with its next new message.
+**Replaying a model step keeps the original tool result.** When a provider ran a tool and returned its answer in a
+stream, replaying that step through the non-streaming API lost both the result and the information that the provider had
+already run the tool. A local tool with the same name could then run during replay. The two entry points now preserve the
+call, its execution flag and its result. Switching entry points also keeps provider metadata on text and reasoning,
+citations, sources and files. Models that implement only generation use the same conversion when streamed.
+
+**Claude conversations can continue after the context changes.** Claude can reject a previous turn's signed reasoning
+when the system prompt, tools or earlier messages change. By default, thread memory omits signed and redacted reasoning
+from the Anthropic and Bedrock SDKs when preparing the next prompt. The stored messages and the current tool loop are
+unchanged. Other providers keep their own metadata even when they use the same field names. If you explicitly set
+`providerOptions.anthropic.thinking.blockBinding.prefixMismatchBehavior` to `drop_block` on a supported model, GNL
+passes the Anthropic blocks through so the provider can keep valid ones.
 
 **Breaking: a loop that runs out of rounds now fails instead of returning its last value.** `loop`, `dowhile` and `dountil` run at most
 `maxIters` rounds (100 by default). When the rounds ran out and the condition never ended the loop, the loop returned the last value as
