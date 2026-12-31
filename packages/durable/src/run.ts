@@ -17,7 +17,7 @@ import { CLAIM_TTL_MS, claimIsLive, journalNow } from './liveness.js';
 import { RunDrainedError, isDraining, holdWhile, bindOwnLiveness, heldByAnotherCall } from './process-liveness.js';
 import { acquireRunLock } from './run-lock.js';
 import { assertMayAnswer, answererOfCaller, startedByOf, needsOfSuspend, type Answerer, type AnsweredAs, type Approvers, type OpenQuestion, type QuestionNeeds } from './approval-authority.js';
-import { withoutSignedReasoning } from './signed-reasoning.js';
+import { withoutSignedReasoning, type HistoryProviderOptions } from './signed-reasoning.js';
 import { hearRunFailures, runFailedWith } from './run-failures.js';
 import { BLOCKED_ERROR_CODES, LIMIT_ERROR_CODES, RunUnfinishedError, AmbiguousApprovalKeyError, RunBusyError, runBusyMessage, SideEffectRetryBlockedError, RetryLimitExceededError, OutcomeUnknownError, RunThreadMismatchError, RunInputMismatchError, RunActorMismatchError, RunOwnerMismatchError, RunSweptError, ThreadOwnerMismatchError } from './errors.js';
 import { admitThreadRun } from './thread-owner.js';
@@ -1870,7 +1870,7 @@ function warnThreadIgnored(threadId: string, memory: Memory | false | undefined)
 }
 
 // Common fields for runDurable/streamDurable (the slice used in memory/processor preparation).
-type PreparedInput = { prompt?: unknown; messages?: any[]; system?: InstructionsLike };
+type PreparedInput = { providerOptions?: HistoryProviderOptions; prompt?: unknown; messages?: any[]; system?: InstructionsLike };
 
 /**
  * Load the memory context: thread history + working memory (+ the OM/recall/WM tool on the rich path).
@@ -2230,7 +2230,7 @@ async function prepareMemoryContext(
     // turn's incoming (a prior attempt write-ahead-appended it), do NOT concat it again — the model
     // would see the user message twice and writeAheadIncoming would store it twice.
     const alreadyStored = historyEndsWithIncoming(history, incoming);
-    const sent = withoutSignedReasoning(history); // after the comparisons above: a caller echoes what the thread keeps
+    const sent = withoutSignedReasoning(history, rest.providerOptions); // after the comparisons above: a caller echoes what the thread keeps
     rest.messages = alreadyStored ? [...sent] : [...sent, ...incoming];
     const sysPrefix = systemText(rest.system);
     if (mc.system) rest.system = [sysPrefix, mc.system].filter(Boolean).join('\n\n');
@@ -2260,7 +2260,7 @@ async function prepareMemoryContext(
   const history = await memory.getMessages(threadId, { query: lastUserText(rawIncoming), resourceId: rid });
   const incoming = dropEchoedHistory(history, rawIncoming, echoCompare);
   const alreadyStored = historyEndsWithIncoming(history, incoming);
-  const sent = withoutSignedReasoning(history); // as above
+  const sent = withoutSignedReasoning(history, rest.providerOptions); // as above
   rest.messages = alreadyStored ? [...sent] : [...sent, ...incoming];
   let wmChars: number | undefined;
   let wmSeed: LayoutSeed['wm'];

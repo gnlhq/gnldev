@@ -1,5 +1,5 @@
-// A thread's history goes to the model without the signed (or redacted) reasoning of earlier turns, while the thread keeps it;
-// unsigned reasoning, and the notes inside one run, go back unchanged. Fix: src/signed-reasoning.ts, used by prepareMemoryContext (src/run.ts).
+// By default, earlier Claude reasoning with a signature or redaction stays in the thread and is omitted from the prompt.
+// Other providers retain their own fields. Notes inside one run go back unchanged. Fix: src/signed-reasoning.ts, used by prepareMemoryContext (src/run.ts).
 import { describe, it, expect, beforeEach } from 'vitest';
 import { z } from 'zod';
 import { InMemoryJournal } from '../src/journal.js';
@@ -71,7 +71,7 @@ for (const kind of ['basic'] as string[]) for (const how of ['run', 'stream'] as
       expect(reasoningOf(prompts[2]!)).toEqual([]);
     });
 
-    it('redacted reasoning and a signature under another provider name are left out too', async () => {
+    it('Anthropic redactions and Bedrock signatures are left out too', async () => {
       for (const meta of [{ anthropic: { redactedData: 'abc' } }, { bedrock: { signature: 'sigB' } }]) {
         prompts = [];
         const ctx = memoryOf(kind);
@@ -81,6 +81,27 @@ for (const kind of ['basic'] as string[]) for (const how of ['run', 'stream'] as
         expect(reasoningOf(prompts[1]!)).toEqual([]);
         expect(types(prompts[1]!)).toEqual(['user:text', 'assistant:text', 'user:text']);
       }
+    });
+
+    it('a custom provider keeps its own signature and redactedData fields on the next turn', async () => {
+      const ctx = memoryOf(kind);
+      const notes = [{ custom: { signature: 'ticket' } }, { custom: { redactedData: 'reference' } }];
+      const m = model(() => [...notes.map(reasoning), say('answer')], prompts);
+      m.provider = 'custom';
+      await send(ctx, 'r1', 'Q1', m);
+      await send(ctx, 'r2', 'Q2', m);
+      expect(reasoningOf(prompts[1]!).map(p => p.providerOptions)).toEqual(notes);
+    });
+
+    it('an explicit Claude drop_block request leaves the previous signature for the provider to validate', async () => {
+      const ctx = memoryOf(kind);
+      const m = model(() => [reasoning(SIGNED), say('answer')], prompts);
+      m.provider = 'anthropic.messages';
+      m.modelId = 'claude-sonnet-5-5';
+      await send(ctx, 'r1', 'Q1', m);
+      const thinking = { type: 'adaptive', blockBinding: { prefixMismatchBehavior: 'drop_block' } };
+      await send(ctx, 'r2', 'Q2', m, { providerOptions: { anthropic: { thinking } } });
+      expect(reasoningOf(prompts[1]!).map(p => p.providerOptions)).toEqual([SIGNED]);
     });
 
     it('reasoning without a signature is still sent, unchanged', async () => {

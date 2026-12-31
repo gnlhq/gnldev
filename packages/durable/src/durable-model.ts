@@ -1,6 +1,6 @@
 import { wrapLanguageModel, simulateReadableStream } from 'ai';
 import { requestOf, bornOnFirstWrite, birthBeforeStoreWrite } from './run-identity.js';
-import type { LanguageModelV4, LanguageModelV4CallOptions, LanguageModelV4Middleware } from '@ai-sdk/provider';
+import type { LanguageModelV4, LanguageModelV4CallOptions, LanguageModelV4GenerateResult, LanguageModelV4StreamPart, LanguageModelV4Middleware } from '@ai-sdk/provider';
 import { argsHash } from './hash.js';
 import { approxTokens, usageAndCostFromModelValue } from './cost.js';
 import { stepMinter, renameAnswerPart, restoreProviderIds } from './call-identity.js';
@@ -18,7 +18,7 @@ import { assertNotCanceled } from './cancel.js';
 import { isDraining, RunDrainedError, procStampFor, bindOwnLiveness } from './process-liveness.js';
 import { holderIsLive, newHoldId, holdHere, releaseHold } from './liveness.js';
 import { assertNotErased } from './erasure-fence.js';
-import { settleModelContent } from './time-travel.js';
+import { generateFromStep, streamOfStep } from './model-step-conversion.js';
 import { RunBusyError, RunUnfinishedError, upstreamFailure, withUpstreamModel } from './errors.js';
 import { withTimeout } from './timeout.js';
 import type { DurableCtx } from './journal.js';
@@ -396,15 +396,6 @@ function warnOnPartialReplay(ctx: DurableCtx, hit: StreamStepRecord, key: string
 }
 
 /**
- * (entry-point switch breaks replay silently): a model step is journaled in one of TWO shapes —
- * `wrapGenerate` writes the raw doGenerate result (has `content`, NO `.parts`); `wrapStream` writes
- * `{ parts, rest }` (has a `parts` array). If a run created on one path is resumed on the OTHER, the
- * replayed record is the wrong shape: a generate record fed to `simulateReadableStream({ chunks: hit.parts })`
- * has `hit.parts === undefined` → a broken/empty stream; a stream record returned as a generate result is
- * missing `content`. Both used to fail cryptically (or silently). This throws a CLEAR error naming the
- * mismatch so the caller resumes through the same entry point (or starts a fresh runId).
- */
-/**
  * ONE STEP, EITHER PATH (design decision D5). A step journaled by one path is read by the other: a
  * registry run executes on the stream path, while a host that resumes it directly (`resumeRun`,
  * `runDurable`) reads on the generate path — and runs born before the stream path became the registry's
@@ -412,28 +403,15 @@ function warnOnPartialReplay(ctx: DurableCtx, hit: StreamStepRecord, key: string
  * the parts a provider streams for it; a streamed step's parts become the content it generated.
  */
 function asStreamRecord(hit: unknown): StreamStepRecord {
-  const h = hit as StreamStepRecord & { content?: any[]; finishReason?: unknown; usage?: unknown; warnings?: unknown[]; providerMetadata?: unknown };
+  const h = hit as StreamStepRecord;
   if (Array.isArray(h?.parts)) return h;
-  const parts: any[] = [{ type: 'stream-start', warnings: h?.warnings ?? [] }];
-  let n = 0;
-  for (const c of h?.content ?? []) {
-    if (c?.type === 'text') { const id = `t${n++}`; parts.push({ type: 'text-start', id }, { type: 'text-delta', id, delta: c.text }, { type: 'text-end', id }); }
-    else if (c?.type === 'reasoning') { const id = `r${n++}`; parts.push({ type: 'reasoning-start', id }, { type: 'reasoning-delta', id, delta: c.text }, { type: 'reasoning-end', id }); }
-    else parts.push(c);
-  }
-  parts.push({ type: 'finish', finishReason: h?.finishReason, usage: h?.usage, ...(h?.providerMetadata ? { providerMetadata: h.providerMetadata } : {}) });
-  const { content: _c, finishReason: _f, usage: _u, warnings: _w, providerMetadata: _p, ...rest } = (h ?? {}) as Record<string, unknown>;
-  return { parts, rest };
+  return streamOfStep(hit as LanguageModelV4GenerateResult);
 }
 
 export function asGenerateRecord(hit: unknown): unknown {
   const h = hit as StreamStepRecord;
   if (!Array.isArray(h?.parts)) return hit;
-  const parts = completeIfTruncated(h) as any[];
-  // The content is time-travel's one reading of a streamed step (settleModelContent) — not a second copy.
-  const finish = parts.find((p: any) => p?.type === 'finish');
-  const warnings = parts.find((p: any) => p?.type === 'stream-start')?.warnings ?? [];
-  return { ...(h.rest ?? {}), content: settleModelContent({ parts }), finishReason: finish?.finishReason, usage: finish?.usage, warnings, ...(finish?.providerMetadata ? { providerMetadata: finish.providerMetadata } : {}) };
+  return generateFromStep(completeIfTruncated(h) as LanguageModelV4StreamPart[], h.rest);
 }
 
 /**
