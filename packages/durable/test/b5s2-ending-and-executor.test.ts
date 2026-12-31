@@ -324,8 +324,8 @@ describe.each(CELLS)('B5-S2 the run\'s ending and the executor — %s', (cell) =
     expect(first, 'the ending that failed told its caller').not.toBe('resolved');
     await gnl.run('a', { runId, prompt: 'x' }); // the retry ends it
     await gnl.run('a', { runId, prompt: 'x' }); // a run that is over is met again
-    await sleep(300);
     const scores = async () => (await readMetricsSummary(journalOf(storage) as any)).all?.['score:len:count'] ?? 0;
+    await until(async () => (await scores()) >= 1, WAIT); // the score is written off the run's path: wait for it, then count
     expect(await scores(), 'one run, one score').toBe(1);
     await sleep(200);
     expect(await scores(), 'and no late second count').toBe(1);

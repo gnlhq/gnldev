@@ -46,7 +46,15 @@ async function observe(how: 'stream' | 'run') {
     const api = createRestApi({ storage, agents: { a: { model, tools: { charge }, maxSteps: 8 } } } as never, { allowOpenAccess: true, protectionsBanner: false } as never) as (r: Request) => Promise<Response>;
     const res = await call(api, `/agents/a/${how}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ runId: 'e1', prompt: 'go', limits: { maxToolCalls: 2 } }) });
     const answer = (await res.text()).slice(-200);
-    await new Promise((r) => setTimeout(r, 1500)); // everything the run does after its last answer
+    // Everything the run does after its last answer: wait until every record has caught up (the assertions below still judge each one).
+    const execSc0 = await scopeOf(storage.runs, 'limit-end');
+    const caughtUp = async () => {
+      const o: any = await readRunOutcome(storage.runs, 'e1');
+      const rows = ((await storage.runs.listRuns({ limit: 100 })).items as any[]).find((r) => r.runId === 'e1');
+      const ex = (await execSc0.store.reads.readExecutions({ via: execSc0.at.via })).find((r) => r.runId === 'e1');
+      return TERMINAL.has(String(o?.status)) && TERMINAL.has(String(rows?.status)) && ex === undefined;
+    };
+    for (let i = 0; i < 400 && !(await caughtUp()); i++) await new Promise((r) => setTimeout(r, 25));
     const outcome: any = await readRunOutcome(storage.runs, 'e1');
     // The run's row on the store, as the run list reads it.
     const summary = ((await storage.runs.listRuns({ limit: 100 })).items as any[]).find((r) => r.runId === 'e1');
