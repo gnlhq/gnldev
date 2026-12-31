@@ -19,7 +19,7 @@ import { tool } from 'ai';
 import { z } from 'zod';
 
 const cfg = JSON.parse(process.argv[2]!) as {
-  role: 'A' | 'B'; conn: Conn; runId: string; dir: string; org?: string; orgReq?: string; drain?: boolean; start?: boolean; sweepMs?: number; dieInClaim?: boolean;
+  role: 'A' | 'B'; conn: Conn; runId: string; dir: string; org?: string; orgReq?: string; drain?: boolean; start?: boolean; sweepMs?: number; dieInClaim?: boolean; holdTool?: boolean;
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const storage: any = openStore(srcMods, cfg.conn);
@@ -38,7 +38,9 @@ if (cfg.dieInClaim) {
 }
 const words = Array.from({ length: 20 }, (_, i) => `w${i} `);
 const model = streamingModel({ words, gapMs: 50, tool: { name: 'slow', input: { n: 1 } } });
-const slow = tool({ description: 'slow', inputSchema: z.object({ n: z.number() }), execute: async () => { appendFileSync(`${cfg.dir}/effects`, `effect ${cfg.role}\n`); await sleep(cfg.role === 'A' ? 1500 : 10); return 'ok'; } }) as any;
+const slow = tool({ description: 'slow', inputSchema: z.object({ n: z.number() }), execute: async () => { appendFileSync(`${cfg.dir}/effects`, `effect ${cfg.role}\n`); if (cfg.holdTool) { while (!existsSync(`${cfg.dir}/release`)) await sleep(50); } // stays inside until the test kills it
+  else await sleep(cfg.role === 'A' ? 1500 : 10);
+  return 'ok'; } }) as any;
 const base = { storage, agents: { a: { model, tools: { slow } } }, detached: { sweepMs: cfg.sweepMs ?? 300, pollMs: 100 } } as any;
 const orgOf = (id?: string) => (id ? createGnl(scopeConfigToOrg(base, id).config) : createGnl(base));
 const log = (s: string) => appendFileSync(`${cfg.dir}/${cfg.role}.log`, `${Date.now()} ${s}\n`);
