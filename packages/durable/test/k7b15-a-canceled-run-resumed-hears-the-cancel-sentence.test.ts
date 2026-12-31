@@ -8,7 +8,7 @@ import { cancelWorkflowRun } from '@gnldev/workflow';
 import { createGnl } from '../src/registry.js';
 import { captureWarnings, type Captured } from './k7b2/warnings.js';
 import { expectNotFinishedSentence } from './k7b12/sentence.js';
-import { askWorkflow, journalStores, optsOf, presetOf, settle, sleep, unique, viewFor, type Kind } from './k7b15/rig.js';
+import { askWorkflow, journalStores, optsOf, presetOf, settle, slowGate, unique, viewFor, type Kind } from './k7b15/rig.js';
 
 let w: Captured;
 const ends: Array<() => unknown> = [];
@@ -38,17 +38,22 @@ describe.each(journalStores(ends))('K-7b B96: a canceled run resumed with other 
 describe.each(journalStores(ends))('K-7b B99 (W2): a cancel that arrives in the middle of the call does not choose the sentence — %s', (_store, make) => {
   for (const kind of KINDS) {
     it(`${kind}: resumed with other input, canceled while its slow step runs — the B75 sentence (not "the run was canceled")`, async () => {
-      const seen: unknown[] = []; const j = await make();
-      const gnl = createGnl({ journal: j, ...presetOf(kind), workflows: { wf: askWorkflow(seen, 400) } as never } as never);
+      const seen: unknown[] = []; const j = await make(); const gate = slowGate();
+      const gnl = createGnl({ journal: j, ...presetOf(kind), workflows: { wf: askWorkflow(seen, 0, gate) } as never } as never);
       const o = optsOf(kind, unique());
       const r1 = await settle(gnl.runWorkflow('wf', { amount: 5 }, o as never));
       expect(r1.status).toBe('suspended');
       const id = r1.runId!;
       w.clear();
       const p = settle(gnl.runWorkflow('wf', { amount: 500 }, { ...o, resume: { ok: true } } as never));
-      await sleep(150);
-      await cancelWorkflowRun(viewFor(j, o), id, 'operator');
-      const r2 = await p;
+      // Order, not time: cancel only once the resume is inside its `slow` step, and hold the step open until then.
+      let r2: Awaited<typeof p>;
+      try {
+        const first = await Promise.race([gate.started.then(() => 'slow-started' as const), p.then((r) => ({ settledFirst: r }))]);
+        if (first !== 'slow-started') throw new Error(`the resume call settled (${JSON.stringify(first.settledFirst)}) before its slow step started`);
+        await cancelWorkflowRun(viewFor(j, o), id, 'operator');
+      } finally { gate.release(); }
+      r2 = await p;
       expect(seen.some((s) => (s as { ask?: unknown }).ask === 500), 'precondition: the resume ran its first step with the new input').toBe(true);
       expect(r2.status, 'the call ended (canceled at the next boundary, or completed): never an error').not.toBe('error');
       const said = w.k7b();
