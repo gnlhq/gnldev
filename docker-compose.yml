@@ -102,12 +102,12 @@ services:
       MONGO_INITDB_ROOT_USERNAME: root
       MONGO_INITDB_ROOT_PASSWORD: gnl
       GLIBC_TUNABLES: glibc.pthread.rseq=1
-    entrypoint: ['sh', '-c', 'openssl rand -base64 756 > /tmp/keyfile && chmod 400 /tmp/keyfile && chown mongodb /tmp/keyfile && exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /tmp/keyfile --bind_ip_all --wiredTigerCacheSizeGB 1']
+    entrypoint: ['sh', '-c', 'openssl rand -base64 756 > /tmp/keyfile && chmod 400 /tmp/keyfile && chown mongodb /tmp/keyfile && exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /tmp/keyfile --bind_ip_all --wiredTigerCacheSizeGB 1 --setParameter wiredTigerFileHandleCloseIdleTime=60']
     mem_limit: 3g
     ports:
       - '127.0.0.1:55317:27017'
     ulimits:
-      nofile: 64000
+      nofile: 262144
     sysctls:
       net.ipv4.tcp_keepalive_time: 10
       net.ipv4.tcp_keepalive_intvl: 5

@@ -178,7 +178,7 @@ for (const kind of kinds()) {
         const watch = openStore(distMods, conn);
         ends.push(() => watch.close());
         await claimOf(watch, runId, (sc.a as any).org);
-        const A = proc({ role: 'A', conn, runId, dir, ...sc.a });
+        const A = proc({ role: 'A', conn, runId, dir, holdTool: !(sc.a as any).drain, ...sc.a });
         await waitFile(join(dir, 'a.owner'));
         const aOwner = read(join(dir, 'a.owner'));
         if ((sc.b as any).trigger) writeFileSync(join(dir, 'trigger'), '1');
@@ -256,8 +256,12 @@ async function lastStatus(journal: any, runId: string): Promise<any> {
   return undefined;
 }
 
-/** A in a child, B = a registry in this process; A is killed when `killWhen` says so. What B decided. */
-async function oneProcessTakeover(killWhen: (storage: any, runId: string, aOwner: string) => Promise<boolean>) {
+/**
+ * A in a child, B = a registry in this process. `insideTool`: A's tool stays in its body until killed, and the kill waits
+ * (20 s, else the setup failed) for A's claim to be `running` and name A. Otherwise A is killed at once, wherever it is.
+ * What B decided.
+ */
+async function oneProcessTakeover(insideTool: boolean) {
   const fresh = await freshDatabase('sqlite', 'takeover');
   ends.push(() => fresh.dispose());
   const conn = fresh.conn;
@@ -271,13 +275,14 @@ async function oneProcessTakeover(killWhen: (storage: any, runId: string, aOwner
   const model = streamingModel({ words: Array.from({ length: 20 }, (_, i) => `w${i} `), gapMs: 50, tool: { name: 'slow', input: { n: 1 } } });
   createGnl({ storage, agents: { a: { model, tools: { slow } } }, detached: { sweepMs: 300, pollMs: 100 } } as any);
   await sleep(1500);
-  const A = proc({ role: 'A', conn, runId, dir });
+  const A = proc({ role: 'A', conn, runId, dir, holdTool: insideTool });
   await waitFile(join(dir, 'a.owner'));
   const aOwner = read(join(dir, 'a.owner'));
-  for (let i = 0; i < 100 && !(await killWhen(storage, runId, aOwner)); i++) await sleep(20);
-  // The call's claim as A left it: `running` and naming A means A died inside the tool.
+  if (insideTool) await waitClaimedByA(storage, runId, aOwner);
+  const gone = new Promise<void>((r) => { if (A.exitCode !== null || A.signalCode !== null) r(); else A.once('exit', () => r()); });
   A.kill('SIGKILL');
-  await sleep(50);
+  await gone;
+  // The call's claim as A left it: `running` and naming A means A died inside the tool. B leaves such a claim as it is.
   const claim: any = await claimOf(storage, runId);
   const diedInTool = claim?.state === 'running' && claim?.processId === aOwner;
   let heldByOther = false;
@@ -301,7 +306,7 @@ async function oneProcessTakeover(killWhen: (storage: any, runId: string, aOwner
 
 describe.skipIf(!kinds().includes('sqlite'))('k1 takeover by this very process — sqlite', () => {
   it('T1b A6: a registry built here and never called continues the run of a killed process', async () => {
-    const r = await oneProcessTakeover(async () => true);
+    const r = await oneProcessTakeover(false);
     console.log(`[k1] T1b: claim=${r.claim} diedInTool=${r.diedInTool} exec=${r.exec?.status ?? 'gone'} outcome=${r.outcome?.status} ending=${r.ending?.state} aRan=${r.aRan} bRan=${r.bRan}`);
     expect(r.heldByOther).toBe(true);
     if (!r.diedInTool) {
@@ -318,10 +323,7 @@ describe.skipIf(!kinds().includes('sqlite'))('k1 takeover by this very process �
   }, 90_000);
 
   it('T1c A6: A killed INSIDE its tool — B takes the run over and parks it on the outcome question, never runs the tool again', async () => {
-    const r = await oneProcessTakeover(async (storage, runId, aOwner) => {
-      const c: any = await claimOf(storage, runId);
-      return c?.state === 'running' && c?.processId === aOwner;
-    });
+    const r = await oneProcessTakeover(true);
     expect(r.diedInTool).toBe(true);
     expect(r.heldByOther).toBe(true);
     expect(r.exec?.status).toBe('parked');
