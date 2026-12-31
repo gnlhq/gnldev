@@ -42,8 +42,19 @@ export type Kind = 'critical' | 'workKey' | 'raw';
 export const optsOf = (kind: Kind, tag: string) => (kind === 'workKey' ? { workKey: `pay-${tag}`, workScope: 'org', context: { __gnl_orgId: `org-${tag}` } } : { runId: `k7b15-${kind}-${tag}` });
 export const presetOf = (kind: Kind) => (kind === 'critical' ? { preset: 'critical' } : {});
 
-/** A workflow that suspends at `ask` until it is resumed with `{ ok: true }`, then runs `slow` (sleeps `ms`) and `last`. */
-export function askWorkflow(seen: unknown[], ms = 0) {
+/** A hold for the `slow` step: `started` resolves when the step is entered; the step stays open until `release()`. */
+export function slowGate() {
+  let release!: () => void; let announce!: () => void;
+  const started = new Promise<void>((r) => { announce = r; });
+  const open = new Promise<void>((r) => { release = r; });
+  return { started, open, announce, release };
+}
+
+/**
+ * A workflow that suspends at `ask` until it is resumed with `{ ok: true }`, then runs `slow` and `last`.
+ * `slow` sleeps `ms`; given a `gate` it instead announces it has started and stays open until the gate is released.
+ */
+export function askWorkflow(seen: unknown[], ms = 0, gate?: ReturnType<typeof slowGate>) {
   return workflow<any>()
     .then(step('ask', async (i: any, ctx: any) => {
       const ok = ctx?.resumeData ? await ctx.resumeData('ok') : undefined;
@@ -51,7 +62,7 @@ export function askWorkflow(seen: unknown[], ms = 0) {
       seen.push({ ask: i?.amount });
       return { charged: i?.amount };
     }))
-    .then(step('slow', async (i: any) => { seen.push({ slow: i?.charged }); if (ms) await sleep(ms); return i; }))
+    .then(step('slow', async (i: any) => { seen.push({ slow: i?.charged }); if (gate) { gate.announce(); await gate.open; } else if (ms) await sleep(ms); return i; }))
     .then(step('last', async (i: any) => { seen.push({ last: i?.charged }); return i; }));
 }
 
