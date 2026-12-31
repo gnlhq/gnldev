@@ -18,7 +18,7 @@ type Make = [string, () => Promise<Storage>];
 
 /** For a test whose code under test opens and closes a store of its own: a new store (not held, the caller closes it) on the database the latest store of that name was made on. Only the server stores have one. */
 export const REOPEN: Record<string, () => Storage> = {};
-const recording = (name: string, open: (url: string) => Storage): ((url: string) => Storage) => (url) => {
+const recording = <S extends Storage>(name: string, open: (url: string) => S): ((url: string) => S) => (url) => {
   REOPEN[name] = () => open(url);
   return open(url);
 };
@@ -27,7 +27,7 @@ const PG_URL = process.env.GNL_PG_URL;
 export const STORES: Make[] = [
   ['in-memory', async () => new InMemoryStorage()],
   ['sqlite', async () => cells.keep(new SqliteStorage(':memory:'))],
-  ...(PG_URL ? [['postgres (real)', cells.on({ fresh: () => freshPostgresDatabase(PG_URL), open: recording('postgres (real)', (connectionString) => new PostgresStorage({ connectionString })), empty })] as Make] : []),
-  ...MYSQL_SERVERS.map(({ name, url }) => [`${name.toLowerCase()} (real)`, cells.on({ fresh: () => freshDatabase(url), open: recording(`${name.toLowerCase()} (real)`, (connectionString) => new MysqlStorage({ connectionString })), empty })] as Make),
-  ...(MONGO_URL ? [['mongodb (real)', cells.on({ fresh: () => freshMongoDatabase(), open: recording('mongodb (real)', (connectionString) => new MongoStorage({ connectionString })), empty })] as Make] : []),
+  ...(PG_URL ? [['postgres (real)', cells.on<PostgresStorage>({ fresh: () => freshPostgresDatabase(PG_URL), open: recording('postgres (real)', (connectionString) => new PostgresStorage({ connectionString })), empty })] as Make] : []),
+  ...MYSQL_SERVERS.map(({ name, url }) => [`${name.toLowerCase()} (real)`, cells.on<MysqlStorage>({ fresh: () => freshDatabase(url), open: recording(`${name.toLowerCase()} (real)`, (connectionString) => new MysqlStorage({ connectionString })), empty })] as Make),
+  ...(MONGO_URL ? [['mongodb (real)', cells.on<MongoStorage>({ fresh: () => freshMongoDatabase(), open: recording('mongodb (real)', (connectionString) => new MongoStorage({ connectionString })), empty })] as Make] : []),
 ];

@@ -5,24 +5,23 @@
 // streamed from its generate result — the answer arrives in one piece instead of word by word, and nothing
 // else changes. A model that has a `doStream` is used as it is.
 
+import type { LanguageModelV4GenerateResult, LanguageModelV4StreamPart } from '@ai-sdk/provider';
+import { streamOfStep } from './model-step-conversion.js';
+
 /** `model` itself when it can stream; else the same model whose `doStream` streams its `doGenerate` answer. */
 export function streamable<M>(model: M): M {
-  const m = model as unknown as { doStream?: unknown; doGenerate?: (o: unknown) => Promise<any> };
+  const m = model as unknown as { doStream?: unknown; doGenerate?: (o: unknown) => PromiseLike<LanguageModelV4GenerateResult> };
   if (typeof m.doStream === 'function' || typeof m.doGenerate !== 'function') return model;
   return Object.assign(Object.create(Object.getPrototypeOf(model)), model, {
-    doStream: async (options: unknown) => ({ stream: partsOf(await m.doGenerate!(options)) }),
+    doStream: async (options: unknown) => {
+      const { parts, rest } = streamOfStep(await m.doGenerate!(options));
+      const stream = new ReadableStream<LanguageModelV4StreamPart>({
+        start(controller) {
+          for (const part of parts) controller.enqueue(part);
+          controller.close();
+        },
+      });
+      return { stream, ...rest };
+    },
   }) as M;
-}
-
-/** A generate result as the stream parts a provider sends for it (in the result's own specification shapes). */
-function partsOf(r: any): ReadableStream<any> {
-  const parts: any[] = [{ type: 'stream-start', warnings: r.warnings ?? [] }];
-  let n = 0;
-  for (const c of r.content ?? []) {
-    if (c.type === 'text') { const id = `t${n++}`; parts.push({ type: 'text-start', id }, { type: 'text-delta', id, delta: c.text }, { type: 'text-end', id }); }
-    else if (c.type === 'reasoning') { const id = `r${n++}`; parts.push({ type: 'reasoning-start', id }, { type: 'reasoning-delta', id, delta: c.text }, { type: 'reasoning-end', id }); }
-    else parts.push(c);
-  }
-  parts.push({ type: 'finish', finishReason: r.finishReason, usage: r.usage, ...(r.providerMetadata ? { providerMetadata: r.providerMetadata } : {}) });
-  return new ReadableStream({ start(c) { for (const p of parts) c.enqueue(p); c.close(); } });
 }

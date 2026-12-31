@@ -1,25 +1,55 @@
-// WHAT OF AN EARLIER TURN'S REASONING GOES BACK TO THE MODEL.
-//
-// Claude signs its reasoning, and the signature holds for the conversation it was made in: sent back after anything before it
-// has changed (a system prompt that carries working memory, a window that moved, a tool added), the API refuses the whole request
-// ("Invalid `signature` in `thinking` block"), so a thread answered its first message and failed every later one. The API lets an
-// earlier turn go without its reasoning, so a thread's history is sent without the signed notes. The thread keeps them as they were.
-//
-// Only signed (or redacted) notes: another provider's reasoning may be asked for by what follows it (OpenAI's items name each
-// other), and stays. And only a thread's HISTORY: inside a run the notes go back untouched, as a tool loop needs them.
+// A previous turn's signed Claude notes are bound to the conversation prefix. Working memory,
+// a moving window or a changed tool list can invalidate them. Only project the history sent to
+// the model. Never change the stored thread or a tool loop still in progress.
+type Fields = Record<string, unknown>;
+type Message = { role?: string; content?: unknown };
+export type HistoryProviderOptions = { anthropic?: { thinking?: { blockBinding?: { prefixMismatchBehavior?: string } } } };
 
-/** Signed or redacted, whichever provider name it is under (`anthropic`, `bedrock`, a custom one). */
-function isSigned(part: any): boolean {
-  if (part?.type !== 'reasoning') return false;
-  return [part.providerOptions, part.providerMetadata].some((by) => by !== null && typeof by === 'object'
-    && Object.values(by).some((o: any) => typeof o?.signature === 'string' || typeof o?.redactedData === 'string'));
+function signed(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const fields = value as Fields;
+  return typeof fields.signature === 'string' || typeof fields.redactedData === 'string';
 }
 
-/** `history` without signed reasoning. A message with none is the same object; one that held nothing else is left out. */
-export function withoutSignedReasoning(history: readonly any[]): any[] {
-  return history.flatMap((m) => {
-    if (m?.role !== 'assistant' || !Array.isArray(m.content) || !m.content.some(isSigned)) return [m];
-    const content = m.content.filter((p: any) => !isSigned(p));
-    return content.length ? [{ ...m, content }] : [];
+// The Anthropic SDK uses anthropic, and the Bedrock SDK writes the same payload under both
+// bedrock and amazonBedrock. A signature in an unrelated namespace belongs to its provider.
+function projectNote(part: Fields, nativeBinding: boolean): Fields | undefined {
+  if (part?.type !== 'reasoning') return part;
+  let projected = part;
+  let hasRemainingMetadata = false;
+  for (const key of ['providerOptions', 'providerMetadata']) {
+    const byProvider = part[key];
+    if (!byProvider || typeof byProvider !== 'object') continue;
+    const entries = Object.entries(byProvider);
+    const kept = entries.filter(([name, value]) => {
+      if (name === 'anthropic') return nativeBinding || !signed(value);
+      if (name === 'bedrock' || name === 'amazonBedrock') return !signed(value);
+      return true;
+    });
+    if (kept.length) hasRemainingMetadata = true;
+    if (kept.length !== entries.length) {
+      projected = { ...projected };
+      if (kept.length) projected[key] = Object.fromEntries(kept);
+      else delete projected[key];
+    }
+  }
+  return projected === part || hasRemainingMetadata ? projected : undefined;
+}
+
+export function withoutSignedReasoning<T extends Message>(history: readonly T[], options?: HistoryProviderOptions): T[] {
+  // Honor the caller's explicit choice to let Anthropic keep valid blocks and drop mismatches.
+  // Never opt a model into a beta feature or override a caller's thinking settings.
+  const nativeBinding = options?.anthropic?.thinking?.blockBinding?.prefixMismatchBehavior === 'drop_block';
+  return history.flatMap((message) => {
+    if (message?.role !== 'assistant' || !Array.isArray(message.content)) return [message];
+    let changed = false;
+    const content: Fields[] = [];
+    for (const part of message.content) {
+      const projected = projectNote(part, nativeBinding);
+      if (projected !== part) changed = true;
+      if (projected !== undefined) content.push(projected);
+    }
+    if (!changed) return [message];
+    return content.length ? [{ ...message, content }] : [];
   });
 }
