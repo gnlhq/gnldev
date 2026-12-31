@@ -37,6 +37,21 @@ export async function runRow(given: object, runId: string) {
   });
 }
 
+/**
+ * Waits until the run's executor record is closed (`exec_status` empty). A caller whose run failed has its rejection before the
+ * executor gives the record back (a later transaction clears `exec_*` and stamps `run_changes`), so a read taken at the
+ * rejection can precede that write. The wait is a condition read from the store, up to 20 s, else it fails with a message.
+ */
+export async function executorClosed(given: object, runId: string): Promise<void> {
+  const { store, org } = await at(given);
+  for (let i = 0; i < 4000; i++) {
+    const row = await rowOf(store, 'runs', { org_id: org, run_id: runId }, { exec_status: 'text' });
+    if (!row || row.exec_status === null || row.exec_status === undefined) return;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error(`the executor record of run ${runId} was still open after 20 s: the rig cannot read "before" yet`);
+}
+
 /** Every column of every row the store holds. */
 export const everything = async (given: object): Promise<string[]> => (await everyRowAsText(given)).sort();
 /** Every column of the run's own rows (`run_id=<id>`), in every table. */

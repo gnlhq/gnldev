@@ -10,24 +10,25 @@ import { STORES } from './cancel-test-stores.js';
 beforeAll(() => { vi.spyOn(console, 'warn').mockImplementation(() => undefined); });
 
 describe.each(STORES)('a claim past half its life is renewed before the next body — %s', (_name, make) => {
-  const order = async (backoffMs: number) => {
+  const order = async (backoffMs: number, claimTtlMs: number) => {
     const storage = await make(); const journal = toJournal(storage.runs as never) as never;
     const w: any = (await scopeOf(journal, 'x')).store.workflow; const seen: string[] = [];
     const real = w.renewStep; w.renewStep = async (...a: unknown[]) => { seen.push('renew'); return real.apply(w, a); };
     let n = 0;
-    const pay = step('pay', async () => { seen.push('body'); if (++n === 1) throw new StepDidNotRunError('no'); return 1; }, { sideEffect: true, claimTtlMs: 400 });
+    const pay = step('pay', async () => { seen.push('body'); if (++n === 1) throw new StepDidNotRunError('no'); return 1; }, { sideEffect: true, claimTtlMs });
     const flow = workflow().then(retry(pay, { attempts: 2, backoffMs }));
     const out = await (createGnl({ journal, workflows: { flow } } as never) as any).runWorkflow('flow', {}, { runId: 'r' });
     return { seen, out: out.output };
   };
   it('a claim that waited past half its life is renewed, and only then the second body starts', async () => {
-    const { seen, out } = await order(260);
+    const { seen, out } = await order(260, 400);
     expect(out).toBe(1);
     const second = seen.lastIndexOf('body');
     expect(seen.slice(seen.indexOf('body') + 1, second), 'renewed between the two bodies').toContain('renew');
   });
   it('a young claim goes to its next body without a renewal first', async () => {
-    const { seen } = await order(1);
+    // An hour: no slow machine makes this claim old, so only the order is under test.
+    const { seen } = await order(1, 3_600_000);
     expect(seen.slice(seen.indexOf('body') + 1, seen.lastIndexOf('body'))).not.toContain('renew');
   });
 });

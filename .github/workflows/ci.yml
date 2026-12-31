@@ -327,25 +327,29 @@ jobs:
       # services take no server arguments (`--replSet`). So one node is started here, as a deployment runs
       # it: access control on (a keyfile made in the container), so the visibility tests meet a user
       # without clusterMonitor; the short TCP keepalives (a cut-off process's runs are taken over in
-      # 13–14 s with these, ~5.5 min with the Linux defaults — measured); a raised file limit (the
-      # container default of 1024 crashed the server under the kits — measured). The set is initiated
+      # 13–14 s with these, ~5.5 min with the Linux defaults — measured); a raised file limit (below).
+      # The set is initiated
       # once the real server (not the image's init-time one) is up; its free host port is read back.
       # GLIBC_TUNABLES=glibc.pthread.rseq=1: MongoDB 8.x refuses to start on Linux 6.19–7.0.13 when its
       # allocator keeps per-CPU caches (SERVER-121912), and the runners moved to 7.0.0 from 18 Oct 2026.
       # With glibc holding rseq the allocator keeps per-thread caches, the path MongoDB starts on there.
       # Measured on 7.0.0 runners, mongo:8.0 and 8.3: no variable and rseq=0 refused, rseq=1 started and
       # held under load; on 6.17 all three started.
-      # --wiredTigerCacheSizeGB 1: without it the cache may take about half of the runner's memory, beside every other server
-      # of this job. On 28 Dec 2026 this server was gone 12 minutes into part 2 on both Postgres legs (connection refused, in
-      # a file that makes hundreds of databases), and each later MongoDB test waited 30 s for it. If it goes again, the last
-      # step of this job says how it ended. docker-compose.yml's `mongo` has the same size.
+      # THE FILE LIMIT. MongoDB keeps every collection and every index in a file of its own, and closes a file only
+      # after it was idle for 10 minutes (its default). A gnl database is about 144 such files, and one part of the
+      # suite makes hundreds of databases in its first minutes: on 31 Dec 2026 both part 2 jobs reached 64000 open files
+      # 8 minutes in, before a single file was old enough to be closed, and the server ended ("TooManyFilesOpen: error
+      # in creating eventfd", exit 139); each later MongoDB test then waited 30 s for it. So the limit is 262144, and an
+      # idle file is closed after 1 minute (wiredTigerFileHandleCloseIdleTime), which keeps the count far from it.
+      # --wiredTigerCacheSizeGB 1: without it the cache may take about half of the runner's memory, beside every other
+      # server of this job. The last step says how the server ended. docker-compose.yml's `mongo` has the same settings.
       - name: MongoDB replica set
         run: |
-          docker run -d --name gnl-mongo -p 127.0.0.1::27017 --ulimit nofile=64000:64000 \
+          docker run -d --name gnl-mongo -p 127.0.0.1::27017 --ulimit nofile=262144:262144 \
             --sysctl net.ipv4.tcp_keepalive_time=10 --sysctl net.ipv4.tcp_keepalive_intvl=5 --sysctl net.ipv4.tcp_keepalive_probes=3 \
             -e MONGO_INITDB_ROOT_USERNAME=root -e MONGO_INITDB_ROOT_PASSWORD=gnl -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
             --entrypoint sh mongo:8.0 \
-            -c 'openssl rand -base64 756 > /tmp/keyfile && chmod 400 /tmp/keyfile && chown mongodb /tmp/keyfile && exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /tmp/keyfile --bind_ip_all --wiredTigerCacheSizeGB 1'
+            -c 'openssl rand -base64 756 > /tmp/keyfile && chmod 400 /tmp/keyfile && chown mongodb /tmp/keyfile && exec docker-entrypoint.sh mongod --replSet rs0 --keyFile /tmp/keyfile --bind_ip_all --wiredTigerCacheSizeGB 1 --setParameter wiredTigerFileHandleCloseIdleTime=60'
           ask() { docker exec gnl-mongo mongosh -u root -p gnl --quiet --eval "$1" 2>/dev/null; }
           for i in $(seq 1 90); do [ "$(ask 'db.adminCommand({getCmdLineOpts:1}).parsed.replication ? 1 : 0')" = "1" ] && break; sleep 2; done
           ask 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]}).ok'
@@ -390,8 +394,9 @@ jobs:
           GNL_PG_TXPOOL_URL: postgresql://postgres:postgres@127.0.0.1:${{ job.services.pgbouncer.ports['6432'] }}/postgres
       # How the MongoDB replica set stands, or how it ended: it is not a service, so the job prints nothing of it by itself.
       - name: MongoDB replica set, at the end
-        if: failure() || cancelled()
+        if: always()
         run: |
+          echo "open files: $(docker exec gnl-mongo sh -c 'ls /proc/1/fd | wc -l' 2>/dev/null || echo 'not running')"
           docker inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} finished={{.State.FinishedAt}}' gnl-mongo || true
           docker logs --tail 40 gnl-mongo 2>&1 | cut -c1-400 || true
           sudo dmesg -T 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -10 || true

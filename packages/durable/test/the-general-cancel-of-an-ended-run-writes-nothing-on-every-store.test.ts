@@ -11,7 +11,7 @@ import { createGnl, toJournal, withOrg, cancelAgentRun, agentRunCanceled, type S
 import { RunNotFoundError } from '../src/errors.js';
 import { createMockModel, finalTextResult } from './mock.js';
 import { STORES } from './cancel-test-stores.js';
-import { ENTRY, everything, holdBeforeCommit, runRow } from './flagged-run.js';
+import { ENTRY, everything, executorClosed, holdBeforeCommit, runRow } from './flagged-run.js';
 
 const latch = () => { let enter!: () => void; let open!: () => void; const entered = new Promise<void>((r) => { enter = r; }); const opened = new Promise<void>((r) => { open = r; }); return { entered, enter, opened, open }; };
 type Kind = 'agent' | 'workflow';
@@ -32,6 +32,11 @@ async function rig(make: () => Promise<Storage>) {
   const go = (kind: Kind, runId = 'x'): Promise<any> => (kind === 'agent' ? gnl.run('a', { runId, prompt: 'p' }) : gnl.runWorkflow('w', {}, { runId }));
   /** Run `x` of `kind`, ended as asked. */
   const end = async (kind: Kind, ending: Ending) => {
+    await ended(kind, ending);
+    // The caller of a failed or canceled run gets its answer before the executor gives its record back: wait for that write.
+    await executorClosed(journal, 'x');
+  };
+  const ended = async (kind: Kind, ending: Ending) => {
     if (ending === 'completed') { await go(kind); return; }
     if (ending === 'failed') { st.fail = true; await expect(go(kind)).rejects.toThrow('declined'); st.fail = false; return; }
     st.gate = latch();
