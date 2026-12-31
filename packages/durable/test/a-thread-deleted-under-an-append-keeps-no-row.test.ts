@@ -103,12 +103,23 @@ describe.skipIf(!PG_URL)('a thread deleted under an append (postgres, real)', ()
 
 const tsx = join(dirname(createRequire(import.meta.url).resolve('tsx/package.json')), 'dist/cli.mjs');
 const stress = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'thread-delete-stress.ts');
-const child = (role: string, file: string, ms: number) => new Promise<string>((res, rej) => {
-  const p = spawn(process.execPath, [tsx, stress, role, file, String(ms)], { stdio: ['ignore', 'pipe', 'ignore'] });
+/** A stress child, ready (its store open) when this resolves; `go` starts it, `stop` closes its stdin, `result` is its last line. */
+const child = (role: string, file: string, wanted: number) => {
+  const p = spawn(process.execPath, [tsx, stress, role, file, String(wanted)], { stdio: ['pipe', 'pipe', 'ignore'] });
   let out = '';
-  p.stdout.on('data', (d) => { out += String(d); });
-  p.once('exit', (code) => (code === 0 ? res(out) : rej(new Error(`${role} exited ${code}`))));
-});
+  let ready!: () => void;
+  const isReady = new Promise<void>((r) => { ready = r; });
+  p.stdout.on('data', (d) => { out += String(d); if (out.includes('ready\n')) ready(); });
+  const exited = new Promise<void>((res, rej) => { p.once('exit', (code) => (code === 0 ? res() : rej(new Error(`${role} exited ${code}`)))); });
+  exited.catch(() => ready());
+  return {
+    ready: Promise.race([isReady, exited]),
+    go: () => { p.stdin.write('go\n'); },
+    stop: () => { p.stdin.end(); },
+    exited,
+    result: () => out.split('\n').filter((l) => l.startsWith('{')).pop() ?? '',
+  };
+};
 
 /** The conversation over the storage's message table: each batch at most once, and taken back by its marker. */
 function storeMemory(store: NonNullable<PostgresStorage['memory']>): Memory {
@@ -168,12 +179,18 @@ describe.skipIf(!PG_URL)('a person erased while a plain turn is being appended (
 });
 
 describe('a thread deleted under appends from other processes (sqlite file)', () => {
-  it('no deletion leaves a row that no batch marker names', { timeout: 30_000 }, async () => {
+  it('no deletion leaves a row that no batch marker names', { timeout: 60_000 }, async () => { // the deleter's own give-up is 30 s: it answers (and the asserts speak) before this timeout
     const file = join(mkdtempSync(join(tmpdir(), 'gnl-thread-del-')), 'm.db');
-    const appenders = [1, 2, 3].map(() => child('append', file, 5_000));
-    const r = JSON.parse(await child('delete', file, 4_000)) as { deletions: number; unnamedSeen: number };
-    await Promise.all(appenders);
-    expect(r.deletions, 'deletions made').toBeGreaterThan(0);
+    const WANTED = 15; // deletions made with an append already in the thread
+    const appenders = [1, 2, 3].map(() => child('append', file, 0));
+    const deleter = child('delete', file, WANTED);
+    await Promise.all([...appenders, deleter].map((c) => c.ready));
+    for (const c of [...appenders, deleter]) c.go(); // everyone is ready: counting starts
+    await deleter.exited;
+    for (const a of appenders) a.stop();
+    await Promise.all(appenders.map((a) => a.exited));
+    const r = JSON.parse(deleter.result()) as { deletions: number; unnamedSeen: number };
+    expect(r.deletions, 'deletions that succeeded, each with an append before it').toBeGreaterThan(0);
     expect(r.unnamedSeen, 'deletions after which a row no marker names was left').toBe(0);
   });
 });

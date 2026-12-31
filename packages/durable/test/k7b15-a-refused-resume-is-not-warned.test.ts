@@ -14,7 +14,7 @@ import { acquireRunLock } from '../src/index.js';
 import { createGnl } from '../src/registry.js';
 import { captureWarnings, type Captured } from './k7b2/warnings.js';
 import { expectNotFinishedSentence } from './k7b12/sentence.js';
-import { askWorkflow, journalStores, settle, sleep, unique } from './k7b15/rig.js';
+import { askWorkflow, journalStores, settle, slowGate, unique } from './k7b15/rig.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 let w: Captured;
@@ -48,13 +48,18 @@ describe.each(journalStores(ends))('K-7b B94: a refused request gives no warning
   });
 
   it('two requests on one run: the resume that holds the lock, then a resume with other input refused busy — the refused one is silent, its retry is warned once', async () => {
-    const j = await make(); const id = `k7b15-busy2-${unique()}`; const seen: unknown[] = [];
-    const gnl = createGnl({ journal: j, preset: 'critical', workflows: { wf: askWorkflow(seen, 400) } as never } as never);
+    const j = await make(); const id = `k7b15-busy2-${unique()}`; const seen: unknown[] = []; const gate = slowGate();
+    const gnl = createGnl({ journal: j, preset: 'critical', workflows: { wf: askWorkflow(seen, 0, gate) } as never } as never);
     await gnl.runWorkflow('wf', { amount: 5 }, { runId: id } as never);
     w.clear();
     const pA = settle(gnl.runWorkflow('wf', undefined, { runId: id, resume: { ok: true } } as never));
-    await sleep(80);
-    const refused = await settle(gnl.runWorkflow('wf', { amount: 500 }, { runId: id, resume: { ok: true } } as never));
+    // Order, not time: send the second resume only once the first is inside its `slow` step (it holds the lock), and hold the step open until the refusal is back.
+    let refused: Awaited<typeof pA>;
+    try {
+      const first = await Promise.race([gate.started.then(() => 'slow-started' as const), pA.then((r) => ({ settledFirst: r }))]);
+      if (first !== 'slow-started') throw new Error(`the first resume settled (${JSON.stringify(first.settledFirst)}) before its slow step started`);
+      refused = await settle(gnl.runWorkflow('wf', { amount: 500 }, { runId: id, resume: { ok: true } } as never));
+    } finally { gate.release(); }
     const a = await pA;
     expect(a.status, 'UNCHANGED: the first resume completes').toBe('completed');
     expect(refused, 'UNCHANGED (as on the base): refused while the first resume holds the lock').toEqual({ status: 'error', error: 'RunBusyError' });

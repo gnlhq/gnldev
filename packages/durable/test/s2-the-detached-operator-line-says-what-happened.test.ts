@@ -147,7 +147,8 @@ describe.each(kindsAvailable())('S-2 P1-P4: the detached operator line and launc
     const runs = new DetachedRuns({ journal: toJournal(b.runs), liveness: inMemoryLiveness(), resume: () => { throw new Error('no takeover here'); }, sweepMs: 0 });
     const launch = (signal: AbortSignal) => runDurable({ journal: toJournal(a.runs), runId: 'r1', model: model(), prompt: 'go', caller: user('ayse'), abortSignal: signal } as never);
     try { await runs.start({ runId: 'r1', launch: launch as never }); } catch { /* the refusal may leave start() */ }
-    await new Promise((r) => setTimeout(r, 50));
+    // The refusal is given back after start() has left: wait for the record to read released (the assertion below still judges it).
+    for (let i = 0; i < 200 && (await recOf(b, 'r1'))?.status !== 'released'; i++) await new Promise((r) => setTimeout(r, 25));
     const rec = await recOf(b, 'r1');
     await runs.close();
     expect(rec?.status, 'a refusal on another instance of the own database did not release the record').toBe('released');
