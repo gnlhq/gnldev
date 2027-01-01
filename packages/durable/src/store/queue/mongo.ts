@@ -32,7 +32,8 @@ const nowPlus = (ms: number) => ({ $add: ['$$NOW', Math.trunc(ms)] });
 const putTime = (col: string, t: PutTime): unknown => (t === 'kept' ? `$${col}` : t === 'now' ? '$$NOW' : nowPlus(t.plusMs));
 const due = (field: string) => ({ $expr: { $lte: [`$${field}`, '$$NOW'] } });
 const isNew = { $eq: [{ $type: '$created_at' }, 'missing'] };
-const fenceNext = { $add: [{ $ifNull: ['$fence', lng(0)] }, lng(1)] };
+// A function, not a constant: a constant would load the `mongodb` driver (an optional peer) on every import of this package.
+const fenceNext = () => ({ $add: [{ $ifNull: ['$fence', lng(0)] }, lng(1)] });
 const leaseLive = async (c: (s: string) => any, s: Doc, session?: unknown): Promise<boolean> =>
   !!(await c('run_holds').findOne({ $and: [{ org_id: s.lease_org_id }, { run_id: s.lease_run_id }, { kind: 'lease' }, { token: s.token }] }, session ? { session } : {}));
 
@@ -220,7 +221,7 @@ export function queueTxOfMongo(q: MongoTx, keys: KeyRing): QueueTx {
       const keep = (f: string, val: unknown) => ({ $cond: [isNew, literal(val), `$${f}`] });
       const r = await c('batches').updateOne({ $and: [{ org_id: orgId }, { batch_id: batchId }] }, [{ $set: {
         org_id: literal(orgId), batch_id: literal(batchId), subject_id: keep('subject_id', v.subjectId), owner_kind: keep('owner_kind', v.ownerKind), token: keep('token', v.token),
-        state: keep('state', 'live'), created_at: { $cond: [isNew, '$$NOW', '$created_at'] }, updated_at: '$$NOW', fence: fenceNext,
+        state: keep('state', 'live'), created_at: { $cond: [isNew, '$$NOW', '$created_at'] }, updated_at: '$$NOW', fence: fenceNext(),
       } }], { ...ses(q), upsert: true });
       const x: Doc = (await c('batches').findOne({ $and: [{ org_id: orgId }, { batch_id: batchId }] }, ses(q)))!;
       return { inserted: r.upsertedCount === 1, state: x.state, token: x.token ?? null };
@@ -259,7 +260,7 @@ export function queueTxOfMongo(q: MongoTx, keys: KeyRing): QueueTx {
       const keep = (f: string, val: unknown) => ({ $cond: [isNew, literal(val), `$${f}`] });
       await c('batches').updateOne({ $and: [{ org_id: orgId }, { batch_id: batchId }] }, [{ $set: {
         org_id: literal(orgId), batch_id: literal(batchId), subject_id: keep('subject_id', null), owner_kind: keep('owner_kind', 'unknown'), token: keep('token', null),
-        state: 'purging', created_at: { $cond: [isNew, '$$NOW', '$created_at'] }, updated_at: '$$NOW', fence: fenceNext,
+        state: 'purging', created_at: { $cond: [isNew, '$$NOW', '$created_at'] }, updated_at: '$$NOW', fence: fenceNext(),
       } }], { ...ses(q), upsert: true });
     },
     async insertBatchTombstone(orgId, batchId) {

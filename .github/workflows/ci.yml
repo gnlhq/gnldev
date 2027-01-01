@@ -87,6 +87,9 @@ jobs:
       - run: pnpm check:sql-reserved
       # A store statement written without `await` compiles, is sent, and its failure is seen by no one.
       - run: pnpm check:statements
+      # Every gate above runs in a checkout that has every optional driver installed. This packs the packages,
+      # installs the tarballs into a project without them and imports every entry: 0.20.0 shipped an import that needed `mongodb`.
+      - run: pnpm check:clean-install
 
   # The lockfile pins one AI SDK; a user installs the newest one the ranges allow. ai@7.0.132 added two
   # UI stream options, and the build broke on them only when a lockfile happened to be regenerated
