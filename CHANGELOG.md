@@ -7,6 +7,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [0.20.1] — 2027-01-01
+
+**Importing GNL no longer needs the `mongodb` driver.** In a project without `mongodb` installed, `import '@gnldev/durable'` failed
+with `Cannot find module 'mongodb'`, whichever store the project used. So did every package that imports it, among them
+`@gnldev/server`, `@gnldev/memory`, `@gnldev/queue`, `@gnldev/studio` and the `gnl` command. `mongodb` is an optional peer, like `pg`,
+`mysql2` and `libsql`, and is now loaded only when a MongoDB store is used. `@gnldev/durable` 0.19.0 and 0.20.0 have the fault; 0.18.0
+does not. Nothing else changes: no stored data, no API. If you installed `mongodb` only to get past this error, you can remove it.
+
+Every release is now packed, installed into an empty project without the optional drivers, and each entry point is imported there, before
+anything is published.
+
 ## [0.20.0] — 2026-12-30
 
 **Replaying a model step keeps the original tool result.** When a provider ran a tool and returned its answer in a
