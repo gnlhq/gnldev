@@ -3,14 +3,31 @@
 > Part of [GNL](https://github.com/gnlhq/gnldev), a full agent framework for TypeScript — works with the rest of it, or on its own.
 
 Compatibility with the Vercel AI SDK's UI layer: run a durable agent on the server, render it with
-`useChat` on the client.
+`useChat` on the client. It speaks the AI SDK's UI-message stream (`ai` 7) and nothing else.
+
+## When to use it
+
+- Your front end is built on the AI SDK (`useChat` from `@ai-sdk/react`, or any client that reads its UI-message stream) and you want the agent behind it to be a durable GNL agent.
+- You need the tool-approval round trip (`data-gnl-interrupt`) and page-reload history (`readUIMessages`) for that front end.
+
+## When you do not need it
+
+- You write the front end yourself, or use React without the AI SDK: use [`@gnldev/client`](../client) (its hooks give messages, approvals and typed failures).
+- Your front end speaks AG-UI (CopilotKit and other AG-UI clients): use [`@gnldev/agui`](../agui).
+- You only call the agent from server code: call it directly; the chat wire format adds nothing there.
+
+| Front end | Package |
+|---|---|
+| AI SDK `useChat` | `@gnldev/chat-adapter` (this package) |
+| AG-UI client | `@gnldev/agui` |
+| Your own UI, or a service | `@gnldev/client` |
 
 ## Install
 
 > Install: `pnpm add @gnldev/chat-adapter` — or use it from a [repo clone](https://github.com/gnlhq/gnldev): `pnpm install && pnpm -r build`.
 
 ```bash
-npm i @gnldev/chat-adapter   # peer: ai, hono  ·  dep: @gnldev/durable, @gnldev/auth
+npm i @gnldev/chat-adapter   # peer: ai (^7), hono (^4)  ·  dep: @gnldev/durable, @gnldev/auth, @gnldev/options
 ```
 
 ## On the REST API (recommended)
@@ -36,7 +53,9 @@ export const api = createRestApi(config, {
 
 A request with no valid credential is refused before the model runs. An end user's turn is filed
 under that user and their organization, shows up in their `GET /runs`, and is visible to their
-organization's staff in Studio. `chatSurface({ path })` changes the mount path.
+organization's staff in Studio. `chatSurface({ path })` changes the mount path (default `/agents/:name/chat`).
+The request body is the one `useChat` sends: `{ id?, messages, runId?, threadId?, approvals?, context?, resourceId? }`.
+A body that is not that shape (no `messages`, `messages` empty, a `{ role, content }` message with no `parts`) is refused with a 400 that says what is wrong.
 
 **Sending the user's token from `useChat`.** With end users, a request without a token is a 401, so
 the browser attaches one on every request. `headers` may be an async function, so each request asks
@@ -80,6 +99,25 @@ app.route('/api', createChatRoute({ gnl }, {
 }));
 // POST /api/agents/:name/chat — useChat({ api: '/api/agents/pay/chat' }) works unchanged.
 ```
+
+`createChatRoute(config, options)` returns a Hono app with one route, `POST /agents/:name/chat` (the path is fixed;
+mount it where you want with `app.route(prefix, …)`). `config` is a `createGnl` config, or `{ gnl }` with an instance
+you built. A `{ gnl }` instance cannot keep organizations apart, so a request whose principal has an `orgId` is answered 500;
+pass the config instead. The options:
+
+| Option | What it does |
+|---|---|
+| `identify` | Who is calling: `(req: Request) => Principal \| undefined` (see [below](#who-is-calling-identify)) |
+| `authorize` | What they may do: the provider's `authorize`, asked for `agents:run` before each run |
+| `onDecision` | Receives each request's outcome (who asked, allowed or refused, status); without it the route leaves no audit record |
+| `allowOpenAccess` | `true` to serve a request that names nobody (a public widget). Without `identify` and without this the route refuses to be built |
+| `allowedHosts` | Host names an anonymous request may use, besides `localhost`, `*.localhost` and IPs; `true` for any. `GNL_ALLOWED_HOSTS` adds to it |
+| `allowCrossSite` | `true` to serve anonymous requests sent by pages on other sites |
+| `protectionsBanner` | `false` silences the startup block (default `true`) |
+| `resolveRunId(c, body)` | Return the run id yourself. Wins over the derived one; stays a raw id |
+| `resolveThreadId(c, body)` | Return the conversation id yourself. Default: `body.threadId`, then `body.id` |
+
+An option that is not in this list is refused by name, not ignored.
 
 The route streams back in the AI SDK's UI-message format, so an existing `useChat` frontend works
 unchanged — while the run behind it is journaled, replayable, and its side effects are
@@ -235,7 +273,7 @@ const chat = createChatRoute(config, {
 ```
 
 It is called once per request, after the route answered, with who asked and what they got. A foreign
-thread or run (the engine's `409 thread_owner_mismatch` / `run_owner_mismatch` / `run_actor_mismatch`)
+thread or run (the engine's `409 thread_owner_mismatch`, or `run_owner_mismatch` / `run_actor_mismatch`, which the route answers as `404 run_not_found`)
 is recorded as `allowed: false, reason: 'ownership'`. If the hook throws, the route answers 500.
 
 **Breaking in 0.7.** `identity: (req) => ({ resourceId, orgId, threadId })` was replaced by
@@ -299,7 +337,7 @@ stored every turn in the shared root, so those older turns are not in any organi
   runId had prior journaled input (a retry/resume landing on journal state) — an observability
   contract for client-side reconciliation, not a byte-identity guarantee.
 - **Typed errors instead of a flat 400**: `run_thread_mismatch` / `run_input_mismatch` /
-  `run_actor_mismatch` / `run_swept` → 409 without `resumable` (fix the id, not the request);
+  `run_swept` → 409 without `resumable` (fix the id, not the request); `run_owner_mismatch` / `run_actor_mismatch` → 404 `run_not_found`;
   `run_busy` → 409 + `Retry-After`; `retry_limit_exceeded` → 422; upstream provider failures →
   429/502/504. Malformed `messages` stays a 400 — with the header contract intact.
 - **A failed run ends its turn on an `error` chunk, never on `finish`.** Once the stream has started
@@ -350,16 +388,67 @@ steps before the last, are shown in the model's own words: no output processor h
 `toUIMessages(entries)` alone has only what the model wrote; give it the run's `returnedText` yourself, or use
 `readUIMessages`.
 
-## Exports
+## Stream and history helpers (when you write the route yourself)
+
+`createChatRoute` and `chatSurface` already do this. Use the helpers when your own handler runs the agent:
+
+```ts
+import { createGnl } from '@gnldev/durable';
+import { toUIMessageStreamResponse } from '@gnldev/chat-adapter';
+import type { CreateGnlConfig } from '@gnldev/durable';
+
+declare const config: CreateGnlConfig;
+const gnl = createGnl(config);
+
+export async function POST(req: Request): Promise<Response> {
+  const { id, prompt } = (await req.json()) as { id: string; prompt: string };
+  const result = await gnl.stream('pay', { runId: id, prompt });
+  return toUIMessageStreamResponse(result, { runId: id }); // masked: no internal sentinel reaches the browser
+}
+```
+
+`toUIMessageStream(result, opts?)` returns the chunk stream and `toUIMessageStreamResponse(result, opts?)` wraps it in a
+`Response`. They take the AI SDK's own `toUIMessageStream` options (`originalMessages`, `sendReasoning`, `onError`,
+`messageMetadata`, …) plus `runId`, which is stamped onto `data-gnl-interrupt` chunks as the approval address; the
+response form also takes `status`, `statusText`, `headers` and `consumeSseStream`. Defaults: `sendReasoning` follows the
+agent's own setting, and `onError` gives a short text (`[code] message` for an error GNL authored, `Model provider error
+(HTTP 429)…` for a provider failure, `An error occurred.` for anything else) while the full error goes to the server log.
+A misspelled option is refused. `redactToolErrors: false` needs `ai` 7.0.171 or newer and is refused on an older one.
+
+What the masking does to a tool result:
+
+| The tool output carries | The browser gets |
+|---|---|
+| `__gnl_suspend` | `{ pending: 'approval' \| 'outcome', toolName, reason }`, and a `data-gnl-interrupt` chunk `{ interrupts: [{ toolCallId, toolName, args, reason?, runId? }, …] }` right after it. `'outcome'` means no approval answers it: a person settles it in `gnl pending` |
+| `__gnl_limit_exceeded` or `__gnl_blocked` | `{ blocked: true, code, message }`; no internal detail |
+| anything else | unchanged |
+
+`maskSentinelOutput(output, toolNameHint?)` is that mapping on its own; it returns `{ display, interrupts? }`.
+Use it when you render history yourself. A run that failed or was canceled ends its stream with an `error` chunk and no
+`finish`, even though the model's own stream finished.
+
+## API
+
+### What an app calls
 
 | Export | What it is |
 |---|---|
-| `createChatRoute` | A handler that runs an agent and streams UI messages |
-| `toUIMessageStream` / `toUIMessageStreamResponse` | Converts a durable stream into the UI-message wire format, masking the internal sentinels |
-| `readUIMessages` | A run's conversation as `UIMessage[]`, the user's message and the text the run returned included |
-| `toUIMessages` | Journal records → `UIMessage[]` for history reconstruction |
-| `approvalPayload` / `approve` | The approval round-trip helpers — land the decision on the SUSPENDED run (see above) |
-| `maskSentinelOutput` | The shared sentinel-masking primitive (used by both live streaming and history) |
+| `chatSurface(opts?)` | The chat format as a surface of `createRestApi` (`surfaces: [chatSurface()]`). Option: `path`. Types: `ChatSurfaceOptions` |
+| `createChatRoute(config, opts?)` | A standalone Hono app that runs an agent and streams UI messages; options in the table above. Type: `CreateChatRouteOptions` |
+| `toUIMessageStream` / `toUIMessageStreamResponse` | A durable stream as the UI-message wire format, sentinels masked. Type: `ToUIMessageStreamResponseOptions` |
+| `approvalPayload(interrupt, approved = true)` | The body fields `{ runId, approvals }` that make the next chat POST an approval. Throws when `interrupt.runId` is missing |
+| `approve(endpoint, opts)` | Re-POSTs the approval and returns the raw streaming `Response`. Options (`ApproveOptions`): `interrupt`, `messages` (the same history as the original turn), `chatId`, `threadId`, `approved` (default `true`), `headers`, `fetchImpl` |
+| `readUIMessages(journal, runId)` | One run's conversation as `UIMessage[]`, the user's message and the text the run returned included |
+| `toUIMessages(entries, opts?)` | Journal entries → `UIMessage[]`. Options (`ToUIMessagesOptions`): `seed`, `runId`, `returnedText` |
+| `Interrupt` (type) | Re-exported from `@gnldev/durable`: a tool call waiting for approval |
+
+### For authors of your own UI code
+
+| Export | What it is |
+|---|---|
+| `maskSentinelOutput` | The masking primitive shared by the live stream and history. `MaskedToolOutput` has `display`, `interrupts?` and a deprecated single `interrupt?` (it holds only the first question) |
+| `GnlInterruptData` | The payload type of a `data-gnl-interrupt` chunk |
+| `ApprovableInterrupt` | The least `approvalPayload` needs: `toolCallId` and `runId` |
 
 ## A note on history
 

@@ -17,25 +17,9 @@ import { join } from 'node:path';
 
 /** Documented nowhere when this gate was written. Shrinks only. See the header. */
 const BASELINE = new Set([
-  'cli/ScaffoldOptions.hostMode',
   'deploy/NodeAdapterOptions.onListen', 'deploy/BundleOptions.esTarget',
-  'deploy/TargetOptions.exportName', 'durable/ToolCallingModelOptions.doneText',
-  'durable/RunNetworkOptions.routerModel',
-  'durable/RunOptions.topP',
-  'durable/AssertSuiteConsistentOptions.onMismatch', 'durable/AssertSuiteConsistentOptions.fromDir',
-  'evals/EvalDatasetOptions.itemTimeoutMs', 'evals/LlmJudgeOptions.sampleFields',
-  'evals/TrajectoryScorerOptions.expectedTools', 'evals/TrajectoryScorerOptions.requiredTools',
-  'evals/TrajectoryScorerOptions.forbiddenTools', 'mcp/RateWindowOptions.sweepAt',
-  'otel/LiveObservabilityOptions.sampleRate', 'otel/LiveObservabilityOptions.onCost',
-  'otel/LiveObservabilityOptions.maxPendingRuns', 'otel/ToOtlpMetricsOptions.startTime',
-  'otel/OtlpRetryOptions.retryOn',
-  'processors/TokenLimiterOptions.countTokens', 'processors/TokenLimiterOptions.keepSystem',
-  'rag/GraphRagOptions.hops', 'rag/GraphRagOptions.decay',
-  'scheduler/WorkflowWakerOptions.jitterMs',
-  'server/OrgOptions.maxInstances',
-  'studio/MakeRunnerOptions.toJsonSchema',
-  'studio/StudioApiOptions.modelSuggestions',
-  'studio/StudioApiOptions.otelExport',
+  'deploy/TargetOptions.exportName',
+  'mcp/RateWindowOptions.sweepAt',
 ]);
 
 const SKIP = new Set(['node_modules', '.git', 'dist', 'coverage', '.comprehension']);

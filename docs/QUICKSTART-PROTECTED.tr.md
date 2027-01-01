@@ -37,7 +37,7 @@ what is protecting it   ✓ on · ○ off · ─ dev-only · ? per-call
 `?` satırı bir boşluk değil: bir çağrının işini adlandırması (`workKey` — koşu id'sini motor ondan
 türetir) mi yoksa ham bir `runId` vermesi mi, istek başına kararlaştırılır; hiçbir config bunu
 cevaplayamaz. Yanında taşınacak tek cümle şu: **bir `workKey`, yalnızca açtığı koşu kaydı yaşadığı
-sürece tanınır** — iki satır aşağıdaki `○ retention` bu yüzden bir ev işi ayarı değildir.
+sürece tanınır** — iki satır aşağıdaki `○ retention` bu yüzden bir ev işi ayarı değildir. Aynı ruhta bir cümle daha: ajanın **adı** ve `workScope`'u işin kimliğinin parçasıdır — canlı bir sistemde bir ajanı yeniden adlandırmak (ya da kapsamını değiştirmek), bitmemiş işleri için yeni bir kimlik başlatır; uçuştaki `workKey`'lerin yeniden denemeleri yeni koşumlara düşer, eskileri askıda kalır. Bunu trafiğin ortasında değil, boşaltma (drain) arkasında yapın.
 
 Satırlar config'inizden **hesaplanır**, ezberden okunmaz. Bu ayrım ekranın var oluş sebebi: bu CLI'ın
 eski bir sürümü, bir auth sağlayıcı var diye "(auth: protected)" basıyordu — o sağlayıcının tek
@@ -79,9 +79,10 @@ Kapalı olan her satır bir sebeple kapalı ve her birinin yapılacak tek şeyi 
 gnl add memory
 ```
 
-`src/memory.ts` yazar; `gnl.config.ts` içindeki `memoryFactory` satırının yorumunu kaldırın. Bu
-olmadan `threadId` bir sınır değil, bir etiket — motor, koyacak yeri olmayan bir threadId aldığında
-süreç başına bir kez uyarır.
+`src/memory.ts` yazar ve `memoryFactory`'yi `gnl.config.ts`'ye bağlar (artık `gnl init`'in yazdığı
+biçimde olmayan bir config'e dokunulmaz, eklenecek satırlar bunun yerine basılır). Bu olmadan
+`threadId` bir sınır değil, bir etiket — motor, koyacak yeri olmayan bir threadId aldığında süreç
+başına bir kez uyarır.
 
 **`○ retention` — hiçbir şey silinmiyor.**
 

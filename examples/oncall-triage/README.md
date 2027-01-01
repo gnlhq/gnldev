@@ -30,6 +30,17 @@ curl -XPOST localhost:3200/incidents/triage:INC-1/approve \
   -d '{"toolCallId":"<the toolCallId under awaiting>","approved":true}'
 ```
 
+## Routes
+
+| Route | What |
+|---|---|
+| `POST /alerts` | An alert in: `{ incidentId, service, text, severity? }` (severity defaults to `sev2`); answers 202 with a job id. It becomes a durable job, and the run id is `triage:<incidentId>`. |
+| `GET /incidents` | Every incident with its status; an incident that waits lists the `toolCallId` it waits for under `awaiting`. |
+| `POST /incidents/:runId/approve` | `{ toolCallId, approved? }` (approved unless `false`); answers the approval and continues the run. Needs the admin token when `ONCALL_ADMIN` is set. |
+| `GET /incidents/:runId/score` | Did the run follow its runbook (`@gnldev/evals`)? Readable while the incident is still open. |
+| `POST /chat` | The streaming chat route (`@gnldev/chat-adapter`), memory keyed on the incident. |
+| `/studio` | Studio, on the same port. |
+
 ## Why this scenario
 
 Durable execution is usually demonstrated with a payment: *don't charge the card twice*. That example
@@ -134,8 +145,9 @@ dedup nothing. `withIdempotency` is what puts the call back on that layer (`src/
 | `OPENAI_API_KEY` (+ `OPENAI_MODEL`) | *unset* | The same, with OpenAI; the model is `OPENAI_MODEL`, or `gpt-4o-mini` when that is unset |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | *unset* | Where `traceIncident` sends spans |
 
-With `ONCALL_ADMIN` set, an unauthenticated approval is refused with 403 and **no restart happens** —
-that is a test, not a claim.
+With `ONCALL_ADMIN` set, an approval with no token, or a wrong one, is refused with 401 and the run stays
+suspended (measured against `@gnldev/auth`'s gate, which `src/server.ts` uses; the tests in `test/` do not
+start this server, so this path has no test of its own).
 
 ## The model
 

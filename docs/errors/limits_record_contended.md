@@ -23,6 +23,6 @@ because what the run is held to must be what its record says.
 **Retry the same request.** A client that already retries on 503 needs no change. The limits you sent are not lost
 by waiting: the next attempt reads the record again and tightens it.
 
-**If you see it often**, look for something that rewrites the run's `<runId>:input` record continuously: many
+**If you see it often**, look for something that rewrites the run's stored limits continuously: many
 processes re-entering one network run at the same moment, or a store whose compare-and-set is slow enough to lose
 every race.

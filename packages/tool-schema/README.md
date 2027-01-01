@@ -8,6 +8,25 @@ The same JSON Schema does not travel cleanly between OpenAI, Gemini and Anthropi
 `format` on strings, another dislikes certain nested constructs. This package rewrites a tool's
 schema for the model actually being called.
 
+## When to use it
+
+Use it when a tool works with one model and a provider refuses or mangles it on another. Typical
+signs: the provider rejects a tool whose zod schema has `.url()`, `.email()` or `.uuid()`
+(`format` on a string), or an optional field that a strict-mode model is forced to fill.
+It goes in one place: the `schemaCompat` option of `createGnl` / `runDurable` / `streamDurable`
+in `@gnldev/durable`. You then never call this package yourself.
+
+It is not loaded unless `schemaCompat` is set (`@gnldev/durable` imports it lazily, as an optional peer),
+so install it only when you turn that option on.
+
+## When you do not need it
+
+- You call one model whose provider accepts your schemas today. Leave `schemaCompat` off.
+- You want the tool's *validation* changed. Compat changes only what the model is told, never what the
+  tool accepts.
+- You want to validate tool input or output against your own rules: that is the tool's own schema
+  (`inputSchema`), not a compat rule.
+
 ## Install
 
 > Install: `pnpm add @gnldev/tool-schema` — or use it from a [repo clone](https://github.com/gnlhq/gnldev): `pnpm install && pnpm -r build`.
@@ -27,25 +46,49 @@ const gnl = createGnl({ ...config, schemaCompat: defaultRules });
 // or per call: runDurable({ runId, journal, model, tools, schemaCompat: true, prompt })
 ```
 
-Or directly:
+Or directly, when you call `generateText` yourself:
 
 ```ts
-import { applyToolCompat, detectModel, defaultRules } from '@gnldev/tool-schema';
+import { applyToolCompat, defaultRules } from '@gnldev/tool-schema';
+import { tool } from 'ai';
+import { z } from 'zod';
 
-const safe = applyToolCompat(tools, detectModel(modelId), defaultRules);
+const tools = { fetchPage: tool({ description: 'Fetch a page', inputSchema: z.object({ url: z.string().url() }), execute: async ({ url }) => url }) };
+const safe = applyToolCompat(tools, 'openai/gpt-4o', defaultRules);
 ```
 
-## Exports
+`schemaCompat` accepts `true` (the default set), or your own array: `[...defaultRules, mine]` to extend,
+`[mine]` to use only yours.
+
+## API
 
 | Export | What it is |
 |---|---|
-| `detectModel` | Model id → which provider family it belongs to |
-| `applyToolCompat` | Applies the matching rules to a tool set |
+| `detectModel(model)` | A `'provider/model'` string (split at the first `/`) or an AI SDK model object (`.provider`, cut at the first `.`, and `.modelId`) → `{ provider, modelId }`. A bare string has an empty provider; an unknown shape gives empty strings, so no rule matches. |
+| `applyToolCompat(tools, model, rules)` | Applies every matching rule, in order, to a tool set and returns a new one. `execute` and `description` stay; `inputSchema` becomes a `jsonSchema(...)` that still validates with the tool's own schema. No rule matches → the same object comes back. A tool without a readable schema, or a rule that throws (other than `ToolSchemaError`), is passed through as far as it got. |
 | `shapeToolDefinitions` | The same rules on the AI SDK's converted tool list, for a model chosen at call time (what `@gnldev/durable` uses per fallback candidate) |
 | `chainToolCompat` | Both halves for a model chosen at call time: `shape` (per candidate) and `tools` whose validators read an invited `null` back through what that candidate was sent |
 | `ToolSchemaError` | A rule's refusal (e.g. `strict: true` with an open object under OpenAI); it propagates instead of skipping the rule |
-| `defaultRules` | The bundled rule set (OpenAI / Gemini / Anthropic) |
+| `defaultRules` | `[openaiStrict, gemini, anthropic]`. Every rule whose `shouldApply` is true for the model runs, one after the other. |
+| `openaiStrict` | The OpenAI rule, described below. Applies when the provider is in `OPENAI_STRICT_PROVIDERS` or the model id contains `openai` (a gateway such as `openrouter` with `openai/gpt-4o`). |
+| `OPENAI_STRICT_PROVIDERS` | `ReadonlySet<string>`: `openai`, `openai-compatible`, `azure`, `groq`. |
+| `gemini` | Applies when the provider contains `google` or the model id contains `gemini`. Removes `$schema` and `additionalProperties`, turns `oneOf` into `anyOf`, turns `type: [x, 'null']` into `type: x` + `nullable: true`, and moves string `format`/`pattern` into the description. |
+| `anthropic` | Applies when the model id contains `claude`. Moves string `format`/`pattern` into the description and removes `$schema`. |
 | `ToolSchemaRule` | The rule interface — add your own for a provider not covered here. `transform(schema, model, ctx)`: a rule that widens a node to accept `null` as "not supplied" calls `ctx.nullMeansAbsent(node)` |
+
+Authors of a rule also get these:
+
+| Export | What it is |
+|---|---|
+| `JsonSchema` | `Record<string, any>`: one JSON Schema node. |
+| `ModelInfo` | `{ provider, modelId }`, what `shouldApply` and `transform` receive. |
+| `ShapeContext` | The third argument of `transform`: `nullMeansAbsent(node)` and the tool's own `strict` flag. A rule that sees `ctx.strict === true` and would produce a schema OpenAI strict mode refuses should throw `ToolSchemaError`. |
+| `walk(node, fn)` | Visits a node and every sub-schema under `properties`, `items`, `anyOf`, `oneOf`, `allOf`, `additionalProperties`, `$defs`, `definitions`; `fn` may change each node in place. |
+| `stripStringFormats(node)` | On a string node: moves `format` (for `uri`, `email`, `uuid`, `date-time`, `date`, `time`, `duration`, `regex` and a few more) and `pattern` into the description, e.g. `(format: uri)`, and deletes them from the schema. |
+
+A rule is `{ name, shouldApply(model), transform(schema, model, ctx?) }`. It must be pure. `transform` gets
+a copy, may change it in place and must return the schema. A rule that throws an ordinary error is skipped
+for that tool. A `ToolSchemaError` is not skipped: it propagates, prefixed with the tool's name.
 
 Rules are ordinary objects, so a provider the default set does not know about is a rule you write
 rather than a fork you maintain.

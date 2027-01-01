@@ -2,6 +2,11 @@
 
 > Bu belge GNL'i **hiç bilmeyen birine** anlatmak için yazıldı. Teknik terimler ilk geçtikleri
 > yerde parantez içinde açıklanır. Şemalar Mermaid formatındadır (GitHub/VS Code otomatik çizer).
+>
+> Projeyi nasıl *kullanacağını* arıyorsan (hangi ihtiyaç için hangi parça, proje düzeni, açılış ve
+> kapanış, sık yapılan hatalar), o [GNL ile bir uygulama kur](./BUILD-AN-APP.tr.md) sayfasında. Her
+> export'un imzası ve varsayılanları [API başvurusunda](./api/README.md). Bu rehber motorun nasıl
+> çalıştığını anlatır.
 
 ---
 
@@ -48,22 +53,27 @@ Yukarıdaki çöküş adımlar *arasında* oluyor — kolay yarısı bu. Zor yar
 çöküş: CRM yazması gitmiş, ve süreç sonucu deftere ulaşmadan ölmüş. Devam etme artık
 sınıflandıramadığı bir adımla karşı karşıya: olmuş olabilir, olmamış da olabilir.
 
-GNL iki yönden hiçbirine tahmin yürütmez. Yan etkisi olan bir araç için **durur ve sorar**,
-`SideEffectRetryBlockedError` fırlatarak:
+GNL iki yönden hiçbirine tahmin yürütmez. Yan etkisi olan bir araç için **bekler ve sorar**:
+`runDurable` `OutcomeUnknownError` fırlatır (tel kodu `outcome_unknown`, HTTP 409); `createGnl` üzerinden
+ise koşu başarısız olmak yerine bekler.
 
 ```ts
-import { SideEffectRetryBlockedError } from '@gnldev/durable';
+import { OutcomeUnknownError } from '@gnldev/durable';
 
 try {
   await runDurable({ runId: 'order-42', journal, model, tools, prompt });
 } catch (e) {
-  if (!(e instanceof SideEffectRetryBlockedError)) throw e;
-  // e.detail.key şüphede olan çağrıyı adlandırır. Üç yoldan biriyle çözülür:
+  if (!(e instanceof OutcomeUnknownError)) throw e;
+  // e.detail.key şüphede olan çağrıyı adlandırır. Üç yoldan biriyle, bu sırayla çözülür:
   //   1. tool.recover()  — sağlayıcıyı yeniden sor; {done:true, output} ya da {done:false} döner
-  //   2. tool.idempotent: true — tekrarlanması güvenli, o hâlde tekrarla
-  //   3. approvals: { [toolCallId]: true } — bir insan karar verdi
+  //   2. tool.idempotent: true — tekrarlanması güvenli, o hâlde motor tekrarlar
+  //   3. bir insan `gnl pending`'de cevaplar: "oldu" ya da "olmadı, yeniden çalıştır".
+  //      Bir onay bu soruyu CEVAPLAMAZ.
 }
 ```
+
+(`SideEffectRetryBlockedError`, aynı sorunun zaten *başarısız* olmuş bir koşuya sorulmuş hâlidir: o koşu
+yeniden açılmaz ve hiçbir şey çalıştırılmaz.)
 
 Yani garantinin dürüst adı **at-most-once** (en-fazla-bir-kez): bir yan etki asla iki kez çalışmaz, ve
 framework'ün ayırt edemediği yerde riske girmek yerine durur. Bu bilinçli bir takas — kusursuzluk
@@ -345,9 +355,10 @@ const gnl = createGnl({
           execute: async ({ amount }) => ({ charged: amount }),
         }),
       },
-      // `guard` bir NESNE değil, FONKSİYON: her araç çağrısını görür ve bir karar döndürür.
+      // `guard` bir NESNE değil, FONKSİYON: her araç çağrısını görür ve bir karar döndürür
+      // (allow, deny, confirm ya da approve). `confirm`, işi isteyen kişiye sorar.
       guard: ({ toolName }) =>
-        toolName === 'chargeCard' ? { action: 'require-approval' } : { action: 'allow' },
+        toolName === 'chargeCard' ? { action: 'confirm' } : { action: 'allow' },
     },
   },
 });
@@ -357,16 +368,21 @@ const r1 = await gnl.run('kasiyer', {
   resourceId: 'u-142',                          // kimin ödemesi: adın benzersiz olduğu adres
   prompt: '20$ çek',
 });
-// r1.interrupts → [{ toolCallId: 'call-1', toolName: 'chargeCard', args: {...} }]  → ASKIDA
+// r1.interrupts → [{ toolCallId: '…', toolName: 'chargeCard', args: {...} }]  → ASKIDA
 
-// ... insan Studio'dan (veya kendi arayüzünden) onayladı ...
+// ... kişi kendi arayüzünde evet dedi ...
 const r2 = await gnl.run('kasiyer', {
-  workKey: 'odeme-7',                           // AYNI workKey = AYNI İŞ — onay o işe gider,
+  workKey: 'odeme-7',                           // AYNI workKey = AYNI İŞ — cevap o işe gider,
   resourceId: 'u-142',                          // sohbete tur eklemez
-  approvals: { 'call-1': true },
+  approvals: { [r1.interrupts[0].toolCallId]: true },
 });
 // LLM'e yeniden gidilmedi, kart TAM 1 kez çekildi.
 ```
+
+`confirm` soruyu işi isteyen kişi cevaplar; yani yukarıdaki çağrı o kişinin kendi çağrısıdır. Bir izin
+sorusunu (`{ action: 'approve' }`, eski adıyla `'require-approval'`) başkası cevaplar: Studio'da personel,
+ya da kendi kodun `caller: STAFF` ve koşunun id'siyle (`r1.runId`). İsteyenin bir approve sorusuna verdiği
+kendi evet'i reddedilir (`approval_not_permitted`, HTTP 403).
 
 Buradaki tekrar eden anahtar "bu aynı ödeme" demektir; "konuşmaya devam et" demek değildir. Konuşma
 `threadId`'dir, ayrı bir alandır ([§7.3](#73-hafıza-konuşma-geçmişi)). Bir `workKey`'i işi yeniden
@@ -473,7 +489,7 @@ gibi kaydedilmeye devam eder.
 `:memctx` kaydı dondurur: semantic recall'un hangi mesajları (benzerlik skorlarıyla) enjekte ettiği,
 güncel pencerenin mesajları, working-memory/gözlem enjeksiyonları ve kaç istemci ekosunun
 kırpıldığı. Donmuş girdi modelin *ne* gördüğünü söyler; bu kayıt *her parçanın nereden geldiğini* —
-`GET /runs/:id/memory-context` ile ya da Studio Inspector'da: Threads → bir konuşma → turun
+Studio API'sinde `GET /runs/:id/memory-context` ile ya da Studio Inspector'da: Threads → bir konuşma → turun
 **memory** satırı. Cevapsız kalan sorular (ilk token'dan önce ölen run) aynı defterde hayalet satır
 olarak görünür.
 
@@ -567,6 +583,10 @@ Her adım deftere yazılır → süreç ortasında çökerse tamamlanan adımlar
 sayacı bile defterdedir: çökme sonrası "3 deneme hakkı" sıfırlanmaz.
 *Başarısız* bitmiş işi yeniden başlatmak ise hakları geri verir: `attempts` her başlatma için sayılır.
 
+Dışarıda bir şeyi değiştiren (ücret kesen, gönderen, başka sisteme yazan) bir adım bunu söylemeli:
+`step('charge', fn, { sideEffect: true, recover })`. İşaretsiz bir adım, içinde çökme olursa iki kez
+çalışabilir; çünkü journal bir adımın bittiğini yalnız sonucu yazıldıktan sonra bilir.
+
 Bilinmesi gereken iki bitiş. İptal edilmiş (`cancelWorkflowRun`) bir koşu başka adım çalıştırmaz ve
 `wf.run()` `RunCanceledError` fırlatır; koşu asla `completed` yazılmaz. `maxIters` turunu (varsayılan
 100) koşulu bitirmeden tüketen bir `loop`, `dowhile` ya da `dountil` son değeri döndürmez,
@@ -594,8 +614,10 @@ LLM-hakem puanları da deftere yazıldığından tekrar koşularda aynı puan d�
 // Sunucu: KONFİGÜRASYONU (registry nesnesini değil) otomatik REST API + OpenAPI şemasına çevirir.
 import { createRestApi } from '@gnldev/server';
 import { serve } from '@hono/node-server';
-const api = createRestApi(config);              // createGnl'e verdiğin nesnenin aynısı
-serve({ fetch: api.fetch, port: 3000 });        // POST /agents/asistan/run, SSE stream, /metrics...
+const api = createRestApi(config, { auth });    // `config` createGnl'e verdiğin nesne; `auth` zorunlu
+serve({ fetch: api.fetch, port: 3000 });        // POST /agents/asistan/run, /stream, /resume, GET /runs, /openapi.json...
+// `auth` (örneğin @gnldev/auth'tan roleAuth) isteğe bağlı değil: o olmadan ve açık
+// `allowOpenAccess: true` olmadan createRestApi her ortamda kurulmayı reddeder.
 
 // İstemci (tarayıcı/React):
 import { GnlClient } from '@gnldev/client';
@@ -622,7 +644,7 @@ adaptör yok, bir sağlayıcının API'siyle ayak uydurması gereken bir şey yo
 
 ```ts
 import { createRestApi } from '@gnldev/server';
-const api = createRestApi(config);
+const api = createRestApi(config, { auth });
 
 // Node — fetch handler konuşan hangi sunucuyu isterseniz
 import { serve } from '@hono/node-server';
@@ -810,7 +832,7 @@ dahil çalışan iskelet. Postgres'e üretimde geçmek tek satır `storage` değ
 
 ## 11. Derin konu: Journal büyümesi, okuma maliyeti ve yaşam döngüsü
 
-> Bu bölüm "defter şişmez mi?" sorusunun tam cevabıdır. Sayılar `test/journal-growth.test.ts`
+> Bu bölüm "defter şişmez mi?" sorusunun tam cevabıdır. Sayılar `packages/durable/test/journal-growth.test.ts`
 > karakterizasyon testleriyle (karakterizasyon testi: bir davranışı değiştirmeyip ÖLÇÜP sabitleyen
 > test) kanıtlıdır — tahmin değil.
 
@@ -936,13 +958,15 @@ graph TB
   aittir; `sweepRuns` ve `sweepLog` onlara dokunmaz (`emit(..., { maxDepth })` bir konuyu sınırlar) — bkz. §5.3.
 
 - **Bir şey bilerek süpürülmüyor: cross-run dedup anahtarları.** `idempotencyWindow: 'cross-run'`,
-  tek işi *"bu argüman daha önce koştu mu?"* sorusunu **sonsuza dek** cevaplamak olan bir `xrun:…`
-  kaydı yazar — onu TTL ile süpürmek, tam olarak engellemek için var olduğu duplicate'i sessizce
-  yeniden mümkün kılardı. Bedeli açık: koşular arasında dedup ettiğiniz farklı (araç, argüman)
-  çiftlerinin sayısıyla depolama büyür ve hiçbir zamanlanmış iş onu geri almaz. `purgeOrganization`
-  bunları siler (`org:<id>:` önekinin altındalar), yani organizasyon silme eksiksizdir; yalnızca
-  yaşa dayalı bir süpürme yoktur, bilinçli olarak. `'cross-run'`'ı yüksek kardinaliteli bir anahtarda
-  kullanıyorsanız, bu büyümeyi keşfetmek yerine baştan boyutlandırın.
+  deponun cross-run penceresine (0.19'dan önce: bir `xrun:…` journal kaydı), tek işi *"bu argüman daha
+  önce koştu mu?"* sorusunu **sonsuza dek** cevaplamak olan bir claim yazar — onu TTL ile süpürmek, tam
+  olarak engellemek için var olduğu duplicate'i sessizce yeniden mümkün kılardı. Bedeli açık: koşular
+  arasında dedup ettiğiniz farklı (araç, argüman) çiftlerinin sayısıyla depolama büyür ve hiçbir
+  zamanlanmış iş onu geri almaz. `purgeOrganization` bir organizasyonun penceresini siler, yani
+  organizasyon silme eksiksizdir; `purgeCrossRunClaims(storage)` ise bir pencereyi sizin seçtiğiniz bir
+  zamanlamayla siler (içindekilerin korumasını bitirir). Yaşa dayalı bir süpürme yoktur, bilinçli
+  olarak. `'cross-run'`'ı yüksek kardinaliteli bir anahtarda kullanıyorsanız, bu büyümeyi keşfetmek
+  yerine baştan boyutlandırın.
 
 ### 11.4 Haftalarca yaşayan TEK ajan: `rolloverRun` (dönem devri)
 

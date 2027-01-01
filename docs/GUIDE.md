@@ -3,6 +3,10 @@
 > This document is written for someone who **has never heard of GNL**. Technical terms are
 > explained in parentheses the first time they appear. Diagrams are in Mermaid format
 > (GitHub/VS Code render them automatically).
+>
+> Looking for how to *use* the project (which piece for which need, the project layout, start and stop,
+> common mistakes)? That is [Build an app with GNL](./BUILD-AN-APP.md). Every export with its signature
+> and defaults is in the [API reference](./api/README.md). This guide explains how the engine works.
 
 ---
 
@@ -50,22 +54,27 @@ The crash above lands *between* steps, which is the easy half. The hard half is 
 one — the CRM write goes out, and the process dies before its result reaches the journal. Resume
 now faces a step it cannot classify: it may have happened, it may not.
 
-GNL does not guess in either direction. For a tool that has side effects it **blocks and asks**,
-throwing `SideEffectRetryBlockedError`:
+GNL does not guess in either direction. For a tool that has side effects it **waits and asks**:
+`runDurable` throws `OutcomeUnknownError` (wire code `outcome_unknown`, HTTP 409), and through
+`createGnl` the run waits instead of failing.
 
 ```ts
-import { SideEffectRetryBlockedError } from '@gnldev/durable';
+import { OutcomeUnknownError } from '@gnldev/durable';
 
 try {
   await runDurable({ runId: 'order-42', journal, model, tools, prompt });
 } catch (e) {
-  if (!(e instanceof SideEffectRetryBlockedError)) throw e;
-  // e.detail.key names the call in doubt. Resolve it one of three ways:
+  if (!(e instanceof OutcomeUnknownError)) throw e;
+  // e.detail.key names the call in doubt. It is resolved one of three ways, in this order:
   //   1. tool.recover()  — re-check the provider; returns {done:true, output} or {done:false}
-  //   2. tool.idempotent: true — safe to repeat, so just repeat it
-  //   3. approvals: { [toolCallId]: true } — a human decided
+  //   2. tool.idempotent: true — safe to repeat, so the engine repeats it
+  //   3. a person answers in `gnl pending`: "it happened" or "it did not happen, run it again".
+  //      An approval does NOT answer this question.
 }
 ```
+
+(`SideEffectRetryBlockedError` is the same question asked of a run that had already *failed*: that run is
+not re-opened, and nothing is executed.)
 
 So the honest name for the guarantee is **at-most-once**: a side effect never runs twice, and where
 the framework cannot tell, it stops rather than risk it. That is a deliberate trade — correctness
@@ -94,6 +103,7 @@ Every tool is treated as side-effecting unless it says otherwise (`durable-tool.
 | **RAG** | Retrieval-Augmented Generation: a technique that first retrieves documents relevant to a question from an archive, then feeds them to the LLM as context. |
 | **Embedding** | A numeric vector representing the meaning of a piece of text; the "semantic closeness" of two texts is measured using these numbers. |
 | **Workflow** | Unlike an agent's free-form loop, a process whose steps YOU define, sequential or branching (step 1 → step 2a or 2b depending on a condition → ...). |
+| **workKey** | The name YOU give to a job — the engine derives the run's id from it. It is not a conversation id (that is `threadId`). See §7.2b. |
 | **Multi-tenant** | Isolating the data/budget of multiple customers from each other within a single deployment. |
 
 ---
@@ -349,9 +359,10 @@ const gnl = createGnl({
           execute: async ({ amount }) => ({ charged: amount }),
         }),
       },
-      // `guard` is a FUNCTION, not a config object: it sees every tool call and returns a decision.
+      // `guard` is a FUNCTION, not a config object: it sees every tool call and returns a decision
+      // (allow, deny, confirm or approve). `confirm` asks the person who asked for the work.
       guard: ({ toolName }) =>
-        toolName === 'chargeCard' ? { action: 'require-approval' } : { action: 'allow' },
+        toolName === 'chargeCard' ? { action: 'confirm' } : { action: 'allow' },
     },
   },
 });
@@ -361,22 +372,95 @@ const r1 = await gnl.run('cashier', {
   resourceId: 'u-142',                           // whose payment it is — the address the name is unique within
   prompt: 'charge $20',
 });
-// r1.interrupts → [{ toolCallId: 'call-1', toolName: 'chargeCard', args: {...} }]  → SUSPENDED
+// r1.interrupts → [{ toolCallId: '…', toolName: 'chargeCard', args: {...} }]  → SUSPENDED
 
-// ... a human approved it from Studio (or your own UI) ...
+// ... the person said yes, in your own UI ...
 const r2 = await gnl.run('cashier', {
-  workKey: 'payment-7',                          // SAME workKey = the SAME WORK — the approval
+  workKey: 'payment-7',                          // SAME workKey = the SAME WORK — the answer
   resourceId: 'u-142',                           // addresses that job, it does not add a turn
-  approvals: { 'call-1': true },
+  approvals: { [r1.interrupts[0].toolCallId]: true },
 });
 // The LLM was not called again, and the card was charged EXACTLY once.
 ```
+
+`confirm` is answered by the person who asked for the work, so the call above is that person's own. A
+permission question (`{ action: 'approve' }`, the older `'require-approval'`) is answered by someone
+else: staff in Studio, or your own code with `caller: STAFF` and the run's id (`r1.runId`). The requester's
+own yes on an approve question is refused (`approval_not_permitted`, HTTP 403).
 
 The repeated key here means *"this is the same payment"* — never *"continue the conversation"*. A
 conversation is `threadId`, a separate field ([§7.3](#73-memory-conversation-history)); reuse a
 `workKey` to **retry or resume** a job, never to add a turn to a chat. The engine derives the run's
 id from the key, so `payment-7` never reaches the journal as a key on its own — see
 [Work identity](../packages/durable/README.md#work-identity-workkey).
+
+### 7.2b Work identity (`workKey`)
+
+**A `workKey` is your name for a unit of work — not for a conversation.** While the run it opened
+still exists, another call arriving with the same `workKey` in the same `workScope` is routed to that
+run instead of starting a second one.
+
+**Coming from `thread_id`?** There the same key means *continue this conversation*. Here the same key
+means *this is the same job*: reuse a `workKey` to **retry** work, never to add a turn. A conversation
+is `threadId` — a different field, and you can send both at once.
+
+A `workKey` is a business name (the invoice being issued, the document being published, the firmware
+rollout for device 7742, tonight's reconciliation batch), not a random retry token. Keep sensitive data
+out of it — it is echoed in error bodies and shown on Studio screens.
+
+```ts
+const gnl = createGnl({
+  journal,
+  agents: {
+    billing: { model, workScope: 'resource' },  // default: the job belongs to a PERSON
+    reconcile: { model, workScope: 'org' },     // the whole installation: a nightly batch
+  },
+});
+
+await gnl.run('billing', {
+  workKey: 'invoice-2026-04-7742',   // the name of the job
+  resourceId: 'u-142',               // the address it is unique within ('resource' scope)
+  prompt: 'Issue the April invoice',
+});
+```
+
+A call carries **either** a `workKey` **or** a `runId`, never both: two identities for one call is a
+question the engine could only answer by guessing. The raw engine surface (`runDurable`, `resumeRun`,
+`forkRun`, `streamDurable`) always takes a raw id — resume and fork cannot reverse a hash.
+
+**What happens on the second call.** Two axes. Each has one behaviour in v1 (so there is no field to
+set), but the names are fixed from today:
+
+| Axis | v1 value | The second call gets |
+| --- | --- | --- |
+| `onConflict` | `'attach'` | The work is **running right now** → the second call follows the same execution and gets its answer. |
+| `onReuse` | `'replay'` | The work already **finished** → the recorded answer comes back, nothing re-runs. |
+
+**One execution per run is held by a live process, not by a clock.** A registry run (`gnl.run`,
+`gnl.stream`, every door) executes apart from the call that started it, on the process's executor. Its
+execution record names the process executing it, and that process holds a liveness (a Postgres session
+lock, a Sqlite file lock) while it lives. A second call for a run in flight attaches to it: one
+execution, one effect, both callers get the answer. Another process takes a run over only when the one
+executing it is gone: a frozen process keeps its run, a dead one releases it at once. There is no TTL to
+outlive; a run is as long as its work. Workflow runs and the raw engine (`runDurable` / `streamDurable`
+with `lock: { ttlMs }`) still use a per-run lock and answer a concurrent duplicate `409 run_busy` +
+`Retry-After`.
+
+And a rule, not a footnote: **a run that ended in failure has no answer to replay, so the same
+`workKey` is free to run again.** Retrying failed work is the normal case, not an escape hatch.
+
+**How long a `workKey` stays unique: as long as the run record lives, not a minute longer.** Recognition
+is a property of the stored run, not of the text. The moment a sweep deletes the run, the key is a
+stranger again. So the number to set is not "how long do I want history" but a comparison: **your
+retention window should not be shorter than the longest retry your clients can produce.** If you cannot
+promise that, nothing needs opening: every swept run leaves a tombstone, and a late retry is refused with
+`409 run_swept` instead of quietly starting the job over (tombstones are kept until you give
+`sweepRuns({ tombstoneTtlMs })`). A tombstone is a refusal, not an answer, and it holds only a **hash** of
+the key.
+
+One last honest sentence: **the `runId` is a stable pseudonym of your `workKey`, not an anonymisation of
+it.** A low-entropy key (`invoice-1`) is recoverable by dictionary, and under GDPR the id keeps whatever
+personal-data status the key had.
 
 ### 7.3 Memory (conversation history)
 
@@ -411,7 +495,7 @@ first turn) still persists wholesale.
 record next to its input: which messages semantic recall injected (with their similarity scores),
 the recent-window messages themselves, working-memory/observation injections, and how many
 client-echoed messages were trimmed. The frozen input says *what* the model saw; this record says
-*where each part came from* — read it via `GET /runs/:id/memory-context`, or in Studio's Inspector:
+*where each part came from* — read it via Studio's API, `GET /runs/:id/memory-context`, or in Studio's Inspector:
 Threads → a conversation → a turn's **memory** row. Unanswered questions (a run that died before its
 first token) appear in the same ledger as ghost rows.
 
@@ -509,6 +593,10 @@ Every step is written to the journal → if the process crashes midway, complete
 skipped. Even `retry`'s attempt counter lives in the journal: a crash doesn't give the "3 attempts
 allowed" back. Starting a run that has *failed* again does: `attempts` count per start of the run.
 
+A step that changes something outside (charges, sends, writes to another system) must say so:
+`step('charge', fn, { sideEffect: true, recover })`. An unmarked step may run twice after a crash
+inside it, because the journal only knows a step is finished once its result is written.
+
 Two endings to know. A run that was canceled (`cancelWorkflowRun`) runs no further step, and `wf.run()`
 throws `RunCanceledError`; it is never recorded `completed`. A `loop`, `dowhile` or `dountil` that uses
 up its `maxIters` rounds (100 by default) without its condition ending it throws `LoopExhaustedError`
@@ -537,8 +625,10 @@ the journal, so repeated runs return the same score (and no money is burned agai
 // Server: turns the CONFIG (not the registry instance) into an automatic REST API + OpenAPI schema.
 import { createRestApi } from '@gnldev/server';
 import { serve } from '@hono/node-server';
-const api = createRestApi(config);              // the same object you passed to createGnl
-serve({ fetch: api.fetch, port: 3000 });        // POST /agents/assistant/run, SSE stream, /metrics...
+const api = createRestApi(config, { auth });    // `config` is the object you passed to createGnl; `auth` is required
+serve({ fetch: api.fetch, port: 3000 });        // POST /agents/assistant/run, /stream, /resume, GET /runs, /openapi.json...
+// `auth` (for example roleAuth from @gnldev/auth) is not optional: without it, and without the explicit
+// `allowOpenAccess: true`, createRestApi refuses to be built, in every environment.
 
 // Client (browser/React):
 import { GnlClient } from '@gnldev/client';
@@ -565,7 +655,7 @@ nothing to keep in step with a provider's API.
 
 ```ts
 import { createRestApi } from '@gnldev/server';
-const api = createRestApi(config);
+const api = createRestApi(config, { auth });
 
 // Node — bring any server that speaks fetch handlers
 import { serve } from '@hono/node-server';
@@ -715,7 +805,9 @@ themselves live under `packages/durable/test/`:
 - **Live failover** (server replacement): the primary Postgres was **killed with SIGKILL**, a
   replica was promoted → 30/30 acknowledged writes preserved, the at-most-once guarantee held. (Precondition:
   synchronous replication (`synchronous_commit = on` with a synchronous standby); this guarantee does
-  NOT hold under asynchronous setups, documented honestly.)
+  NOT hold under asynchronous setups, documented honestly. The setup itself is built by
+  `docker-compose.failover.yml` and tested by `packages/durable/test/failover-real.test.ts`; the storage
+  preconditions are in "Production deployment notes" in `packages/durable/README.md`.)
 - **Lock takeover:** two servers tried to take over an expired lock at the same time → only one
   won (`putIfMatch` CAS; a race here was found and closed in an earlier version).
 - **Process-kill tests:** two flavours, and the difference is the point. `process-kill.test.ts` and
@@ -756,7 +848,7 @@ production is a one-line `storage` change.
 ## 11. Deep dive: journal growth, read cost, and lifecycle
 
 > This section is the complete answer to "doesn't the journal bloat?" The numbers are backed by
-> `test/journal-growth.test.ts` characterization tests (characterization test: a test that
+> `packages/durable/test/journal-growth.test.ts` characterization tests (characterization test: a test that
 > measures and pins down a behavior without changing it) — not estimates.
 
 ### 11.1 Exactly how much does the journal grow?
@@ -893,13 +985,15 @@ graph TB
   `@gnldev/queue` and `@gnldev/events`; `sweepRuns` and `sweepLog` do not reach them (`emit(..., { maxDepth })` caps a topic) — see §5.3.
 
 - **One thing is deliberately NOT swept: cross-run dedup keys.** `idempotencyWindow: 'cross-run'`
-  writes an `xrun:…` record whose entire job is to answer "did this argument already run?" *forever* —
-  sweeping it on a TTL would silently re-arm the duplicate it exists to prevent, which is the failure
-  the option was bought to avoid. The cost is honest: storage grows with the number of distinct
-  (tool, argument) pairs you dedup across runs, and nothing reclaims it on a schedule.
-  `purgeOrganization` does remove them (they live under the `org:<id>:` prefix), so an organization's
-  deletion is complete; there is simply no age-based sweep, by design. If you use `'cross-run'` on a
-  high-cardinality key, size that growth deliberately rather than discovering it.
+  writes a claim into the store's cross-run window (before 0.19: an `xrun:…` journal record) whose
+  entire job is to answer "did this argument already run?" *forever* — sweeping it on a TTL would
+  silently re-arm the duplicate it exists to prevent, which is the failure the option was bought to
+  avoid. The cost is honest: storage grows with the number of distinct (tool, argument) pairs you dedup
+  across runs, and nothing reclaims it on a schedule. `purgeOrganization` removes an organization's
+  window, so an organization's deletion is complete, and `purgeCrossRunClaims(storage)` deletes a
+  window on a schedule of your own choosing (ending the protection for what was in it). There is no
+  age-based sweep, by design. If you use `'cross-run'` on a high-cardinality key, size that growth
+  deliberately rather than discovering it.
 
 ### 11.4 A SINGLE agent that lives for weeks: `rolloverRun` (period rollover)
 

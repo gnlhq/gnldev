@@ -13,7 +13,7 @@ indemnity, and you keep every right to your own work.
 
 Accepting it is a single checkbox: the pull request template includes a line confirming you have
 read and agree to the CLA. Tick it in every pull request: the check reads the PR body each time (it runs on `opened`, `edited`,
-`reopened` and `synchronize`), so it is a per-PR line rather than a one-time registration. Reading
+`reopened`, `synchronize` and `ready_for_review`), so it is a per-PR line rather than a one-time registration. Reading
 the CLA is the one-time part. The check has to pass before a pull request is reviewed.
 
 ## Using an AI assistant
@@ -69,9 +69,12 @@ pnpm check:errors    # every error code on the wire has a page in docs/errors, a
 pnpm check:option-docs  # every option a deployment can set is named in the docs
 pnpm check:hygiene   # repository rules (no control bytes, no door package needs another, no import-time effects)
 pnpm check:clean-install  # packs every package, installs it without the optional drivers, imports every entry
+pnpm check:option-names   # every options object refuses a name it does not know
+pnpm check:sql-reserved   # no column named bare that a supported SQL server reserves
+pnpm check:statements     # no store statement is sent and then dropped without being awaited
 ```
 
-All of these must pass before a PR is reviewed. See [docs/GUIDE.md](./docs/GUIDE.md) for the
+These are the checks CI runs (`.github/workflows/ci.yml`); all of them must pass before a PR is reviewed. See [docs/GUIDE.md](./docs/GUIDE.md) for the
 architecture walkthrough. Releases are cut by the maintainer from CI, so there is nothing a
 contributor needs to run for one.
 
@@ -81,8 +84,8 @@ A change to anything a database keeps — a stored shape, a key, a cursor, a mig
 published older releases and a Postgres; the README says how), but CI runs it in full and a red there stops a
 release: a new failure there is yours.
 
-**If your change is user-visible, add a line to `[Unreleased]` in
-[CHANGELOG.md](./CHANGELOG.md).** Anything that breaks goes under `Breaking`, written as an
+**If your change is user-visible, add a paragraph under an `[Unreleased]` heading at the top of
+[CHANGELOG.md](./CHANGELOG.md)** (add the heading if there is none: the maintainer dates it at release). Anything that breaks goes under `Breaking`, written as an
 instruction ("add `--host 0.0.0.0` if you run in a container") rather than a description of what
 changed. [VERSIONING.md](./VERSIONING.md) has the test for what counts as breaking — it is behavioural,
 not "did a type change".

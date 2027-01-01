@@ -13,7 +13,7 @@ stopped. The more of it you use, the more it does for you.
 - **Only the core:** swap `generateText` for `runDurable` in an agent you already have, as below. Nothing
   else changes: same model, same tools, your database.
 
-Going from one to the other, a step at a time: [From the core to the whole framework](./docs/CORE-TO-FRAMEWORK.md).
+**Where to start:** [Build an app with GNL](./docs/BUILD-AN-APP.md) — which piece for which need, the project layout, the order in which an app starts and stops, and the common mistakes. Every export, with its signature and defaults: [API reference](./docs/api/README.md). Going from one to the other, a step at a time: [From the core to the whole framework](./docs/CORE-TO-FRAMEWORK.md).
 
 Built on the Vercel AI SDK, it doesn't touch the AI SDK's agentic loop (`generateText`/`streamText` +
 `tools`): **a side-effecting tool call is never silently fired twice.** That's the precise meaning of
@@ -37,7 +37,7 @@ const chargeCard = gnlTool(
     execute: async ({ amount }) => payments.charge(amount),
   }),
   {
-    sideEffect: true,      // money moves — never replayed from the journal
+    sideEffect: true,      // money moves — never run again on a guess, after a crash or a throw
     idempotency: 'args',   // and never re-run when the model re-plans it under a new toolCallId
   },
 );
@@ -170,6 +170,10 @@ own licence, implementing the same `AuthProvider` interface `@gnldev/auth` defin
 bundler for a managed runtime, which has no registry to publish to. Nothing in this tree depends
 on either. The table below covers the ones you interact with directly.
 
+Three more are not called from an application: `@gnldev/options` (the rule that an option name a
+function does not take is refused), `@gnldev/semantic-qualify` (the bench a semantic judge must pass) and
+`@gnldev/studio-ui` (Studio's prebuilt front end).
+
 | Package | What |
 |---|---|
 | **`@gnldev/durable`** | Core: `runDurable`/`resumeRun`/`streamDurable` · `durableTool`/`withDurableModel` · journal (memory/**sqlite/libsql/postgres/mysql-mariadb/mongodb**) · `createGnl` + model router · `createAgentTool` + **dynamic network (`runNetwork`, CAS-frozen routing)** · `getRunCost` · `reconstructState`/`forkRun` · run-lock (**atomic takeover: `putIfMatch`**) · `rolloverRun` (period rollover) · retention (`sweepRuns`/`sweepLog`/`sweepThreads` — journal-scoped only; the `WorkStore` queue/event log has no sweeper) · recursive `purgeRun` · disk reclaim via the storage's `compact()` · **`timeouts` (`modelStepMs`/`toolMs`/`claimTtlMs`) → `StepTimeoutError`** |
@@ -181,13 +185,20 @@ on either. The table below covers the ones you interact with directly.
 | **`@gnldev/mcp`** | MCP client (`mcpTools`) **+ server** (`createMcpServer`, server-side journal dedup keyed by the caller the transport authenticated) |
 | **`@gnldev/server`** | `createRestApi` + OpenAPI · **fail-closed auth** (setup errors out, in every environment, if no provider is configured; opt in explicitly with `allowOpenAccess: true`) · **409/422 resumable contract** (blocked/limit errors return `resumable`/`retry` from a single `BLOCKED_ERROR_CODES` source of truth) |
 | **`@gnldev/otel`** | `exportRunToOtlp` + **`otlpPresets`** (Langfuse/Braintrust/Honeycomb/Datadog/Collector + generic API-key OTLP) · **live mode** (`@gnldev/otel/live`) |
-| **`@gnldev/queue`** | durable job queue + worker · **lock renewal via heartbeat** (prevents takeover during long-running handlers) + opt-in empty-poll backoff |
-| **`@gnldev/events`** | event bus (fan-out) — exactly-once marking + at-least-once delivery; handlers must be idempotent · **dead-letter** (`maxAttempts`/`retryDelayMs` spaced retries, then per-consumer quarantine — `listDeadEvents`/`retryDeadEvent`, visible and releasable in Studio) · opt-in empty-poll backoff |
+| **`@gnldev/queue`** | durable job queue + worker · **lock renewal via heartbeat** (prevents takeover during long-running handlers) + empty-poll backoff (on by default; `backoff: false` turns it off) |
+| **`@gnldev/events`** | event bus (fan-out) — exactly-once marking + at-least-once delivery; handlers must be idempotent · **dead-letter** (`maxAttempts`/`retryDelayMs` spaced retries, then per-consumer quarantine — `listDeadEvents`/`retryDeadEvent`, visible and releasable in Studio) · empty-poll backoff (on by default) |
+| **`@gnldev/scheduler`** | cron / interval / one-shot triggers for workflows (`scheduleWorkflow`, `createScheduler`); several pollers may share one schedule, a slot is never double-advanced |
+| **`@gnldev/auth`** | the auth contract every door speaks + `roleAuth` (four credential classes, `endUsers` tokens you sign with `signSubjectToken`); every door starts closed |
+| **`@gnldev/channels`** | agents on Slack and Telegram: a signed webhook becomes a durable job, the reply is posted once |
+| **`@gnldev/chat-adapter`** · **`@gnldev/agui`** | the AI SDK's `useChat` stream (`chatSurface()`) · AG-UI / CopilotKit events (`aguiSurface()`); both mount on `createRestApi` through `surfaces` |
+| **`@gnldev/experiment`** · **`@gnldev/lab`** · **`@gnldev/optimizer`** | replay a recorded run with parts left out and count what changed · explain why an agent did what it did (experimental) · find where the money goes and prove a cheaper setup does the same work |
+| **`@gnldev/tool-schema`** | rewrites a tool's JSON Schema for a provider that rejects part of it (`createGnl({ schemaCompat })`) |
+| **`@gnldev/docs-mcp`** | the GNL docs as an MCP server for coding assistants |
 | **`@gnldev/a2a`** | remote agent (cross-network dedup — the same runId replays) · **opt-in HMAC-SHA256-signed requests** (`createA2ATool({ secret })` ↔ `createRestApi(config, { a2aSecret })`, replay resistance via a timestamp window) |
 | **`@gnldev/cache`** | cross-run cache |
 | **`@gnldev/studio`** | inspector **+ Playground**: pick agent → prompt → streaming response → approval · time-travel/fork + cost/trace/metrics/diff · admin/API separation + role-based auth |
 | **`@gnldev/client`** | type-safe REST/SSE client (framework-agnostic core) + React hooks (`@gnldev/client/react`: `useGnlAgent`/`useChat`) |
-| **`@gnldev/cli`** | project: `gnl init` (**one gate, then at most four questions** — what a repeat should do (`--preset`), who each run belongs to (`--identity`), where the record is kept (`--store`), how people reach it (`--serving`, plus `--host <framework>`) → a wired `gnl.config.ts` is generated and the protections matrix it just configured is printed; non-interactive via `--features a,b,c` / `--yes`, prompt never opens without a TTY. In an existing project it writes only *new* files) / `add <idempotency-tool\|chat\|schedule\|job\|processors\|cache\|otel\|rag\|mcp\|memory\|workflow\|auth>` (each writes its file, and the dependencies that file imports — three of them need none, being in the base template already) / `add model <provider>` / `add host <framework> [--mount]` / `dev` / `studio` · inspect: `runs`/`run`/`inspect` (**time-travel in the terminal**) · operate: `fork`/`resume`/`sweep`/`rm`/`pricing`/`pending`/`calls`/`upgrade` (all wired straight to `@gnldev/durable`'s own exports, nothing reimplemented) · **one third-party runtime dep** (`tsx`, to load `gnl.config.ts`; hand-rolled ANSI/table + a from-scratch raw-mode prompt, no chalk/ora/commander/inquirer) · `create-gnl` (`npm create gnl`) |
+| **`@gnldev/cli`** | project: `gnl init` (**one gate, then at most four questions** — what a repeat should do (`--preset`), who each run belongs to (`--identity`), where the record is kept (`--store`), how people reach it (`--serving`, plus `--host <framework>`) → a wired `gnl.config.ts` is generated and the protections matrix it just configured is printed; non-interactive via `--features a,b,c` / `--yes`, prompt never opens without a TTY. In an existing project it writes only *new* files) / `add <idempotency-tool\|chat\|schedule\|job\|processors\|cache\|otel\|rag\|mcp\|memory\|workflow\|auth>` (each writes its file, and the dependencies that file imports — three of them need none, being in the base template already) / `add model <provider>` / `add host <framework> [--mount]` / `dev` / `studio` · inspect: `runs`/`run`/`inspect` (**time-travel in the terminal**) · `doctor` (what protects this project now) · `eval` (suites with a threshold gate for CI) · operate: `fork`/`resume`/`sweep`/`rm`/`pricing`/`pending`/`calls`/`upgrade`/`triggers`/`erasures`/`adopt-org` (wired straight to `@gnldev/durable`'s own exports, nothing reimplemented) · **one third-party runtime dep** (`tsx`, to load `gnl.config.ts`; hand-rolled ANSI/table + a from-scratch raw-mode prompt, no chalk/ora/commander/inquirer) · `create-gnl` (`npm create gnl`) |
 
 ### Free and paid — where the line is
 
@@ -246,10 +257,14 @@ Peers: `ai`, `zod`. **No telemetry, no phone-home.**
 gnl is fully Hono-based, so a Node deploy is a few lines:
 ```ts
 import { createRestApi } from '@gnldev/server';
+import { roleAuth } from '@gnldev/auth';
 import { serve } from '@hono/node-server';
-serve({ fetch: createRestApi(config).fetch, port: Number(process.env.PORT ?? 3000) });
+// `auth` is required: without it (or `allowOpenAccess: true`) createRestApi refuses to be built.
+const auth = roleAuth({ admin: { token: process.env.GNL_ADMIN_TOKEN! } });
+serve({ fetch: createRestApi(config, { auth }).fetch, port: Number(process.env.PORT ?? 3000) });
 ```
 Install it as `@hono/node-server@1`: the CLI, server and Studio are built and tested against the 1.x line, and an unpinned install resolves 2.x, which npm then refuses next to `@gnldev/cli` (ERESOLVE).
+The whole layout of a deployable app (web, worker, scheduler, shutdown): [Build an app with GNL](./docs/BUILD-AN-APP.md).
 `createRestApi` returns a plain fetch handler, so it also mounts straight into an existing server —
 `toNodeHandler` from `@gnldev/server/node` bridges it to Express, Fastify, Koa, Nest or bare
 `node:http`, and on Deno, Bun or Workers the handler is already the shape those runtimes expect.
@@ -310,7 +325,7 @@ your own adapter), not a platform to deploy onto. That adapter is a contract, no
 `Storage` ports and what each one must guarantee — including that `MemoryStore.appendMessages` assigns
 `seq` itself, per thread and atomically — are specified in
 [`packages/durable/src/storage.ts`](./packages/durable/src/storage.ts) and walked through in
-[the guide, §5.2](./docs/GUIDE.md#52-storage-architecture-6-ports-4-adapters).
+[the guide, §5.2](./docs/GUIDE.md#52-storage-architecture-6-ports-6-adapters).
 
 **Agents inside a workflow graph.** `@gnldev/workflow` has the graph — `then` / `branch` / `parallel`
 / `foreach` / `dowhile`, plus `sleep`, `waitFor` and suspend/resume — and a `Step` is a two-field
@@ -347,6 +362,11 @@ than a `Step`, so an agent inside a fan-out is invoked inline instead of reusing
 
 ## Documentation
 
+- **[docs/BUILD-AN-APP.md](./docs/BUILD-AN-APP.md)** — how to use the project: which piece for which
+  need, the project layout, start and stop in the right order, the mistakes people make, and a
+  development-versus-production checklist ([Türkçe](./docs/BUILD-AN-APP.tr.md)).
+- **[docs/api/](./docs/api/README.md)** — the API reference: every export of every package, with its
+  signature, its defaults and when to use it.
 - **[docs/QUICKSTART-PROTECTED.md](./docs/QUICKSTART-PROTECTED.md)** — five minutes, ending with a
   duplicate you watched get refused and a matrix saying what is on and what is off
   ([Türkçe](./docs/QUICKSTART-PROTECTED.tr.md)).

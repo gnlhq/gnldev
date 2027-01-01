@@ -4,6 +4,27 @@
 
 **MCP client + server.** Client: adapts external MCP tools to AI SDK tools → inside `runDurable` they become **journaled and replayable**: a call already recorded as done is not made again on resume ([at-most-once for the effect](../durable/README.md#what-never-charged-twice-actually-means)). Server: exposes your own tools as MCP (`callTool` deduped against the journal, keyed by the CALLER the transport authenticated — see [Who the caller is](#who-the-caller-is-and-why-it-is-not-the-request)).
 
+## When to use it
+
+MCP (Model Context Protocol) is a standard for **tools**: one side offers functions (`search`, `create_issue`),
+the other side lets a model call them. Use this package when:
+
+- **Client side:** your agent needs tools that someone else already built as an MCP server (a GitHub,
+  database or file-system server, or another team's). Call `mcpTools`, pass the result as the agent's `tools`.
+  It goes where you build the agent's `tools`, in your app's start-up code.
+- **Server side:** you want other programs (an editor, another company's agent, Claude Desktop) to call your
+  tools. Call `createMcpServer` with your tools, `serveMcp` with a transport.
+- **Guard side:** you connect to an MCP server you do not control and want to pin its tool descriptions and
+  limit its calls (`mcpFirewall`).
+
+## When you do not need it
+
+- Your tools live in your own code and only your own agents use them. Pass them to `tools` directly.
+- You want one **agent** to hand a whole task to another agent (which has its own model, tools and memory)
+  and get an answer back. That is `@gnldev/a2a`, or a sub-agent inside one app. The difference: MCP calls a
+  *function* and returns its result; A2A sends a *task* to an agent that decides how to do it.
+- You need a REST API for your own front end. That is `@gnldev/server`.
+
 > Install: `pnpm add @gnldev/mcp` — or use it from a [repo clone](https://github.com/gnlhq/gnldev): `pnpm install && pnpm -r build`.
 
 ```bash
@@ -27,19 +48,37 @@ const server = createMcpServer({ tools: { lookupOrder } });
 
 ## API
 - `mcpTools(opts: { transport, prefix?, info?, idempotencyKey? }) → McpToolsHandle` — connects to the REAL SDK (stdio/http/custom transport), lazy connect
+  - `transport` is one of `{ kind: 'stdio', command, args?, env?, cwd? }` (spawns the server as a child
+    process), `{ kind: 'http', url, headers? }` (streamable HTTP; `headers` is where a bearer token goes) or
+    `{ kind: 'custom', transport }` (a transport you built, e.g. the SDK's in-memory one). `info` is
+    `{ name?, version? }` announced in the handshake (defaults `gnl` and `0.0.0`). `prefix` is put in front of
+    every tool name.
+  - What a tool returns: the `content` array of the MCP result (`[{ type: 'text', text }]`), or the whole
+    result when it has no `content`. **A tool the server reports as failed (`isError: true`) is returned like
+    any result, not thrown**, so inside `runDurable` it is journaled as a success and the model reads the error
+    text. Check for it in a wrapper if a failure must stop the run.
   - `handle.tools() → Promise<Record<string, AISDKTool>>` — discovered tools, in AI SDK `tool()` shape
   - `handle.describeTools() → Promise<McpToolSummary[]>` — a firewall-ready summary: `{ name, description, inputSchema, descriptionHash }` (consumed by W2)
   - (`idempotencyKey` is a fixed key for use outside `runDurable`; inside it, each call carries its own `${runId}:${toolCallId}`.)
   - `handle.close() → Promise<void>` — closes the connection, idempotent (no-op if never connected)
-- `createMcpTools(client, { prefix? })` / `connectMcp(transport, info?)` — older, lower-level APIs (kept for compatibility); `mcpTools` is a higher-level, lazy handle wrapping them
+- `createMcpTools(client, { prefix?, idempotencyKey? })` / `connectMcp(transport, info?)` / `describeTools(client)` — the lower-level
+  pieces `mcpTools` is built from, for when you connect the SDK `Client` yourself: `connectMcp` loads the SDK and
+  returns a connected client, `createMcpTools` lists its tools and converts them, `describeTools` returns the
+  summaries. Use `mcpTools` unless you need to own the connection.
 - `createMcpServer(opts: { tools, journal?, identify?, allowTool?, rateLimit?, workKey?, workScope?, allowedHosts?, allowCrossSite?, allowOpenAccess?, protectionsBanner? })` / `serveMcp(server, transport, info?)` — server side, `callTool` is idempotent (journal + the derived run id)
   - `identify(req) → Principal | undefined` — WHO is calling (`Identify` from `@gnldev/auth`, the same function every GNL door takes). Handed the HTTP request the call came in, or one carrying the token the transport validated
   - `allowTool({ name, caller, principal, runsAs }) → boolean` — WHAT they may call. Applied to `tools/list` AND `tools/call`
   - `rateLimit: { maxCalls, windowMs } | fn` — HOW OFTEN. The object form counts per caller, in this process
   - `tools: {...} | (ctx) => {...}` — the function form hands the tool a sealed caller context, so it can answer "is this object theirs"
   - `workKey(req) → string | undefined` — what NAMES the unit of work when the client sends no `_meta.idempotencyKey`. Defaults to the client's key; returning undefined means that call is not deduped
+  - `journal` — without it nothing is deduped or journaled: every call runs.
+  - `workScope` — `'resource'` (default: the id is unique per end user) or `'org'` (work owned by the installation).
+  - Arguments are checked before `execute` only when the tool's `inputSchema` is executable (zod or any standard-schema); a plain JSON Schema is announced to the client but not enforced, so the tool must check its own input. A failed check comes back as an `isError` tool result.
+  - If `identify`, `allowTool`, `workKey` or `rateLimit` throws, the caller gets `MCP server: the '<hook>' hook failed (see the server log)` and the real error goes to the server's log.
 - `listTools(req?)` is **async and takes the caller** (breaking from 0.5.0) — a per-caller list cannot be computed without knowing who asks
 - `mcpFirewall(opts: { server, journal, tools, allow?, deny?, maxCallsPerRun? }) → Guard` — an MCP-specific Guard: allowlist/denylist + description pinning (tool-poisoning/rug-pull defense) + per-tool call limit (see the section below)
+- Exports for hosts and adapters: `MCP_REFUSED` (`-32000`, the JSON-RPC code of an open-surface refusal), `McpServer` (the object `createMcpServer` returns: `listTools(req?)` and `callTool(req)`), `McpServerOptions`, `McpServerToolDef` (a tool you give it: an AI SDK `tool()` or `{ description?, inputSchema?, execute? }`; a tool with no `execute` is not listed), `McpCallerContext` (`{ authInfo?, sessionId?, request? }`, what the transport knows), `McpToolRequestInfo` (`{ name, caller, principal, runsAs }`, what `allowTool` and `rateLimit` receive), `McpToolSetArg`, `McpToolDef`, `McpClientLike` (the part of the SDK `Client` used: `listTools`, `callTool`, `close?`), `McpToolsOptions`, `McpToolsConnectOptions`, `McpTransportSpec`, `McpToolSummary`, `McpToolsHandle`, `McpFirewallOptions`, `McpPinRecord`.
+- `mcpPinKey(server, tool)` — the name of the journal key pins used to live under. Nothing writes or reads it any more (pins are `mcp_pins` rows); do not build on it.
 - `composeGuards(first, second) → Guard` — chains two Guards (if `first` allows, `second` runs; deny/require-approval short-circuits)
 
 ## How it works
@@ -435,6 +474,17 @@ const guard = composeGuards(firewall, policyGuard(journal));
 
 await runDurable({ runId, journal, model, tools, guard, prompt: '…' });
 ```
+
+Options of `mcpFirewall`: `allow` and `deny` are lists of names or regular expressions; with `allow` every
+tool not matching is denied, and `deny` is checked after it. `maxCallsPerRun` counts a tool's successful calls in
+the run and then answers `require-approval` (a person decides), it does not deny. Only `deny` and the allow
+miss give `deny`.
+
+**The names must match what the guard sees.** A guard is called with the tool's name as the model sees it,
+which includes the `prefix` you gave `mcpTools`. `describeTools()` lists the names the server sent, without
+the prefix. So with a `prefix`, write `allow`/`deny` with the prefix, and note that the pinning looks a tool up
+in `tools` by that prefixed name, finds nothing and pins nothing. Until that is changed, do not use `prefix`
+with `mcpFirewall` pinning, or map the summaries' names to the prefixed ones before you pass them.
 
 **How description pinning works**: a tool's description+inputSchema hash (`descriptionHash`) is written to the store behind the journal (the `mcp_pins` table, one row per organization, server and tool; the full sha256 of the same serialization) THE FIRST TIME IT'S SEEN — this becomes that tool's permanent, trusted pin. On every subsequent guard call (e.g. when `describeTools()` is called again in a new session and fed to `mcpFirewall`), the CURRENT hash is compared against the pin; if the server changed the description, `require-approval` is returned ("tool description changed — poisoning risk") — the tool does NOT RUN without human approval. Because the pin lives in the journal, it stays STABLE across resume/replay (same journal → same decision).
 

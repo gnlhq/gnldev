@@ -6,6 +6,30 @@
 client with `createA2AServer` (`@gnldev/a2a/server`), and call a remote agent — another GNL server or any
 A2A agent — as an AI SDK tool with `createA2ATool`.
 
+## When to use it
+
+A2A (Agent2Agent) is a standard for **agents that work for each other**. You send a *task* (a message) to an
+agent and get back an answer or a question. The other agent has its own model, tools and memory and decides
+how to do the task. Use this package when:
+
+- **Serve:** agents in another system (another team's, another company's, a hosted assistant) must call your
+  GNL agents. `createA2AServer` in `@gnldev/a2a/server`.
+- **Call:** your agent must hand a task to an agent that runs elsewhere, a GNL server or any A2A agent.
+  `createA2ATool` gives your agent a tool with one input, `task`.
+
+It goes at the edge: the server is one fetch handler mounted in your host; the tool is one entry of an
+agent's `tools`.
+
+## When you do not need it
+
+- The other agent is in the same app. Use a sub-agent (`createAgentTool` in `@gnldev/durable`); it does not go
+  through the network.
+- You want to offer or use single **functions** (a search, a lookup), not agents. That is MCP,
+  `@gnldev/mcp`: MCP calls a function and returns its result, A2A hands a task to an agent that may ask a
+  question back (`input-required`) and takes time.
+- You need a REST or chat API for your own front end. That is `@gnldev/server` or `@gnldev/chat-adapter`.
+- You need streaming to the remote client: this door has no `message/stream`.
+
 ## Serve agents over A2A
 
 ```ts
@@ -85,7 +109,7 @@ or any A2A agent (`protocol: 'a2a'`) as an AI SDK tool. **Deduped across the net
 > Install: `pnpm add @gnldev/a2a` on **both ends** of the call — or run both from a [repo clone](https://github.com/gnlhq/gnldev) (`pnpm install && pnpm -r build`).
 
 ```bash
-npm i @gnldev/a2a   # peer: ai, zod
+npm i @gnldev/a2a   # peer: ai, zod; the server entry also needs @gnldev/durable (optional peer), and depends on @gnldev/auth
 ```
 
 ```ts
@@ -107,6 +131,26 @@ const translate = createA2ATool({ protocol: 'a2a', endpoint: 'https://agents.exa
 ```
 
 ## API
+
+### `createA2AServer(config, options?)` from `@gnldev/a2a/server`
+
+`config` is the same object you give `createGnl` (`agents`, `journal` or `storage`, ...): every agent in it is
+served, at `/agents/<name>`. The agent's `description` is the card's description and skill. `options` is
+the list under [Options](#options) above; `createA2AServer` refuses an option put in `config` instead of in
+the second argument. It returns `A2AFetchHandler`: `(request: Request) => Promise<Response>` that also has a
+`.fetch` with the same signature (for hosts that expect an object with `.fetch`). An agent limited to
+some organizations (`orgs`) is answered only for those.
+
+Exports of the same entry:
+
+| Export | What it is | Who needs it |
+|---|---|---|
+| `A2A_PROTOCOL_VERSION` | `'0.3.0'`, what the card declares. | Tests and clients. |
+| `A2A_ERROR_CODES` | The JSON-RPC codes above by name (`parseError`, `invalidRequest`, `methodNotFound`, `invalidParams`, `internalError`, `taskNotFound`, `taskNotCancelable`, `unsupportedOperation`, `refused`). | Authors of a client that reads the errors. |
+| `A2ATask`, `A2AMessage`, `A2APart`, `A2ATaskState`, `A2AAgentCard`, `A2AServerOptions`, `A2AFetchHandler` | The wire shapes and the option and handler types. States this door produces: `submitted`, `working`, `input-required`, `completed`, `canceled`, `failed`. A part is `{ kind: 'text', text }` or `{ kind: 'data', data }`. | Anyone typing a client or a test. |
+
+### `createA2ATool(options)` from `@gnldev/a2a`
+
 - `createA2ATool({ protocol?, endpoint, agentName, description?, headers?, fetchImpl?, timeoutMs?, secret?, budgetGuard? })` → AI SDK tool
   - `protocol`: `'gnl'` (default) — `POST <endpoint>/agents/<agentName>/run` on a @gnldev/server.
     `'a2a'` — `endpoint` is the agent's base URL; the card is read once (`agent.json`, then
@@ -117,6 +161,10 @@ const translate = createA2ATool({ protocol: 'a2a', endpoint: 'https://agents.exa
     so only an answer may become one. `runId` in the result is the remote task id. The messageId is
     deterministic, but whether a retry runs again is the remote's: a GNL server answers it from its journal;
     measured, a standard A2A server ran the same key twice. `secret` is refused in this mode — send the agent's credential in `headers`.
+  - `endpoint` is joined as given with `/agents/<agentName>/run` in `'gnl'` mode: no trailing slash. `description`
+    (default `Delegate a task to remote '<agentName>' agent (A2A)`) is what the model reads, so say what the remote
+    agent is good at. The tool's input is `{ task: string }`. It returns `A2AResult`:
+    `{ text, finishReason?, interrupts, runId, remoteAgent }`.
   - `fetchImpl`: for test/custom transport (e.g. Hono `app.request`).
   - `timeoutMs`: remote-call timeout, default `30_000`. On expiry a `StepTimeoutError` is thrown, so the
     wrapping `durableTool` journals a `failed` record and the model sees the real error — never a silent hang.
@@ -125,7 +173,8 @@ const translate = createA2ATool({ protocol: 'a2a', endpoint: 'https://agents.exa
     (`HMAC(secret, timestamp + '.' + 'POST /agents/<name>/run' + '.' + body)`), so a signed request is
     accepted only by the route it was made for. The remote verifies it via `createRestApi({}, { a2aSecret })`.
     Omit it and requests are unsigned. Both sides use one definition, exported here: `signA2ARequest`,
-    `verifyA2ARequest`, `a2aSigningInput`.
+    `verifyA2ARequest`, `a2aSigningInput`. A timestamp more than `A2A_SIGNATURE_WINDOW_MS` (300 000 ms, 5
+    minutes) from the verifier's clock, either way, is refused, so keep both clocks in step.
   - `a2aSecret` requires a signature on every agent and workflow route of that API, so your own users'
     unsigned calls are refused there too. To serve both from one process, mount two APIs: one with
     `a2aSecret` for signed peers (e.g. under `/a2a`) and one without, behind your auth, for your users. The
@@ -133,6 +182,21 @@ const translate = createA2ATool({ protocol: 'a2a', endpoint: 'https://agents.exa
   - `budgetGuard`: called *before* the fetch — typically `@gnldev/durable`'s `assertBudget`. It gates the
     call made **from this process** only; a2a cannot see or enforce the remote endpoint's own quota. Throwing
     propagates as-is. Omit it and no quota check happens.
+
+### Signing exports
+
+For a host that verifies a signed call itself (`@gnldev/server` does it for you with `a2aSecret`).
+
+| Export | What it is |
+|---|---|
+| `signA2ARequest(secret, { method, path, body }, now?)` | Returns the two headers `x-gnl-timestamp` and `x-gnl-signature`. `path` is the route relative to the API root (`/agents/<name>/run`). |
+| `verifyA2ARequest(secret, { method, path, body, timestamp, signature }, now?)` | Returns `'ok'`, `'missing'` (a header absent), `'stale'` (timestamp outside the window or not a number) or `'invalid'`. |
+| `a2aSigningInput(timestamp, request)` | The exact text that is signed: `<timestamp>.<METHOD> <path>.<body>`. |
+| `A2A_SIGNATURE_WINDOW_MS`, `A2ASignedRequest`, `A2ASignatureVerdict` | The window, the request type, the verdict type. |
+| `StepTimeoutError` | The error thrown when a remote call times out, with `detail: { label, timeoutMs }`. It has the same name and shape as `@gnldev/durable`'s, defined here so the client entry does not import durable; the recovery ladder recognises it by `name`. |
+| `A2AToolOptions`, `A2AResult` | Option and result types of the tool. |
+
+Nothing here is plumbing only.
 
 ## How it works
 The tool POSTs to the remote REST endpoint with a deterministic runId. Since both the remote and parent are durable, there's no double-execution even across the network — deterministic for distributed agent calls.

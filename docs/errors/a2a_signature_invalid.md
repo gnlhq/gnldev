@@ -5,14 +5,14 @@
 ## What happened
 
 Both headers were present and the timestamp was inside the window, but the HMAC did not match. The
-server recomputed `HMAC-SHA256(secret, ${timestamp}.${rawBody})` over the bytes it actually received
+server recomputed `HMAC-SHA256(secret, ${timestamp}.${METHOD} ${path}.${rawBody})` over the method, the route (decoded, relative to the API root, e.g. `/agents/<name>/run`) and the bytes it actually received
 and compared the result with `x-gnl-signature` using a constant-time comparison.
 
 ## Why
 
 **The refusal says nothing about which part was wrong**, and cannot: a wrong secret, a body that
-changed in flight, and a signature computed over a different serialisation all produce the same
-mismatch. That is the property being bought — a signature that could tell you *how close* you were
+changed in flight, a signature computed over a different serialisation, and a signature made for
+another route or method all produce the same mismatch. That is the property being bought — a signature that could tell you *how close* you were
 would be a signature you could search.
 
 **Compared with `timingSafeEqual`.** A byte-by-byte early-exit comparison leaks, through response
@@ -28,6 +28,8 @@ whitespace. The signature is valid, over something that was never sent.
 
 **Confirm the secret matches on both sides.** Same string, no trailing newline from a file read, same
 environment as the one you think you deployed.
+
+**Sign for the route you call.** The method and route are part of the signed text, so a signature made for agent `a`'s `/run` is refused by agent `b`, by `/stream` and by a workflow route. `createA2ATool` signs for the route it calls.
 
 **Sign and send the same bytes.** Build the body string once, HMAC that exact string, send that exact
 string. Any middleware between your signing code and the socket that reformats the body invalidates

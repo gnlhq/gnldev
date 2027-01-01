@@ -7,15 +7,32 @@ closest to.
 
 An options object read by name and never checked drops a misspelled name without a word. Measured
 across the GNL packages before this rule: a misspelled `authorize` left a door without its policy, a
-misspelled `guard` left an agent without its guard, `limits.maxToolCall` let a tool run past its limit,
+misspelled `guard` left an agent without its guard, `limits.maxToolCall` (for `maxToolCalls`) let a tool run past its limit,
 and an SSO `issuer` written `isuer` accepted any issuer's token. Each now fails where the object is
 read:
 
 ```
-createChatRoute: `authorise` is not an option — did you mean `authorize`? Nothing would read it, so it would run without it.
+createChatRoute: `authorise` is not an option — did you mean `authorize`? Nothing would read it, so it would run without it. Options: identify, authorize, …
 ```
 
 You do not install this package: every GNL package that checks its options depends on it.
+
+## When to use it
+
+As an app developer, you do not call it. You meet it as the error above, thrown by `createGnl`,
+`createRestApi`, `runDurable` and the other GNL functions when an options object has a name they do not take.
+Fix the name the message points at.
+
+Reach for it directly only if you write a package, a door or a store adapter for GNL and want the
+same rule on your own options.
+
+## When you do not need it
+
+- You only build an app on GNL: nothing to import.
+- You need to validate the *values* of an options object (types, ranges): this package checks *names*
+  only. Use a schema library for values.
+- Your object is an implementation of an interface (a storage, a model, a provider). Such an object may
+  carry members of its own, so it is not checked.
 
 ## For a package author
 
@@ -33,15 +50,27 @@ export function myThing(opts: MyOptions = {}) {
 }
 ```
 
-- `refuseUnknownNames(where, value, names, removed?)` — refuses any name not in `names`. `removed` maps a
-  former option to the sentence that says what replaced it.
-- `refuseMisspelledNames(where, value, names)` — for an object passed on to another library (GNL's
-  `runDurable` passes the AI SDK's options to `generateText`): a name is refused only when it is a
-  misspelling of a known one, so an option a newer version of that library adds still passes.
-- `optionNames<T>()` / `variantNames<T>()` — the name list of an object type, or of every variant of a union.
-
 A name set to `undefined` is no name: spreading an optional value is never refused. Only options bags are
 checked — an implementation of an interface (a storage, a model, a provider) may carry members of its own.
+
+## API
+
+All errors are a `TypeError`. The message names `where` (the function that read the object) and the
+offending name.
+
+| Export | What it does | Who needs it |
+|---|---|---|
+| `refuseUnknownNames(where, value, names, removed?)` | Throws on the first name in `value` that is not in `names`. If the name is a key of `removed`, the message is `` `<name>` <sentence> `` (what replaced it). Otherwise it says `did you mean <closest>?` when one is near, and lists all accepted names. `value` that is not an object is ignored. | Package authors, for any options bag GNL's own code reads. |
+| `refuseMisspelledNames(where, value, names)` | For an object passed on to another library (GNL's `runDurable` passes the AI SDK's options to `generateText`). A name is refused only when it is a misspelling of a known name, so an option a newer version of that library adds still passes. | Package authors who forward options. |
+| `optionNames<T>()(keys)` | Returns `keys` unchanged, but the compiler requires that every entry is a key of `T` and that no key of `T` is missing (the error says `missing: "<field>"`). Symbol keys are not listed. | Package authors, to keep the name list in step with the options type. |
+| `variantNames<T>()(keys)` | The same for a union type: held to the names of all variants. | Package authors with a union options type. |
+| `fetchFunctionOf(value, where, expects)` | Returns the fetch function of `value`: its `.fetch` method (bound), or `value` itself when it is a function. Anything else throws, naming `where`, `expects` and the type (never the value) of what was given. Used by `toNodeHandler` in `@gnldev/server` and `@gnldev/studio`. | Authors of a Node adapter that takes a fetch handler. |
+| `RemovedNames` (type) | `Record<string, string>`: a former option name → the sentence that says what replaced it. | Package authors, for the fourth argument of `refuseUnknownNames`. |
+| `AnyVariantName<T>` (type) | Every member name of every variant of `T`. `keyof` of a union gives only the names all variants share. | Used by `variantNames`. |
+
+What counts as "close": the same letters ignoring case, the same word in singular or plural
+(`maxRetry` for `maxRetries`), at most 2 edits away, or one name the start of the other (`ttl` for
+`ttlSec`) when the shorter one has 3 letters or more.
 
 ## When a package's options change
 

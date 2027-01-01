@@ -4,6 +4,24 @@
 
 The exam a judge closure must sit before `@gnldev/durable` will run it.
 
+## When to use it
+
+Use it when you turn on the semantic judge in `@gnldev/durable` (`sideEffectDuplicates.semantic.judge`).
+That option needs a certificate, and this package is the only thing that issues one. You run it from a
+terminal or a CI job, not from your app. You paste the resulting `gnl-judge-cert.json` into config as
+`semantic.judge.qualification`. Re-run it when you change the judge model or when GNL changes the judge
+prompt version: the runtime refuses a certificate made for another model or prompt version, and one older
+than 180 days.
+
+## When you do not need it
+
+- You do not use the semantic judge (`sideEffectDuplicates.semantic.judge`). The hash, claim, confirm and
+  critical layers of duplicate protection in `@gnldev/durable` need no certificate.
+- You want to test an agent, a prompt or a tool. This exam measures one thing only: can a model tell "same
+  job, written differently" from "different job that looks alike". For agent quality use `@gnldev/evals`.
+- You want to score the judge on live traffic. The exam stamps fixture performance; live
+  `precision@suspend` in Studio is the field number.
+
 ## Why this exists
 
 GNL's semantic gate can ask a model one question — *"do these two records name the same real-world
@@ -13,14 +31,21 @@ the model can answer it. On identical fixtures with the identical prompt we meas
 and is not, so the runtime refuses an uncertified closure at config time. This package is where the
 certificate comes from.
 
-## Use
+## Install and use
+
+```sh
+pnpm add -D @gnldev/semantic-qualify
+```
+
+It depends on `@gnldev/durable` (for the judge prompt and the bars). The `gnl-semantic-qualify` command
+comes with the package.
 
 ```sh
 npx gnl-semantic-qualify --judge ./my-judge.mjs --model your-judge-model
 ```
 
-Your judge module exports the same closure the runtime calls — transport only, since the prompt
-belongs to the framework:
+Your judge module default-exports the same closure the runtime calls (or exports it under the name
+`complete`) — transport only, since the prompt belongs to the framework:
 
 ```js
 // my-judge.mjs
@@ -71,8 +96,8 @@ judge: your-judge-model   prompt: v1   fixtures: 946bdc7ebee3fa34 (300 pairs)
   near-miss         67%  (50/75)
   unrelated        100%  (75/75)
 
-  paraphrase recall   61.3%   (required >= 70%)
-  near-miss false alarm 33.3%   (allowed <= 5%)
+  paraphrase recall   61.3%   over 75 pairs   (required >= 70%)
+  near-miss false alarm 33.3%   over 75 pairs   (allowed <= 5%)
 
   FAILED — paraphrase recall 0.613 < required 0.7; near-miss false alarms 0.333 > allowed 0.05
 ```
@@ -89,6 +114,13 @@ A failing run prints the pairs it got wrong, so the result is diagnosable rather
 | `--out <path>` | certificate path (default `gnl-judge-cert.json`) |
 | `--concurrency <n>` | pairs in flight (default 4) |
 | `--limit <n>` | judge only n pairs, taken evenly across the labels (for a quick trial). The certificate is stamped with the set actually judged, and under 20 pairs (five per label) the run reports but cannot pass |
+
+The published fixtures are two files of 300 pairs each (`pairs-calibration.json`, `pairs-holdout.json`),
+75 pairs per label. The default run judges all 600 pairs. With a judge that takes seconds per call, use
+`--limit 20` for a quick trial; it cannot issue a certificate below 20.
+
+A missing `--judge` or `--model`, a module without a closure, or a bad `--limit` exits with `2`. A
+failing run writes no certificate.
 
 ## The bars, and where they come from
 
@@ -132,6 +164,35 @@ layer catches it long before a judge is consulted.
 A judge earns its cost where the model passes text through as written: ticket subjects, customer and
 company names, free-text descriptions. If your identity fields are codes the model normalises, read
 `scan.grayCalls` in Studio first — a number near zero means the exam is not worth sitting yet.
+
+## API
+
+You normally use the command. The package also exports what the command is built from, for a test or
+a CI script of your own:
+
+| Export | What it does |
+|---|---|
+| `qualifyJudge(opts)` | Runs the exam and returns a `QualifyReport`. `opts`: `complete` (the closure), `judgeModelId`, `fixtures` (absolute paths; default the two published sets), `concurrency` (default 4), `limit`, `onProgress(done, total)`, `now` (the certificate's `passedAt`, for tests). An unknown option name throws. The report has `passed`, `failureReasons`, `byLabel`, `paraphraseRecall`, `nearMissFp`, `unparsed`, `errors`, `misses` and, only when it passed, `cert`. |
+| `formatReport(report)` | The text the command prints. |
+| `defaultFixturePaths()` | Absolute paths of the two published fixture files. |
+| `loadFixtures(paths)` | Reads fixture files; throws on a file without a `pairs` array or a pair missing `id`, `toolName`, `a`, `b` or `label`. |
+| `sampleEvenly(pairs, limit?)` | The pairs `--limit` keeps: round-robin across labels, in file order. |
+| `fixtureSetIdOf(pairs)` | A 16-character hash of the pairs' content (not their order); stamped into the certificate. |
+| `FixturePair`, `QualifyOptions`, `QualifyReport` | The types of the above. |
+
+```ts
+import { qualifyJudge, formatReport } from '@gnldev/semantic-qualify';
+import { writeFileSync } from 'node:fs';
+
+const report = await qualifyJudge({
+  judgeModelId: 'my-judge-model',
+  complete: async ({ system, user }) => callMyModel(system, user),
+});
+console.log(formatReport(report));
+if (report.cert) writeFileSync('gnl-judge-cert.json', JSON.stringify(report.cert, null, 2));
+
+declare function callMyModel(system: string, user: string): Promise<string>;
+```
 
 ## Honest limits
 

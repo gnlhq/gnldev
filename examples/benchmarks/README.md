@@ -11,6 +11,11 @@ check it — and rerun it.
 
 Setup, from the repository root: `pnpm install && pnpm -r build`, then `cd examples/benchmarks`.
 
+| Environment variable | Read by | What |
+|---|---|---|
+| `NVIDIA_API_KEY` | `pnpm re-emission` | The key for the model, the embedder and the judge (all through NVIDIA NIM). Empty: a warning, and every model call answers 401. |
+| `DATABASE_URL` | `pnpm re-emission`, `pnpm scale` | A Postgres connection string. Unset: a warning, and both scripts use `postgres://gnl:gnl@127.0.0.1:5544/gnl`. They write to that database, so point it at a scratch one; `pnpm scale` erases what it wrote at the end.
+
 ## Re-emission
 
 **Question:** in realistic conversation traffic, does the duplicate layer ask when it should, stay
@@ -39,7 +44,7 @@ The 13 are the headline: the user asked for something new, and the model emitted
 call again — same invoice, same order, same arguments. Without a duplicate layer each is a second
 side effect nobody asked for, and no amount of care in how the user writes prevents it.
 
-Reproduce the table from the raw result, no network needed: `pnpm re-emission:tally`.
+Reproduce the table from the raw result, no network needed: `pnpm re-emission:tally` (it reads the committed report; `pnpm re-emission:tally <file>` reads one of your own). `pnpm re-emission` writes a new `results/re-emission/traffic-report.<date>.json` next to the committed one and prints the tally command for it.
 
 **Limits.** Approvals are simulated, so this does not measure precision@suspend (what a real human
 answers). The judge certificate in `run.ts` is hand-filled, not a committed qualification result —

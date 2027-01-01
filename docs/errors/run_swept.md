@@ -5,8 +5,8 @@
 ## What happened
 
 This `runId` was deleted by a retention sweep, and a repeat arrived afterwards. The journal records that would
-have deduplicated it are gone; a **tombstone** (`__run_swept__:<sha256 of the id>`, written in the same atomic
-write as the deletion) says the id existed, and while it exists the id is refused. This holds for every profile and
+have deduplicated it are gone; a **tombstone** (a row of the store's `run_tombstones` table, found by a digest of the id and written in the same
+transaction as the deletion) says the id existed, and while it exists the id is refused. This holds for every profile and
 every way in: a raw `runId`, an id derived from a `workKey`, a queue redelivery or `retryJob`, a trigger's fire, REST
 `/run` and `/stream`, a workflow run.
 

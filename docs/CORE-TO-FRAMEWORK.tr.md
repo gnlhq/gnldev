@@ -94,6 +94,10 @@ const api = createRestApi(config, {
 serve({ fetch: api.fetch, port: 3000 }); // POST /agents/support/run, /agents/support/stream, /openapi.json
 ```
 
+Bir `client` token'ı, son kullanıcılar adına çalışan kendi sunucundur; bu yüzden her istek kullanıcıyı
+(`resourceId`) ve işin adını (`workKey` ya da `runId`) bildirir; onlar olmadan API 400 döner. Personel bir
+`admin` token'ı kullanır.
+
 Express, Fastify, Koa ya da Next.js'te: [bir Node sunucusuna bağlamak](../packages/server/README.md#binding-it-to-a-node-server).
 
 ## 4. Studio — izle, onayla, zamanda geri git
@@ -124,3 +128,5 @@ journal'a yazılır: çökme sonrası yeniden oynatılır, asla iki kez çalış
 | Tipli istemci ve React hook'ları | [`@gnldev/client`](../packages/client/README.md) |
 
 Sıfırdan başlıyorsan: `npm create gnl@latest my-agent` 2.–4. adımları tek seferde kurar.
+
+Hangi ihtiyaç için hangi parça, proje düzeni ve bir uygulamanın açılıp kapanma sırası: [GNL ile bir uygulama kur](./BUILD-AN-APP.tr.md). Her export: [API başvurusu](./api/README.md).

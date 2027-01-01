@@ -18,7 +18,7 @@ it; the rest of this page is about that case.
 
 ## Why the framework can't guess
 
-A run's keys are found by prefix: everything under `<runId>:` belongs to that run, and purging it is
+In a key-based store, a run's keys are found by prefix: everything under `<runId>:` belongs to that run, and purging it is
 one `deletePrefix`. The index is derived from key shape — `parseJournalKey` claims any key with a
 `:model:` or `:tool:` segment, whatever namespace it started in.
 

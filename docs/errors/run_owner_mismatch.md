@@ -74,5 +74,5 @@ compare and will not tell you.
 
 - [`thread_owner_mismatch`](./thread_owner_mismatch.md) — the same shape, one axis over: a subject and
   a conversation that belong to different people.
-- [`run_actor_mismatch`](./run_actor_mismatch.md) — the opt-in `critical`-profile check on the opaque
-  `actor` identity, rather than on the run's subject.
+- [`run_actor_mismatch`](./run_actor_mismatch.md) — the check on the opaque
+  `actor` identity (live wherever both sides have one), rather than on the run's subject.

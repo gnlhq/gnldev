@@ -104,7 +104,7 @@ backport window while the project is 0.x: upgrade to the current version.
 
 ## Release checklist
 
-1. `pnpm -r build && pnpm -r typecheck && pnpm test && pnpm check:docs` — all green.
+1. Every check in [CONTRIBUTING.md](./CONTRIBUTING.md#working-in-this-repo) green (`pnpm -r build`, `pnpm -r typecheck`, `pnpm test`, `pnpm check:docs`, `pnpm check:versions`, and the rest). The release workflow runs CI's whole set first and publishes only if it passes.
 2. Move `[Unreleased]` in `CHANGELOG.md` to the new version, dated. Migration notes go under
    `Breaking`, written as instructions, not descriptions.
 3. Bump every package to the same version.

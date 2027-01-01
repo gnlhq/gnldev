@@ -8,7 +8,8 @@ The process that received the request has lost the database session that proves 
 not hold a new one yet. Your request was **not started**. Nothing was written for it.
 
 On Postgres, each process holds one advisory lock on its own session for as long as it exists; the
-other processes ask for that lock to know whether it is still running what it holds. The session ended
+other processes ask for that lock to know whether it is still running what it holds (MySQL and MongoDB keep an
+equivalent session of their own). The session ended
 under it: the database restarted or failed over, an operator terminated the backend
 (`pg_terminate_backend`), or the network between the two was cut long enough for the server to give up
 on it (~25 s).

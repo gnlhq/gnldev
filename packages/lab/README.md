@@ -19,6 +19,35 @@ change you then make in your code.
 The engine — replay, masking, trials, the arithmetic — is `@gnldev/experiment`; `@gnldev/optimizer`
 uses the same one, and neither needs the other.
 
+## When to use it
+
+- An agent did something wrong or surprising, you have its run (or thread) in the journal, and you want to know which part of its input brought it about: a system-prompt section, an earlier message, a tool result, a word of the user's message, the working memory.
+- You want to check that a prompt section can be removed, or which parts a new agent needs, before you change the agent.
+- You want to try a change (another prompt, another tool set, a tool that answered differently) on a recorded turn, without running any tool.
+- You use Studio and want its **Lab** tab (`studioLab`).
+
+Every question costs model calls (the table above says how many); each one sends the conversation to the model's provider. Read "What the numbers are not" at the end.
+
+## When you do not need it
+
+- You want a score or a CI gate: [`@gnldev/evals`](../evals).
+- You want the replay, trial and statistics pieces for your own experiment: [`@gnldev/experiment`](../experiment) (this package is built on it).
+- You want the agent to cost less: [`@gnldev/optimizer`](../optimizer).
+- You just want to read what a run did: Studio's Inspector shows it with no model call.
+
+| Question | Package |
+|---|---|
+| Is this output good enough, can a build fail? | `@gnldev/evals` |
+| What would the recorded run have done with this change? (building blocks, counts, intervals) | `@gnldev/experiment` |
+| Why did it do that? Which part decided it? | `@gnldev/lab` (this package, experimental) |
+| Can it cost less for the same work? | `@gnldev/optimizer` |
+
+## Install
+
+```bash
+npm i @gnldev/lab   # peer: @gnldev/durable, ai  ·  dep: @gnldev/experiment (installed with it)
+```
+
 ## Experimental
 
 `@gnldev/lab` is experimental, and Studio's Lab tab says so. What that means, measured:
@@ -494,8 +523,8 @@ whether it is past chance; the confirmation counts both. A play asks for confirm
 did, the tool names, how many answers — never the text. Calls the recording never made are listed with their arguments, each with a box for what the tool returns; the
 answers stay in the page and go with the next play.
 
-**Which words decided it?** (under **Why?**) cuts the turn's last user message into at most eight groups
-of neighbouring words (`GET /lab/words-plan`; join or split them, at most ten) and asks, for every subset
+**Which words decided it?** (under **Why?**) cuts the turn's last user message into at most eight groups (six when
+the model is sampled, not read by `logprobs`) of neighbouring words (`GET /lab/words-plan`; join or split them, at most ten) and asks, for every subset
 of them, whether the agent's next call is the tool chosen — by default the one the run called first
 (`POST /lab/words`). A model named in `logprobs` is asked once per subset for its probability; any other
 `samples` times (default 5), and each word's share shows ± two standard deviations and is marked when
@@ -536,6 +565,40 @@ Every finished experiment — an explanation, a capsule play, a thread diagnosis
 organization's admins (`GET /lab/experiments?kind=&target=`, the write permission): who ran it, what was
 asked and what came back, under the caller's organization. A capsule's answers are not kept, only how
 many there were. Each mode lists the ones kept on its run or agent, and one opens to its result.
+
+## API
+
+The five questions at the top each have one function; the tables say what else is exported. Types named `Lab…` are listed at the end.
+
+### What an app calls
+
+| Export | What it is |
+|---|---|
+| `explainRun(opts)`, `explainRunSize(parts, trials)` | What brought this call about. `explainRunSize` is the replay count (`2^parts × trials`) to know before you ask. Result (`ExplainRunResult`): `shares` (`PartShare`: `part`, `share`, `noise`), `representative`, `dependsOnParts`, cost and token sums |
+| `wordShares(opts)` with `toolChoiceProbability(opts)` or `sampledToolChoice(opts)` | Which words decided the next tool call. The last two build the `value` function; `sampledToolChoice` returns one with a `spent` counter (`SampledSpend`: calls, input and output tokens). Types: `WordSharesOptions`, `WordSharesResult`, `ToolChoiceProbabilityOptions`, `SampledToolChoiceOptions`, `NoisyValue` (`{ value, variance }`) |
+| `checkPrune(opts)` | Would removing a prompt section change behaviour beyond noise. Tools run: give it fakes. Types: `PruneCheckOptions`, `PruneCheckResult`, `PruneArm` |
+| `bestForm(opts)`, `promptSection(text)`, `withTool(name, …)`, `withoutTool(name)` | Which parts a new agent needs, on scenarios with fake tools. A `Component` is `{ apply }`. Types: `BestFormOptions`, `BestFormResult`, `Form` |
+| `runCapsule(opts)` | What a recorded run would have done, changed. No tool runs, nothing is written. Types: `CapsuleOptions`, `CapsuleResult`, `CapsulePath`, `CapsuleArm`, `CapsuleSystem` |
+| `threadPlan(opts)`, `diagnoseTurn(opts)`, `planDiagnosis(opts)` | Why one turn of a thread went wrong. `planDiagnosis` only counts plays and price. Types: `ThreadPlanOptions`, `ThreadPlanResult`, `ThreadTurn`, `DiagnoseTurnOptions`, `DiagnoseTurnResult`, `DiagnosisPlan`, `PlanDiagnosisOptions`, `ArmResult`, `ArmPath`, `Verdict` |
+| `studioLab(opts)` | The object for `createStudioApp({ lab })`: see "In Studio" |
+| `playAgent(opts)`, `measureAgent(opts)` | The Studio playground in code: one play of an agent written as data (`PlaygroundAgent`: `system`, `tools`), and the last message played `trials` times (default 5) against what a right answer does. Types: `PlayAgentOptions`, `PlayAgentResult`, `MeasureAgentOptions`, `MeasureAgentResult`, `PlaygroundMeasure`, `PlaygroundTool`, `PlaygroundCall` |
+
+### For code that builds on the lab
+
+| Export | What it does | Who needs it |
+|---|---|---|
+| `judgePlay(expect, trace, text)`, `PlayVerdict` | Checks one play against an `Expectation`, by a program, no judge model. A play that stopped at a call nobody answered is judged only where the rest cannot change the answer | Anyone who plays runs themselves |
+| `scenarioOfRun(opts)`, `scenarioOfPlayground(opts)` | Copies a run's turn (or a playground conversation) into a `SavedScenario`. Write nothing | Tools that keep scenarios |
+| `saveScenario(store, s)`, `listScenarios(store, agent)`, `findScenario(store, agent, id)`, `deleteScenario(store, s)`, `updateScenario(store, s, edit)`, `scenarioKey(s)` | Keep and read scenarios in the store (`lab:scenario`; a scenario copied from a person's conversation is filed under that person, so their erasure removes it). The store must be one the journal's store port belongs to. `scenarioKey` is the record key | The same |
+| `runScenarios({ scenarios, model, system?, tools?, trials? })` | Plays every kept scenario against the agent as it is now (default 3 trials); each call is answered from the scenario. A play that did not finish counts in `errored` | CI-style checks of an agent against kept scenarios |
+| `SavedScenario`, `ScenarioEdit`, `SaveScenarioOptions`, `RunScenariosOptions`, `RunScenariosResult`, `ScenarioRun` | Their types | |
+| `MAX_THREAD_PAGE` (50), `MAX_ARM_TRIALS` (100), `CHANCE_AT` (0.66), `MAX_GUESSES` (2) | Limits of a thread diagnosis: turns per page, plays per arm, the lower bound at which an unchanged turn is "mostly right", parts a guess may name | Anyone who shows or checks the plan |
+| `TurnClass`, `TurnComposition`, `CompositionSource`, `TurnCandidates`, `Suspect`, `AbsenceCandidate`, `Untestable`, `Intervention` | The fields of a `ThreadTurn`: how a turn ended, its input by source, the candidates and what cannot be tested | Anyone who reads a plan |
+| `ExplainRunOptions`, `CapsuleOptions`, … | Option types, named after their function | |
+
+### Internal exports — do not build on these
+
+The `Lab…` types of the Studio tab are the request and answer shapes of Studio's `/lab/*` routes, exported because `@gnldev/studio` and `@gnldev/studio-ui` read them: `StudioLabOptions`, `StudioLabApi`, `LabRunControl`, `LabCapsuleTool`, `LabCapsuleBase`, `LabCapsuleRequest`, `LabCapsule`, `LabThreadPlanRequest`, `LabThreadPlan`, `LabThreadRequest`, `LabThreadDiagnosis`, `LabPart`, `LabLayout`, `LabPlan`, `LabExplanation`, `LabScenario`, `LabFormPlan`, `LabBestForm`, `ScenarioJournal`, `LabSaveScenarioRequest`, `LabRunScenariosRequest`, `LabScenarioRuns`, `LabPlayRequest`, `LabMeasureRequest`, `LabPlaygroundScenarioRequest`, `LabRunPlaygroundScenariosRequest`, `LabFormRequest`, `LabFormTool`, `LabPrunePlan`, `LabPruneRequest`, `LabPrune`, `LabWordsPlan`, `LabWordsRequest`, `LabWords`. They change with the Studio tab; use the functions above in your own code.
 
 ## What the numbers are not
 

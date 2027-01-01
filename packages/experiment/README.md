@@ -4,7 +4,28 @@
 
 Change an agent, run it again, count what happened. The pieces every "what if" question about an
 agent is built from — the same ones `@gnldev/optimizer` and `@gnldev/lab` use, so either can be
-installed without the other.
+installed without the other. It measures and counts; it does not decide what is good, and it changes no agent.
+
+## When to use it
+
+- You have a recorded run and ask "what if?": another model, another system prompt, a message left out, a tool that had answered differently. `replayCounterfactual` plays it again and reports the difference (no tool runs).
+- You want to compare two models on the same scenarios without a judge model (`runSuite`).
+- You run many trials (each a model call) and need them paced, retried and counted honestly, and want intervals instead of bare percentages (`runTrials`, `retryingFetch`, `wilson`, `meanInterval`, `newcombe`).
+- You want to split a result among parts (which message, which prompt section) with Shapley values.
+
+## When you do not need it
+
+- You want a score for an answer, or a CI gate: that is [`@gnldev/evals`](../evals).
+- You want to know why an agent did something, with ready-made questions and a Studio tab: that is [`@gnldev/lab`](../lab), built on this package.
+- You want to know where the money goes and try a cheaper model: that is [`@gnldev/optimizer`](../optimizer), built on this package.
+- You only want to read a run: the journal and Studio show it.
+
+| Question | Package |
+|---|---|
+| Is this output good enough, and can the build fail when it is not? | `@gnldev/evals` |
+| What would the recorded run have done with this change? Counts, intervals, building blocks | `@gnldev/experiment` (this package) |
+| Why did it do that? Which part decided it? | `@gnldev/lab` (experimental) |
+| Can it cost less for the same work? | `@gnldev/optimizer` |
 
 ```ts
 import { replayCounterfactual, maskConversation, runTrials, retryingFetch, coalitions, coalitionKey, shapley } from '@gnldev/experiment';
@@ -30,6 +51,12 @@ for (const on of coalitions(players)) {
   values[coalitionKey(on)] = t.values.reduce((a, b) => a + b, 0) / t.values.length; // a failed trial is left out
 }
 console.log(shapley(players, values)); // each part's share; they sum to value(all) − value(none)
+```
+
+## Install
+
+```bash
+npm i @gnldev/experiment   # peer: @gnldev/durable, ai  ·  dep: @gnldev/options
 ```
 
 ## What each part does
@@ -61,7 +88,7 @@ console.log(shapley(players, values)); // each part's share; they sum to value(a
   is traced as `'override'`. Without them the recording always answers first, and a wrong tool result
   could never be tried as the cause of what the run did.
 - `runSuite({ model, scenarios, pricing, maxSteps, concurrency, timeoutMs })` — `scenarios` defaults to
-  `DEFAULT_SUITE`. `timeoutMs` (default 120000) is the longest one scenario may take; past it the scenario is `timedOut` (`failures` says `no answer within … ms`) and counts as run and failed in `passRate`, while an `error` (the model could not be asked) is left out of `passRate`; `SuiteResult.errored` and `.timedOut` count each. A scenario is data: to try an agent's own system prompt or tool set on it, map the
+  `DEFAULT_SUITE`; `maxSteps` to 8, `concurrency` to 4, `pricing` to the default table. `timeoutMs` (default 120000) is the longest one scenario may take; past it the scenario is `timedOut` (`failures` says `no answer within … ms`) and counts as run and failed in `passRate`, while an `error` (the model could not be asked) is left out of `passRate`; `SuiteResult.errored` and `.timedOut` count each. A scenario is data: to try an agent's own system prompt or tool set on it, map the
   scenarios to new ones.
 - `maskConversation({ dropInput, hideToolResults, replaceInput, insertInput })` — every position is one
   of the ORIGINAL input, applied in that order: replaced (`replaceInput: { 3: message }`), then left out
@@ -81,7 +108,28 @@ console.log(shapley(players, values)); // each part's share; they sum to value(a
   Progress also comes when a job starts (`running`) and when `retryingFetch` sends a job's request again
   (`retrying`: reason, attempt, pause) — `reportRetriesTo(listener, fn)` is how: it hears every retry made
   inside `fn`, through the async context.
-- `retryingFetch({ retries, delayMs, fetch, onRetry })`.
+- `retryingFetch({ retries, delayMs, fetch, onRetry })` — `retries` defaults to 5 (sends after the first), `delayMs` to 1500; the pause before repeat `n` is `delayMs × n`. A reset connection, a 5xx or a 429 is sent again; after the last try the response (or the error) is returned as it is. `concurrency` of `runTrials` defaults to 4.
+- `classifyFailure(error | message)` is what `runTrials` uses to read a provider's failure: `'throttled'` (429), `'server'` (5xx) or `'other'`. Use it when you write your own loop. `ProviderStoppedError` has `failure`, `last`, `done` and `total`.
+
+## API
+
+What an app calls: `replayCounterfactual` (options and result above; `CounterfactualOptions`, `CounterfactualResult`, `CounterfactualSide`: `text`, `calls`, `costUsd`, `priced`, token counts, `modelSteps`), `runSuite`, `DEFAULT_SUITE`, `maskConversation`, `runTrials` (`RunTrialsOptions`, `TrialsResult`: `outcomes`, `values`, `failed`), `retryingFetch`, the statistics (`coalitions`, `coalitionKey`, `shapley`, `meanInterval`, `wilson`, `newcombe`, `normalQuantile`, `distribution`, `tvd`; an `Interval` is `{ value, low, high, n }`: the estimate, its interval and how many trials it rests on).
+
+A `Scenario` is `{ id, category, system, prompt, tools, expect }`; `ScenarioCategory` is `support`, `lookup`, `multi-step`, `no-tool` or `arguments`; a `ScenarioTool` is a fake tool that answers from the suite's fixed store. A `ScenarioResult` has `id`, `category`, `pass`, `failures`, `error?`, `timedOut?`, `calls`, `text`, `costUsd`; a `SuiteResult` has `modelId`, `results`, `passRate` (NaN when none ran), `errored`, `timedOut`, `costUsd`.
+
+For code that builds on these (tables, not needed in an app):
+
+| Export | What it does | Who needs it |
+|---|---|---|
+| `recordedTrace(source, runId)`, `recordedResults(source, runId)` | The run's own tool calls (with arguments, and with results). Read only, no model | A tool that lists or compares a run's calls |
+| `checkScenario(scenario, calls, text)`, `checkExpectation(expect, calls, text)`, `normalizeAnswer(text)` | The checks `runSuite` runs: each failure in words, `[]` when it holds. `normalizeAnswer` is how the answer is read (lower case, dashes unified, emphasis marks removed) | Anyone who runs scenarios themselves |
+| `Expectation` | `calls` (must be made, with arguments), `forbidden`, `answerIncludes` | Anyone who writes a `Scenario` |
+| `reportRetriesTo(listener, fn)`, `RetryNotice`, `TrialsProgress`, `RetryingFetchOptions`, `TrialOutcome` | Hear every repeat `retryingFetch` makes inside `fn`; the progress and option types | Runners that show progress |
+| `classifyFailure`, `ProviderStoppedError`, `ProviderFailure` | See above | Anyone who writes a trial loop |
+| `ReplaySourceError`, `CallSignature`, `ToolAnswer`, `TracedCall` | The replay could not start (no such run, or no recorded input); a call as compared (tool and argument hash); an `answers`/`overrides` entry; a traced call | Anyone who reads a replay result |
+| `MaskConversationOptions`, `RunSuiteOptions`, `JournalSource` | Option types; where a run is read from: `storage.runs`, the store, or a journal | |
+
+Internal exports — do not build on these: `readerOf` (turns any `JournalSource` into one reader; the lab and the optimizer use it), `unwrapOutput` (a tool-result part's output as the tool returned it) and `pause` (`setTimeout` that stops on an abort signal).
 
 ## Why the mask is rebuilt every step
 

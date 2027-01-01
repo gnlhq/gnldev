@@ -34,6 +34,8 @@ is instead of trusting an id that arrived in its arguments.
 
 ## What the demo prints
 
+The demo first prints the MCP door's protections banner (which rows are on), then one line pair per scenario:
+
 ```
 ① a request with no token                                 HTTP 401
                                                           WWW-Authenticate: Bearer — refused by YOUR middleware, before any MCP handler ran
