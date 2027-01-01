@@ -371,8 +371,7 @@ export const checkout = workflow<{ orderId: string }>()
 }
 ```
 
-`gnl add job` ve `gnl add schedule`'ın yazdığı `worker` ve `schedules` script'leri `.env` yüklemez.
-Geliştirmede yukarıdaki gibi `--env-file-if-exists=.env` ekle. Üretimde değişkenleri sunucu ortamı verir.
+Üçü de varsa `.env` dosyasını yükler; bu geliştirme içindir. Üretimde değişkenleri sunucu ortamı verir.
 
 Testler: iskelenin `test/proof.test.ts`'ini tut ve sonraki testi aynı biçimde yaz. `runDurable`'ı
 `new InMemoryJournal()` ve `@gnldev/durable/mock`'taki sahte bir modelle çalıştırır; veritabanı da

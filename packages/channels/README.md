@@ -72,8 +72,10 @@ channels the bot is mentioned in (the reply is looked up there after a lost conn
   idempotency key in Slack's message metadata, so a post whose connection was cut is settled by reading
   the thread: found, it was posted; not found, it is posted now. Never twice, and not lost to a cut
   connection (a Slack that keeps failing past the job's retries leaves the job in the dead letters). The look-up reads
-  up to 200 messages of the thread (`conversations.replies`, one page, no paging): in a thread longer than that, a reply
-  whose connection was cut may not be found and is posted again.
+  the thread from the message being answered to its end, page by page (`conversations.replies`). If a page cannot be read
+  (Slack allows an app that is not on its Marketplace and was installed in another workspace about one such request a
+  minute), nothing is posted on a guess: the job is retried a minute later and asks again (`workerOptions.retryDelayMs`
+  replaces that wait), and after `maxAttempts` (5) it is a dead letter like any other failed job.
 - **A failed run says nothing in the chat; it tells you.** When the agent's run fails, its job is retried and then ends
   in the dead letters, and nothing is posted: what to say to a person is yours. Give `workerOptions: { onError: (err,
   jobId) => … }`: it is called for each failed attempt. Without it the last failure is logged once (`console.error`), with
@@ -133,7 +135,7 @@ The promises are Slack's, with one difference:
   redelivering until it gets a 2xx.
 - **Each person's conversation is their own:** the chat (and forum topic) and the person.
 - **The reply is sent at most once — the difference.** A bot cannot read a chat's history, so a reply
-  whose connection was cut cannot be looked up: it is left in doubt and not sent again, where Slack's is
+  whose connection was cut cannot be looked up: it is not sent again, and one `console.error` line says so, where Slack's is
   found or sent. Measured both ways: cut after Telegram took it, one message; cut before, none.
 - **A run waiting for an approval asks** in a reply to the person's message: the tool, its input and an
   **Approve** / **Deny** button for each call. Only the person who asked may answer — their identity is

@@ -7,6 +7,34 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [Unreleased]
+
+**MCP firewall: a changed tool description is noticed again when the tools have a prefix.** `mcpFirewall` pins each tool's description and
+asks a person when the server changes it later. With `mcpTools({ prefix })`, the summaries from `describeTools()` had the server's names
+and the guard was handed the prefixed ones, so nothing was pinned and a changed description ran without a question. The summaries now
+carry the prefixed names. `describeTools(client)` takes a `prefix` option for the same reason. If you renamed the summaries yourself to
+work around this, remove that code: the prefix would be added twice. Without a prefix nothing changes.
+
+**Slack: a reply cut off mid-flight is looked up correctly.** When the connection drops while a reply is posted, the channel reads the
+thread to learn whether Slack took it. The request was sent as JSON, which Slack's documentation says this method ignores, and it read at
+most 200 messages, so in a longer thread a reply already posted could have been posted again. It is now sent form-encoded and reads every
+page from the message being answered. If a page cannot be read, nothing is posted on a guess: the job is retried a minute later, and ends in
+the dead letters after its last attempt. Before, such a job ended as done and the reply was lost without a word. Telegram cannot be asked
+at all; a reply cut off there is still not sent again, and the log now says so.
+
+**Breaking: scoring a run in Studio needs write access.** `POST /runs/:id/score` keeps the score on the run and can call a model, and it
+asked only for `runs:read`. It now asks for `run:write`. A `viewer` can still read scores.
+
+**The protections table says what `preset: 'critical'` locks.** The row read as if every run took a lock. Only workflow runs do; an agent
+run is executed by one process and a second call follows it. The behaviour is unchanged.
+
+**CLI.** `gnl adopt-org` reads `--config`, which its help already named. The worker and scheduler that `gnl add job` and `gnl add schedule`
+write load `.env` and finish their running work on SIGTERM. `gnl init --help` says four questions, as it asks. The docs MCP server announces
+its real version.
+
+**Documentation.** Every public export is documented with when and how to use it, and [Build an app](./docs/BUILD-AN-APP.md) shows which
+piece to take for which need and a full project layout.
+
 ## [0.20.1] — 2027-01-01
 
 **Importing GNL no longer needs the `mongodb` driver.** In a project without `mongodb` installed, `import '@gnldev/durable'` failed

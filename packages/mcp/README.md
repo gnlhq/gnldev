@@ -61,7 +61,7 @@ const server = createMcpServer({ tools: { lookupOrder } });
   - `handle.describeTools() → Promise<McpToolSummary[]>` — a firewall-ready summary: `{ name, description, inputSchema, descriptionHash }` (consumed by W2)
   - (`idempotencyKey` is a fixed key for use outside `runDurable`; inside it, each call carries its own `${runId}:${toolCallId}`.)
   - `handle.close() → Promise<void>` — closes the connection, idempotent (no-op if never connected)
-- `createMcpTools(client, { prefix?, idempotencyKey? })` / `connectMcp(transport, info?)` / `describeTools(client)` — the lower-level
+- `createMcpTools(client, { prefix?, idempotencyKey? })` / `connectMcp(transport, info?)` / `describeTools(client, { prefix? })` — the lower-level
   pieces `mcpTools` is built from, for when you connect the SDK `Client` yourself: `connectMcp` loads the SDK and
   returns a connected client, `createMcpTools` lists its tools and converts them, `describeTools` returns the
   summaries. Use `mcpTools` unless you need to own the connection.
@@ -481,10 +481,10 @@ the run and then answers `require-approval` (a person decides), it does not deny
 miss give `deny`.
 
 **The names must match what the guard sees.** A guard is called with the tool's name as the model sees it,
-which includes the `prefix` you gave `mcpTools`. `describeTools()` lists the names the server sent, without
-the prefix. So with a `prefix`, write `allow`/`deny` with the prefix, and note that the pinning looks a tool up
-in `tools` by that prefixed name, finds nothing and pins nothing. Until that is changed, do not use `prefix`
-with `mcpFirewall` pinning, or map the summaries' names to the prefixed ones before you pass them.
+which includes the `prefix` you gave `mcpTools`. `handle.describeTools()` gives the same names, so with a `prefix`
+write `allow` and `deny` with it. If you connect the client yourself, give both calls the same prefix:
+`createMcpTools(client, { prefix })` and `describeTools(client, { prefix })`. A tool whose name is not in `tools` is
+not pinned (it may be one of your own tools), so its changed description is not noticed.
 
 **How description pinning works**: a tool's description+inputSchema hash (`descriptionHash`) is written to the store behind the journal (the `mcp_pins` table, one row per organization, server and tool; the full sha256 of the same serialization) THE FIRST TIME IT'S SEEN — this becomes that tool's permanent, trusted pin. On every subsequent guard call (e.g. when `describeTools()` is called again in a new session and fed to `mcpFirewall`), the CURRENT hash is compared against the pin; if the server changed the description, `require-approval` is returned ("tool description changed — poisoning risk") — the tool does NOT RUN without human approval. Because the pin lives in the journal, it stays STABLE across resume/replay (same journal → same decision).
 

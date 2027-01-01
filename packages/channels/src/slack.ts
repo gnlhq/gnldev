@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { refuseConfigNames, isOutcomeQuestion, type CreateGnlConfig, type Answerer } from '@gnldev/durable';
-import { channelRuntime, runFor, postOnce, approvalRefusalNotice, type ReplyTool } from './core.js';
+import { channelRuntime, runFor, postOnce, approvalRefusalNotice, withUnconfirmedRetry, type ReplyTool } from './core.js';
 import { enqueue, createWorker, ANSWERS_A_QUESTION, type EnqueueOptions, type JobCtx, type Worker, type QueueWorkerOptions } from '@gnldev/queue';
 import { refuseUnknownNames, optionNames } from '@gnldev/options';
 
@@ -132,11 +132,16 @@ export function slackChannel(config: CreateGnlConfig, opts: SlackChannelOptions)
   const doFetch = opts.fetch ?? fetch;
   const api = (opts.apiUrl ?? 'https://slack.com/api').replace(/\/+$/, '');
 
-  async function slack(method: string, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+  // Slack reads a JSON body only on its write methods. A read method (`conversations.replies`) ignores one and
+  // answers `missing_argument`, so its arguments go form-encoded.
+  async function slack(method: string, body: Record<string, unknown>, as: 'json' | 'form' = 'json'): Promise<Record<string, unknown>> {
     const res = await doFetch(`${api}/${method}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json; charset=utf-8', authorization: `Bearer ${opts.botToken}` },
-      body: JSON.stringify(body),
+      headers: {
+        'content-type': as === 'json' ? 'application/json; charset=utf-8' : 'application/x-www-form-urlencoded; charset=utf-8',
+        authorization: `Bearer ${opts.botToken}`,
+      },
+      body: as === 'json' ? JSON.stringify(body) : new URLSearchParams(Object.entries(body).map(([k, v]): [string, string] => [k, String(v)])).toString(),
     });
     const out = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
     if (!res.ok || !out.ok) throw new Error(`@gnldev/channels: Slack ${method} failed: ${res.status} ${out.error ?? ''}`.trim());
@@ -146,10 +151,11 @@ export function slackChannel(config: CreateGnlConfig, opts: SlackChannelOptions)
   /**
    * The reply as a side-effecting tool. `recover` is how a post cut off mid-flight is settled without
    * guessing: the reply carries its idempotency key in Slack's message metadata, so the thread is read
-   * for it — there: it was posted, record it; not there: it never was, post it. A post is never sent
-   * twice, and a lost connection does not lose the reply.
+   * for it — there: it was posted, record it; not there: it never was, post it. "Not there" is said only
+   * after the last page: a page that cannot be read throws, and the outcome stays unknown.
+   * The reading starts at `since`, the message being answered: its reply cannot be older.
    */
-  const replyTool = (channel: string, thread: string): ReplyTool => ({
+  const replyTool = (channel: string, thread: string, since: string): ReplyTool => ({
     description: 'post the reply to Slack',
     execute: async (args: { text: string; blocks?: unknown[] }, options: Record<string, unknown>) => {
       const key = (options as { idempotencyKey?: string }).idempotencyKey ?? '';
@@ -160,10 +166,19 @@ export function slackChannel(config: CreateGnlConfig, opts: SlackChannelOptions)
       return { ts: out.ts };
     },
     recover: async (_input: unknown, o: { idempotencyKey: string }) => {
-      const out = await slack('conversations.replies', { channel, ts: thread, include_all_metadata: true, limit: 200 });
-      const found = ((out.messages ?? []) as Array<{ ts?: string; metadata?: { event_type?: string; event_payload?: { key?: string } } }>)
-        .find((m) => m.metadata?.event_type === SLACK_REPLY_EVENT && m.metadata.event_payload?.key === o.idempotencyKey);
-      return found ? { done: true as const, output: { ts: found.ts } } : { done: false as const };
+      let cursor = '';
+      for (;;) {
+        const out = await slack('conversations.replies', {
+          channel, ts: thread, oldest: since, include_all_metadata: true, limit: 200, ...(cursor ? { cursor } : {}),
+        }, 'form');
+        const found = ((out.messages ?? []) as Array<{ ts?: string; metadata?: { event_type?: string; event_payload?: { key?: string } } }>)
+          .find((m) => m.metadata?.event_type === SLACK_REPLY_EVENT && m.metadata.event_payload?.key === o.idempotencyKey);
+        if (found) return { done: true as const, output: { ts: found.ts } };
+        const next = (out.response_metadata as { next_cursor?: string } | undefined)?.next_cursor ?? '';
+        if (next === '' && out.has_more !== true) return { done: false as const };
+        if (next === '' || next === cursor) throw new Error('@gnldev/channels: Slack conversations.replies says there are more messages but gives no way to read them');
+        cursor = next;
+      }
     },
   });
 
@@ -180,7 +195,7 @@ export function slackChannel(config: CreateGnlConfig, opts: SlackChannelOptions)
     const workspace = opts.workspaces[m.teamId];
     if (!workspace) return { ignored: 'workspace no longer listed' };
     const thread = m.threadTs ?? m.ts;
-    const tool = replyTool(m.channel, thread);
+    const tool = replyTool(m.channel, thread, m.ts);
     let result: Awaited<ReturnType<typeof runFor>>;
     try {
       result = await runFor(rt, opts.agent, {
@@ -272,7 +287,7 @@ export function slackChannel(config: CreateGnlConfig, opts: SlackChannelOptions)
   }
 
   let worker: Worker | undefined;
-  const ensureWorker = () => (worker ??= createWorker(rt.storage, { [SLACK_JOB]: runMessage as never, [SLACK_DECISION_JOB]: runDecision as never }, opts.workerOptions));
+  const ensureWorker = () => (worker ??= createWorker(rt.storage, { [SLACK_JOB]: runMessage as never, [SLACK_DECISION_JOB]: runDecision as never }, withUnconfirmedRetry(opts.workerOptions)));
   if (opts.worker !== false) ensureWorker().start();
 
   return {

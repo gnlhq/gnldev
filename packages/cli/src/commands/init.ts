@@ -1,4 +1,4 @@
-// `gnl init [dir]` — one gate, then at most three questions.
+// `gnl init [dir]` — one gate, then at most four questions.
 //
 // WHAT CHANGED AND WHY. This command used to open with a seven-row feature checkbox and then a
 // six-row server picker: thirteen things to have an opinion about, before a project existed, none of
@@ -148,7 +148,7 @@ const KNOWN_FLAGS = new Set(['preset', 'identity', 'store', 'serving', 'features
 export const initCommand: Command = {
   name: 'init',
   group: 'project',
-  summary: 'Create a new project (one gate, at most three questions; mock model, no API key)',
+  summary: 'Create a new project (one gate, at most four questions; mock model, no API key)',
   usage: INIT_USAGE,
   async run(ctx) {
     for (const a of ctx.argv) {

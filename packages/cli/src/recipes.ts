@@ -367,7 +367,7 @@ export const auth: { admin?: Cred; viewer?: Cred } = {
     file: 'src/schedules/index.ts',
     dep: '@gnldev/scheduler',
     upgrade: { import: "import { schedulerUpgrade } from '@gnldev/scheduler';", factory: 'schedulerUpgrade' },
-    script: { name: 'schedules', cmd: 'tsx src/schedules/index.ts' },
+    script: { name: 'schedules', cmd: 'tsx --env-file-if-exists=.env src/schedules/index.ts' },
     contents: `// Triggers, and the loop that fires them. A SEPARATE PROCESS from your API: \`pnpm schedules\`.
 //
 // Time is data here, not a timer. The next fire is resolved once and frozen into the journal, so a
@@ -376,7 +376,7 @@ export const auth: { admin?: Cred; viewer?: Cred } = {
 //
 // Several of these can run at once. A run lock picks one winner per fire and every write to the
 // trigger's state is CAS-fenced, so a slot is never double-advanced.
-import { createGnl } from '@gnldev/durable';
+import { createGnl, drainOnSignal } from '@gnldev/durable';
 import { scheduleWorkflow, createScheduler } from '@gnldev/scheduler';
 import config from '../../gnl.config.js';
 
@@ -399,6 +399,9 @@ await scheduleWorkflow(journal, {
 const scheduler = createScheduler(journal, gnl, { pollMs: 30_000 });
 scheduler.start();
 console.log('→ scheduler polling every 30s');
+
+// SIGTERM (a deploy): fire nothing new, let the running work finish, close the store, exit.
+drainOnSignal({ onDrained: async () => { scheduler.stop(); await config.storage!.close?.(); } });
 `,
     // No `wiring`: this file READS the config and runs beside the app (see Recipe.wiring).
     humanWire: `Nothing to add to the config object — this runs as its own process:
@@ -418,14 +421,14 @@ So that \`storage.upgrade()\` and \`gnl upgrade\` know this package's steps, reg
     file: 'src/jobs/index.ts',
     dep: '@gnldev/queue',
     upgrade: { import: "import { queueUpgrade } from '@gnldev/queue';", factory: 'queueUpgrade' },
-    script: { name: 'worker', cmd: 'tsx src/jobs/index.ts' },
+    script: { name: 'worker', cmd: 'tsx --env-file-if-exists=.env src/jobs/index.ts' },
     contents: `// A durable job queue and the worker that drains it. A SEPARATE PROCESS: \`pnpm worker\`.
 //
 // WHY A JOB IS A RUN. A bare \`await sendEmail(...)\` in a handler is AT-LEAST-once: a crash after the
 // send but before the job is acked reclaims the lock and calls the handler again. Route the work
 // through \`runDurable\` with the runId the context hands you, and the send happens once — the same
 // journal, the same guarantee your agents get.
-import { createGnl } from '@gnldev/durable';
+import { createGnl, drainOnSignal } from '@gnldev/durable';
 import { enqueue, createWorker, type JobCtx } from '@gnldev/queue';
 import config from '../../gnl.config.js';
 
@@ -449,6 +452,9 @@ const worker = createWorker(storage, {
 
 worker.start();
 console.log('→ worker draining the queue');
+
+// SIGTERM (a deploy): take no new job, let the running one finish, close the store, exit.
+drainOnSignal({ onDrained: async () => { await worker.close(); await storage.close?.(); } });
 
 // PRODUCING, from anywhere that can reach the same storage (your API, a route, another job):
 //

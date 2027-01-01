@@ -13,6 +13,7 @@
 import type { AdoptIntoOrgResult } from '@gnldev/durable';
 import type { Command } from './types.js';
 import { flagBool } from '../args.js';
+import { flag, positionals } from '../args.js';
 import { loadConfig } from '../config.js';
 import { bold, dim, yellow } from '../ansi.js';
 
@@ -57,14 +58,14 @@ export const adoptOrgCommand: Command = {
     // the framework to call its functions; this one only calls a METHOD on the storage object the
     // config already built, so resolving the package again would add a failure mode (and did — it
     // rejected a project whose packages are linked under a different scope) for nothing.
-    const config = await loadConfig(process.env.GNL_CONFIG ?? 'gnl.config.ts');
+    const config = await loadConfig(flag(ctx.argv, 'config') ?? process.env.GNL_CONFIG ?? 'gnl.config.ts');
     const storage = config.storage;
     if (!storage) throw new Error("gnl adopt-org needs `storage` in gnl.config — a journal-only deployment has no ports to migrate.");
     if (typeof storage.adoptIntoOrg !== 'function') {
       throw new Error(`gnl adopt-org: this storage engine (${storage.name}) does not implement adoptIntoOrg.`);
     }
 
-    const positional = ctx.argv.find((a) => !a.startsWith('-'));
+    const [positional] = positionals(ctx.argv, ['config']);
     const orgId = positional ?? (await askOrgId());
     if (!orgId) {
       throw new Error(

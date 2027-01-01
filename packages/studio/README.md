@@ -266,7 +266,7 @@ code: [docs/errors](../../docs/errors/README.md).
 | GET | `/runs/:id/incidents` | Guard incidents (duplicate guard, loop detection, limits) `{ incidents }` | `runs:read` | — |
 | GET | `/runs/:id/network` | The routing trace of a network run `{ routes, steps }` | `runs:read` | — |
 | GET | `/runs/:id/regression/:otherId` | Compares two runs | `runs:read` | — |
-| POST | `/runs/:id/score` | Scores the run `{ scorers?, expected? }` with your `scorers` | `runs:read` | 501, 404, 400 |
+| POST | `/runs/:id/score` | Scores the run `{ scorers?, expected? }` with your `scorers`. The score is kept on the run, and a judge scorer calls a model | `run:write` | 501, 404, 400 |
 | POST | `/runs/:id/fork` | Forks at `{ step?, newRunId? }` and resumes the fork | `run:write` | 501 (no `resume` or store), 404, 409 caller-conflict codes |
 | POST | `/runs/:id/resume` | Answers the tool calls waiting for approval `{ approvals: { [toolCallId]: boolean } }` | `run:write` | 501, 404, 409 caller-conflict codes (`run_actor_mismatch` for a run an end user started) |
 | POST | `/runs/:id/cancel` | Durable cancel: the run stops at its next model step, in any process. `{ ok, durable, ended? }` | `run:write` | 501, 404 |

@@ -373,8 +373,7 @@ export const checkout = workflow<{ orderId: string }>()
 }
 ```
 
-The `worker` and `schedules` scripts that `gnl add job` and `gnl add schedule` write do not load
-`.env`. In development, add `--env-file-if-exists=.env` as above. In production the host sets the
+All three load `.env` when it exists, which is for development. In production the host sets the
 variables.
 
 Tests: keep `test/proof.test.ts` from the scaffold and write the next test in the same shape. It runs

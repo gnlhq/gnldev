@@ -33,7 +33,7 @@ const DEFAULT_INJECTION = [
  *   past tool results are not read: none of them is the caller's text this turn.
  * - **A tool result, as it arrives** (`processToolResult`) — a match does NOT stop the run. It marks the
  *   run tainted (`markRunTainted`, source `'processor'`), so every later side-effect tool goes through
- *   `limits.taintedSideEffects` (`'block'` or `'suspend'` stop it; the default `'warn'` records it). A tool
+ *   `limits.taintedSideEffects` (the default `'suspend'` and `'block'` stop it; `'warn'` records it). A tool
  *   result is data written by someone else: ordinary documentation says "edit the system prompt" or
  *   "ignore previous versions", and stopping on those (measured: 4 of 4 such pages) turned a lookup into a
  *   failed run, and — read again in later turns' history — into a thread that could not continue. The
