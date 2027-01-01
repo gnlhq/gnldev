@@ -97,8 +97,29 @@ async function rig(make: () => Promise<Storage>) {
     const cell = (c: string) => l.slice(5).split(' ¦ ').find((x) => x.startsWith(`${c}=`))!.slice(c.length + 1);
     return [cell('run_id'), { outcome: cell('outcome'), parent: cell('parent_run_id') }];
   }));
-  const goParent = (shape: Shape, id: string): Promise<unknown> => (shape === 'network' ? gnl.runNetwork('n', { runId: id, task: id }) : gnl.run('lead', { runId: id, prompt: id }));
+  const began = new Map<string, number>();
+  const gave = new Map<string, number>();
+  const giveBack = store.steps.settleExecution.bind(store.steps);
+  (store.steps as { settleExecution: typeof giveBack }).settleExecution = async (i) => { const r = await giveBack(i); if (i.to === 'released') gave.set(i.runId, (gave.get(i.runId) ?? 0) + 1); return r; };
+  const goParent = (shape: Shape, id: string): Promise<unknown> => {
+    if (shape === 'network') return gnl.runNetwork('n', { runId: id, task: id });
+    began.set(id, (began.get(id) ?? 0) + 1);
+    return gnl.run('lead', { runId: id, prompt: id });
+  };
   const go = (t: Tree, who: Who): Promise<unknown> => (who === 'parent' ? goParent(t.shape, t.parent) : runDurable({ runId: t.child, journal, model: b, prompt: t.parent } as never));
+  /**
+   * When an execution the executor started ends, its `finally` gives the record back (`steps.settleExecution`, `released`) once,
+   * after the caller has its answer; that write locks the run's row. Rows cannot tell a give-back that has not begun from one
+   * that is not owed (a holder is already clear by then), so wait for the event: as many give-backs resolved as executions began.
+   */
+  const settled = async (...ids: string[]) => {
+    await vi.waitFor(() => {
+      for (const id of ids) {
+        const [owed, done] = [began.get(id) ?? 0, gave.get(id) ?? 0];
+        if (done < owed) throw new Error(`the give-back of run ${id} is still owed: ${done} resolved of ${owed} executions begun`);
+      }
+    }, { timeout: 10_000, interval: 25 });
+  };
   let made = 0;
   /** A tree whose parent and child both failed `OLD` ago. */
   const failedTree = async (shape: Shape): Promise<Tree> => {
@@ -109,6 +130,7 @@ async function rig(make: () => Promise<Storage>) {
     const mine = Object.entries(await runs()).filter(([id, r]) => id === parent || r.parent === parent);
     expect(mine.map(([, r]) => r.outcome)).toEqual(['failed', 'failed']);
     const child = mine.find(([id]) => id !== parent)![0];
+    await settled(parent, child);
     await age(parent);
     await age(child);
     return { shape, parent, child };
@@ -157,7 +179,7 @@ async function rig(make: () => Promise<Storage>) {
     await age(`${p}.c`, OLD, ['last_activity_at']);
     return [`${p}.c.g`, `${p}.c`, `${p}.d`, p];
   };
-  return { storage, journal, store, org, engine, st, gnl, go, age, runs, failedTree, enter, sweep, sweepWhole, preview, naming, outcomes, expectGone, born, failedRoot, deep };
+  return { storage, journal, store, org, engine, st, gnl, go, age, runs, failedTree, settled, enter, sweep, sweepWhole, preview, naming, outcomes, expectGone, born, failedRoot, deep };
 }
 type Rig = Awaited<ReturnType<typeof rig>>;
 
@@ -234,6 +256,7 @@ describe.each(STORES)('the retention sweep and a tree of delegated runs — %s',
         expect(await everything(r.journal)).toEqual(before);
         await again.end();
         await completed(r, t);
+        await r.settled(t.parent, t.child);
         await r.age(t.parent);
         await r.age(t.child);
         expect(await r.sweep()).toEqual([t.child, t.parent]);
@@ -262,6 +285,7 @@ describe.each(STORES)('the retention sweep and a tree of delegated runs — %s',
         const swept = r.sweep();
         await removal.reached;
         await r.go(t, who);
+        await r.settled(t.parent, t.child);
         await r.age(t.parent);
         await r.age(t.child);
         const before = await everything(r.journal);
@@ -351,6 +375,7 @@ describe.each(STORES)('the retention sweep and a tree of delegated runs — %s',
             ends.kept++;
             expect(answer, `statement ${n}`).toBe('completed');
             await completed(r, t);
+            await r.settled(t.parent, t.child);
             await r.age(t.parent, 0); // a parent nobody ran is old still: the next sweep is another tree's
           }
         }
