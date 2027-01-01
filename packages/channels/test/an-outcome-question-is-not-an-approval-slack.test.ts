@@ -44,8 +44,10 @@ async function started(kind: WorldKind) {
   const w = outcomeWorld(kind);
   const posts: any[] = [];
   const fetch = (async (url: string, init: RequestInit) => {
-    const body = JSON.parse(String(init.body));
+    const form = new Headers(init.headers).get('content-type')?.startsWith('application/x-www-form-urlencoded') ?? false; // Slack reads a read method's arguments only form-encoded
+    if (url.endsWith('/conversations.replies') && !form) return Response.json({ ok: false, error: 'missing_argument' });
     if (url.endsWith('/conversations.replies')) return Response.json({ ok: true, messages: [] });
+    const body = JSON.parse(String(init.body));
     posts.push(body);
     return Response.json({ ok: true, ts: `${posts.length}.0` });
   }) as unknown as typeof globalThis.fetch;

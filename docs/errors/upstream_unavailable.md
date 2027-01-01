@@ -32,8 +32,8 @@ would not take.
 - **4xx**: stop retrying and look at what is being sent. Common causes: a model id the provider does
   not serve, a context window overflow, a tool schema the provider rejects, or a content filter.
 
-**The provider's own message is in `error`.** It is passed through verbatim, and it is usually the
-fastest way to tell which of the two you are in.
+**The provider's own message is in `error`.** It is passed on with anything shaped like a credential
+replaced by `[redacted]`, and it is usually the fastest way to tell which of the two you are in.
 
 **If this is frequent and the run matters**, the durable path is the answer to it: the journal makes
 a retry cheap, and `@gnldev/queue` in front makes the retry policy explicit instead of leaving it to

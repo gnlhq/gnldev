@@ -2,7 +2,7 @@ import {
   createGnl, scopeConfigToOrg, sealRequestContext, sealFieldsOf, user, withIdempotency, requestRefusal,
   type CreateGnlConfig, type Storage, type Interrupt, type Answerer,
 } from '@gnldev/durable';
-import type { JobCtx } from '@gnldev/queue';
+import type { JobCtx, QueueWorkerOptions } from '@gnldev/queue';
 
 /** A tool the reply is posted through: `execute` posts; `recover`, when the platform can tell, settles a post cut off mid-flight. */
 export interface ReplyTool {
@@ -74,11 +74,41 @@ export function approvalRefusalNotice(e: unknown): string | undefined {
 }
 
 /**
+ * The platform could not be asked whether a cut-off post was taken (its read failed). An ordinary failure of the
+ * job's attempt, so the job is retried and asks again. The engine's own OutcomeUnknownError would end the job as
+ * one that waits for a person, and here nobody is asked: the reply would be lost without a word.
+ * @internal — channel plumbing.
+ */
+export class PostUnconfirmedError extends Error {
+  override readonly name = 'PostUnconfirmedError';
+}
+
+/** How long a job waits before it asks the platform again: a read limit is counted per minute. @internal — channel plumbing. */
+export const UNCONFIRMED_RETRY_MS = 60_000;
+
+/** The worker's options, with that wait when the host names no `retryDelayMs` of its own. @internal — channel plumbing. */
+export function withUnconfirmedRetry(opts: QueueWorkerOptions | undefined): QueueWorkerOptions {
+  if (opts?.retryDelayMs !== undefined) return opts;
+  return { ...opts, retryDelayMs: (_attempt, err) => (err instanceof PostUnconfirmedError ? UNCONFIRMED_RETRY_MS : 0) };
+}
+
+/**
  * Posts once, under `key`: a recorded tool call in the job's journal. A post cut off mid-flight is settled
- * by the tool's `recover` when it has one, and left in doubt when it has not — never sent twice.
+ * by the tool's `recover` when it has one (asked again on the job's next attempt when it could not answer), and
+ * left in doubt when it has not — never sent twice.
  * @internal — channel plumbing.
  */
 export async function postOnce(ctx: JobCtx, tool: ReplyTool, key: string, message: { text: string; blocks?: unknown; markup?: unknown }): Promise<void> {
   const { reply } = withIdempotency({ reply: tool } as never, { journal: ctx.journal, window: 'run', runId: ctx.runId, key: () => key, caller: ctx.caller });
-  await (reply as { execute: (a: unknown, o: unknown) => Promise<unknown> }).execute(message, { toolCallId: key, messages: [] });
+  try {
+    await (reply as { execute: (a: unknown, o: unknown) => Promise<unknown> }).execute(message, { toolCallId: key, messages: [] });
+  } catch (e) {
+    if ((e as { name?: string } | null)?.name !== 'OutcomeUnknownError') throw e;
+    // No `cause`: the queue reads an OutcomeUnknownError behind an error as a wait too, and would end the job.
+    if (tool.recover) {
+      throw new PostUnconfirmedError(`@gnldev/channels: the connection was cut while a reply was posted, and the platform could not be asked whether it took it; nothing was posted again (${key})`);
+    }
+    // Nothing to ask and nobody waiting: the job ends here, so it is said once.
+    console.error(`@gnldev/channels: the connection was cut while a reply was posted, and this platform cannot be asked whether it took it; it is not posted again (${key})`);
+  }
 }

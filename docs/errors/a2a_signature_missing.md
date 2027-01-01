@@ -5,11 +5,11 @@
 ## What happened
 
 The deployment verifies agent-to-agent message signatures, and this request arrived without them.
-Both headers are required and neither was present:
+Both headers are required and at least one was absent:
 
 ```
 x-gnl-timestamp: 1735689600000
-x-gnl-signature: <hex HMAC-SHA256 of `${timestamp}.${rawBody}`>
+x-gnl-signature: <hex HMAC-SHA256 of `${timestamp}.${METHOD} ${path}.${rawBody}`>
 ```
 
 ## Why
@@ -28,7 +28,7 @@ claim would make the control decorative.
 ## What to do
 
 **Call through `@gnldev/a2a`'s tool rather than hand-rolling the request.** `createA2ATool({ secret })`
-sets both headers over the exact bytes it sends, and the signature is computed over the RAW body — a
+sets both headers over the exact bytes it sends, and the signature is computed over the method, the route and the RAW body — a
 client that re-serialises the JSON after signing produces a valid-looking signature over different
 bytes (see `a2a_signature_invalid`).
 

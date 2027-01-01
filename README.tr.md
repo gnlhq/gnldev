@@ -13,7 +13,7 @@ yerden devam eder. Ne kadarını kullanırsan, o kadar çok iş senin yerine yap
 - **Sadece çekirdek:** mevcut agent'ında `generateText` yerine `runDurable` kullan, aşağıdaki gibi.
   Başka bir şey değişmez: aynı model, aynı araçlar, senin veritabanın.
 
-Birinden ötekine adım adım: [Çekirdekten tam framework'e](./docs/CORE-TO-FRAMEWORK.tr.md).
+**Nereden başlanır:** [GNL ile bir uygulama kur](./docs/BUILD-AN-APP.tr.md) — hangi ihtiyaç için hangi parça, proje düzeni, bir uygulamanın açılıp kapanma sırası ve sık yapılan hatalar. Her export'un imzası ve varsayılanları: [API başvurusu](./docs/api/README.md). Birinden ötekine adım adım: [Çekirdekten tam framework'e](./docs/CORE-TO-FRAMEWORK.tr.md).
 
 Vercel AI SDK üstüne kurulu; AI SDK'nın agentic loop'unu (`generateText`/`streamText` + `tools`)
 değiştirmez: **yan etkili bir tool çağrısı ASLA sessizce iki kere olmaz.** Bunun kesin anlamı **"exactly-once
@@ -37,7 +37,7 @@ const chargeCard = gnlTool(
     execute: async ({ amount }) => payments.charge(amount),
   }),
   {
-    sideEffect: true,      // para hareket ediyor — journal'dan asla replay edilmez
+    sideEffect: true,      // para hareket ediyor — çökme ya da hata sonrası tahminle asla yeniden çalışmaz
     idempotency: 'args',   // model aynı işi yeni bir toolCallId ile yeniden planlasa da tekrar çalışmaz
   },
 );
@@ -51,8 +51,8 @@ const res = await runDurable({
 });
 // Çökme sonrası: AYNI runId ile tekrar çağır → kart 2. kez çekilmez. Tamamlanan adımlar journal'dan
 // replay edilir; yalnızca bitmemiş olan yeniden koşar. Çökme, tahsilat yapıldıktan SONRA ama journal'a
-// yazılmadan ÖNCE açılan pencereye denk geldiyse resume tahminde bulunmaz — SideEffectRetryBlockedError
-// FIRLATIR; aşağıdaki "Dürüst konumlandırma" bölümüne bak.
+// yazılmadan ÖNCE açılan pencereye denk geldiyse resume tahminde bulunmaz — OutcomeUnknownError
+// FIRLATIR (koşu bekler, bir insana sorulur); aşağıdaki "Dürüst konumlandırma" bölümüne bak.
 ```
 
 > **Bir kimlik bir İŞTİR, bir oturum değil.** `runDurable` ham yüzeydir: verdiğin string kimliğin
@@ -128,7 +128,7 @@ testler: `packages/durable/test/with-idempotency.test.ts`.
 
 | Sadece bizde | Parite (+durable twist) |
 |---|---|
-| [at-most-once](./packages/durable/README.md#what-never-charged-twice-actually-means) tool/model/MCP/RAG yan etkisi · **LLM-aware args-bazlı idempotency** (`idempotency: 'args'` / `idempotencyKey` — modelin aynı çağrıyı yeni `toolCallId` ile yeniden planlamasını dedup'lar) · deterministic replay (opt-in `replay: 'strict'` → **tool argümanı** kayması `DivergenceError` fırlatır; **model adımı** kayması strict'te bile yalnız `console.warn` eder, lenient varsayılanda hiç kontrol edilmez — replay dayatılan kısıt değil, **opt-in güvence**) · time-travel + fork · **deterministik model fallback** (kazanan journal'a yazılır, resume yapışır) · **org-scoped journal** (`withOrg` — organizasyon izolasyonu + aynı garantinin mirası) · **edge-native**: çekirdek **57,4 KiB gzip**, AI SDK dahil **125,1 KiB gzip** = CF Workers ücretsiz limitinin %4,1'i (`pnpm --filter @gnldev/showcase bundle` ile ölçülür — esbuild, minify, esm/browser) · durable queue (heartbeat'li lock renew) · event bus (exactly-once işaretleme + at-least-once teslim) · network-ötesi A2A (opt-in HMAC-SHA256 imza) · idempotent OTEL · cross-run cache · dış-çağrı **zaman aşımları** (`timeouts: {modelStepMs,toolMs,claimTtlMs}` → `StepTimeoutError`) · **fail-closed auth** (production'da provider yoksa kurulum hata verir) · **onay (approval) kararları journal'da first-class** (onaylandı-ama-tool-çalışmadan-crash senaryosunda resume kararı `approvals` parametresi verilmese bile journal'dan uygular) · **onay, sonucu bilinmeyen çağrıyı asla yeniden çalıştırmaz**: süreci ölen ya da gövdesi hata fırlatan (fırlatılan her değer, `timeouts.toolMs` sınırı dahil) yan etkili bir çağrı, eski bir onaya dayanarak bir daha çalıştırılmaz; etkiden önce mi sonra mı olduğunu gnl ayırt edemez, bu yüzden önce aracın `recover()`'ını sorar, sonra `idempotent: true`'ya bakar, sonra bir insana sorar (`gnl pending`). `ToolDidNotRunError` fırlatan araç "hiçbir şey yapılmadı" demiş olur: bu model için düz bir hatadır | agent loop · **requestContext DI** (dinamik model/system/tools) · memory (recall/schema-WM/thread/OM) · workflows (evented) · MCP (client+server) · evals (+datasets) · auto-REST/OpenAPI (409/422 resumable sözleşmesi) · processors · RAG (+rerank) · cost ledger |
+| [at-most-once](./packages/durable/README.md#what-never-charged-twice-actually-means) tool/model/MCP/RAG yan etkisi · **LLM-aware args-bazlı idempotency** (`idempotency: 'args'` / `idempotencyKey` — modelin aynı çağrıyı yeni `toolCallId` ile yeniden planlamasını dedup'lar) · deterministic replay (opt-in `replay: 'strict'` → **tool argümanı** kayması `DivergenceError` fırlatır; **model adımı** kayması strict'te bile yalnız `console.warn` eder, lenient varsayılanda hiç kontrol edilmez — replay dayatılan kısıt değil, **opt-in güvence**) · time-travel + fork · **deterministik model fallback** (kazanan journal'a yazılır, resume yapışır) · **org-scoped journal** (`withOrg` — organizasyon izolasyonu + aynı garantinin mirası) · **edge-native**: çekirdek **503,0 KiB gzip**, AI SDK dahil **586,1 KiB gzip** = CF Workers ücretsiz limitinin (3 MiB) %19,1'i (`pnpm --filter @gnldev/showcase bundle` ile ölçülür — esbuild, minify, esm/browser) · durable queue (heartbeat'li lock renew) · event bus (exactly-once işaretleme + at-least-once teslim) · network-ötesi A2A (opt-in HMAC-SHA256 imza) · idempotent OTEL · cross-run cache · dış-çağrı **zaman aşımları** (`timeouts: {modelStepMs,toolMs,claimTtlMs}` → `StepTimeoutError`) · **fail-closed auth** (her ortamda, kim olduğunu söyleyen bir şey yoksa her kapı başlamayı reddeder; açık erişim tek adlı seçenek: `allowOpenAccess: true`) · **onay (approval) kararları journal'da first-class** (onaylandı-ama-tool-çalışmadan-crash senaryosunda resume kararı `approvals` parametresi verilmese bile journal'dan uygular) · **onay, sonucu bilinmeyen çağrıyı asla yeniden çalıştırmaz**: süreci ölen ya da gövdesi hata fırlatan (fırlatılan her değer, `timeouts.toolMs` sınırı dahil) yan etkili bir çağrı, eski bir onaya dayanarak bir daha çalıştırılmaz; etkiden önce mi sonra mı olduğunu gnl ayırt edemez, bu yüzden önce aracın `recover()`'ını sorar, sonra `idempotent: true`'ya bakar, sonra bir insana sorar (`gnl pending`). `ToolDidNotRunError` fırlatan araç "hiçbir şey yapılmadı" demiş olur: bu model için düz bir hatadır | agent loop · **requestContext DI** (dinamik model/system/tools) · memory (recall/schema-WM/thread/OM) · workflows (evented) · MCP (client+server) · evals (+datasets) · auto-REST/OpenAPI (409/422 resumable sözleşmesi) · processors · RAG (+rerank) · cost ledger |
 
 ## Gereksinimler
 
@@ -161,31 +161,42 @@ for await (const ev of gnl.stream('assistant', { prompt: 'akış' })) { /* text-
 ```
 
 ## Paketler
-`packages/` altında **25** manifest var ve hepsi Apache-2.0 ile npm'e çıkar — bu depoda
-`private` paket yok, bir paketi geride bırakan bir derleme adımı da yok. Geliştirmede var olan iki
+`packages/` altında **31** manifest var; bunların **30**'u Apache-2.0 ile npm'e çıkar. Çıkmayan tek paket,
+depo yükseltme testlerini tutan ve dağıtılmayan `@gnldev/upgrade-tests`. Geliştirmede var olan iki
 paket başka kanaldan dağıtılır: paralı auth katmanı (`@gnldev/auth-ee`), kendi lisansıyla, burada
 `@gnldev/auth`'un tanımladığı aynı `AuthProvider` arayüzünü uygular; bir de yönetilen bir çalışma
 zamanı için paketleyici, ki onun yayınlanacağı bir registry yok. Bu ağaçtaki hiçbir şey ikisine de
 bağlı değil. Aşağıdaki tablo doğrudan kullandığınız paketleri kapsar.
 
+Üçü bir uygulamadan çağrılmaz: `@gnldev/options` (bir fonksiyonun almadığı seçenek adının reddedilmesi
+kuralı), `@gnldev/semantic-qualify` (semantik hakemin geçmesi gereken sınav) ve `@gnldev/studio-ui`
+(Studio'nun hazır derlenmiş ön yüzü).
+
 | Paket | Ne |
 |---|---|
-| **`@gnldev/durable`** | Çekirdek: `runDurable`/`resumeRun`/`streamDurable` · `durableTool`/`withDurableModel` · journal (memory/**sqlite/postgres**) · `createGnl`+model-router · `createAgentTool` + **dinamik ağ (`runNetwork`, CAS-frozen routing)** · `getRunCost` · `reconstructState`/`forkRun` · run-lock (**atomik takeover: `putIfMatch`**) · `rolloverRun` (dönem devri) · retention (`sweepRuns`/`sweepLog`/`sweepThreads` — yalnız journal kapsamı; `WorkStore` kuyruk/olay defterinin süpürücüsü yok) · özyinelemeli `purgeRun` · disk geri kazanımı `compact()` · **`timeouts` (`modelStepMs`/`toolMs`/`claimTtlMs`) → `StepTimeoutError`** |
+| **`@gnldev/durable`** | Çekirdek: `runDurable`/`resumeRun`/`streamDurable` · `durableTool`/`withDurableModel` · journal (memory/**sqlite/libsql/postgres/mysql-mariadb/mongodb**) · `createGnl`+model-router · `createAgentTool` + **dinamik ağ (`runNetwork`, CAS-frozen routing)** · `getRunCost` · `reconstructState`/`forkRun` · run-lock (**atomik takeover: `putIfMatch`**) · `rolloverRun` (dönem devri) · retention (`sweepRuns`/`sweepLog`/`sweepThreads` — yalnız journal kapsamı; `WorkStore` kuyruk/olay defterinin süpürücüsü yok) · özyinelemeli `purgeRun` · disk geri kazanımı `compact()` · **`timeouts` (`modelStepMs`/`toolMs`/`claimTtlMs`) → `StepTimeoutError`** |
 | **`@gnldev/memory`** | `AgentMemory`: recall (messageRange/threshold/filter/resource-scope) · schema WM + `updateWorkingMemory` tool · thread CRUD/clone · observational memory (Observer/Reflector, pluggable tokenizer) · MessageList |
 | **`@gnldev/rag`** | vector store (dev: in-memory · **prod: pgvector**) · **`chunkText`/`chunkDocuments`** (recursive/markdown/character) · **`GraphRag`** (benzerlik-grafı retrieval) · `createRagTool` · `llmReranker` · `SemanticMemory` |
 | **`@gnldev/workflow`** | then/parallel/branch · foreach/loop · **`retry` (bildirimsel retry-policy, sayaç journal'da)** · `wf.runResumable()` (top-level export değil, `Workflow` **metodu**) + `sleep`/`waitFor` (evented/scheduled) |
 | **`@gnldev/processors`** | piiRedactor · moderationProcessor · toolFilter · **`toolSearch` (semantik tool seçimi, journal'lı)** · tokenLimit · promptInjectionDetector · outputLimit |
 | **`@gnldev/evals`** | **16 hazır scorer** — 8 LLM-hakem (faithfulness/hallucination/…), 4 modelsiz metin scorer'ı, 3 kural-tabanlı scorer (exactMatch/contains/regexScore) + embeddingSimilarity (embedding fonksiyonunu siz verirsiniz) · llmJudge · `scoreRun` · `evalDataset` (resumable) · **`createDatasetsManager`** (versiyon geçmişi + deney `compare`) |
 | **`@gnldev/mcp`** | MCP client (`mcpTools`) **+ server** (`createMcpServer`, taşımanın doğruladığı çağırana göre anahtarlanan sunucu-tarafı journal dedup) |
-| **`@gnldev/server`** | `createRestApi` + OpenAPI · **fail-closed auth** (production'da provider yoksa kurulum hata verir; bilinçli açık erişim `allowOpenAccess: true`) · **409/422 resumable sözleşmesi** (blok/limit hataları `BLOCKED_ERROR_CODES` tek kaynağından `resumable`/`retry` ayrımıyla döner) |
+| **`@gnldev/server`** | `createRestApi` + OpenAPI · **fail-closed auth** (hiçbir provider yapılandırılmamışsa kurulum her ortamda hata verir; bilinçli açık erişim `allowOpenAccess: true`) · **409/422 resumable sözleşmesi** (blok/limit hataları `BLOCKED_ERROR_CODES` tek kaynağından `resumable`/`retry` ayrımıyla döner) |
 | **`@gnldev/otel`** | `exportRunToOtlp` + **`otlpPresets`** (Langfuse/Braintrust/Honeycomb/Datadog/Collector + jenerik API-key OTLP) · **canlı mod** (`@gnldev/otel/live`) |
-| **`@gnldev/queue`** | durable job queue + worker · **heartbeat'li lock renew** (uzun handler'larda takeover'ı önler) + opt-in boş-poll backoff |
-| **`@gnldev/events`** | event bus (fan-out) — exactly-once işaretleme + at-least-once teslim; handler idempotent olmalı · **ölü-mektup** (`maxAttempts`/`retryDelayMs` ile aralıklı yeniden denemeler, sonra tüketici başına karantina — `listDeadEvents`/`retryDeadEvent`, Studio'da görülüp serbest bırakılabilir) · opt-in boş-poll backoff |
+| **`@gnldev/queue`** | durable job queue + worker · **heartbeat'li lock renew** (uzun handler'larda takeover'ı önler) + boş-poll backoff (varsayılan açık; `backoff: false` kapatır) |
+| **`@gnldev/events`** | event bus (fan-out) — exactly-once işaretleme + at-least-once teslim; handler idempotent olmalı · **ölü-mektup** (`maxAttempts`/`retryDelayMs` ile aralıklı yeniden denemeler, sonra tüketici başına karantina — `listDeadEvents`/`retryDeadEvent`, Studio'da görülüp serbest bırakılabilir) · boş-poll backoff (varsayılan açık) |
+| **`@gnldev/scheduler`** | workflow'lar için cron / aralık / tek-seferlik tetikleyiciler (`scheduleWorkflow`, `createScheduler`); birden çok poller aynı takvimi paylaşabilir, bir slot asla iki kez ilerletilmez |
+| **`@gnldev/auth`** | her kapının konuştuğu auth sözleşmesi + `roleAuth` (dört kimlik sınıfı, `signSubjectToken` ile senin imzaladığın `endUsers` token'ları); her kapı kapalı başlar |
+| **`@gnldev/channels`** | Slack ve Telegram'da agent'lar: imzalı webhook dayanıklı bir işe dönüşür, cevap bir kez gönderilir |
+| **`@gnldev/chat-adapter`** · **`@gnldev/agui`** | AI SDK'nın `useChat` akışı (`chatSurface()`) · AG-UI / CopilotKit olayları (`aguiSurface()`); ikisi de `createRestApi`'ye `surfaces` ile bağlanır |
+| **`@gnldev/experiment`** · **`@gnldev/lab`** · **`@gnldev/optimizer`** | kaydı tutulmuş bir koşuyu parçaları çıkarılmış olarak yeniden oynat ve neyin değiştiğini say · bir agent'ın neden öyle yaptığını açıkla (deneysel) · paranın nereye gittiğini bul ve daha ucuz bir kurulumun aynı işi yaptığını kanıtla |
+| **`@gnldev/tool-schema`** | bir tool'un JSON Schema'sını, bir kısmını reddeden sağlayıcı için yeniden yazar (`createGnl({ schemaCompat })`) |
+| **`@gnldev/docs-mcp`** | GNL dokümanları, kodlama asistanları için bir MCP sunucusu olarak |
 | **`@gnldev/a2a`** | uzak agent (network-ötesi dedup — aynı runId replay olur) · **opt-in HMAC-SHA256 imzalı istek** (`createA2ATool({ secret })` ↔ `createRestApi(config, { a2aSecret })`, timestamp penceresiyle replay direnci) |
 | **`@gnldev/cache`** | cross-run cache |
 | **`@gnldev/studio`** | inspector **+ Playground**: agent seç→prompt→streaming yanıt→onay · time-travel/fork + cost/trace/metrics/diff · admin↔API ayrımı + rol auth |
 | **`@gnldev/client`** | type-safe REST/SSE client (framework-agnostik core) + React hook'ları (`@gnldev/client/react`: `useGnlAgent`/`useChat`) |
-| **`@gnldev/cli`** | proje: `gnl init` (**tek kapı, sonra en fazla dört soru** — tekrar gelen iş ne olsun (`--preset`), her koşum kime ait (`--identity`), kayıt nerede tutulsun (`--store`), insanlar buraya nasıl ulaşsın (`--serving`, ayrıca `--host <framework>`) → bağlanmış bir `gnl.config.ts` üretilir ve az önce kurulan koruma matrisi basılır; etkileşimsiz: `--features a,b,c` / `--yes`, TTY yoksa prompt hiç açılmaz. Mevcut bir projede yalnız *yeni* dosyaları yazar) / `add <idempotency-tool\|chat\|schedule\|job\|processors\|cache\|otel\|rag\|mcp\|memory\|workflow\|auth>` (her biri dosyasını, bir de o dosyanın import ettiği bağımlılıkları yazar — üçünün bağımlılığı yok, zaten temel şablonda) / `add model <sağlayıcı>` / `add host <framework> [--mount]` / `dev` / `studio` · inceleme: `runs`/`run`/`inspect` (**terminalde zaman yolculuğu**) · operasyon: `fork`/`resume`/`sweep`/`rm`/`pricing` (hepsi doğrudan `@gnldev/durable`'ın kendi export'larına bağlı, hiçbiri yeniden implement edilmedi) · **tek runtime bağımlılığı** (`gnl.config.ts` yüklemek için `tsx`; elle yazılmış ANSI/tablo, chalk/ora/commander yok) · `create-gnl` (`npm create gnl`) |
+| **`@gnldev/cli`** | proje: `gnl init` (**tek kapı, sonra en fazla dört soru** — tekrar gelen iş ne olsun (`--preset`), her koşum kime ait (`--identity`), kayıt nerede tutulsun (`--store`), insanlar buraya nasıl ulaşsın (`--serving`, ayrıca `--host <framework>`) → bağlanmış bir `gnl.config.ts` üretilir ve az önce kurulan koruma matrisi basılır; etkileşimsiz: `--features a,b,c` / `--yes`, TTY yoksa prompt hiç açılmaz. Mevcut bir projede yalnız *yeni* dosyaları yazar) / `add <idempotency-tool\|chat\|schedule\|job\|processors\|cache\|otel\|rag\|mcp\|memory\|workflow\|auth>` (her biri dosyasını, bir de o dosyanın import ettiği bağımlılıkları yazar — üçünün bağımlılığı yok, zaten temel şablonda) / `add model <sağlayıcı>` / `add host <framework> [--mount]` / `dev` / `studio` · inceleme: `runs`/`run`/`inspect` (**terminalde zaman yolculuğu**) · `doctor` (bu projeyi şu an ne koruyor) · `eval` (CI için eşik kapılı süitler) · operasyon: `fork`/`resume`/`sweep`/`rm`/`pricing`/`pending`/`calls`/`upgrade`/`triggers`/`erasures`/`adopt-org` (doğrudan `@gnldev/durable`'ın kendi export'larına bağlı, hiçbiri yeniden implement edilmedi) · **üçüncü taraftan tek runtime bağımlılığı** (`gnl.config.ts` yüklemek için `tsx`; elle yazılmış ANSI/tablo, chalk/ora/commander yok) · `create-gnl` (`npm create gnl`) |
 
 ### Ücretsiz ve paralı — çizgi nerede
 
@@ -214,37 +225,42 @@ satın aldığınız fark bu.
 ## Örnekler (`examples/`)
 - **`showcase`** — paketleri kendi kendini doğrulayan tek dosya: `pnpm --filter @gnldev/showcase demo` → 22 bölüm 22/22 ✓ (mock model, API key gerekmez) · `bench` (overhead ölçer)
 - **`app`** — **Durable AI Support Desk** (web UI + API): `pnpm --filter @gnldev/app start` → :3100 (UI) + :3100/studio (ops). Ticket→mesaj→onay→at-most-once iade + queue/events/otel.
-- **`react-client`** — `@gnldev/client/react` demosu (`useChat` + streaming + onay), API key'siz echo backend. `pnpm --filter @gnldev/react-client-example server` + `… dev`.
+- **`react-client`** — `@gnldev/client/react` demosu (`useChat` + streaming + onay), API key'siz echo backend. `pnpm --filter @gnldev/react-client-example run server` + `… dev`.
 - **`mcp-server`** — gerçek HTTP üzerinden çok-müşterili MCP sunucusu: kim çağırıyor, neyi çağırabilir, nesne kimin, ne sıklıkta — her biri kendi katmanında ve anlatılmak yerine test edilmiş. `pnpm --filter @gnldev/mcp-server-example demo`.
 
 ## Tedarik zinciri hijyeni
 Kurduğun bir bağımlılık, makinende ve derlemende kod çalıştırır. GNL'in bu repoda bugün
 doğrulanabilir duruşu:
 - **Sıfır install script** — hiçbir pakette `postinstall`/`preinstall` yok.
-- **Minimal bağımlılık yüzeyi** — çekirdeğin (`@gnldev/durable`) tam olarak **bir** runtime bağımlılığı var
-  (`superjson`); storage sürücüsü (`pg`) açıkça opt-in olduğun opsiyonel bir peer.
+- **Minimal bağımlılık yüzeyi** — çekirdeğin (`@gnldev/durable`) tam olarak **iki** runtime bağımlılığı var
+  (`superjson` ve bu deponun küçük seçenek-adı denetleyicisi `@gnldev/options`); veritabanı sürücüleri
+  (`pg`, `mysql2`, `mongodb`, `libsql`) açıkça opt-in olduğun opsiyonel peer'lerdir ve çekirdeği import etmek hiçbirini yüklemez.
 - **İmzalı, provenance-attested yayın** (`npm publish --provenance`) yayın planıdır — CI dışında yayın olmaz.
 
 ## Geliştirme
 ```bash
 pnpm install
-pnpm -r build && pnpm -r typecheck && pnpm test   # 4900+ geçen, 540+ dosya (npx vitest run)
+pnpm -r build && pnpm -r typecheck && pnpm test   # tüm test takımı (npx vitest run)
 
 # gerçek backend entegrasyon testi (opsiyonel):
 docker-compose up -d
 GNL_INTEGRATION=1 npx vitest run packages/durable/test/integration-real.test.ts
 docker-compose down
 ```
-TypeScript strict · 0 `@ts-ignore` (tip kaçışları sınırlı tutuldu; sınır/serileştirme noktalarında bir miktar `any`) · bağımlılık: `superjson` (+ opsiyonel hono/opentelemetry). Peer: `ai`, `zod`. **Telemetri/phone-home yok.**
+TypeScript strict · 0 `@ts-ignore` (tip kaçışları sınırlı tutuldu; sınır/serileştirme noktalarında bir miktar `any`) · bağımlılıklar: `superjson`, `@gnldev/options` (+ opsiyonel hono/opentelemetry). Peer: `ai`, `zod`. **Telemetri/phone-home yok.**
 
 ## Deployment
 gnl tamamen Hono tabanlı → Node deploy birkaç satır:
 ```ts
 import { createRestApi } from '@gnldev/server';
+import { roleAuth } from '@gnldev/auth';
 import { serve } from '@hono/node-server';
-serve({ fetch: createRestApi(config).fetch, port: Number(process.env.PORT ?? 3000) });
+// `auth` zorunlu: o olmadan (ya da `allowOpenAccess: true` olmadan) createRestApi kurulmayı reddeder.
+const auth = roleAuth({ admin: { token: process.env.GNL_ADMIN_TOKEN! } });
+serve({ fetch: createRestApi(config, { auth }).fetch, port: Number(process.env.PORT ?? 3000) });
 ```
 `@hono/node-server`'ı `@hono/node-server@1` olarak kurun: CLI, server ve Studio 1.x hattında geliştirilip test edilir; sürümsüz kurulum 2.x'e çözülür ve npm onu `@gnldev/cli`'nin yanında reddeder (ERESOLVE).
+Yayına alınabilir bir uygulamanın tüm düzeni (web, worker, zamanlayıcı, kapanış): [GNL ile bir uygulama kur](./docs/BUILD-AN-APP.tr.md).
 `createRestApi` web standardı bir fetch handler döndürür, dolayısıyla mevcut bir sunucuya da doğrudan
 takılır — `@gnldev/server/node`'daki `toNodeHandler` onu Express, Fastify, Koa, Nest ya da çıplak
 `node:http` ile birleştirir; Deno, Bun ve Workers'ta ise handler zaten o runtime'ların beklediği
@@ -304,7 +320,7 @@ işlettiğin depolamanın üstünde bir kütüphane (`node:sqlite`, Postgres, ke
 `Storage` portları ve her birinin neyi garanti etmesi gerektiği — `MemoryStore.appendMessages`'ın
 `seq`'i thread bazında ve atomik olarak kendisinin atması dahil —
 [`packages/durable/src/storage.ts`](./packages/durable/src/storage.ts) içinde tanımlı ve
-[kılavuz §5.2](./docs/GUIDE.tr.md#52-depolama-mimarisi-6-liman-port-4-adaptör)'de anlatılıyor.
+[kılavuz §5.2](./docs/GUIDE.tr.md#52-depolama-mimarisi-6-liman-port-6-adaptör)'de anlatılıyor.
 
 **Workflow grafiği içinde ajanlar.** `@gnldev/workflow` grafiği zaten sunuyor — `then` / `branch` /
 `parallel` / `foreach` / `dowhile`, artı `sleep`, `waitFor` ve askıya alma/devam — ve `Step` iki
@@ -342,6 +358,16 @@ fonksiyon aldığı için, fan-out içindeki ajan aynı yardımcıyı yeniden ku
 
 ## Dokümantasyon
 
+- **[docs/BUILD-AN-APP.tr.md](./docs/BUILD-AN-APP.tr.md)** — projeyi nasıl kullanırsın: hangi ihtiyaç
+  için hangi parça, proje düzeni, doğru sırayla açmak ve kapatmak, sık yapılan hatalar ve
+  geliştirme-üretim kontrol listesi ([English](./docs/BUILD-AN-APP.md)).
+- **[docs/api/](./docs/api/README.md)** — API başvurusu: her paketin her export'u; imzası, varsayılanları
+  ve ne zaman kullanılacağıyla.
+- **[docs/QUICKSTART-PROTECTED.tr.md](./docs/QUICKSTART-PROTECTED.tr.md)** — beş dakika; izlediğin ve
+  reddedilen bir tekrarla, neyin açık neyin kapalı olduğunu söyleyen bir matrisle biter
+  ([English](./docs/QUICKSTART-PROTECTED.md)).
+- **[docs/errors/](./docs/errors/README.md)** — tel üzerindeki her hata kodu için bir sayfa: ne oldu,
+  framework neden reddetti ve çıkış yolları.
 - **[docs/GUIDE.tr.md](./docs/GUIDE.tr.md)** — tam rehber: nedir, bir koşu nasıl işler, journal'ın
   anahtar şeması, depolama portları ve bunların ardındaki tasarım ödünleri. Motoru sadece çağırmak
   değil anlamak istiyorsanız buradan başlayın.

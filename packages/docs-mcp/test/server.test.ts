@@ -1,6 +1,7 @@
 // Unit tests: call handleMessage directly (in-process, fast, deterministic).
 // GNL_DOCS_OFFLINE=1 fully disables the live fetch — only the embedded static content is tested.
 import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { createDocsProvider, handleMessage, TOOLS } from '../src/server.js';
 import { FEATURES } from '../src/content.js';
 import { isNotification, makeError, makeResult, parseLine, serializeResponse } from '../src/protocol.js';
@@ -50,6 +51,12 @@ describe('handleMessage — initialize', () => {
       id: 1,
       result: { protocolVersion: '2024-11-05', serverInfo: { name: 'gnl-docs-mcp' } },
     });
+  });
+
+  it('announces the version of the package it ships in', async () => {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string };
+    const res: any = await handleMessage(provider(), { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+    expect(res.result.serverInfo.version).toBe(pkg.version);
   });
 
   it('notifications/initialized is a notification — no response is produced', async () => {

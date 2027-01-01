@@ -34,28 +34,32 @@ is instead of trusting an id that arrived in its arguments.
 
 ## What the demo prints
 
+The demo first prints the MCP door's protections banner (which rows are on), then one line pair per scenario:
+
 ```
 ① a request with no token                                 HTTP 401
-                                                          refused by YOUR middleware, before any MCP handler ran
+                                                          WWW-Authenticate: Bearer — refused by YOUR middleware, before any MCP handler ran
 
 ③ tools/list, two tokens with different scopes            2 vs 1 tools
                                                           acme sees [read_invoice, refund]; the reporting integration sees [read_invoice]
 
 ③ a tool the scope omits, vs a name that does not exist   identical
-                                                          both answer: MCP server: no such tool: <name>
+                                                          both answer: MCP error -32603: MCP server: no such tool: <name>
 
-④ acme asks for globex's invoice                          refused by the tool
-                                                          own invoice: returned; the other tenant's: {"error":"not your invoice"}
+④ acme asks for globex’s invoice                          refused by the tool
+                                                          own invoice: returned; the other tenant’s: "{\"error\":\"not your invoice\"}"
 
-5 refunds of one invoice, sent at the same moment         1 side effect
+5 refunds of one invoice, sent at the same moment         1 side effect(s)
                                                           1 got the result, 4 were told to retry the same key, 0 escaped as an exception
 
 retrying the same key after losing the race               result returned, nothing re-ran
+                                                          response contains "refunded": true
 
 6 clients connect; 3 say goodbye, 3 vanish                6 → 3 of this row's own; 0 left in total
+                                                          the orderly 3 left on DELETE; the silent 3 needed the idle sweep, which also cleared the earlier rows' sessions. client.close() alone does NOT end a server session — measured.
 
-acme asks for its data to be deleted                      9 records removed
-                                                          3 runs were attributed to acme; 0 left; globex still has 1
+acme asks for its data to be deleted                      3 record(s) removed
+                                                          3 run(s) were attributed to acme; 0 left; globex still has 1
 ```
 
 ## Three things worth reading the code for

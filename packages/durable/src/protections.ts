@@ -119,7 +119,7 @@ function adapterName(config: CreateGnlConfig): string {
  *
  * THREE-STATE HONESTY. Most of the fields read here distinguish "absent" from "explicitly set"
  * through `undefined` (`config.preset`, `config.memory`, `config.memoryFactory`), so `from` is a
- * measurement, not a guess. The three rows derived from the preset overlay — actor lock, strictInput,
+ * measurement, not a guess. The three rows derived from the preset overlay — run lock, strictInput,
  * tombstonePolicy — have NO config-level field at all: they exist only on `RunOptions`, and the
  * overlay in registry.ts writes them per call (`opts.strictInput ?? true` under `preset: 'critical'`).
  * So at config time their `from` is 'preset' or 'default' and never 'explicit', and each says in its
@@ -234,12 +234,12 @@ export function describeProtections(config: CreateGnlConfig, ctx: ProtectionCont
 
   rows.push({
     id: 'actorLock',
-    label: 'actor lock',
+    label: 'run lock',
     mark: critical ? 'on' : 'off',
-    value: critical ? 'auto owner, ttl 300s' : 'per-call `lock` only',
+    value: critical ? 'workflow runs: auto owner, ttl 300s, renewed' : 'per-call `lock` only',
     from: critical ? 'preset' : 'default',
     note: critical
-      ? 'a concurrent duplicate of the same runId gets 409, not a second execution'
+      ? 'a second call of a running workflow run gets 409; an agent run needs no lock: one process executes it, a second call follows it'
       : 'RunOptions.lock still applies per call; the chat route takes one by default',
   });
 

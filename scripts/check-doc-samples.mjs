@@ -244,6 +244,8 @@ function docFiles() {
   for (const f of readdirSync(join(ROOT, 'docs'))) {
     if (f.endsWith('.md') && !NOT_CODE_SAMPLES.has(f)) out.push(join(ROOT, 'docs', f));
   }
+  const api = join(ROOT, 'docs', 'api');
+  if (existsSync(api)) for (const f of readdirSync(api)) if (f.endsWith('.md')) out.push(join(api, f));
   for (const p of readdirSync(join(ROOT, 'packages'))) {
     const r = join(ROOT, 'packages', p, 'README.md');
     if (existsSync(r)) out.push(r);

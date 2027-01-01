@@ -5,11 +5,35 @@
 Lower what your agents cost without lowering what they do — measured on the conversations they
 actually had, not on a benchmark someone else ran.
 
-An agent's money goes to five places: the same opening (system prompt, tool definitions) re-sent on
+An agent's money goes to places like these: the same opening (system prompt, tool definitions) re-sent on
 every step; old tool output carried along after it was used; the expensive model doing simple work;
-non-urgent work at interactive prices; answers longer than they need to be. This package finds which
-of them your agent pays for, gives you the lever for each, and proves a change keeps the work the same
-before you make it.
+non-urgent work at interactive prices; answers longer than they need to be. This package covers the
+first three: it finds how much of your agent's input goes to a repeated opening and to old tool output,
+gives you a lever for each (prompt-cache marks, leaving old output out), and replays the agent's recorded runs on a
+cheaper model to show whether the work stays the same, before you change anything. It has no lever for
+batch pricing or answer length.
+
+## When to use it
+
+- You run agents in production, their bill is a concern, and you have their runs recorded in the journal.
+- You want to know, from your own runs, whether a cheaper model would have made the same tool calls.
+- You want prompt caching turned on correctly for Anthropic or OpenAI models.
+
+## When you do not need it
+
+- You want to score answer quality or gate a build: use [`@gnldev/evals`](../evals).
+- You want to know why an agent did something: use [`@gnldev/lab`](../lab) (experimental).
+- You want the replay and statistics building blocks for your own question: use [`@gnldev/experiment`](../experiment), which this package is built on.
+- The agent has no recorded runs yet: `diagnoseAgent` and `replayAgent` read completed runs, so there is nothing to measure. `compareOnSuite` needs no recorded runs.
+
+| Question | Package |
+|---|---|
+| Is this output good enough, can a build fail? | `@gnldev/evals` |
+| What would the recorded run have done with this change? (blocks) | `@gnldev/experiment` |
+| Why did it do that? | `@gnldev/lab` |
+| Can it cost less for the same work? | `@gnldev/optimizer` (this package) |
+
+It recommends and changes nothing: adopting a lever or a cheaper model is a change you make in your code.
 
 ```ts
 import { diagnoseAgent, maskOldToolOutputs, withCacheBreakpoints } from '@gnldev/optimizer';
@@ -34,6 +58,12 @@ const agent: AgentConfig = {
   model: withCacheBreakpoints(openai('gpt-4.1'), { cacheKey: 'support' }),
   processors: [maskOldToolOutputs({ keepLast: 2 })],
 };
+```
+
+## Install
+
+```bash
+npm i @gnldev/optimizer   # peer: @gnldev/durable, ai  ·  dep: @gnldev/experiment (installed with it)
 ```
 
 ## What each part does
@@ -83,6 +113,25 @@ const studio = createStudioApp({
   (default 2), but keep any result shorter than `minChars` characters (default 200) whatever its age.
   As a `prepareStep` it masks the conversation rebuilt from the step's `initialMessages` and
   `responseMessages`, so a note always names the real distance.
+
+## API
+
+| Export | What it is |
+|---|---|
+| `diagnoseAgent({ journal, agent, limit?, keepLast?, minCacheTokens?, pricing? })` | Reads the agent's latest completed runs (`limit`, default 200) and returns an `AgentDiagnosis`: `runs`, `modelSteps`, `costUsd`, token counts, `byModel`, `repeatedPrefix`, `sharedInstructions` (estimated), `oldToolOutput` (estimated), `findings` (largest saving first) and `notes`. A `Finding` is `{ lever: 'cache' \| 'mask-old-tool-output', tokens, estimatedSavingUsd?, needsReplay, why }`; `estimatedSavingUsd` is absent for a model not in the price table. Needs a journal that lists runs by agent (the store's `runs`, the store, or `toJournal(storage)`) |
+| `replayAgent({ journal, agent, model, tools?, system?, prepareStep?, maxSteps?, timeoutMs?, pricing?, limit?, concurrency? })` | `replayCounterfactual` over the agent's latest completed runs (`limit` default 20, `concurrency` default 2). Returns `{ agent, runs, errors, summary }`. `summary`: `replayed`, `diverged`, `divergenceRate`, `missedCallRuns`, `reorderedRuns`, cost and token sums, `costRatio` (NaN when a side is unpriced), `priced`. A run that could not be replayed is in `errors`, in no sum |
+| `compareOnSuite({ baseline, candidate, scenarios?, pricing?, maxSteps?, concurrency?, timeoutMs? })` | `runSuite` on two models: `{ baseline, candidate, compared, costRatio, regressions, improvements }`. Scenarios either side could not run (`error`) are left out of both |
+| `withCacheBreakpoints(model, { ttl?, cacheKey? })` | The model with provider cache requests added. `ttl`: `'5m'` (default) or `'1h'` (Anthropic; a write costs more). `cacheKey`: OpenAI `promptCacheKey`; without it none is sent. Any other provider: unchanged |
+| `cacheBreakpoints({ ttl?, cacheKey? })` | The same as a model middleware, for `wrapLanguageModel` |
+| `maskOldToolOutputs({ keepLast?, minChars? })` | A processor for an agent's `processors`, and its `.prepareStep` for `replayAgent` / `replayCounterfactual` |
+| `saveExperiment(journal, { agent, model, limit, keepLast?, result, at? })` | Keeps a replay's numbers as an `ExperimentRecord` (`optimizer:exp`). The journal must be one the store made |
+| `listExperiments({ journal, agent, limit? })` | An agent's kept replays, newest first (default 20) |
+| `renderReport({ agent, diagnosis, experiments, generatedAt? })` | A Markdown string |
+| `studioOptimizer({ config, models, pricing? })` | The object for `createStudioApp({ optimizer })`. `config` is the config `createGnl` is given (its agents' tools answer a replay: an agent whose `tools` are built per request cannot be replayed), `models` the candidates by name. Its `StudioOptimizerApi` has `catalog`, `diagnose`, `replay`, `history` and `report` |
+
+Types: `DiagnoseOptions`, `AgentDiagnosis`, `Finding`, `ReplayAgentOptions`, `ReplayAgentResult`, `ReplayAgentSummary`, `CompareOptions`, `Comparison`, `CacheBreakpointsOptions`, `MaskOldToolOutputsOptions`, `ExperimentRecord`, `ListExperimentsOptions`, `StudioOptimizerOptions`, `StudioOptimizerApi`. For your own context code: `maskMessages(messages, opts?)` is the function inside `maskOldToolOutputs` (it returns `undefined` when nothing was old enough), and `placeAnthropicMarks(prompt, ttl?)` is the function inside the Anthropic cache middleware (marks at most 4 blocks: the last system message and the last message).
+
+Internal exports — do not build on these: `EXPERIMENT_PREFIX` (the key prefix a 0.18 store used; `gnl upgrade` moves those records and nothing reads it now).
 
 ## Guarantees it keeps
 

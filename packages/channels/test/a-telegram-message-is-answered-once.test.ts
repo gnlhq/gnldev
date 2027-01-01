@@ -1,7 +1,8 @@
 // telegramChannel: an update in through the webhook (with its secret token), the agent run once, the
 // reply sent at most once. Telegram retries an update until it gets a 2xx; a bot cannot read a chat's
 // history, so a reply whose connection was cut is left in doubt rather than sent again — measured both ways.
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
+import { listAllJobs } from '@gnldev/queue';
 import { InMemoryStorage } from '@gnldev/durable';
 import { telegramChannel } from '../src/index.js';
 
@@ -28,12 +29,13 @@ function setup(over: Record<string, unknown> = {}) {
     if (cut === 'after') throw new Error('socket hang up');
     return Response.json({ ok: true, result: { message_id: state.sent.length } });
   }) as unknown as typeof globalThis.fetch;
-  const ch = telegramChannel({ storage: new InMemoryStorage(), agents: { support: { model, system: 's', maxSteps: 2 } } } as any, {
+  const storage = new InMemoryStorage();
+  const ch = telegramChannel({ storage, agents: { support: { model, system: 's', maxSteps: 2 } } } as any, {
     botToken: TOKEN, secretToken: SECRET, agent: 'support', chats: (chat) => (chat.id === 999 ? undefined : chat.id === 77 ? { orgId: 'acme' } : {}),
     worker: false, workerOptions: { retryDelayMs: 0, maxAttempts: 3 }, apiUrl: 'https://tg.test', fetch, ...over,
   });
   channels.push(ch);
-  return { ch, state };
+  return { ch, state, storage };
 }
 const channels: Array<{ close(): Promise<void> }> = [];
 afterEach(async () => { for (const c of channels.splice(0)) await c.close(); });
@@ -77,6 +79,20 @@ describe('a Telegram message is answered at most once', () => {
     await ch.worker().drain();
     expect(state.sent).toHaveLength(1);
     expect(state.calls).toBe(1);
+  });
+
+  it('a connection cut: one console.error says the reply will not be posted again, nothing is sent twice, and the job is done', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { ch, state, storage } = setup();
+      await ch.handle(update(1));
+      state.cut = 'after';
+      await ch.worker().drain();
+      expect(state.sent).toHaveLength(1);
+      expect(err).toHaveBeenCalledTimes(1);
+      expect(String(err.mock.calls[0]![0])).toMatch(/not posted again/);
+      expect((await listAllJobs(storage as never)).items[0]!.status).toBe('done');
+    } finally { err.mockRestore(); }
   });
 
   it('a connection cut before Telegram took it: not sent blindly either — at most once is the promise, and the message never names the token', async () => {

@@ -12,8 +12,8 @@ what the decision was made on:
   "usage": { "...": "tokens and cost so far" }, "limit": { "...": "the effective ceiling" } }
 ```
 
-The effective limit is the journal record managed from Studio (`__budget__:*`) when there is one, and
-`opts.budgets` (per-org, else `default`) otherwise.
+The effective limit is the one managed from Studio when there is one (the organization's own limits, else the platform
+default, both kept in the store), and `opts.budgets` (per-org, else `default`) otherwise.
 
 ## Why
 

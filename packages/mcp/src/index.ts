@@ -3,7 +3,7 @@
 import { tool, jsonSchema } from 'ai';
 import { argsHash } from '@gnldev/durable';
 import { refuseUnknownNames } from '@gnldev/options';
-import { CREATE_MCP_TOOLS_OPTS_NAMES, CONNECT_MCP_INFO_NAMES, MCP_TOOLS_NAMES } from './option-names.js';
+import { CREATE_MCP_TOOLS_OPTS_NAMES, CONNECT_MCP_INFO_NAMES, DESCRIBE_TOOLS_NAMES, MCP_TOOLS_NAMES } from './option-names.js';
 
 export { createMcpServer, serveMcp, MCP_REFUSED } from './server.js';
 export type { McpServer, McpServerOptions, McpServerToolDef, McpCallerContext, McpToolRequestInfo, McpToolSetArg } from './server.js';
@@ -109,22 +109,30 @@ export interface McpToolsConnectOptions {
 
 /** A firewall-ready summary of an MCP tool definition (to be consumed by W2). descriptionHash: stableStringify+sha256 (argsHash). */
 export interface McpToolSummary {
+  /** The name the model calls and a guard sees: the server's own name behind the `prefix`, when one is given. */
   name: string;
   description?: string;
   inputSchema: any;
   descriptionHash: string;
 }
 
-function summarizeToolDef(t: McpToolDef): McpToolSummary {
+// The summary carries the same name `toolsFromDefs` gives the tool. `mcpFirewall` finds a call's summary by the
+// name the guard is handed; under any other name it would find none, and a changed description would pass unseen.
+function summarizeToolDef(t: McpToolDef, prefix = ''): McpToolSummary {
+  const name = prefix + t.name;
   const inputSchema = t.inputSchema ?? { type: 'object', properties: {}, additionalProperties: true };
   const description = t.description;
-  return { name: t.name, description, inputSchema, descriptionHash: argsHash({ name: t.name, description: description ?? null, inputSchema }) };
+  return { name, description, inputSchema, descriptionHash: argsHash({ name, description: description ?? null, inputSchema }) };
 }
 
-/** Discovers and summarizes the tools of an already-connected client (name+description+schema+hash). NO extra journal logic. */
-export async function describeTools(client: McpClientLike): Promise<McpToolSummary[]> {
+/**
+ * Discovers and summarizes the tools of an already-connected client (name+description+schema+hash). NO extra journal logic.
+ * Give it the `prefix` you gave `createMcpTools`, so the summaries carry the names a guard sees.
+ */
+export async function describeTools(client: McpClientLike, opts: { prefix?: string } = {}): Promise<McpToolSummary[]> {
+  refuseUnknownNames('describeTools', opts, DESCRIBE_TOOLS_NAMES);
   const { tools } = await client.listTools();
-  return tools.map(summarizeToolDef);
+  return tools.map((t) => summarizeToolDef(t, opts.prefix));
 }
 
 async function buildTransport(spec: McpTransportSpec): Promise<any> {
@@ -147,7 +155,7 @@ async function buildTransport(spec: McpTransportSpec): Promise<any> {
 export interface McpToolsHandle {
   /** AI SDK tool set (connect+discover on first call; subsequent calls share the same discovery). */
   tools(): Promise<Record<string, any>>;
-  /** Firewall readiness (W2): a {name, description, inputSchema} summary + descriptionHash for each discovered tool. */
+  /** Firewall readiness (W2): a {name, description, inputSchema} summary + descriptionHash for each discovered tool. `name` carries the `prefix`, as the names of `tools()` do. */
   describeTools(): Promise<McpToolSummary[]>;
   /** Closes the connection; no-op if never connected (idempotent). */
   close(): Promise<void>;
@@ -188,7 +196,7 @@ export function mcpTools(opts: McpToolsConnectOptions): McpToolsHandle {
     },
     async describeTools() {
       const { tools } = await ensureList();
-      return tools.map(summarizeToolDef);
+      return tools.map((t) => summarizeToolDef(t, opts.prefix));
     },
     async close() {
       if (!clientPromise) return; // never connected → no-op

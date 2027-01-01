@@ -656,7 +656,7 @@ export const PERMISSION_CATALOG: PermissionCatalogEntry[] = [
    * user to a named subset can now be missing it, which is the point of naming it.
    */
   { id: 'payloads:read', label: 'View payloads and failure text', group: 'read', description: 'Event bodies, scheduled trigger inputs, indexed knowledge text, and the error text a handler produced from them' },
-  { id: 'run:write', label: 'Fork/resume runs', group: 'run', description: 'Fork a run or resume an approval' },
+  { id: 'run:write', label: 'Fork/resume runs', group: 'run', description: 'Fork a run, resume an approval or score a run' },
   { id: 'run:delete', label: 'Delete/purge runs', group: 'run', description: 'Permanently purge a run (GDPR)' },
   { id: 'users:write', label: 'Manage users', group: 'admin', description: 'Create / update / delete / revoke users' },
   { id: 'budget:write', label: 'Manage budgets', group: 'admin', description: 'Set per-org budget / quota' },
@@ -6831,10 +6831,11 @@ function studioApiApp (input: JournalReader | StudioApiOptions): Hono {
   });
 
   app.post('/runs/:id/score', async (c) => {
-    if (!(await allowP(c.req.raw, 'runs:read'))) return deny(c.req.raw, 'read');
+    // A score is kept on the run (the scorer's memo), and a judge scorer calls a model, which costs money.
+    if (!(await allowP(c.req.raw, 'run:write'))) return deny(c.req.raw, 'write');
     if (!scorers) return c.json({ error: 'scorers is not enabled' }, 501);
     const id = decodeURIComponent(c.req.param('id'));
-    // Read-gated, but it still reads a RUN: a scorer's `reason` quotes the run it judged, so an
+    // It also reads a RUN: a scorer's `reason` quotes the run it judged, so an
     // unscoped id hands another organization's prompt back to the caller through the explanation field.
     if (!(await runVisible(id))) return c.json({ error: `run '${id}' not found` }, 404);
     const parsedBody = await jsonBody(c); if (!parsedBody.ok) return parsedBody.response;

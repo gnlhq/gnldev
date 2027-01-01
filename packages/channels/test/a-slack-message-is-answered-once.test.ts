@@ -5,6 +5,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { createHmac } from 'node:crypto';
 import { InMemoryStorage } from '@gnldev/durable';
 import { jsonSchema } from 'ai';
+import { listAllJobs } from '@gnldev/queue';
 import { slackChannel, verifySlackSignature } from '../src/index.js';
 
 const SECRET = 'slack-signing-secret-0123456789';
@@ -26,16 +27,43 @@ function echoModel() {
   return { model, state };
 }
 
-/** Slack's Web API, as far as the channel uses it: posts kept with their metadata, replies read back. `cut` drops a connection once. */
+/**
+ * Slack's Web API, as far as the channel uses it: posts kept with their metadata, replies read back. `cut` drops a connection once.
+ * Honest about the one thing that matters here: a read method (`conversations.replies`) takes its arguments only form-encoded;
+ * a JSON body is ignored and answered `missing_argument`. The thread can be long (`filler` earlier messages, read `pageSize`
+ * at a time behind a cursor), and a page can fail (`failRead`) or claim more without saying where (`moreWithoutCursor`).
+ */
 function slackApi() {
   const posts: Array<{ channel: string; thread_ts: string; text: string; auth: string | null; metadata?: any }> = [];
-  const state = { cut: undefined as undefined | 'after-delivery' | 'before-delivery', reads: 0 };
+  const state = {
+    cut: undefined as undefined | 'after-delivery' | 'before-delivery',
+    reads: 0,
+    asked: [] as Array<{ oldest?: string; cursor?: string }>,
+    filler: 0,
+    pageSize: Infinity,
+    failRead: undefined as undefined | ((n: number) => boolean),
+    moreWithoutCursor: false,
+  };
   const fetch = (async (url: string, init: RequestInit) => {
-    const body = JSON.parse(String(init.body));
     if (url === 'https://slack.test/api/conversations.replies') {
+      if (!(new Headers(init.headers).get('content-type') ?? '').startsWith('application/x-www-form-urlencoded')) return Response.json({ ok: false, error: 'missing_argument' });
+      const q = Object.fromEntries(new URLSearchParams(String(init.body)));
       state.reads++;
-      return Response.json({ ok: true, messages: posts.filter((p) => p.channel === body.channel && p.thread_ts === body.ts).map((p, i) => ({ ts: `${i + 1}.000`, text: p.text, metadata: p.metadata })) });
+      state.asked.push({ oldest: q.oldest, cursor: q.cursor });
+      if (state.failRead?.(state.reads)) return Response.json({ ok: false, error: 'ratelimited' }, { status: 429 });
+      const thread = [
+        ...Array.from({ length: state.filler }, (_, k) => ({ ts: `50.${k + 1}`, text: 'earlier message' })),
+        ...posts.filter((p) => p.channel === q.channel && p.thread_ts === q.ts).map((p, i) => ({ ts: `${i + 1}.000`, text: p.text, metadata: p.metadata })),
+      ];
+      const from = q.cursor ? Number(q.cursor) : 0;
+      const page = thread.slice(from, from + state.pageSize);
+      const more = from + state.pageSize < thread.length;
+      return Response.json({
+        ok: true, messages: page, has_more: more || state.moreWithoutCursor,
+        response_metadata: { next_cursor: more && !state.moreWithoutCursor ? String(from + state.pageSize) : '' },
+      });
     }
+    const body = JSON.parse(String(init.body));
     expect(url).toBe('https://slack.test/api/chat.postMessage');
     const cut = state.cut; state.cut = undefined;
     if (cut === 'before-delivery') throw new Error('socket hang up');
@@ -56,6 +84,9 @@ const event = (over: Record<string, unknown> = {}, ev: Record<string, unknown> =
   ...over,
 });
 const request = (body: string, headers = sign(body)) => new Request('http://app/slack/events', { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body });
+
+/** The one job of the store: its status and the attempts started. */
+const jobOf = async (storage: InMemoryStorage) => (await listAllJobs(storage as never)).items[0]!;
 
 const channels: Array<{ close(): Promise<void> }> = [];
 afterEach(async () => { for (const c of channels.splice(0)) await c.close(); });
@@ -131,6 +162,113 @@ describe('a Slack message is answered once', () => {
     expect(slack.posts.map((p) => p.text)).toEqual(['echo: what is the refund window?']);
     expect(slack.posts[0]!.metadata).toMatchObject({ event_type: 'gnl_reply' });
     expect(state.calls).toBe(1);
+  });
+
+  it('the reply is on the third page of a long thread and the connection was cut after Slack took it: read page by page from the message answered, no second post', async () => {
+    const { ch, state, slack } = setup();
+    slack.state.filler = 5; slack.state.pageSize = 2; // 5 earlier messages + the reply: the reply is on page 3
+    await ch.handle(request(event()));
+    slack.state.cut = 'after-delivery';
+    await ch.worker().drain();
+    expect(slack.posts).toHaveLength(1);
+    expect(slack.state.reads).toBe(3);
+    expect(slack.state.asked.map((a) => a.cursor)).toEqual([undefined, '2', '4']);
+    expect(slack.state.asked.every((a) => a.oldest === '100.1')).toBe(true); // from the message being answered
+    expect(state.calls).toBe(1);
+  });
+
+  it('the reply is on no page: every page is read, then it is posted exactly once', async () => {
+    const { ch, slack } = setup();
+    slack.state.filler = 5; slack.state.pageSize = 2;
+    await ch.handle(request(event()));
+    slack.state.cut = 'before-delivery';
+    await ch.worker().drain();
+    expect(slack.state.asked.slice(0, 3).map((a) => a.cursor)).toEqual([undefined, '2', '4']); // the whole thread, three pages, before "it never happened"
+    expect(slack.posts.map((p) => p.text)).toEqual(['echo: what is the refund window?']);
+  });
+
+  it('a page that cannot be read (ratelimited): nothing is posted again, and the outcome is not recorded as "did not happen"', async () => {
+    const { ch, slack, storage } = setup();
+    slack.state.filler = 5; slack.state.pageSize = 2;
+    slack.state.failRead = (n) => n >= 2; // page 1 reads, page 2 is ratelimited from then on
+    await ch.handle(request(event()));
+    slack.state.cut = 'after-delivery';
+    await ch.worker().drain();
+    expect(slack.posts, 'an unreadable thread is "unknown", not "it never happened": no second post').toHaveLength(1);
+    expect((await jobOf(storage)).status, 'the job ended as if the reply were settled').not.toBe('done');
+  });
+
+  it('has_more without a cursor: the thread cannot be read to its end, so it is not read as "not there" — nothing is posted again', async () => {
+    const { ch, slack, storage } = setup();
+    slack.state.filler = 3; slack.state.pageSize = 2; slack.state.moreWithoutCursor = true; // page one says there is more, and says nothing of where; the reply is behind it
+    await ch.handle(request(event()));
+    slack.state.cut = 'after-delivery';
+    await ch.worker().drain();
+    expect(slack.posts).toHaveLength(1);
+    expect((await jobOf(storage)).status, 'the job ended as if the reply were settled').not.toBe('done');
+  });
+
+  it('a thread unreadable on every attempt: never a second post, the job ends failed after 3 attempts, and onError is told the post is unconfirmed', async () => {
+    const errors: unknown[] = [];
+    const { ch, slack, storage } = setup({ workerOptions: { maxAttempts: 3, retryDelayMs: 0, onError: (e: unknown) => { errors.push(e); } } });
+    slack.state.failRead = () => true;
+    await ch.handle(request(event()));
+    slack.state.cut = 'after-delivery';
+    await ch.worker().drain();
+    expect(slack.posts).toHaveLength(1);
+    expect(await jobOf(storage)).toMatchObject({ status: 'failed', attempts: 3 });
+    expect(errors.map((e) => (e as Error).name)).toContain('PostUnconfirmedError');
+  });
+
+  it('unreadable at first, readable later, and the reply IS there: the job is done and nothing is posted again', async () => {
+    const { ch, slack, storage } = setup({ workerOptions: { maxAttempts: 3, retryDelayMs: 0 } });
+    slack.state.failRead = (n) => n <= 1;
+    await ch.handle(request(event()));
+    slack.state.cut = 'after-delivery';
+    await ch.worker().drain();
+    expect(slack.posts).toHaveLength(1);
+    expect((await jobOf(storage)).status).toBe('done');
+  });
+
+  it('unreadable at first, readable later, and the reply is NOT there: it is posted exactly once and the job is done', async () => {
+    const { ch, slack, storage } = setup({ workerOptions: { maxAttempts: 3, retryDelayMs: 0 } });
+    slack.state.failRead = (n) => n <= 1;
+    await ch.handle(request(event()));
+    slack.state.cut = 'before-delivery';
+    await ch.worker().drain();
+    expect(slack.posts.map((p) => p.text)).toEqual(['echo: what is the refund window?']);
+    expect((await jobOf(storage)).status).toBe('done');
+  });
+
+  it('with no retryDelayMs given, a failed look-up waits before the next one; another failure of the job is retried at once', async () => {
+    const a = setup({ workerOptions: { maxAttempts: 3 } });
+    a.slack.state.failRead = () => true;
+    await a.ch.handle(request(event()));
+    a.slack.state.cut = 'after-delivery';
+    await a.ch.worker().drain();
+    expect(a.slack.state.reads, 'the look-up was asked again at once').toBe(1);
+    expect(await jobOf(a.storage)).toMatchObject({ status: 'pending', attempts: 1 });
+    expect(a.slack.posts).toHaveLength(1);
+
+    // A failure that is not about an unconfirmed post (Slack refuses the post outright) keeps the immediate retry.
+    const storage = new InMemoryStorage();
+    const slack = slackApi();
+    let refused = 0;
+    const fetch = (async (url: string, init: RequestInit) => {
+      if (url.endsWith('/chat.postMessage') && refused++ === 0) return Response.json({ ok: false, error: 'internal_error' }, { status: 500 });
+      return slack.fetch(url as never, init);
+    }) as unknown as typeof globalThis.fetch;
+    const { model } = echoModel();
+    const ch = slackChannel({ storage, agents: { support: { model, system: 's', maxSteps: 2 } } } as any, {
+      signingSecret: SECRET, botToken: 'test-bot-token-123', agent: 'support', workspaces: { T1: {} }, worker: false,
+      workerOptions: { maxAttempts: 3 }, apiUrl: 'https://slack.test/api', fetch,
+    });
+    channels.push(ch);
+    await ch.handle(request(event()));
+    await ch.worker().drain();
+    expect(await jobOf(storage)).toMatchObject({ status: 'done' });
+    expect((await jobOf(storage)).attempts, 'the retry waited').toBeGreaterThanOrEqual(2);
+    expect(slack.posts).toHaveLength(1);
   });
 
   it('a run that stops for an approval says so in the thread, with the run to open in Studio — once', async () => {

@@ -76,8 +76,9 @@ gnl doctor                            # what is protecting this project right no
 gnl sweep --older-than 30d            # retention sweep (dry-run by default; --yes to delete)
 ```
 
-`gnl --help` lists everything; `gnl help <command>` explains one. Every command takes `--json` for
-scripting and `--config` for a non-default config path.
+`gnl --help` lists everything; `gnl help <command>` explains one. The commands that read runs take
+`--json` for scripting, and every command that loads the project takes `--config` for a non-default
+config path (default `gnl.config.ts`).
 
 ## Frontend
 

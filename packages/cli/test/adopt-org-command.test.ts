@@ -177,3 +177,35 @@ describe('it surfaces the storage\'s own refusals', () => {
     await expect(adoptOrgCommand.run({ argv: ['acme'] })).rejects.toThrow(/custom-engine/);
   });
 });
+
+describe('--config names the config to load', () => {
+  it('loads that file, and the path is not taken for the organization id', async () => {
+    const spy = storageSpy();
+    loadConfig.mockResolvedValue({ storage: spy.storage });
+    await adoptOrgCommand.run({ argv: ['--config', 'other/gnl.config.ts', 'acme'] });
+    expect(loadConfig).toHaveBeenCalledWith('other/gnl.config.ts');
+    expect(spy.calls, 'the config path was adopted as the organization').toEqual([{ orgId: 'acme', dryRun: true }]);
+  });
+
+  it('the id may come first, and with no --config the default config is loaded', async () => {
+    const spy = storageSpy();
+    loadConfig.mockResolvedValue({ storage: spy.storage });
+    await adoptOrgCommand.run({ argv: ['acme', '--config', 'other/gnl.config.ts'] });
+    expect(loadConfig).toHaveBeenLastCalledWith('other/gnl.config.ts');
+    await adoptOrgCommand.run({ argv: ['acme'] });
+    expect(loadConfig).toHaveBeenLastCalledWith(process.env.GNL_CONFIG ?? 'gnl.config.ts');
+  });
+
+  it('--config with no id is still the refusal, not an adoption into the path', async () => {
+    const spy = storageSpy();
+    loadConfig.mockResolvedValue({ storage: spy.storage });
+    const stdin = process.stdin as unknown as { isTTY: boolean };
+    const stdout = process.stdout as unknown as { isTTY: boolean };
+    const [inWas, outWas] = [stdin.isTTY, stdout.isTTY];
+    stdin.isTTY = stdout.isTTY = false;
+    try {
+      await expect(adoptOrgCommand.run({ argv: ['--config', 'other/gnl.config.ts'] })).rejects.toThrow(/no organization id/);
+    } finally { stdin.isTTY = inWas; stdout.isTTY = outWas; }
+    expect(spy.calls).toEqual([]);
+  });
+});

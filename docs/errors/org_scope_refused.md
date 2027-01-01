@@ -10,8 +10,8 @@ organization another one's data, so the console refused instead.
 
 ## Why the framework can't guess
 
-Multi-org isolation is enforced by key prefixing (`org:<id>:` — see `withOrg`); an object outside
-your prefix is structurally another tenant's. There is no safe partial answer.
+Multi-org isolation is enforced by the store: every row carries its organization, and `withOrg` reads and writes only
+that organization's rows; an object outside your scope is structurally another tenant's. There is no safe partial answer.
 
 ## What to do
 

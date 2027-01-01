@@ -26,8 +26,10 @@ const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
 function setup(over: Record<string, unknown> = {}, rule: 'guard' | 'confirm' = 'guard') {
   const posts: any[] = [];
   const fetch = (async (url: string, init: RequestInit) => {
+    const form = new Headers(init.headers).get('content-type')?.startsWith('application/x-www-form-urlencoded') ?? false; // Slack reads a read method's arguments only form-encoded
+    if (url.endsWith('/conversations.replies') && !form) return Response.json({ ok: false, error: 'missing_argument' });
+    if (url.endsWith('/conversations.replies')) { const q = Object.fromEntries(new URLSearchParams(String(init.body))); return Response.json({ ok: true, messages: posts.filter((p) => p.channel === q.channel && p.thread_ts === q.ts).map((p, i) => ({ ts: `${i}.0`, metadata: p.metadata })) }); }
     const body = JSON.parse(String(init.body));
-    if (url.endsWith('/conversations.replies')) return Response.json({ ok: true, messages: posts.filter((p) => p.channel === body.channel && p.thread_ts === body.ts).map((p, i) => ({ ts: `${i}.0`, metadata: p.metadata })) });
     posts.push(body);
     return Response.json({ ok: true, ts: `${posts.length}.0` });
   }) as unknown as typeof globalThis.fetch;

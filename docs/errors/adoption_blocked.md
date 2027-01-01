@@ -8,7 +8,7 @@ today, and 409 is what one would.
 
 ## What happened
 
-Adoption moves the root's data into an organization, under `org:<orgId>:…`. Before it writes anything
+Adoption moves the root's data into an organization (its rows then belong to `<orgId>`). Before it writes anything
 it looks for work still in progress at the root, and it found some. Adoption refused **before anything
 moved**: the store is exactly as it was. `detail.table` and `detail.key` name the first blocking row,
 `detail.reason` says what it is and what to wait for, `detail.orgId` the organization.
