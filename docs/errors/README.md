@@ -4,18 +4,26 @@ Every error code this framework puts on the wire has a page here, named by its c
 that true in both directions: a code with no page fails `pnpm check:errors`, and a page whose code no
 longer exists fails it too.
 
-**What "every" is checked against, precisely.** Six exported maps, and nothing else:
+**What "every" is checked against, precisely.** Sixteen exported maps, and nothing else. The HTTP status of each code is held
+in a `*_STATUS` map (`WIRE_ERROR_STATUS` for all the `@gnldev/durable` ones):
 
 | Map | Package | What it holds |
 | --- | --- | --- |
 | `CALLER_CONFLICT_CODES` | `@gnldev/durable` | 409s about the id, its content, or who is asking |
 | `BLOCKED_ERROR_CODES` | `@gnldev/durable` | runs waiting on a decision |
-| `UPSTREAM_ERROR_CODES` | `@gnldev/durable` | the model provider failed |
+| `FINISHED_ERROR_CODES` | `@gnldev/durable` | a run that was canceled or compensated |
+| `RUN_ERROR_CODES` | `@gnldev/durable` | the run's own work failed, or a processor refused |
+| `UPSTREAM_ERROR_CODES` | `@gnldev/durable` | the model provider failed (plus `run_unfinished`) |
 | `LIMIT_ERROR_CODES` | `@gnldev/durable` | a run stopped at a `limits` ceiling or a tool loop |
 | `RESERVED_ID_ERROR_CODES` | `@gnldev/durable` | an id the caller's scope may not name |
-| `VISIBILITY_ERROR_CODES` | `@gnldev/durable` | a run the caller may not reach — absent or someone else's, one answer |
+| `REQUEST_ERROR_CODES` | `@gnldev/durable` | a request or a stored record the engine refused before any work |
 | `ADOPTION_ERROR_CODES` | `@gnldev/durable` | an operator's `adoptIntoOrg` refused |
+| `DRAIN_ERROR_CODES` | `@gnldev/durable` | a process that cannot take the request now; ask again (503, `Retry-After`) |
+| `UPGRADE_ERROR_CODES` | `@gnldev/durable` | a store whose upgrade step has not run |
+| `APPROVAL_ERROR_CODES` | `@gnldev/durable` | a yes from someone who may not give it |
+| `VISIBILITY_ERROR_CODES` | `@gnldev/durable` | a run the caller may not reach — absent or someone else's, one answer |
 | `EDGE_ERROR_CODES` | `@gnldev/server` | refusals the HTTP layer writes itself |
+| `AUTH_ERROR_CODES` | `@gnldev/auth` | the decision record and the two no-identity refusals |
 | `STUDIO_ERROR_CODES` | `@gnldev/studio` | the operator console's own refusals |
 
 Every one is an enumerable value, so the check reads them and keeps no list of its own. It used to keep
@@ -24,7 +32,7 @@ tomorrow would be caught by nothing. That was measured before it was replaced, a
 happened: the edge was printing **nine** codes, and the upstream family existed only as a TypeScript
 union, which disappears at compile time and so was invisible to a check that reads built modules. Ten
 codes were on the wire with no page. Since then the check also binds the **status**: each codes map
-has a `*_STATUS` sibling (`WIRE_ERROR_STATUS`, `EDGE_ERROR_STATUS`, `STUDIO_ERROR_STATUS`), and every
+has a `*_STATUS` sibling (`WIRE_ERROR_STATUS`, `EDGE_ERROR_STATUS`, `AUTH_ERROR_STATUS`, `STUDIO_ERROR_STATUS`), and every
 page's `**HTTP nnn` line and every status column below must equal it — measured need, not caution: one
 code taught 409 on two doc surfaces here while its route answered 429, and CI stayed green. The maps
 are what make that impossible rather than unlikely, and
@@ -54,12 +62,11 @@ them.
 | [`run_thread_mismatch`](./run_thread_mismatch.md) | This runId already belongs to a different conversation. |
 | [`thread_owner_mismatch`](./thread_owner_mismatch.md) | The subject and the thread belong to different people. |
 | [`run_input_mismatch`](./run_input_mismatch.md) | Same runId, different content (`critical` profile). |
-| [`run_actor_mismatch`](./run_actor_mismatch.md) | Same runId, different actor (`critical` profile). A door answers it as `run_not_found`. |
+| [`run_actor_mismatch`](./run_actor_mismatch.md) | Same runId, different actor (checked wherever both sides carry one). A door answers it as `run_not_found`. |
 | [`run_owner_mismatch`](./run_owner_mismatch.md) | A run addressed by a different subject. A door answers it as `run_not_found`. |
 | [`run_swept`](./run_swept.md) | Retention deleted this run; a late retry would repeat its effects. |
-| [`upgrade_required`](./upgrade_required.md) | This store was created by an earlier release and its `run-tombstones` step has not run; no run is born on it. |
 | [`run_target_mismatch`](./run_target_mismatch.md) | This runId was started for another agent, workflow, network or batch. |
-| [`batch_plan_mismatch`](./batch_plan_mismatch.md) | The items do not match the plan that was approved. |
+| [`batch_plan_mismatch`](./batch_plan_mismatch.md) | The `planToken` given does not match the batch's items and policy. |
 | [`approval_key_ambiguous`](./approval_key_ambiguous.md) | An approval named a provider's tool-call id that more than one open question carries. |
 
 ## Blocked — the run is waiting on you
@@ -69,7 +76,7 @@ The same runId succeeds once the block clears.
 | Code | Status | In one line |
 | --- | --- | --- |
 | [`run_busy`](./run_busy.md) | 409 | Already running under this id — the duplicate was declined. |
-| [`side_effect_retry_blocked`](./side_effect_retry_blocked.md) | 409 | No longer raised for a tool call: a crashed or throwing side-effecting call is `outcome_unknown` now. The code is kept so older records still read. |
+| [`side_effect_retry_blocked`](./side_effect_retry_blocked.md) | 409 | A crashed or throwing side-effecting call is `outcome_unknown` now; this code is left for older records, and for `runDurable` continuing an already failed run. |
 | [`step_retry_blocked`](./step_retry_blocked.md) | 409 | The workflow form of the above. |
 | [`retry_limit_exceeded`](./retry_limit_exceeded.md) | 422 | A tool hit `maxRetries` and is permanently failed. |
 | [`outcome_unknown`](./outcome_unknown.md) | 409 | A side-effecting call's process died mid-body, its body threw, or it hit `maxRetries` without reporting; the run waits for what happened. |
@@ -121,10 +128,13 @@ re-drive the **same** runId, and the journal replays what already completed.
 | [`run_limit_exceeded`](./run_limit_exceeded.md) | 422 | The run met a ceiling (`limits`, or its step bound `maxSteps`) and stopped before its answer. |
 | [`tool_loop_detected`](./tool_loop_detected.md) | 422 | One tool, the same arguments, over and over — no progress. |
 
-## A name the caller's scope may not use
+## Refused before any work — the request, the deployment, the process
 
-The caller named an id its scope cannot name — `RESERVED_ID_ERROR_CODES` in `@gnldev/durable`, where
-the error is thrown. Every door (REST, Studio, chat, AG-UI) answers it through `requestRefusal`.
+A name the caller's scope may not use, a request with the wrong shape, a deployment or a stored record the engine
+cannot work with, and a process that cannot take a request right now (the 503 rows: ask again). These are
+`RESERVED_ID_ERROR_CODES`, `REQUEST_ERROR_CODES`, `DRAIN_ERROR_CODES` and `UPGRADE_ERROR_CODES` in `@gnldev/durable`,
+where the errors are thrown. Every door (REST, Studio, chat, AG-UI) answers them through `requestRefusal`, except
+`invalid_json` (the door's body reader writes it) and `run_limits_unreadable` / `run_ending_not_recorded` (`endAnswerOf`).
 
 | Code | Status | In one line |
 | --- | --- | --- |
@@ -138,6 +148,9 @@ the error is thrown. Every door (REST, Studio, chat, AG-UI) answers it through `
 | [`invalid_limits`](./invalid_limits.md) | 400 | A limit was given a value that is not a limit (a string, NaN, zero, a negative number, a fraction of a count); refused before anything was written. |
 | [`duplicate_marker_contended`](./duplicate_marker_contended.md) | 503 | An approved call's duplicate marker kept moving under it while it took the twin's marker over; it stopped before its body, nothing ran, ask again. |
 | [`limits_record_contended`](./limits_record_contended.md) | 503 | A network run's record kept changing while a call's tighter limits were being recorded; nothing ran, ask again. |
+| [`draining`](./draining.md) | 503 | This process is shutting down and took no new run; `Retry-After: 1`, another process answers. |
+| [`liveness_unavailable`](./liveness_unavailable.md) | 503 | This process lost its liveness session and holds no new one yet; `Retry-After: 1`. |
+| [`upgrade_required`](./upgrade_required.md) | 503 | The store's database was written by an earlier release and has not been upgraded; no run is born on it. An operator runs `gnl upgrade`; no `Retry-After`. |
 
 ## Who may answer a question
 
@@ -183,11 +196,9 @@ Written by a host (the REST API, Studio, the chat and AG-UI routes) from `@gnlde
 
 ## The operator console — Studio's own refusals
 
-These never reach a caller of the agent API; they answer an operator using Studio. Enrolling them
-closed the exclusion the wire test used to carry — which, measured, was already wrong by one: it
-counted four codes, and five were on the wire.
+These never reach a caller of the agent API; they answer an operator using Studio.
 
-| Code | | In one line |
+| Code | Status | In one line |
 | --- | --- | --- |
 | [`org_scope_refused`](./org_scope_refused.md) | 403 | The request's org scope does not cover this object. |
 | [`version_conflict`](./version_conflict.md) | 409 | Another operator saved first; re-read and reapply. |
@@ -197,3 +208,6 @@ counted four codes, and five were on the wire.
 | [`organization_not_found`](./organization_not_found.md) | 404 | The organization to delete has no record in the store; nothing was deleted. |
 | [`store_port_missing`](./store_port_missing.md) | 500 | The reader the host gave Studio has no store behind it; a read only the store answers is refused. |
 | [`user_runs_in_flight`](./user_runs_in_flight.md) | 409 | A deleted user's runs were still writing; they were cancelled, nothing was erased yet. |
+| [`thread_runs_in_flight`](./thread_runs_in_flight.md) | 409 | A run on the thread to delete is still writing; nothing was deleted. |
+| [`run_not_ended`](./run_not_ended.md) | 409 | The run to delete has not ended (or has a call whose effect nobody has told); nothing was deleted. |
+| [`run_not_a_run`](./run_not_a_run.md) | 409 | The id to purge is a row no run wrote; the purge was refused. |

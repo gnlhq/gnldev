@@ -16,6 +16,7 @@ import {
 } from './protocol.js';
 import { extractRemoteSection, fetchRemoteDocs, isOffline, publicDocsUrl, resolveDocsUrl, type RemoteDocs } from './docs-source.js';
 import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { FEATURES } from './content.js';
 import {
   buildFeatureText,
@@ -30,7 +31,8 @@ import {
 
 export const PROTOCOL_VERSION = '2024-11-05';
 export const SERVER_NAME = 'gnl-docs-mcp';
-export const SERVER_VERSION = '0.1.0';
+/** This package's version, as the MCP handshake announces it. */
+export const SERVER_VERSION: string = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version;
 
 export interface ToolDef {
   name: string;

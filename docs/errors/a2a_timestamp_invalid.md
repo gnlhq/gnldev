@@ -13,7 +13,7 @@ not even checked — the window is tested first.
 **A signature alone does not expire.** Without a time window, a correctly signed message stays
 correctly signed forever: anything that once captured a request — a proxy log, an error report, a
 mirrored packet — can send it again next month and it verifies. The timestamp is what makes a
-signature a statement about *now*, and it is inside the signed material (`${timestamp}.${rawBody}`)
+signature a statement about *now*, and it is inside the signed material (`${timestamp}.${METHOD} ${path}.${rawBody}`)
 so an attacker cannot simply update it.
 
 **Both directions, on purpose.** A timestamp far in the FUTURE is refused as firmly as an old one: a

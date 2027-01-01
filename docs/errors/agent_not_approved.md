@@ -11,8 +11,10 @@ has approved the exact version of it that is running.
 An agent is unservable in three different situations, and they are not the same problem:
 
 - **Pending** — nobody has approved it yet. Normal for a newly deployed agent.
-- **Changed** — it *was* approved, and its fingerprint no longer matches. The model, the system
-  prompt or the toolset moved after approval.
+- **Changed** — it *was* approved, and its fingerprint no longer matches. The fingerprint covers the agent's name, its model
+  id, its tool names, its system text, whether it has a `guard`, `maxSteps`, its sub-agents and its processors' names.
+  A function given for the model, the tools or the system counts as one fixed marker, so a change inside it does not
+  change the fingerprint; neither does a tool's code.
 - **Blocked** — an admin deliberately stopped it.
 
 ## Why
@@ -35,17 +37,17 @@ deployment is what has to change.
 **Find out which of the three it is** — the remedy differs for each:
 
 ```bash
-gnl agents                 # the registry, with each agent's approval state
+GET /agents/registry       # each agent's approval state; platform admin only (the REST API and Studio both serve it)
 ```
 
 **Pending**: a platform admin approves it.
 
 ```bash
-POST /agent-registry/:name/approve
+POST /agents/registry/:name/approve    # also Studio's Agents page; `/block` stops one
 ```
 
-**Changed**: read what moved before re-approving. The fingerprint covers the model, the system prompt
-and the tool set, so a diff of those three explains it. Re-approving records the new fingerprint —
+**Changed**: read what moved before re-approving. Compare what the fingerprint covers (listed above) with the
+previous deployment. Re-approving records the new fingerprint —
 which is the whole point, so do it deliberately rather than to clear the error.
 
 **Blocked**: this one is a decision, not an oversight. Find out why before undoing it; the audit

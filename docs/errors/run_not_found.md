@@ -21,7 +21,7 @@ its own protocol ("Task not found").
 
 Two answers would be an existence oracle. Before this code, a stranger naming another user's run on
 `POST /agents/:name/run` got **403** ("belongs to a different resourceId"), while naming an id nobody
-had made got **409** `run_owner_mismatch` ("there is no such run for this caller"). The difference
+had made got the engine's **409** `run_owner_mismatch` ("there is no such run for this caller"). The difference
 told them which ids were real.
 
 The same reasoning covers the ids only their composer begins — the engine's `task:`, `cont:`,

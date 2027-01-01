@@ -4,8 +4,11 @@
 
 ## What happened
 
-gnl no longer raises this error for a tool call. The code is kept so that readers of older records,
-logs and clients still know it.
+gnl no longer parks a run on this error for a tool call. The code is kept so that readers of older records,
+logs and clients still know it. One case still throws it: `runDurable` (and `resumeRun`, `gnl resume`, a job's
+`ctx.run`) continuing a run that had already **failed**, when a call of it would ask the outcome question. The
+attempt ends with this error, the run stays failed and nothing runs; the REST executor parks the run on
+`outcome_unknown` instead.
 
 Two cases used to land here. Both are now `outcome_unknown`:
 

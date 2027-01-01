@@ -4,6 +4,23 @@
 
 **AG-UI protocol adapter**: converts the GNL agent stream (the `{event, data}` schema of `@gnldev/durable`'s `agentStreamEvents`) into [AG-UI](https://github.com/ag-ui-protocol/ag-ui) (CopilotKit's open agent↔UI event protocol) event sequences. **Zero `@ag-ui/*` dependency** — event types are hand-defined (AG-UI is an open SSE/JSON protocol, no SDK required).
 
+## When to use it
+
+- Your front end speaks the AG-UI protocol (CopilotKit and other AG-UI clients, for example `HttpAgent` from `@ag-ui/client`) and the agent behind it is a durable GNL agent.
+- You want those clients to see text, tool calls, tool results, errors and approval questions as AG-UI events.
+
+## When you do not need it
+
+- Your front end uses the Vercel AI SDK `useChat`: use [`@gnldev/chat-adapter`](../chat-adapter).
+- You write the front end yourself, or use React hooks made for GNL: use [`@gnldev/client`](../client) with `@gnldev/server`'s own SSE.
+- Your UI does not read AG-UI events. GNL's own stream has more event kinds than AG-UI has, and not all of them map (see the mapping table).
+
+| Front end | Package |
+|---|---|
+| AG-UI client | `@gnldev/agui` (this package) |
+| AI SDK `useChat` | `@gnldev/chat-adapter` |
+| Your own UI, or a service | `@gnldev/client` |
+
 **Two ways to run it:**
 
 - **Standalone.** `createAguiRoute(config, { identify })` is a complete AG-UI endpoint. It needs
@@ -84,7 +101,7 @@ session — `identify` answered `undefined` — is answered 401; `allowOpenAcces
 such visitors as anonymous, with the checks below.
 
 ## API
-- `createAguiRoute(config, opts?)` — a single-endpoint Hono router from `@gnldev/durable`'s `CreateGnlConfig`:
+- `createAguiRoute(config, opts?)` — a single-endpoint fetch handler (`FetchHandler`: callable, and has `.fetch`) from `@gnldev/durable`'s `CreateGnlConfig`:
   `POST /agents/:name/run {runId, prompt|messages, threadId?, approvals?}` → AG-UI SSE. Deliberately
   small: the caller comes from `identify` (each run and thread is its caller's, inside its organization),
   roles are checked only when the route is handed `authorize` (see "Roles" below), and there is no
@@ -96,6 +113,30 @@ such visitors as anonymous, with the checks below.
   (`{event, data}` — the schema from `@gnldev/server`'s W3 id contract) into an AG-UI event sequence. `state`
   is threaded in from outside (`initialAguiConvertState`) — a SINGLE state object must be threaded
   through from start to end for an ENTIRE run (this is required for text message framing START/END).
+
+### Every export
+
+What an app calls:
+
+| Export | What it is |
+|---|---|
+| `aguiSurface(opts?)` | The AG-UI format as a surface of `createRestApi` (`surfaces: [aguiSurface()]`). Option: `path` (default `/agents/:name/agui`). The body takes `prompt`, `messages`, `threadId`, `approvals`, `context`, `runId`, `workKey`, `resourceId` |
+| `createAguiRoute(config, opts?)` | A standalone AG-UI endpoint, `POST /agents/:name/run`. Options (`CreateAguiRouteOptions`): `identify`, `authorize`, `onDecision`, `allowOpenAccess`, `allowedHosts`, `allowCrossSite`, `protectionsBanner` (same meaning as on `@gnldev/chat-adapter`'s route), and `resolveThreadId(c, body)` (default: `body.threadId`, else the run id). An unknown option is refused by name |
+| `pipeAguiStream(c, runId, result, opts?)` | For a host that runs the agent itself: writes a stream result as AG-UI SSE. Option (`PipeAguiStreamOptions`): `threadId` |
+
+For code that reads or writes AG-UI events itself:
+
+| Export | What it is |
+|---|---|
+| `EventType` | The enum of the eleven event kinds this package writes |
+| `AguiEvent` | The union of the events below; `BaseAguiEvent` has `type`, `timestamp?`, `rawEvent?` |
+| `RunStartedEvent`, `RunFinishedEvent`, `RunErrorEvent` | The run's start (`threadId`, `runId`), its end (`result?`: `{ finishReason, usage }`) and its failure (`message`, `code?`, and `runId?`, `retry?`, `retryAfter?`, `resumable?`) |
+| `TextMessageStartEvent`, `TextMessageContentEvent`, `TextMessageEndEvent` | One assistant text message: `messageId`, then `delta`s |
+| `ToolCallStartEvent`, `ToolCallArgsEvent`, `ToolCallEndEvent`, `ToolCallResultEvent` | A tool call: `toolCallId`, `toolCallName`, `delta` (arguments as JSON text), and the result as `content` (JSON text) |
+| `CustomEvent` | `{ name, value }`: the escape hatch for what AG-UI core has no event for |
+| `toAguiEvents(gnlEvent, ctx, state?)` | The pure converter. `ctx` is `{ threadId, runId }` (`AguiConvertContext`); it returns `{ events, state }` (`AguiConvertResult`) |
+| `initialAguiConvertState`, `AguiConvertState` | The state to thread through one run: whether a text message is open, its id, a counter, and the tool calls already framed |
+| `GnlSseEvent` | The input shape: `{ event, data }`, the frame GNL's own SSE writes |
 
 ### A request with no identity: what the route refuses
 
@@ -245,18 +286,19 @@ Errors thrown before the stream exists are typed, with the same codes `@gnldev/s
 matches on `code`, never on the sentence.
 
 **A conflict — 409, no `resumable`.** Something about the REQUEST has to change; no retry clears it.
-All eight are `CALLER_CONFLICT_CODES` in `@gnldev/durable`, and this route returns every one of them:
+All nine are `CALLER_CONFLICT_CODES` in `@gnldev/durable`. Seven reach the caller as 409 with their own code. The two that mean "this run is not yours" (`run_owner_mismatch`, `run_actor_mismatch`) are answered as **404 `run_not_found`**, so a caller guessing ids learns nothing; the audit record still says `ownership`:
 
 | Code | Means |
 | --- | --- |
 | `run_thread_mismatch` | This id already belongs to a different conversation. |
 | `run_input_mismatch` | Same derived id, different content — inside `run1_` this is unconditional. |
-| `run_owner_mismatch` | The run belongs to a different subject. |
-| `run_actor_mismatch` | Started by one actor, re-used by another — the first is frozen into the input, first-wins. |
+| `run_owner_mismatch` | The run belongs to a different subject. Answered as 404 `run_not_found`. |
+| `run_actor_mismatch` | Started by one actor, re-used by another — the first is frozen into the input, first-wins. Answered as 404 `run_not_found`. |
 | `thread_owner_mismatch` | The `resourceId` and the `threadId` belong to different people; nothing was appended. |
 | `run_target_mismatch` | That id was started for another agent, workflow, network or batch item — `detail.startedFor` says which. |
 | `run_swept` | Retention deleted the record; a tombstone (keyed by a digest of the id) says it existed. |
 | `batch_plan_mismatch` | A `batchId` carries one plan, and these items are not it. |
+| `approval_key_ambiguous` | 409. An approval named a tool call by the id the provider issued, and more than one open question carries that id; nothing was recorded. [Details](../../docs/errors/approval_key_ambiguous.md) |
 
 **Blocked — the request is right, the moment is not.** The three 409s carry `resumable: true`:
 
@@ -276,10 +318,13 @@ for each are in [`docs/errors`](../../docs/errors).
 |---|---|---|
 | `text-delta` (first) | `TEXT_MESSAGE_START` + `TEXT_MESSAGE_CONTENT` | GNL has no separate "text started" event — synthesized on the first delta |
 | `text-delta` (subsequent) | `TEXT_MESSAGE_CONTENT` | |
-| `tool-call` | `TOOL_CALL_START` + `TOOL_CALL_ARGS` + `TOOL_CALL_END` | Arguments in a SINGLE delta (not streaming in GNL, arrives COMPLETE) |
+| `tool-input-start` / `tool-input-delta` / `tool-input-end` | `TOOL_CALL_START` / `TOOL_CALL_ARGS` (one per delta) / `TOOL_CALL_END` | The arguments stream as the model writes them |
+| `tool-call` | `TOOL_CALL_START` + `TOOL_CALL_ARGS` + `TOOL_CALL_END` | Arguments in a SINGLE delta. Skipped when the same call was already framed by `tool-input-*` |
 | `tool-result` | `TOOL_CALL_RESULT` | `messageId = ${toolCallId}:result` |
+| `tool-progress` | `CUSTOM {name:'gnl.tool-progress', value}` | An output a streaming tool gave before its last one. Only the last output is a `TOOL_CALL_RESULT` |
 | `error` | `RUN_ERROR` | The last event of a run that failed or was canceled. `code` is carried, and so are `runId`, `retry`, `retryAfter` and `resumable` when the run's error has them; `detail`, if present, goes into `rawEvent` |
-| `interrupt` (HITL/suspend) | `CUSTOM {name:'gnl.interrupt', value:{interrupts}}` | **UNCERTAIN mapping** — we're not sure whether AG-UI core has a dedicated event type for HITL; moved to the spec's `CUSTOM` escape hatch |
+| `interrupt` (HITL/suspend) | `CUSTOM {name:'gnl.interrupt', value:{interrupts, runId}}` | Each interrupt carries the suspended run's `runId`: send it back with `approvals` to approve that run, not start a new one. **UNCERTAIN mapping** — we're not sure whether AG-UI core has a dedicated event type for HITL; moved to the spec's `CUSTOM` escape hatch |
+| `reasoning-*`, `source`, `file`, `step-*`, `tool-error`, `raw` (and any event not listed) | `CUSTOM {name:'gnl.<event>', value: data}` | Never dropped silently. Does not close an open text message |
 | `done` | `RUN_FINISHED` | `result: {finishReason, usage}` — we're not sure whether this field exists in the official spec (best-effort) |
 
 If `tool-call`/`tool-result`/`interrupt`/`error`/`done` arrives while a text message is open,

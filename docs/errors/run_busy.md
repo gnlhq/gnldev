@@ -1,6 +1,6 @@
 # run_busy
 
-**HTTP 409 · `resumable: true`**
+**HTTP 409 · `resumable: true` · `Retry-After: 5`**
 
 > **Agent runs no longer answer this.** A registry run (`gnl.run`, `gnl.stream`, every door) executes
 > apart from its caller, and a second call for a run in flight follows the same execution instead.
@@ -25,7 +25,7 @@ call failed meanwhile, this one, the last to leave, records the run `failed`. Se
 
 The run lock exists so that one `runId` means one execution. Without it, two workers that picked up
 the same job would both call the model, both execute its side-effecting tools, and both write to the
-same journal keys — and the tool records would be decided by whichever finished last.
+same run's rows — and the tool calls' outcomes would be decided by whichever finished last.
 
 So this is usually not a failure. It is the protection reporting that it declined a duplicate, which
 is what it was asked to do. Nothing ran twice, and no partial work was left behind.
@@ -41,10 +41,9 @@ The lock's identity is the `runId` itself. Two genuinely different jobs that hap
 are, as far as this gate can tell, one job — and when the id came from a `workKey`, "sharing one id"
 means sharing one name: two different jobs sent under `nightly-batch` are one job here.
 
-This is the `onConflict: 'reject'` axis, which in v1 has exactly this one behaviour. Its sibling is
-`onReuse: 'replay'` — the same key arriving after the work **finished** gets the recorded answer
-back rather than a 409. The asymmetry worth knowing: a run that ended in **failure** has no answer to
-replay, so the same `workKey` is free to run again.
+Its sibling: the same key arriving after the work **finished** gets the recorded answer back rather
+than a 409. The asymmetry worth knowing: a run that ended in **failure** has no answer to replay, so
+the same `workKey` is free to run again.
 
 ## What to do
 
@@ -64,4 +63,4 @@ the number of retriers rather than shrinking.
 (`lock.ttlMs`, renewed on a heartbeat while the run lives). A workflow run's call is let go as soon as the store knows its
 process is gone. If the store cannot know it (no liveness), the message says so: check that no process works on the run, then call
 `releaseWorkflowRun(journal, runId)` from `@gnldev/workflow`. Wait out the TTL rather than deleting
-the key: a lock deleted while its owner is alive is no lock at all.
+the lock row: a lock deleted while its owner is alive is no lock at all.

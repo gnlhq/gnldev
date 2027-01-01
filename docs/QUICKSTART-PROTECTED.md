@@ -83,9 +83,10 @@ Each row that is off is off for a reason, and each has one thing to do about it.
 gnl add memory
 ```
 
-Writes `src/memory.ts`; uncomment `memoryFactory` in `gnl.config.ts`. Without it a `threadId` is a
-label, not a boundary — the engine warns once per process when it is handed one with nowhere to put
-it.
+Writes `src/memory.ts` and wires `memoryFactory` into `gnl.config.ts` (a config that no longer has
+the shape `gnl init` wrote is left alone, and the lines to add are printed instead). Without it a
+`threadId` is a label, not a boundary — the engine warns once per process when it is handed one with
+nowhere to put it.
 
 **`○ retention` — nothing is ever deleted.**
 

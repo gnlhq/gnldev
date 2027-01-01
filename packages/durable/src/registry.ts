@@ -648,7 +648,8 @@ export interface CreateGnlConfig {
    *     job is approved into existence, an accidental one is refused; threadId-less runs fall back
    *     to run scope with a loud warn — the F3 contract)
    *   exclusiveModelStep on                 (closes the concurrent same-runId model-claim gap)
-   *   lock on                               (auto owner, ttl 300s — a concurrent duplicate 409s)
+   *   lock on WORKFLOW runs                 (auto owner, ttl 300s, renewed — a concurrent duplicate 409s;
+   *     an agent run takes none: one process executes it, a second call follows it)
    *   strictInput + actor binding on        (one runId = one request, one owner)
    *   conflictLedger on                     (every refusal leaves a PII-free trace)
    * JOURNAL GUIDANCE (documented, not enforced): prefer Postgres, and if it replicates, run it with

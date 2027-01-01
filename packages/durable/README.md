@@ -20,6 +20,8 @@ blocks and asks, rather than silently re-running or silently continuing.
 npm i @gnldev/durable ai @ai-sdk/anthropic
 ```
 
+The database drivers are optional peers: `pg` for Postgres, `mysql2` for MySQL and MariaDB, `mongodb` for MongoDB and `libsql` for `LibsqlStorage`. Install only the one your store uses; importing `@gnldev/durable` needs none of them. (0.19.0 and 0.20.0 asked for `mongodb` at import; 0.20.1 does not.)
+
 ## Durability in 2 lines
 
 ```ts
@@ -79,8 +81,8 @@ const res = await runDurable({ runId: 'order-123', journal, model, tools, prompt
 >   await runDurable({ runId: 'order-123', journal, model, tools, prompt });
 > } catch (e) {
 >   if (e instanceof OutcomeUnknownError) {
->     // The call is in doubt. A person answers in `gnl pending`: "It happened" (declareInDoubtDone)
->     // or "It did not happen — run it again" (declareInDoubtNotDone). Sending an approval does not
+>     // The call is in doubt. A person answers in `gnl pending`: "It happened"
+>     // or "It did not happen — run it again". Sending an approval does not
 >     // answer it. Or give the tool a recover() so this resolves itself.
 >   } else throw e;
 > }
@@ -377,8 +379,8 @@ duplicate-toolCallId pattern end-to-end) and `test/cross-run-idempotency.test.ts
 ### Conversation-scoped dedup (`idempotencyWindow: 'thread'` + thread-scoped duplicate marker)
 
 "This thread already created that product YESTERDAY, in another run" is invisible to run-scoped
-dedup. Two conversation-scoped tools close it, both living under `xthr:<threadId>:` so ONE
-`purgeThread` sweep reclaims the thread's whole dedup state (no immortal cross-run keys):
+dedup. Two conversation-scoped tools close it, both kept as rows of the thread's own window (scope `thread`, the thread id) so ONE
+`purgeThread` sweep reclaims the thread's whole dedup state (nothing outlives the thread):
 
 ```ts
 // Deterministic business key, silent dedup ACROSS RUNS of one conversation (Stripe semantics):
@@ -415,8 +417,9 @@ await runDurable({
 });
 ```
 
-- `deny` → the tool doesn't run, the model gets "not permitted" back (the LLM corrects itself).
-- `require-approval` → the run is suspended; `result.interrupts` comes back populated.
+- `deny` → the tool doesn't run; the model gets `{ __denied: true, reason }` back as the tool result (`reason` is yours, default `'Denied by policy.'`), so it can correct itself.
+- `confirm` / `approve` → the run is suspended; `result.interrupts` comes back populated (`require-approval` is the older name of `approve`). Who may answer each is in "Two questions, two people" below.
+- For rules that live in the store and change without a deploy, use `policyGuard(journal)` (rules per tool name or `'*'`, read on every call, exact tool name before `'*'`).
 
 ## Human-in-the-loop (suspend / resume)
 
@@ -466,10 +469,9 @@ Both causes go through one ladder:
    HTTP 409; `waiting-outcome` on the executor), it is not failed, and `gnl pending` lists the call in its
    "in doubt" group.
 
-A person answers in `gnl pending`: "It happened" (`declareInDoubtDone`: recorded as the result, the tool is
-not run again) or "It did not happen — run it again" (`declareInDoubtNotDone`: the call runs once more as a
-new attempt). The answer covers that one attempt only: if the new attempt dies or throws, the question is
-asked again. Sending an approval again does not answer it. A workflow's side-effect step in doubt is asked in the same words
+A person answers in `gnl pending` (a terminal): "It happened" (recorded as the call's result, with who declared it; the tool is
+not run again) or "It did not happen — run it again" (the call runs once more as a new attempt). The answer covers that one attempt only: if the new attempt dies or throws, the question is
+asked again. Without a terminal, `gnl pending --not-done <call or step key> --yes` answers "it did not run", and `--happened <step key> --output '<json>'` answers "it happened" for a workflow step; a call's "it happened" needs the terminal. For a call of a run that has already ended, `gnl calls recover` answers it. The functions behind these answers (`declareInDoubtDone`, `declareInDoubtNotDone`) are `@internal`: only the CLI calls them, so an application reaches the answer through `gnl pending`. Sending an approval again does not answer it. A workflow's side-effect step in doubt is asked in the same words
 (`stepsInDoubt`, answered with `resolveStepInDoubt` or @gnldev/workflow's `resolveWorkflowStep`), in a failed run too. A gate question (guard, taint, repeat) is never
 asked over such a call before the outcome question is answered. A run that never fails asks nothing more.
 
@@ -701,7 +703,7 @@ directly holds for it, measured case by case (`test/a-sub-agent-guarantees-what-
 
 - **Once per request.** A keyed or `idempotency: 'args'` call is deduplicated across the whole request —
   the parent, every sibling, every level. Thirty employees handed to payroll sub-agents, one of them ten
-  times, are paid thirty times. The record is the request's (`xreq:<runId>:args-…`); the call that
+  times, are paid thirty times. The record is the request's (a window row of scope `request`, the request's root run); the call that
   executed it is the one that unwinds (`compensateRun`) and erases (`purgeRun`) it.
 - **Limits are the request's.** `maxToolCalls`, `maxTokens`, `maxCostUsd` and `maxConcurrency` count the
   parent's calls, every sibling's and the child's; the hand-over to a sub-agent is not itself a call.
@@ -737,6 +739,15 @@ npx tsx examples/no-double-charge.ts   # no API key needed (mock model) — at-m
 
 ## API
 
+The full reference is in four pages (each lists every export, with when to use it and an example):
+
+- [Running an agent](https://github.com/gnlhq/gnldev/blob/main/docs/api/durable-run.md)
+- [Governing a run: limits, approvals, policy](https://github.com/gnlhq/gnldev/blob/main/docs/api/durable-govern.md)
+- [Stores and retention](https://github.com/gnlhq/gnldev/blob/main/docs/api/durable-store.md)
+- [Errors, states and reading the journal](https://github.com/gnlhq/gnldev/blob/main/docs/api/durable-rest.md)
+
+The short table below covers the calls you meet first.
+
 | | |
 |---|---|
 | `runDurable(args) → DurableResult` | Drop-in `generateText` + `journal`/`runId`/`guard`/`approvals`. Adds `.interrupts`. Optional `timeouts: { modelStepMs, toolMs, claimTtlMs }` — on timeout `StepTimeoutError` flows through the existing failed/retry/recover paths (opt-in, behavior unchanged if not provided). |
@@ -745,7 +756,7 @@ npx tsx examples/no-double-charge.ts   # no API key needed (mock model) — at-m
 | `InMemoryJournal` / `SqliteStorage` (`/sqlite`, journal at `.runs`) | Journal adapters. |
 | `LibsqlStorage` (`/libsql`) | The Sqlite store on the libSQL driver, for a local libSQL file — see below. |
 | `Guard`, `Interrupt`, `Journal`, `DurableResult` | Types. |
-| `resolveModel(spec)` / `registerModelProvider(prefix, factory)` | Turns `'provider/model'` into a model, lazily importing the provider package. Four prefixes ship built in (`openai`, `anthropic`, `google`, `mistral`); a host teaches it more — see below. |
+| `resolveModel(spec)` / `registerModelProvider(prefix, factory)` | Turns `'provider/model'` into a model, lazily importing the provider package. Sixteen prefixes ship built in (`openai`, `anthropic`, `google`, `mistral`, `groq`, `xai`, `deepseek`, `cohere`, `cerebras`, `perplexity`, `fireworks`, `togetherai`, `azure`, `bedrock`, `vertex`, `replicate`; `knownModelProviders()` lists them); a host teaches it more — see below. |
 
 ### The shared contract (`@gnldev/durable/contract`)
 
@@ -753,6 +764,10 @@ A subpath of this package that exports only the shared vocabulary: the storage a
 
 - **What it is for.** One definition of each contract name. The subpath is a subset of the root entry: every name it exports is a root name and the same binding there (`===`, identical types), so a type or an error class from one is the other's. Importing it loads no third-party package and none of the engine's modules.
 - **What it is not.** It does not make a door installable without this package's dependencies: it ships inside `@gnldev/durable`, so installing it installs the package and its peers (measured: a queue-only install saved nothing). It exports no engine (no `runDurable`, no stores, no `executionGrant`) and not `ENGINE_MINT`; the conformance kit stays at `@gnldev/durable/testing`.
+
+### What a stored state means (`@gnldev/durable/states`)
+
+Run, workflow, job, trigger and tool-call states each map to one of eight kinds: `pending`, `running`, `waiting`, `completed`, `failed`, `canceled`, `replaced` and `uncertain`. Read the kind (`RUN_STATE_KINDS`, `WORKFLOW_STATE_KINDS`, `JOB_STATE_KINDS`, `TRIGGER_STATE_KINDS`, `stateKindOf`) when you must say "did it finish?", instead of comparing with one state and treating every other as its opposite. `uncertain` means it is not known whether the work was done: never count it as done and never start it again unasked. The module has no runtime import, so a browser bundle can carry it. The tables and their state-to-kind mappings are in [Errors, states and reading the journal](https://github.com/gnlhq/gnldev/blob/main/docs/api/durable-rest.md#states).
 
 ### A libSQL file (`@gnldev/durable/libsql`)
 
@@ -775,7 +790,7 @@ it is made, each because a promise cannot be kept on it:
 ### Your own provider (OpenAI-compatible endpoints)
 
 An endpoint that speaks the OpenAI API — NVIDIA NIM, Together, vLLM, Ollama, a gateway, a local
-server — is not one of the four built-in prefixes, so `resolveModel('nvidia/…')` does not know it
+server — is not one of the built-in prefixes (`knownModelProviders()` lists them), so `resolveModel('nvidia/…')` does not know it
 until the host says so:
 
 ```ts
@@ -795,14 +810,12 @@ test can add one without leaking it into the next.
 
 Two things the router enforces, so a host does not have to:
 
-- **Prefixes are lowercase words.** `' openai'`, `'OPENAI'` and `'openai '` are refused rather than
-  normalised: two spellings of one name resolving through different factories in the same process is
+- **Prefixes are lowercase words** (letters, digits, `.`, `_`, `-`; no space, no slash). `' openai'`, `'OPENAI'` and `'openai '` are refused rather than
+  normalised, and so is a built-in prefix (`registerModelProvider('openai', …)` throws): two spellings of one name resolving through different factories in the same process is
   a difference nothing on screen would show.
 - **Model ids are checked before they reach your factory.** That string arrives from an HTTP body in
   Studio, and a factory typically puts it in a request URL under your credentials — so `'../../etc'`,
   a whole URL, or anything with a newline is refused at the boundary rather than passed on.
-
-License: Apache-2.0 — see [LICENSE](../../LICENSE).
 
 ## Critical profile (`preset: 'critical'`)
 
@@ -811,7 +824,8 @@ The banking/defense/medical bundle as ONE opt-in switch — explicit opts still 
 ```ts
 const gnl = createGnl({ journal, agents, preset: 'critical' });
 // = toolPolicy 'strict-critical' + sideEffectDuplicates {action:'suspend', scope:'thread'} + exclusiveModelStep
-//   + an automatic per-run lock (ttl 300s) + strictInput + actor binding + conflictLedger
+//   + strictInput + actor binding + conflictLedger
+//   + a heartbeated run lock (ttl 300 s) on workflow runs; an agent run has one execution on the executor
 ```
 
 What each protection answers, in one line each:
@@ -849,7 +863,7 @@ What each protection answers, in one line each:
   the new input and decides itself what to do with it; `strictInput` stays agent-only, and the `critical` profile and a `workKey` keep
   refusing workflow runs as before.
 - **`actor`** — the runId binds to its first caller (first-wins); a different actor re-driving it
-  gets `409 run_actor_mismatch`. No actor on either side = no check: an auth-less deployment has no
+  is refused with `run_actor_mismatch` (409 in code; every HTTP door answers it as 404 `run_not_found`). No actor on either side = no check: an auth-less deployment has no
   protection here, stated rather than silent.
 - **`conflictLedger`** — every refusal (busy / thread / input / actor / swept) appends an
   `idem:conflict:*` record: codes, **key hashes** and the actor id, never content. Say it precisely,
@@ -883,7 +897,7 @@ policy, so nobody writes a policy per tool (`PRESET_MATRIX`, `policy-matrix.ts`)
 
 | `effectClass` | `assistant` (a person is on the screen) | `headless` (cron, worker) | `critical` |
 |---|---|---|---|
-| `transactional` (money, stock) | ask | refuse (`RunLimitExceededError`) | ask |
+| `transactional` (money, stock) | ask | refuse (`DuplicateSideEffectError`) | ask |
 | `notification` | ask | skip, with a trace | ask |
 | `idempotent-write` (upsert) | off | off | warn only |
 | `delete` | "already done" note | skip, with a trace | ask |
@@ -969,6 +983,10 @@ runs the list that plan was made for.
 | `suspended` | waits for a person's decision |
 | `inDoubt` | an earlier attempt started its side effect and left no answer, so it may have happened. `run` does not execute it and reports it `in-doubt`, unless the tool's `recover()` says it did not happen. Answer it from pending work (`gnl pending`) |
 | `xidHits`, `amountMismatches` | the same business identity was handled in another channel, with the same or another amount |
+| `intraBatchDuplicates` | the same arguments under more than one `itemKey` in this list |
+| `xidScopeDisabled`, `xidIdentityUnusable` | the cross-channel check did not look (no `resourceId` was given, or the tool's declaration cannot identify the item): an empty `xidHits` then means "not looked at", not "clean" |
+
+`itemKey` must be unique in the list and match `[A-Za-z0-9_-]+`; it names the business item (an order number), never a row number. The tool must declare its side-effect intent (`sideEffect`, `idempotent` or `recover`). `onDuplicate` (`'skip' | 'suspend-item' | 'fail-batch'`, default `'suspend-item'`) decides what a repeat does; `resourceId` or `caller` says whom the batch acts for. `run` returns a `BatchReport` (`summary` counts per outcome; `items` with `runId`, `outcome` and `detail`). A `planToken` that does not match the current list is refused (`BatchPlanMismatchError`): approve a fresh `preflight`.
 
 ## Semantic duplicate-candidate gate (`sideEffectDuplicates.semantic`)
 
@@ -1066,8 +1084,8 @@ const embed = async (texts: string[]) => {
 
 Cost model (documented so the bill is never a surprise): ~1 embed call per guarded side-effect call
 on the happy path (the recall-side vector is cached by args hash and reused for the write). Records
-live in YOUR journal under `xthr:<threadId>:` (~3KB each, no vector DB, no index) and die with the
-thread in the same `purgeThread` sweep as everything else. Written when an attempt starts (provisional while its outcome is open), final on success, removed when the call is
+live in YOUR store under the thread (~3KB each, no vector DB, no index) and die with the
+thread in the same `purgeThread` call as everything else. Written when an attempt starts (provisional while its outcome is open), final on success, removed when the call is
 settled as not run; `ttlMs` on the parent block ages records out of consideration. Two paraphrase twins that start together
 (different hashes, same identity) are separated by a second scan after each one's own record is written: the one that started
 later is asked, the other runs. That second scan is best-effort against simultaneous arrival: under `suspend`, two
@@ -1184,7 +1202,7 @@ answered 43% of the paraphrase pairs correctly and another 100%. A third, from a
 the one that wrote the fixtures, scored 93% — so the spread is about the model, not about whose
 phrasing it recognises. A judge you have not measured is a
 layer that looks installed and is not — so a missing, weak (recall < 0.70 or false alarms > 0.05),
-model-mismatched or prompt-version-mismatched certificate is a **config-time throw**, the sibling of
+model-mismatched, prompt-version-mismatched or older than 180 days certificate is a **config-time throw**, the sibling of
 v1's empty-`keys` throw. Swapping the model or upgrading past a prompt-version bump invalidates it
 and the exam must be re-sat:
 
@@ -1279,7 +1297,7 @@ unauditable dedup):
   memory-attached test), and only `origin:'window'` + `status:'succeeded'` entries earn it. The
   model stays blind at decision time, informed only while narrating. Honest bounds: a replay
   consumed on the FINAL step gets no note (no following live step — the envelope covers it), and
-  the stream surface fires the note but does not yet stamp the envelope on the stream result.
+  the stream result carries the envelope as a lazy, non-enumerable `replayedToolCalls` getter that fills while the stream is consumed: read it after the stream has finished. `replayDisclosure` is `'explain'` or `'silent'` (the default).
 
 ### Repeat questions carry their context
 
@@ -1351,24 +1369,28 @@ export function readerFor(journal: Journal & JournalReader, memory: Memory, user
   the one question the engine's gate and `purgeResource`/`eraseSubject` ask too. That is why the
   memory view takes the raw `journal`. A thread is listed only when it can be read.
 - `root: true` hides every organization's rows, for a reader over the unscoped store.
+- Counts and change feeds across owners (`countRuns`, `countRunsByStatus`, `listRunsChangedSince`) are withheld: the view does not have them.
 
 ## Retention and erasure
 
 The journal is append-only by design, and these are the deliberate exception: permanent deletion,
-for a legal erasure request or an age-based retention policy. They all need the `deletePrefix` port
-(the InMemory/SQLite/Postgres adapters provide it) and throw a clear error where it is absent —
-a deletion that silently did nothing would be the worst possible failure here.
+for a legal erasure request or an age-based retention policy. They all need a store behind the
+journal (a journal with no store port is refused with `StorePortMissingError`), and a storage whose
+stores cannot delete what they hold is refused before anything is deleted — a deletion that silently
+did nothing would be the worst possible failure here.
 
 | Call | Deletes | Reach for it when |
 |---|---|---|
-| `eraseSubject(storage, resourceId, { orgId?, erasers?, memory? })` | a PERSON, from every store the storage holds: runs, their own threads (not other people's they wrote into) with messages, observations and observational-memory records and vectors, their working memory (0.7 and 0.6 keys), cross-channel ids, lesson counters, records kept about them (`personRecordKey`), documents, owned jobs and events — plus what the `erasers` reach, and a memory kept in another storage (`memory`) | an erasure request arrives |
+| `eraseSubject(storage, resourceId, { orgId?, erasers?, memory? })` | a PERSON, from every store the storage holds: runs, their own threads (not other people's they wrote into) with messages, observations and observational-memory records and vectors, their working memory (0.7 and 0.6 keys), cross-channel ids, lesson counters, records kept about them (`personRecordKey`), documents, owned jobs and events — plus what the `erasers` reach, and a memory kept in another storage (`memory`). Her audit lines are anonymised (the trail itself is kept), a receipt of the erasure is written (`findErasures`, `gnl erasures find`), and her cross-run tool-call records go only with `deleteCrossRunCalls: true` | an erasure request arrives |
 | `purgeRun(journal, runId, undefined, { allowUnfinished? })` | one run and its nested sub-agent/workflow children, whole or not at all. Refuses while one of them has not ended (`PurgeUnfinishedRunError`, naming each, its state and its last activity) unless `allowUnfinished: true` | a single run must go |
-| `purgeThread(journal, threadId, { memory?, vectors?, allowInFlight? })` | a THREAD, with its runs: every run on it (and their sub-agents), `mem:`, `om:` (observational memory's counters and memoized summaries), `sem:`, the whole `xthr:` family (dedup window, semantic records, tombstones, judge verdicts), the ownership traces naming it and its owner record (last) — plus, given them, the memory store's half (`memory`) and its observation vectors (`vectors`). Refuses while a run on it is in flight (`ThreadRunsInFlightError`) | a conversation must go (`AgentMemory.deleteThread` calls it with its own store) |
+| `purgeThread(journal, threadId, { memory?, vectors?, allowInFlight? })` | a THREAD, with its runs: every run on it (and their sub-agents), its memory, observational-memory and semantic-record state, its dedup window, tombstones and judge verdicts, and its owner record (last) — plus, given them, the memory store's half (`memory`) and its observation vectors (`vectors`). Refuses while a run on it is in flight (`ThreadRunsInFlightError`) | a conversation must go (`AgentMemory.deleteThread` calls it with its own store) |
 | `purgeResource(journal, resourceId, { vectors?, memory? })` | the JOURNAL's share of a person (and, given the vector store, their documents). It does not reach the memory store or the work log | building your own erasure; for a request, use `eraseSubject` |
 | `purgeBatch(journal, batchId)` | one batch's bookkeeping | a batch must be re-run from scratch |
-| `purgeOrganization(storage, orgId, { erasers?, memory? })` | an ORGANIZATION, from every store the storage holds: its partition `org:<id>:` in the journal (runs, thread state, counters, and the tombstones and erasure fences of its swept and erased runs), the memory store (threads, messages, observations, every working memory), the vector store (documents and observation vectors), the work store, the cache and meta; its members' owned jobs and events in the root work log, and what the `erasers` reach; its registration and budget last. Keeps only the purge mark (when: the store's `organizations.purged_at`) and the root `__audit__` trail. An organization registered again under the id starts empty | a tenant leaves (Studio's `DELETE /organizations/:id` runs it, given `userErasure`) |
+| `purgeOrganization(storage, orgId, { erasers?, memory? })` | an ORGANIZATION, from every store the storage holds: its rows in the journal's tables (runs, thread state, counters, and the tombstones and erasure fences of its swept and erased runs), the memory store (threads, messages, observations, every working memory), the vector store (documents and observation vectors), the work store, the cache and meta; its members' owned jobs and events in the root work log, and what the `erasers` reach; its registration and budget last. Keeps only the purge mark (when: the store's `organizations.purged_at`) and the root `__audit__` trail. An organization registered again under the id starts empty | a tenant leaves (Studio's `DELETE /organizations/:id` runs it, given `userErasure`) |
 | `sweepRuns(journal, { olderThanMs, keepSuspended?, keepUnfinished?, suspendedTtlMs? })` | ENDED runs older than the threshold. A run and the runs it delegated (sub-agents, workflow tools, network steps) go together, once the youngest of them is that old; until then all of them stay. A run that has not ended is kept, and its tree with it (below) | scheduled retention |
-| `sweepThreads(journal, { olderThanMs })` | threads the memory port knows, by age | scheduled retention |
+| `sweepThreads(journal, { olderThanMs })` | idle threads: a `live` thread whose last activity is at least that old goes with its runs (as `purgeThread`). A thread with a run in flight, held by a job/fire/batch item or waiting on a person is kept and named in `keptInFlight`. State under a thread id with no thread row is listed in `orphanThreadState`, not deleted | scheduled retention |
+| `previewSweepRuns(journal, opts)` | nothing: lists exactly the runs `sweepRuns` with the same options would delete (`gnl sweep` without `--yes`) | check a sweep before running it |
+| `purgeCrossRunClaims(storage, { orgId?, batchSize? })` | the cross-run dedup window (`idempotencyWindow: 'cross-run'`) of the root, or of one organization: every claim, whatever its state. No run, thread or erasure takes it | you decide when that window may go; a deleted claim means the call runs again on its next request |
 | `sweepLog(journal, ns, opts)` | durable-log entries in one namespace | a log namespace grows without bound |
 
 **A run whose fate is not known is not deleted without your word.** A run has not ended when no ending of it is
@@ -1436,7 +1458,7 @@ const report = await eraseSubject(storage, 'ayse', {
   orgId: 'acme', // omit for a person outside organizations
   erasers: [jobEraser(storage), triggerEraser(toJournal(storage)), eventEraser(storage.work!)],
 });
-// { journalRows, workRecords, memoryThreads, workingMemory, unreachedThreads, byEraser: { jobs, triggers, events } }
+// { journalRows, workRecords, memoryThreads, workingMemory, unreachedThreads, byEraser: { jobs, triggers, events }, erasureId, keptCrossRunCalls? }
 ```
 
 Pass the ROOT storage and name the organization with `orgId`; an organization's view is refused,
@@ -1481,9 +1503,9 @@ const otherStorage = new InMemoryStorage(); // the one memoryPreset(otherStorage
 const { memoryThreads, unreachedThreads } = await eraseSubject(storage, 'ayse', { memory: otherStorage });
 ```
 
-Working memory written by 0.6.0 (`res:<id>` for a person, the bare thread id for a thread, under
-`org:<id>:` in an organization) is erased too: `eraseSubject` deletes the person's `res:<id>`, and
-`MemoryStore.deleteThread` deletes a thread's bare-id key (`legacyWorkingMemoryScope`) — except for a
+Working memory written by 0.6.0 (key `res:<id>` for a person, the bare thread id for a thread, under
+`org:<id>:` in an organization) is erased too: `eraseSubject` deletes the person's `res:<id>` record, and
+`MemoryStore.deleteThread` deletes a thread's bare-id record (`legacyWorkingMemoryScope`) — except for a
 thread id that begins `thread:`, `resource:` or `res:`, whose bare key could be a person's. 0.7 does
 not READ those keys; `gnl upgrade` moves them to 0.7's keys (step `legacy-working-memory`).
 
@@ -1519,27 +1541,25 @@ await sweeper.stop();
 
 ### Erasure and retention run in any order
 
-`purgeResource(rid)` (which `eraseSubject` runs) finds a person's threads through their RUNS, and retention deletes runs by age.
-Run the sweep first and the link is gone — the erasure request would walk an empty list while
-thread-scoped state built from that person's own arguments stayed on disk. Measured before this was
-closed: after `sweepRuns` + `purgeResource`, a record carrying `'createRecord: iban-tr55'` survived.
+`purgeResource(rid)` (which `eraseSubject` runs) finds a person's threads through their runs AND through the store's
+`threads` rows, whose owner column outlives every run. So `sweepRuns` deleting a person's runs first does not hide
+their threads from a later erasure, and nothing is left behind to mark them (0.18 kept a `resthr:` trace per swept
+run; nothing writes one now and `gnl upgrade` carries none). **You do not have to order the two operations.**
+The one order that matters is for `sweepThreads`: a thread it deletes is gone, so erase people before their
+threads age out, or carry the thread ids yourself.
 
-So `sweepRuns` now leaves `resthr:<resourceId>:<threadId>` behind when it deletes a run that named
-both, and `purgeResource` follows those traces, purges the threads, and then deletes the traces
-themselves — a trace names a person and must not outlive them. Cost: one write per DELETED run, and
-nothing at all on the normal path. **You do not have to order the two operations.**
-
-One case stays open by construction: a run with **no `resourceId`** cannot leave a trace, so its
-thread state has no owner and no erasure request can reach it. `listOrphanThreadState(journal)`
-counts these **without deleting anything** (`gnl doctor` prints the number); `sweepThreads()` reports
-the same list in `orphanThreadState` and purges by age as it goes.
+One case stays open by construction: thread state that has **no thread row** (a run with no `resourceId` leaves
+this) has no owner and no age, so no erasure request and no age-based sweep reaches it.
+`listOrphanThreadState(journal)` lists these **without deleting anything** (`gnl doctor` prints the number);
+`sweepThreads()` reports the same list in `orphanThreadState` and does not delete it. `purgeThread(journal, id)`
+per id closes it.
 
 **This library will not delete that data for you, and that is a decision rather than a gap.** A
 retention period is a property of YOUR obligations — a bank's and a game studio's are not the same
 number, and a framework that picked one would be picking it for both. What a framework can do is
 make the pile impossible to miss, which is what the count is for: `gnl doctor` prints it, the Studio
-retention panel shows it, and neither requires you to delete anything to find out. Deleting on a
-timer is one line away (`sweepThreads({ olderThanMs })`) the day you decide what the timer should be.
+retention panel shows it, and neither requires you to delete anything to find out. Deleting threads
+on a timer is one line away (`sweepThreads({ olderThanMs })`) the day you decide what the timer should be.
 
 ## Guarantees and limits
 
@@ -1599,7 +1619,7 @@ or the answer is refused with the same sentence.
 A version that changes what the store holds or accepts refuses an older store at open and names the command: `gnl upgrade`
 (or `await storage.upgrade()`). It is run once, by one process, on the production database. Back the database up first.
 
-**From 0.19: the step `format-2`.** It changes the lists of values twelve tables accept, and what a run's status says when it
+**From 0.20: the step `format-2`.** It changes the lists of values twelve tables accept, and what a run's status says when it
 ended while a run it delegated still waits: it reads its ending (`failed`, `completed`), where 0.19 read `suspended`. What was
 counted by that word is corrected with it: the status of those runs, how many runs a parent waits for, which approvals the
 inbox lists, and the counts by status. A workflow that failed, was started again and now waits keeps reading `suspended`. No run,
@@ -1643,10 +1663,10 @@ The exactly-once guarantee rests on one precondition: **storage never loses an a
 
 - **Postgres (recommended `runs` backend):** run it with `synchronous_commit = on` +
   `synchronous_standby_names` (quorum). Under **asynchronous replication**, a primary failover can lose
-  acknowledged CAS writes → the same tool can run twice.
+  acknowledged conditional writes → the same tool can run twice.
 - **MySQL / MariaDB:** `innodb_flush_log_at_trx_commit = 1` (the default), and for failover
   semi-synchronous replication or a Group Replication / Galera cluster, so an acknowledged commit is on
-  a replica before it returns. `storage.runs.durabilityReport()` reads the first; it does not inspect
+  a replica before it returns. `storage.durabilityReport()` (also on `storage.runs`) reads the first and `sync_binlog`; it does not inspect
   replication.
 - **MongoDB:** a replica set (the store refuses anything else); three members for failover. Every
   transaction commits with `w: "majority"`, so an acknowledged one is on a majority of members.
@@ -1678,9 +1698,9 @@ The exactly-once guarantee rests on one precondition: **storage never loses an a
 
 ## MySQL and MariaDB (`@gnldev/durable/mysql`)
 
-One store for both servers, MySQL 8.4+ and MariaDB 11+, with the same ports, guarantees and derived
+One store for both servers, with the same ports, guarantees and derived
 run table as `PostgresStorage`: the run journal, work, memory, vectors, cache and meta, `upgrade()`,
-erasure, organizations, and a process liveness of its own. `mysql2` is an optional peer dependency.
+erasure, organizations, and a process liveness of its own. `mysql2` is an optional peer dependency. The store refuses, when it opens, a MySQL older than 8.0.16 or a MariaDB older than 10.6, and a server that logs with `binlog_format = STATEMENT` (`ROW` or `MIXED` work); the measurements below are on MySQL 8.4 and MariaDB 11.
 
 ```ts
 import { MysqlStorage } from '@gnldev/durable/mysql';      // npm i mysql2
@@ -1691,9 +1711,9 @@ const gnl = createGnl({ storage, agents });
 
 - **The database must exist** and be named in the URL; the store creates its tables (and its indexes,
   when absent) on first use. Several processes may boot it at once.
-- **Every key and compared value is binary** (VARBINARY / LONGBLOB): prefix ranges in byte order, a
-  compare-and-set byte for byte, `'k'` and `'k '` two keys. The server's collation does not matter. A
-  key longer than its column (3072 bytes for a journal key) is refused, never cut.
+- **Every text column is binary** (VARBINARY / LONGBLOB): ids and names compare and sort byte for byte,
+  `'k'` and `'k '` are two ids. The server's collation does not matter. An
+  id or key longer than 191 characters (counted in code points, the same limit on every store) is refused, never cut.
 - **Sessions run at READ COMMITTED** with strict SQL mode, set by the store on each connection it
   opens — also on a pool you pass in (`new MysqlStorage({ pool })`, a `mysql2/promise` pool).
 - **Several statements in one text:** the store opens its own pool with `multipleStatements`, so a message waits
@@ -1708,21 +1728,6 @@ const gnl = createGnl({ storage, agents });
   keepalive — see below.
 - **No triggers.** Every write of this store places or unplaces a run's person/thread columns in its
   own transaction. Rows written behind the store's back (plain SQL) are outside its contract.
-
-### A transaction a killed process left open
-
-A process killed between a transaction's writes and its commit leaves it open on the server, with no
-connection under it, for `transactionLifetimeLimitSeconds` (60 s by default), and every write on those
-documents conflicts with it. A write that keeps conflicting for a second ends such transactions: it
-looks for idle sessions in a transaction whose connection is gone (`$currentOp`, the `inprog` action above)
-and ends them (`killSessions`). That reaches this user's sessions; processes that run as different users
-need `killAnySession` for each other's, and without it, or without `inprog`, the server's limit stands: a
-write on those documents can fail with a write conflict after the store's 60 s budget.
-
-The look is not limited to this store's database: another application that shares the MongoDB user can
-have a transaction ended the same way once its connection is gone. Its commit is refused, nothing it
-wrote in the transaction lands, and it must run the transaction again. Give each application its own user
-to keep them apart.
 
 ### Required: short TCP keepalives on the server
 
@@ -1788,7 +1793,7 @@ const gnl = createGnl({ storage, agents });
   append and the thread's deletion conflict too (without it, each could keep what the other removed —
   measured). Keys are string `_id`s in byte order, no collation.
 - **One clock:** `now()` is the server's (`hello.localTime`).
-- **Open files: size the limit.** One database of this schema is 65 collections and 236 indexes, about 301 files (the
+- **Open files: size the limit.** One database of this schema is 69 collections and 248 indexes (the schema file creates 179; each collection also has its `_id` index), about 317 files (the
   storage engine keeps one file per collection and per index). A server that holds several databases — one per
   environment, one per tenant — needs the open-file limit to cover all of them: a container with the default soft
   limit of 1,024 that held three of them refused connections ("Too many open files") while loading, because a
@@ -1826,6 +1831,21 @@ handed out it looks for its own connection from a second connection, and refuses
 and it records each user that opens a liveness in `gnl_liveness_users`, refusing a user beside another
 when either of the two sees only its own. `liveness.visibility` and `durabilityReport()` say which it
 is (`'every user'` or `'this user'`).
+
+### A transaction a killed process left open
+
+A process killed between a transaction's writes and its commit leaves it open on the server, with no
+connection under it, for `transactionLifetimeLimitSeconds` (60 s by default), and every write on those
+documents conflicts with it. A write that keeps conflicting for a second ends such transactions: it
+looks for idle sessions in a transaction whose connection is gone (`$currentOp`, the `inprog` action above)
+and ends them (`killSessions`). That reaches this user's sessions; processes that run as different users
+need `killAnySession` for each other's, and without it, or without `inprog`, the server's limit stands: a
+write on those documents can fail with a write conflict after the store's 60 s budget.
+
+The look is not limited to this store's database: another application that shares the MongoDB user can
+have a transaction ended the same way once its connection is gone. Its commit is refused, nothing it
+wrote in the transaction lands, and it must run the transaction again. Give each application its own user
+to keep them apart.
 
 ### Required: short TCP keepalives on the server
 

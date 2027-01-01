@@ -45,8 +45,8 @@ Measured, so the two are not confused:
 | what the caller does | answer |
 | --- | --- |
 | declares a subject that disagrees with the run | **403** at the edge; the engine never runs |
-| declares nothing | edge silent (nothing to compare) → **409 `run_actor_mismatch`** from the engine |
-| declares the OWNER's name, while authenticated as someone else | edge satisfied → **409** from the engine |
+| declares nothing | edge silent (nothing to compare) → the engine refuses (`run_actor_mismatch`, 409 in code); the door answers **404 `run_not_found`** |
+| declares the OWNER's name, while authenticated as someone else | edge satisfied → the engine refuses; the door answers **404 `run_not_found`** |
 
 The third row is the reason both gates exist. The edge compares what the request SAYS, and a request
 can say anything; the engine compares the stamp against the identity the server sealed, which the

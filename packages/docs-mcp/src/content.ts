@@ -47,9 +47,9 @@ export interface DocFeature {
 }
 
 /** GNL overview summary — short summary mirroring gnl.dev/llms.txt (source for the gnl_docs_overview tool). */
-export const OVERVIEW_SUMMARY = `A thin correctness layer on top of the Vercel AI SDK: journal-based durability, exactly-once tool calls, deterministic replay/time-travel. Runtime footprint ~57 KiB gzip for the core (~125 KiB with the AI SDK bundled), BYO-DB (SQLite/Postgres/your own storage), no telemetry/phone-home — your journal always stays on your own infrastructure.`;
+export const OVERVIEW_SUMMARY = `A thin correctness layer on top of the Vercel AI SDK: journal-based durability, exactly-once tool calls, deterministic replay/time-travel. Runtime footprint ~503 KiB gzip for the core (~586 KiB with the AI SDK bundled; measured with esbuild, minified, esm/browser: a tree-shaken bundle of runDurable, streamDurable, createGnl, withOrg, InMemoryJournal and withModelFallback), BYO-DB (SQLite/Postgres/MySQL/MongoDB/your own storage), no telemetry/phone-home — your journal always stays on your own infrastructure.`;
 
-export const OVERVIEW_DETAIL = `GNL keeps the same agent loop via \`runDurable\`, a drop-in replacement for \`generateText\`/\`streamText\`; it additionally takes a \`journal\` + \`runId\`. Even if the process crashes, calling it again with the same \`runId\` resumes deterministically from where it left off, and completed tool calls never run again. Three tiers: Core (free, @gnldev/durable/@gnldev/server/@gnldev/auth/@gnldev/evals), Studio (@gnldev/studio — inspection/management, free), Enterprise (@gnldev/auth-ee — signed license, RBAC/SSO/multi-organization/budget).`;
+export const OVERVIEW_DETAIL = `GNL keeps the same agent loop via \`runDurable\` (for \`generateText\`) and \`streamDurable\` (for \`streamText\`); they additionally take a \`journal\` + \`runId\`. Even if the process crashes, calling it again with the same \`runId\` resumes deterministically from where it left off, and completed tool calls never run again. Three tiers: Core (free, for example @gnldev/durable, @gnldev/server, @gnldev/auth, @gnldev/evals, @gnldev/workflow, @gnldev/rag, @gnldev/processors, @gnldev/otel), Studio (@gnldev/studio — inspection/management, free), Enterprise (@gnldev/auth-ee — signed license: RBAC, SSO, user store, audit log, and the strict multi-organization model; organization isolation itself and budgets are in the free core).`;
 
 /** Full list of the 34 features — mirrors gnl.dev/llms-full.txt. Order = the order field.
  *  The count is asserted against this array in test/content-counts.test.ts: it said 25 against 26
@@ -66,7 +66,7 @@ export const FEATURES: DocFeature[] = [
     install: `import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { createGnl, toJournal } from '@gnldev/durable';
 import type { CreateGnlConfig } from '@gnldev/durable';`,
-    apis: [`createGnl(config) — returns { run, stream, listWorkflows, runWorkflow }`, `CreateGnlConfig — storage/journal, agents, tools, workflows`, `AgentConfig — model, tools, system, guard, maxSteps, agents (sub-agent)`, `RunOptions — runId, prompt|messages, threadId, resourceId, approvals`],
+    apis: [`createGnl(config) — returns { agent, run, stream, follow, cancel, listWorkflows, runWorkflow, runNetwork, listNetworks, memory, suggestions }`, `CreateGnlConfig — storage/journal, agents, tools, workflows`, `AgentConfig — model, tools, system, guard, maxSteps, agents (sub-agent)`, `RunOptions — runId, prompt|messages, threadId, resourceId, approvals`],
     example: `const storage = new SqliteStorage(process.env.DB_PATH ?? 'app.db');
 const config: CreateGnlConfig = {
   storage,
@@ -79,13 +79,15 @@ await gnl.run('starwars', { runId: 'demo-1', prompt: 'Who is Luke Skywalker?' })
     slug: `storage-adapters`,
     order: 2,
     title: `Storage adapters`,
-    oneLiner: `Pluggable storage: SqliteStorage, PostgresStorage, InMemoryStorage.`,
+    oneLiner: `Pluggable storage: SqliteStorage, PostgresStorage, MysqlStorage, MongoStorage, InMemoryStorage.`,
     tier: `core`,
     package: `@gnldev/durable`,
     install: `import { SqliteStorage } from '@gnldev/durable/sqlite';
 import { PostgresStorage } from '@gnldev/durable/postgres';
+import { MysqlStorage } from '@gnldev/durable/mysql';
+import { MongoStorage } from '@gnldev/durable/mongo';
 import { InMemoryStorage, toJournal } from '@gnldev/durable';`,
-    apis: [`SqliteStorage — node:sqlite-based dev/single-file storage`, `PostgresStorage — pg-based production storage (connectionString or pool)`, `InMemoryStorage — test storage without persistence`, `toJournal(storage.runs) — bridges RunJournal to Journal & JournalReader`],
+    apis: [`SqliteStorage(path?) — node:sqlite-based dev/single-file storage`, `PostgresStorage — pg-based production storage (connectionString or pool)`, `MysqlStorage / MongoStorage — MySQL-MariaDB (mysql2) and MongoDB (mongodb, a replica set) production storage; each driver is an optional peer you install`, `InMemoryStorage — test storage without persistence`, `toJournal(storage.runs) — bridges RunJournal to Journal & JournalReader`],
     example: `const storage = new PostgresStorage({ connectionString: process.env.DATABASE_URL });`,
   },
   {
@@ -150,7 +152,7 @@ await runDurable({
     package: `@gnldev/durable`,
     install: `import { runDurable, resumeRun } from '@gnldev/durable';
 import type { Guard, GuardCall, GuardDecision, Interrupt } from '@gnldev/durable';`,
-    apis: [`Guard — (call: GuardCall) => GuardDecision, runs before every tool call`, `GuardDecision — 'allow' | 'deny' | 'require-approval'`, `Interrupt — record of a suspended tool call`, `resumeRun — resumes a suspended run with approvals`],
+    apis: [`Guard — (call: GuardCall) => GuardDecision, runs before every tool call`, `GuardDecision — { action: 'allow' | 'deny' | 'confirm' | 'approve' | 'require-approval', reason? } ('require-approval' is the older name of 'approve'; 'confirm' puts the question as consent the requester answers)`, `Interrupt — record of a suspended tool call`, `resumeRun — resumes a suspended run with approvals`],
     example: `const guard: Guard = ({ toolName, args }) =>
   toolName === 'chargeCard' && (args as any).amount > 1000
     ? { action: 'require-approval' }
@@ -168,7 +170,7 @@ await runDurable({ runId: 'o1', journal, model, tools, guard, prompt: 'Charge 50
     package: `@gnldev/durable`,
     install: `import { workflow, step } from '@gnldev/workflow';
 import { createGnl } from '@gnldev/durable';`,
-    apis: [`workflow() / step(id, run) — defines a workflow with sequential steps`, `createGnl(config).runWorkflow(name, input, { runId }) — runs it durably`, `WorkflowLike — structural interface with build()/run()/optional runResumable()`, `listWorkflows() — introspects the registered workflow's step list`, `step(id, run, { sideEffect: true, recover }) — a step that charges or sends: when it threw or was cut off, recover() is asked, else the run is suspended (reason.kind 'outcome') until resolveWorkflowStep(journal, { runId, stepKey }, { kind: 'landed', output } | { kind: 'never-fired' })`, `parallel — one verdict when the last step has stopped: failed when one failed (failedSteps lists all), else suspended on every wait`, `a second call on a run another call executes is refused with RunBusyError (run_busy); an answer it brought is kept`, `cancelWorkflowRun(journal, runId) — cancels it for good; a failed run that left something open too, its error kept`, `stepsInDoubt(journal, { runId? }) / resolveStepInDoubt(journal, step, verdict) — side-effect steps whose effect nobody knows, listed whatever the run reads; { kind: 'landed', output } or { kind: 'never-fired' } (gnl pending and Studio ask the same)`],
+    apis: [`workflow() / step(id, run) — defines a workflow with sequential steps`, `createGnl(config).runWorkflow(name, input, { runId }) — runs it durably`, `WorkflowLike — structural interface with build()/run()/optional runResumable()`, `listWorkflows() — introspects the registered workflow's step list`, `step(id, run, { sideEffect: true, recover }) — a step that charges or sends: when it threw or was cut off, recover() is asked, else the run is suspended (reason.kind 'outcome') until resolveWorkflowStep(journal, { runId, stepKey }, { kind: 'landed', output } | { kind: 'never-fired' })`, `workflow().parallel(steps) — one verdict when the last step has stopped: failed when one failed (failedSteps lists all), else suspended on every wait`, `a second call on a run another call executes is refused with RunBusyError (run_busy); an answer it brought is kept`, `cancelWorkflowRun(journal, runId) — cancels it for good; a failed run that left something open too, its error kept`, `stepsInDoubt(journal, { runId? }) / resolveStepInDoubt(journal, step, verdict) — side-effect steps whose effect nobody knows, listed whatever the run reads; { kind: 'landed', output } or { kind: 'never-fired' } (gnl pending and Studio ask the same)`],
     example: `const myWorkflow = workflow<{ email: string }>()
   .then(step('onboard:create-account', async (input) => ({ ...input, accountId: 'acc_1' })))
   // sends something: marked, so it never runs twice unasked (an unmarked step may, after a crash or a new start)
@@ -212,9 +214,9 @@ await runDurable({ runId, journal, model, tools, prompt });`,
     tier: `core`,
     package: `@gnldev/durable`,
     install: `import { getRunCost, toTraceSpans } from '@gnldev/durable';`,
-    apis: [`getRunCost(reader, runId, { pricing? }) — computes per-run token/USD cost; without \`pricing\` the reader must be one the store made (the store, a handle, toJournal(store), or a view of them)`, `toTraceSpans(reader, runId) — generates an OTel gen_ai-compatible span list`, `effectivePricingTable(journal) — the store's pricing document (if present) > DEFAULT_PRICING`, `DEFAULT_PRICING — approximate model pricing table ($/1M tokens)`, `effectivePricingTable(journal) — the table a ceiling reads: the store's pricing document LAYERED over DEFAULT_PRICING`, `gnl pricing list|set|rm|test — edit that document from the CLI; \`test\` shows which entry a model id resolves to, because priceFor matches by longest prefix`, `Studio → Pricing — the same table in the UI, with a cost preview`],
+    apis: [`getRunCost(reader, runId, { pricing? }) — computes per-run token/USD cost; without \`pricing\` the reader must be one the store made (the store, a handle, toJournal(store), or a view of them)`, `toTraceSpans(reader, runId) — generates an OTel gen_ai-compatible span list`, `DEFAULT_PRICING — approximate model pricing table ($/1M tokens)`, `effectivePricingTable(journal) — the table a ceiling reads: the store's pricing document LAYERED over DEFAULT_PRICING`, `gnl pricing list|set|rm|test — edit that document from the CLI; \`test\` shows which entry a model id resolves to, because priceFor matches by longest prefix`, `Studio → Pricing — the same table in the UI, with a cost preview`],
     example: `const cost = await getRunCost(reader, runId);
-// { runId, inputTokens, outputTokens, totalTokens, costUsd, byModel }`,
+// { runId, inputTokens, outputTokens, cachedTokens, cacheWriteTokens, totalTokens, modelCalls, toolCalls, costUsd, byModel }`,
   },
   {
     slug: `open-core-auth`,
@@ -226,7 +228,7 @@ await runDurable({ runId, journal, model, tools, prompt });`,
     install: `import { roleAuth, type Cred } from '@gnldev/auth';
 import { createRestApi } from '@gnldev/server';
 import { createStudioApp } from '@gnldev/studio';`,
-    apis: [`roleAuth({ admin?, viewer? }) — AuthProvider | undefined (undefined when no credential is given: a door built with it then refuses to start unless allowOpenAccess: true)`, `AuthProvider — authenticate(c), authorize(principal, c, ctx)`, `Principal — { id?, roles, orgId?, permissions? }`, `makeGate — converts an AuthProvider into a Hono gate`, `Closed by default — the REST API, Studio, chat, AG-UI and A2A refuse to be built with no provider (auth / identify) in every environment, NODE_ENV or not; allowOpenAccess: true is the one named choice to serve callers with no identity, and it warns at startup. With a provider, a request that carries no identity is answered 401 unless allowOpenAccess: true is also set (an MCP server hides its tools from such a caller instead; over stdio or in process it needs no identity, and serveMcp over any other transport refuses without identify or allowOpenAccess: true)`, `Host rule — with allowOpenAccess: true and no provider (or only a { read, write } pair) the REST API and Studio answer only localhost, *.localhost, IP addresses and the names you list: allowedHosts: ['mybox.test', '.ngrok-free.app'] (a leading dot or '*.': every name under it; true: every name) or GNL_ALLOWED_HOSTS=mybox.test,.ngrok-free.app; anything else is 403 host_not_allowed (DNS rebinding). A provider that binds an identity (roleAuth) answers any name`, `Cross-site writes — with no identity, a state-changing request a page on another site sent is 403 cross_site_refused; a standalone chat / AG-UI / A2A / MCP door opened with allowOpenAccess: true applies both checks to a visitor it serves with no identity (allowedHosts on createChatRoute / createAguiRoute / createMcpServer)`],
+    apis: [`roleAuth({ superAdmin?, admin?, client?, viewer?, endUsers? }) — AuthProvider | undefined (undefined when no credential is given: a door built with it then refuses to start unless allowOpenAccess: true)`, `AuthProvider — authenticate(req), authorize(principal, req, ctx)`, `Principal — { kind: 'operator' | 'application' | 'subject', id?, credentialId?, roles, orgId?, permissions?, email? }`, `makeGate — converts an AuthProvider into a Hono gate`, `Closed by default — the REST API, Studio, chat, AG-UI and A2A refuse to be built with no provider (auth / identify) in every environment, NODE_ENV or not; allowOpenAccess: true is the one named choice to serve callers with no identity, and it warns at startup. With a provider, a request that carries no identity is answered 401 unless allowOpenAccess: true is also set (an MCP server hides its tools from such a caller instead; over stdio or in process it needs no identity, and serveMcp over any other transport refuses without identify or allowOpenAccess: true)`, `Host rule — with allowOpenAccess: true and no provider (or only a { read, write } pair) the REST API and Studio answer only localhost, *.localhost, IP addresses and the names you list: allowedHosts: ['mybox.test', '.ngrok-free.app'] (a leading dot or '*.': every name under it; true: every name) or GNL_ALLOWED_HOSTS=mybox.test,.ngrok-free.app; anything else is 403 host_not_allowed (DNS rebinding). A provider that binds an identity (roleAuth) answers any name`, `Cross-site writes — with no identity, a state-changing request a page on another site sent is 403 cross_site_refused; a standalone chat / AG-UI / A2A / MCP door opened with allowOpenAccess: true applies both checks to a visitor it serves with no identity (allowedHosts on createChatRoute / createAguiRoute / createMcpServer)`],
     example: `// Refuse to start without a real token — in every environment — rather than fall back to one that is public knowledge.
 const required = (name: string) => {
   const v = process.env[name];
@@ -278,7 +280,7 @@ const r2 = await resumeRun('fork1', { journal, model: forkModel(), tools: tools(
     tier: `core`,
     package: `@gnldev/durable`,
     install: `import { policyGuard } from '@gnldev/durable';`,
-    apis: [`policyGuard(journal, { key?, fallback }) — builds a Guard from the __policy__ document`, `evaluatePolicy(doc, toolName, fallback) — pure evaluation function`, `POLICY_KEY — record key ('__policy__')`, `PolicyRule — { tool, action: 'allow'|'deny'|'require-approval', reason? }`],
+    apis: [`policyGuard(journal, { key?, fallback }) — builds a Guard from the __policy__ document`, `evaluatePolicy(doc, toolName, fallback) — pure evaluation function`, `POLICY_KEY — record key ('__policy__')`, `PolicyRule — { tool (exact name, or '*' for all), action: 'allow'|'deny'|'confirm'|'approve'|'require-approval', reason? }`],
     example: `const guard = policyGuard(journal, { fallback: 'allow' });
 await runDurable({ runId, journal, model, tools, guard, prompt });
 
@@ -310,7 +312,7 @@ await runDurable({ runId, journal, model, tools, guard, prompt });
     install: `import { createStudioApp } from '@gnldev/studio';
 import type { StudioDatasets, EvalDatasetResultLike } from '@gnldev/studio';
 import { evalDataset } from '@gnldev/evals';`,
-    apis: [`StudioAppOptions.evalGate — { datasetId, minAvg? } (if given, gates promote)`, `StudioDatasets — { list(), run(id) } contract supplied by the host`, `POST /managed-agents/:name/promote — 412 without passing the suite if evalGate is enabled`],
+    apis: [`StudioAppOptions.evalGate — { datasetId, minAvg? (default 0.5) } (if given, gates promote: every aggregate score must clear minAvg and every case must finish)`, `StudioDatasets — { list(), run(id) } contract supplied by the host`, `POST /managed-agents/:name/promote — 412 without passing the suite if evalGate is enabled`],
     example: `app.mount('/studio', createStudioApp({
   reader: toJournal(storage.runs),
   gnl: createStudioRunner(gnl, config, { toJsonSchema: aiToolSchema }),
@@ -323,11 +325,11 @@ import { evalDataset } from '@gnldev/evals';`,
     slug: `agent-versioning`,
     order: 16,
     title: `Agent versioning`,
-    oneLiner: `Keep agent versions in the journal, activate via promote.`,
+    oneLiner: `Keep versions of a code-defined agent's model/system in the journal, activate via promote.`,
     tier: `studio`,
     package: `@gnldev/studio`,
     install: `import { createStudioApp } from '@gnldev/studio';`,
-    apis: [`POST /managed-agents — { name, model, system?, maxSteps?, note? } adds a new version`, `POST /managed-agents/:name/promote — { version } changes the active version`, `GET /managed-agents — version history + active version number`],
+    apis: [`POST /managed-agents — { name, model, system?, maxSteps?, note? } adds a new version of an agent defined in code (createGnl); the first version is active at once unless evalGate is set, later ones stay drafts`, `POST /managed-agents/:name/promote — { version } changes the active version`, `GET /managed-agents — version history + active version number`],
     example: `// doccheck: skip — HTTP request/response bodies, not TypeScript
 // POST /studio/api/managed-agents
 { "name": "support-bot", "model": "gpt-4o-mini", "system": "Give short and polite answers.", "maxSteps": 4 }
@@ -398,13 +400,13 @@ import { evalDataset } from '@gnldev/evals';`,
     order: 20,
     title: `Multi-organization (organization isolation)`,
     oneLiner: `Each request scoped to an isolated organization journal; tied to identity, 403 on mismatch.`,
-    tier: `ee`,
+    tier: `core`,
     package: `@gnldev/server`,
     // No auth-ee in the npm-install line: EE_NOTE right below it says the package is NOT on the
     // public registry, and an install command contradicting the note is worse than either alone —
     // the reader runs the command, gets E404, and now distrusts the note too.
-    install: `npm install @gnldev/server @gnldev/durable  # @gnldev/auth-ee arrives separately, under license`,
-    apis: [`withOrg(journal, orgId) — scopes the journal with an 'org:<orgId>:' prefix`, `RestApiOptions.org — opt-in multi-organization (createRestApi option name; concept: organization scope)`, `OrgOptions — { resolve?, required? } (defaults to the x-gnl-org header)`],
+    install: `npm install @gnldev/server @gnldev/durable  # the strict platform-admin model needs @gnldev/auth-ee, which arrives separately, under license`,
+    apis: [`withOrg(journal, orgId) — scopes the journal with an 'org:<orgId>:' prefix`, `RestApiOptions.org — opt-in multi-organization (createRestApi option name; concept: organization scope)`, `OrgOptions — { resolve?, required? } (defaults to the x-gnl-org header)`, `Organization isolation is in the free core. With a licensed @gnldev/auth-ee provider (capability multiOrganization) the strict model is on: an identity with no organization is no longer a super-admin unless it carries the explicit platform-admin grant`],
     example: `app.mount('/api', createRestApi(config, {
   title: 'SWAPI Pro',
   auth,
@@ -417,12 +419,12 @@ import { evalDataset } from '@gnldev/evals';`,
     order: 21,
     title: `Budget & quota (402)`,
     oneLiner: `Organization token/cost limit; new runs get 402 when exceeded.`,
-    tier: `ee`,
+    tier: `core`,
     package: `@gnldev/server`,
     install: `import { createGnl } from '@gnldev/durable';
 import { createRestApi } from '@gnldev/server';
 import { checkBudget, assertBudget, getOrgUsage, BudgetExceededError } from '@gnldev/durable';`,
-    apis: [`RestApiOptions.budgets — { default?, perOrg? } (the store's budget settings, set from Studio, override this)`, `checkBudget / assertBudget — checks / throws on limit overage`, `getOrgUsage — returns the organization's total runs/tokens/costUsd (O(1))`],
+    apis: [`RestApiOptions.budgets — { default?, perOrg? } (the store's budget settings, set from Studio, override this)`, `checkBudget / assertBudget — checks / throws on limit overage`, `getOrgUsage — returns the organization's total runs/tokens/costUsd (read from the counters the store keeps; a scan of the run list only when there are none)`],
     example: `app.mount('/api', createRestApi(config, {
   auth,
   org: {},
@@ -522,7 +524,7 @@ console.log(report.condemned, report.entries.map((e) => e.status));`,
     package: `@gnldev/durable`,
     install: `import { createGnl, DuplicateSideEffectError, type RunLimits } from '@gnldev/durable';`,
     apis: [
-      `RunLimits.sideEffectDuplicates — 'off'|'warn'|'reflect'|'block'|'suspend' (default 'warn'); catches an identical side-effect repeat in the same run`,
+      `RunLimits.sideEffectDuplicates — 'off'|'warn'|'reflect'|'block'|'suspend' (default 'suspend': the repeat becomes an approval question), or { action (also 'skip'), scope: 'run'|'thread', ttlMs?, semantic? }, or { byClass, default? }; catches an identical side-effect repeat in the same run (scope 'thread': across runs of a thread)`,
       `DuplicateSideEffectError — thrown under 'block' (and after an ignored 'reflect' nudge); detail { toolName, argsHash, firstToolCallId, toolCallId }`,
       `AnyTool.idempotent / sideEffect — a tool is side-effectful by default; mark idempotent: true to exempt it from the guard`,
     ],
@@ -540,7 +542,7 @@ await gnl.run('billing', { runId: 'r7', prompt: 'charge the order', limits });`,
     package: `@gnldev/durable`,
     install: `import { createGnl, TaintedSideEffectError, readRunTaint, type RunLimits } from '@gnldev/durable';`,
     apis: [
-      `RunLimits.taintedSideEffects — 'off'|'warn'|'reflect'|'block'|'suspend' (default 'warn'); fires on a side effect after untrusted content entered the run`,
+      `RunLimits.taintedSideEffects — 'off'|'warn'|'reflect'|'block'|'suspend'|'approve'|'confirm' (default 'suspend': a person decides); fires on a side effect after untrusted content entered the run. Only 'block' and 'suspend' stop it: 'warn' and 'reflect' let it execute`,
       `AnyTool.untrusted — marks a tool whose OUTPUT is attacker-authorable (a web fetch, a document); its success taints the run (monotonic, journaled)`,
       `markRunTainted / readRunTaint — set/read run taint; RunTaint { at, toolCallId, toolName, source, reason? }`,
       `TaintedSideEffectError — thrown under 'block'; detail { toolName, toolCallId, taintSource }`,
@@ -641,14 +643,14 @@ const gnl = createGnl({ storage, agents: { asst: { model, tools: { search: creat
     slug: `observability-integrations`,
     order: 33,
     title: `Observability integrations (OTLP presets)`,
-    oneLiner: `Langfuse/LangSmith/Braintrust/Honeycomb/Datadog/Collector via one-line OTLP, plus a live mode.`,
+    oneLiner: `Langfuse/Braintrust/Honeycomb/Datadog/any API-key or collector OTLP endpoint via one-line presets, plus a live mode.`,
     tier: `core`,
     package: `@gnldev/otel`,
     install: `import { otlpPresets, exportRunToOtlp } from '@gnldev/otel';
 import { liveObservability } from '@gnldev/otel/live';
 import { toJournal } from '@gnldev/durable';`,
     apis: [
-      `otlpPresets — { langfuse, langsmith, braintrust, honeycomb, datadogAgent, collector }, pure config builders`,
+      `otlpPresets — { langfuse, apiKeyOtlp, braintrust, honeycomb, datadogAgent, collector }, pure config builders (apiKeyOtlp takes any OTLP/HTTP endpoint that authenticates with an x-api-key style header)`,
       `exportRunToOtlp(reader, runId, opts) — POSTs a journaled run to an OTLP/HTTP endpoint; { traceId, spans, ok, status }`,
       `exportRun(reader, runId, opts?) — to an OTEL SpanExporter; ids are deterministic, so exporting twice is idempotent`,
       `liveObservability(opts) — live spans and cost; instrument()/cost()/flush(); composes under durable and never touches the journal`,

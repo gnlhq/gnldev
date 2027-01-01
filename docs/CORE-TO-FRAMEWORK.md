@@ -94,6 +94,9 @@ const api = createRestApi(config, {
 serve({ fetch: api.fetch, port: 3000 }); // POST /agents/support/run, /agents/support/stream, /openapi.json
 ```
 
+A `client` token is your own server acting for end users, so each request names the user (`resourceId`) and
+the run's work (`workKey` or `runId`); without them the API answers 400. Staff use an `admin` token.
+
 On Express, Fastify, Koa or Next.js: [binding it to a Node server](../packages/server/README.md#binding-it-to-a-node-server).
 
 ## 4. Studio — watch, approve, go back in time
@@ -124,3 +127,5 @@ core's: replayed after a crash, never fired twice.
 | A typed client and React hooks | [`@gnldev/client`](../packages/client/README.md) |
 
 Starting from nothing instead: `npm create gnl@latest my-agent` scaffolds steps 2 to 4 in one go.
+
+Which piece for which need, the project layout and the order an app starts and stops in: [Build an app with GNL](./BUILD-AN-APP.md). Every export: [API reference](./api/README.md).

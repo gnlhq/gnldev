@@ -1369,7 +1369,7 @@ export interface PostgresLivenessOptions {
    * How long another process waits, after this database's lock of a holder is gone, before it reads that
    * holder as dead — and how long a live process has to take its lock back after its session ends (a
    * terminated backend, a restart, a failover). Default 5 s. A killed process is
-   * taken over this much later. 0: gone is dead at once — a cut session's call then runs a second time.
+   * taken over this much later. At least four times `heartbeatMs`; less is refused.
    */
   reconnectGraceMs?: number;
 }

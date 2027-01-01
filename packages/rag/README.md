@@ -2,9 +2,27 @@
 
 > Part of [GNL](https://github.com/gnlhq/gnldev), a full agent framework for TypeScript — works with the rest of it, or on its own.
 
-**Vector store + RAG tool** for AI SDK agents. Used as a tool inside `runDurable`, it's automatically
-**replayable** (thanks to durableTool the retrieval is journaled: on resume it comes back from the record
-instead of running again).
+**Vector store + RAG tool** for AI SDK agents: a knowledge base the agent searches by meaning. Used as a tool
+inside `runDurable`, it's automatically **replayable** (thanks to durableTool the retrieval is journaled: on
+resume it comes back from the record instead of running again).
+
+## When to use it
+
+Use it when the agent must answer from documents that are not in its prompt: manuals, policies, product
+data, support articles, a customer's own files. You index the documents once (`ingestDocuments`) and give the
+agent `createRagTool`; the model decides when to search. It goes in two places: an indexing script or
+start-up step, and the `tools` of an agent.
+
+## When you do not need it
+
+- The documents are small enough to put in the system prompt. Do that.
+- You need the agent to remember **the conversation** or a fact about a person: that is `@gnldev/memory`
+  (threads, working memory, recall of older messages, summaries). The difference: a knowledge base is written
+  by you and read when the model calls the tool; memory is written by the conversation itself and loaded by
+  the run before the model is called. Use both when you need both.
+- You need exact lookup (an order number, a SKU). Use a tool over your database. Retrieval by meaning can
+  return near matches, and ranks, it does not look up.
+- You want to reuse the answer of an identical call across runs: that is `@gnldev/cache`.
 
 > Install: `pnpm add @gnldev/rag` — or use it from a [repo clone](https://github.com/gnlhq/gnldev): `pnpm install && pnpm -r build`.
 
@@ -27,6 +45,17 @@ await runDurable({ runId: 'r1', journal, model, tools: { searchPolicy }, prompt:
 ```
 
 ## API
+
+Indexing and searching in short:
+
+1. `ingestDocuments(store, embed, docs)` splits each document into chunks, embeds them and writes them.
+2. `createRagTool({ store, embed })` gives the agent a `search(query)` tool that embeds the query, asks the
+   store for the nearest chunks and returns them.
+3. Your `embed` is `(text) => Promise<number[]>` (`Embed`), the AI SDK's `embed` wrapped. Use the same model
+   for indexing and searching.
+
+Details, by function:
+
 - `InMemoryVectorStore` · `indexDocuments(store, embed, docs, { concurrency? })` · `VectorStore` interface
   (plug in your own backend)
 - Embedding runs at most `concurrency` `embed` calls at once (default 8, `Infinity` for no bound), in
@@ -54,12 +83,103 @@ await runDurable({ runId: 'r1', journal, model, tools: { searchPolicy }, prompt:
   chunk id. No chunk is longer than `size`, overlap included: each chunk repeats as much of the previous one as
   fits, up to `overlap`; a cut never splits a surrogate pair.
 - `createRagTool({ store, embed, topK?, namespace?, filter?, rerank?, rerankTopK?, description? })` → AI SDK
-  tool. Each hit is `{ id, documentId, text, score, metadata? }`: `id` is the stored record (a chunk id
-  for a chunked document), `documentId` the document it belongs to — what the model cites.
+  tool named by the key you give it in `tools`, with the input `{ query: string }`. Each hit is
+  `{ id, documentId, text, score, metadata? }`: `id` is the stored record (a chunk id
+  for a chunked document), `documentId` the document it belongs to — what the model cites. `score` is
+  rounded to 4 decimals.
 - `llmReranker({ model })` → `Reranker`
 - `SemanticMemory` — vector-based recall (memory integration). Concurrent turns on one thread keep
-  every message: appends go through `appendToJournalLog` (@gnldev/durable), which is safe across
-  processes on any journal with `putIfMatch`/`putIfAbsent` (every first-party one).
+  every message: each append is one store transaction, so it is safe across processes.
+
+### `createRagTool` options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `store` | required | Any `VectorStore`. |
+| `embed` | required | Embeds the query. |
+| `topK` | `4` | How many chunks the store returns. |
+| `namespace` | none (the root's documents) | Search one namespace only. See [One tool per organization](#one-tool-per-organization). |
+| `filter` | none | Metadata narrowing, applied by the store before `topK`. |
+| `rerank` | none | A `Reranker`, e.g. `llmReranker({ model })`, that reorders the `topK` hits. |
+| `rerankTopK` | all | How many hits to keep after reranking. |
+| `description` | "Retrieves documents relevant to the query from the knowledge base" | What the model reads about the tool. Write what your documents are about. |
+
+`llmReranker` asks the model for the order of the hits as a list of indices. Hits the model does not name come
+last, in their old order. It costs one model call per search, and the call is journaled with the tool result.
+The tool is marked idempotent (a search has no side effect).
+
+### Chunking and ingest
+
+`chunkText(text, opts?)` returns `{ text, heading? }[]`. `chunkDocuments(docs, opts?)` returns the `VectorDoc`
+list. `ingestDocuments` takes the same options plus `concurrency`.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `strategy` | `'recursive'` | `'recursive'` splits on paragraphs, then lines, then sentences (`. `), then words; `'markdown'` splits by headings and keeps the heading trail in `metadata.heading`; `'character'` cuts windows of `size`. |
+| `size` | `1200` | The longest chunk, in characters, overlap included. |
+| `overlap` | `120`, or a quarter of `size` when that is smaller | The most a chunk repeats of the one before it. Must be smaller than `size`. |
+| `concurrency` | `8` | Most `embed` calls at once (`ingestDocuments`, `indexDocuments`). |
+
+`ingestDocuments` returns `{ indexed, removed }` (chunks written, chunks of the previous version removed).
+`deleteDocuments(store, ids, { namespace? })` returns the number of chunks removed.
+
+### Queries: hybrid and threshold
+
+`store.query(embedding, topK, opts?)` takes `QueryOptions`: `namespace`, `visibleTo`, `filter`, and rag's own
+`minScore` (drop matches scoring below it), `text` and `keywordWeight` (0 to 1, default 0): with both, the
+score is `(1 - w) * vector + w * keyword`, where the keyword score is the share of the query's words found
+in the chunk. `createRagTool` does not pass `minScore`, `text` or `keywordWeight`; call the store yourself
+if you want them. `tokenize` and `keywordScore` are the word split and the keyword score.
+
+### Stores
+
+| Store | Use it when | Notes |
+|---|---|---|
+| `InMemoryVectorStore` | Tests, demos, small corpora in one process. | Lost on restart. Exact cosine. |
+| `PostgresVectorStore` | You already run Postgres with the pgvector extension. | Options: `connectionString` or `pool`, `table` (default `gnl_vectors`, used as given in SQL: a name you choose, never user input), `dimension`, `index` (`'hnsw'` default, `'ivfflat'`, `'none'`). Creates the extension, table and index on first use. Needs the `pg` package. Also importable from `@gnldev/rag/postgres`. |
+| `QdrantVectorStore`, `ChromaVectorStore`, `WeaviateVectorStore`, `ElasticsearchVectorStore`, `OpenSearchVectorStore` | The vectors live on that server. | Options below. No extra package. |
+| `GraphRag` | A corpus where a relevant chunk often sits next to the chunk that matches the query. | In memory. Options: `threshold` (0.75), `hops` (1), `decay` (0.7), `seeds` (4). Builds a similarity graph on upsert (each new chunk is compared with all existing ones in its namespace), then adds neighbours of the best hits with a decayed score. |
+
+Options of the server stores (all also take `dimension` and `timeoutMs`, see below): Qdrant `url`, `apiKey`,
+`collection`; Chroma `url`, `apiKey`, `tenant` (`default_tenant`), `database` (`default_database`), `collection`;
+Weaviate `url`, `apiKey`, `collection` (`GnlVectors`); Elasticsearch `url`, `apiKey`, `index`; OpenSearch `url`,
+`auth: { username, password }`, `index`. The default collection or index name is `gnl_vectors`, except Weaviate.
+
+### `SemanticMemory`
+
+A conversation memory (not a knowledge base) that recalls older messages of a thread by meaning. It is the
+light option next to `@gnldev/memory`'s `AgentMemory`.
+
+```ts
+import { SemanticMemory } from '@gnldev/rag';
+import type { Journal } from '@gnldev/durable';
+import type { Embed } from '@gnldev/rag';
+
+declare const journal: Journal;
+declare const embed: Embed;
+
+const memory = new SemanticMemory({ journal, embed, recentN: 6, topK: 3 });
+// runDurable({ runId, journal, model, memory, threadId: 'th-1', prompt })
+```
+
+`recentN` (default 6) and `topK` (default 3). Use the same `journal` as the run. `getMessages(threadId, { query?,
+threshold?, messageRange?, filter? })` returns the last `recentN` messages plus up to `topK` older hits; with
+no older messages, no query or a zero query vector it returns the recent ones. It recalls inside one thread only.
+
+### Exports for store authors
+
+| Export | What it is |
+|---|---|
+| `VectorStore` | The interface a store implements: `upsert(items)`, `query(embedding, topK, opts?)`, optional `delete(where)`, and `rootOutsideOrganizations`. Same as `@gnldev/durable`'s port, with rag's `QueryOptions`. Run your store through `vectorStoreConformance` (`@gnldev/durable/testing`). |
+| `VectorDoc`, `VectorItem`, `VectorMatch` | A document (`id`, `text`, `metadata?`, `namespace?`, `owner?`, `shared?`), the same with its `embedding`, and a hit (`score`). |
+| `QueryOptions`, `DeleteWhere`, `EmbedOptions`, `Embed` | Query options, the delete condition, `{ concurrency? }`, and the embed function type. |
+| `Reranker` | `{ rerank(query, matches, topN?) => Promise<VectorMatch[]> }`: implement it for a reranker of your own. |
+| `PoolLike` | The part of `pg.Pool` the Postgres store uses: `query`, optional `end`, optional `connect` (with it, a batch is one transaction). Pass your own as `pool`. |
+| `DOC_TRAIL_KEY`, `CHUNK_TRAIL_KEY`, `documentIdPart(id)` | The reserved metadata keys `chunkDocuments` writes (`__gnlDoc`, `__gnlChunk`) and the escape of `%` and `#` in a document id inside a chunk id. Read them to find a chunk's document; do not write them yourself. |
+| `IngestOptions`, `IngestResult`, `ChunkOptions`, `Chunk` | Types of the functions above. |
+| `PostgresVectorStoreOptions`, `QdrantVectorStoreOptions`, `ChromaVectorStoreOptions`, `WeaviateVectorStoreOptions`, `ElasticsearchVectorStoreOptions`, `OpenSearchVectorStoreOptions`, `GraphRagOptions`, `SemanticMemoryOptions` | The constructor options of each class above. |
+
+Nothing exported here is plumbing only.
 
 ## General documents and each user's own
 

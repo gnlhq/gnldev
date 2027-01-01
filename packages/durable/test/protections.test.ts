@@ -49,6 +49,18 @@ describe('describeProtections — what the config actually turned on', () => {
     expect(row(rows, 'tombstonePolicy').value).toContain('reject');
   });
 
+  it("preset: 'critical' → the run-lock row is about workflow runs, and does not promise an agent run a 409", () => {
+    // The lock is taken for a workflow run. A second call of an agent run is not refused: one process executes it and
+    // the second follows it. A row that said "a duplicate of the same runId gets 409" promised the opposite.
+    const lock = row(describeProtections({ journal: journal(), preset: 'critical' }), 'actorLock');
+    expect(lock.value).toMatch(/workflow/i);
+    expect(lock.note).toMatch(/workflow run/i);
+    expect(lock.note).not.toMatch(/concurrent duplicate/i);
+    const afterAgent = lock.note.split(/agent run/i)[1] ?? '';
+    expect(afterAgent, 'the note names the agent run as needing no lock').not.toBe('');
+    expect(afterAgent, 'the note promises an agent run no 409').not.toContain('409');
+  });
+
   it('identity is UNKNOWN unless the caller says — durable cannot see the HTTP surface', () => {
     const rows = describeProtections({ journal: journal() });
     expect(row(rows, 'identity').mark).toBe('unknown');

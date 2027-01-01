@@ -9,17 +9,17 @@ starts with `org:`. Nothing was read, run or written.
 
 ## Why
 
-Organizations' threads live in the same store as the root's, under `org:<id>:<threadId>` — that
-prefix is how `withOrgStorage` keeps them apart. A thread id is chosen by the client, so a root-scope
-caller that could use `org:acme:t-1` would read acme's thread by name, and one that sent
-`org:acme:new` would create a conversation inside acme's partition. ADR-0001: in the root scope,
+Organizations' threads live in the same store as the root's, and every row carries its organization (`withOrgStorage`
+reads and writes only that organization's rows). Before 0.19 an organization's thread id was the prefixed
+`org:<id>:<threadId>`, and the `org:` space stays reserved: a root-scope caller may not name an id in it, so an id
+that looks like one of those physical ids is never read, and never created, by accident. ADR-0001: in the root scope,
 every organization's rows are hidden — including when the caller names one.
 
-Measured before this refusal: a root-scope end user who posted `threadId: 'org:acme:fresh'` got
+Measured before this refusal (0.18, key prefixes): a root-scope end user who posted `threadId: 'org:acme:fresh'` got
 acme's stored message in the prompt sent to the model.
 
-An organization's request is not affected: its thread ids are prefixed by its own view, so an acme
-user may call a thread `org:notes` and it is stored as `org:acme:org:notes`.
+An organization's request is not affected: its view names its own threads, so an acme user may call a thread
+`org:notes`.
 
 ## What to do
 

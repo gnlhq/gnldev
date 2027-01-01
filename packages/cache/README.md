@@ -10,6 +10,24 @@ journal. The key is run-independent (`<namespace>:<argsHash(key)>`) → a result
 `get` counts as a miss, a failed `set` is a no-op, and `getOrCompute` computes anyway. Pass
 `onError` if you want to see those. (`runs`/`memory` stay strict — this leniency is the cache's alone.)
 
+## When to use it
+
+Use it for an **expensive, repeatable computation** whose answer depends only on its input, and that several runs (or several users)
+may ask for: an embedding of the same text, a retrieval for the same query, a price calculation, a slow lookup that changes rarely.
+Put it where the computation happens (inside a tool, a step or a handler) and call `cache.getOrCompute(input, () => …)`.
+
+## When you do not need it
+
+| You need | Use instead |
+|---|---|
+| Not to repeat a step **inside one run** after a crash or a resume | nothing: the run's journal already replays finished steps and tool calls |
+| A side effect (a charge, an email) done once | `runDurable` / `durableTool` / a `sideEffect` workflow step, **never a cache**: a cache is best-effort and can lose a value |
+| A result that must never be stale or must be exact once | a database row of yours; a cached value can be missing, expired or (on a store error) recomputed |
+| A conversation's or a user's memory | [@gnldev/memory](../memory/README.md) |
+| Work that should happen in the background | [@gnldev/queue](../queue/README.md) |
+
+Do not cache something that depends on who asks unless the user is part of the key: the cache key is the input you give, nothing else.
+
 > Install: `pnpm add @gnldev/cache` — or use it from a [repo clone](https://github.com/gnlhq/gnldev): `pnpm install && pnpm -r build`.
 
 ```bash
@@ -28,19 +46,27 @@ const vec = await cache.getOrCompute({ text: 'hello' }, () => embed('hello'));
 ```
 
 ## API
+
+### What your app calls
+
 - `createCache(store: CacheStore | Storage, namespace = 'default', opts?: { onError?(op, err) }) → Cache`
-  — pass the storage (its `cache` port is used) or `storage.cache`. Anything that cannot hold a value is
+  — pass the storage (its `cache` port is used) or `storage.cache`. `namespace` separates caches that share a store (a key is `<namespace>:<hash of your key>`).
+  `onError(op, err)` is called with `'get'`, `'set'` or `'delete'` when the store fails (the error is then swallowed). Anything that cannot hold a value is
   refused here, not at the first call: a run journal (`storage.runs`) or an object without
   `get`/`set`/`delete` throws a `TypeError` naming what is missing, and a storage with no cache port
   throws `CapabilityError`. Best-effort covers a store that is *down*, not one that is *wrong*.
-- `cache.get(key)` · `cache.set(key, value, opts?)` · `cache.getOrCompute(key, compute, opts?)`
-  — the trailing `opts` is `{ ttlMs? }`, honoured by stores whose capability is `'ttl'`
-  (SQLite/Postgres; `InMemory` is `'full'`).
-- `cache.stats() → { hits, misses, hitRate, size }` — **in-process** counters, not persistent: they
+- `cache.get<T>(key) → T | undefined` — a miss is `undefined`. It counts a hit or a miss.
+- `cache.set(key, value, opts?)` — stores the value. A store error is swallowed (`onError`).
+- `cache.getOrCompute(key, compute, opts?) → value` — the value if cached, else runs `compute()` (sync or async), stores the result and returns it. If the store is down it still computes.
+  The trailing `opts` of `set` and `getOrCompute` is `{ ttlMs? }` (`CacheSetOptions`), honoured by stores whose capability is `'ttl'`
+  (SQLite, libSQL, Postgres, MySQL/MariaDB and MongoDB; `InMemory` is `'full'`).
+- `cache.stats() → { hits, misses, hitRate, size }` (`CacheStats`) — **in-process** counters, not persistent: they
   reset when the process does, and `size` is only the keys *this instance* has touched, because
   `CacheStore` offers no enumeration.
 - `cache.invalidate(key?) → number` — with a key, deletes that one; without, deletes every key this
-  instance knows about. For the same reason as `size`, that is **not** "clear the whole store".
+  instance knows about and returns how many it deleted. For the same reason as `size`, that is **not** "clear the whole store".
+- Types: `Cache`, `CacheOptions`, `CacheSetOptions`, `CacheStats`. There are no internal-only exports in this package, and nothing here is
+  for an adapter author: a store adapter implements `CacheStore` from `@gnldev/durable` (`get`, `set`, `delete`, and `deletePrefix?`).
 
 Studio's Cache view is a wrapper over these last two (`packages/studio/src/server.ts`, `StudioCache`).
 

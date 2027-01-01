@@ -10,6 +10,14 @@ pnpm start
 # Override with PORT=… — 3100 is the default in src/index.ts.
 ```
 
+| Environment variable | Effect |
+|---|---|
+| `PORT` | Port (default `3100`). |
+| `HOST` | Address to bind (default `127.0.0.1`; use `0.0.0.0` in a container). |
+| `STUDIO_ADMIN` | When set, Studio writes (fork, resume) need the header `x-studio-admin: <value>`; reading stays open. Unset: writes are open too, and the startup line says so. |
+
+The example keeps its data in `support.db`, a SQLite file in the folder you start it from. `test/app.test.ts` is its test (run from the repository root with `pnpm test`).
+
 ## Flow (try it)
 1. Open a ticket for **cust-1** in the UI.
 2. Type `I want a refund for ORD-1042` → the agent searches the policy (RAG) → calls the refund tool.

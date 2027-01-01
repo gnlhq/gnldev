@@ -7,7 +7,7 @@ operator's migration, not a request: no door answers it today, and 409 is what o
 
 ## What happened
 
-Adoption moves the root's data into an organization, under `org:<orgId>:…`. The organization already
+Adoption moves the root's data into an organization (its rows then belong to `<orgId>`). The organization already
 held entries under some of those ids — the same thread's owner record, the same run id, the same
 memory thread, a meta or work-store key, a work-log record id. Adoption refused **before anything
 moved**: the store is exactly as it was. `detail.keys` names the colliding organization ids (at most

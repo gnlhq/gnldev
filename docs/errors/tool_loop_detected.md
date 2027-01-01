@@ -5,7 +5,9 @@
 ## What happened
 
 The same tool was called with the same arguments enough times in a row that the framework stopped the
-run rather than let it continue. `detail` names the tool and how many repeats it took.
+run rather than let it continue. `detail` is `{ toolName, argsHash, repeats, maxRepeats }`: the tool, a hash of the arguments, how many successful calls
+in a row matched and the ceiling (`limits.loopDetection.maxRepeats`). Only successful calls count; the tool was not run
+a further time.
 
 This is not the general step ceiling — that is `run_limit_exceeded`. This is the narrower, more
 specific finding: the run was not making progress, it was repeating itself.
@@ -26,7 +28,8 @@ The usual causes, in the order they turn up:
   success envelope with no content — so the model tries again, identically.
 - The tool's description promises something it does not do, so the model keeps asking for the part
   it did not get.
-- The tool genuinely failed and reported it in a way that reads as retryable.
+- The tool failed and reported it as a normal return (a success-shaped value that carries an error), so the model
+  reads it as something to try again. A call that throws is not counted here.
 
 **`resumable: true`**: the run is intact. Whatever completed before the loop is journaled, and the
 same runId can be re-driven once the cause is fixed.

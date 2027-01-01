@@ -742,7 +742,7 @@ function restApiApp(config: CreateGnlConfig, opts: RestApiOptions = {}): Hono {
   // registered workflow and agent, so an end user holding their own credential can start the back-office one
   // too (a monthly billing run, an admin agent). 0.17.1 does not change that; it says so, once per built API,
   // and independently of the protections banner (a deployment that silences the banner is not unwarned).
-  // The way out today is `resourceAuth`; a per-definition `access` field is planned for 0.18.
+  // The way out is `resourceAuth`.
   if (authProvider?.capabilities?.().endUsers === true && (names.length > 0 || workflowNames.length > 0)) {
     const kinds = [workflowNames.length > 0 ? 'workflow' : '', names.length > 0 ? 'agent' : ''].filter(Boolean).join(' and ');
     console.warn(`@gnldev/server: end users hold their own credential here, and they can start EVERY registered ${kinds} (${[...workflowNames, ...names].join(', ')}) — including back-office ones; restrict it per ${kinds} with \`resourceAuth\`.`);

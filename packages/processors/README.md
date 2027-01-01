@@ -12,6 +12,9 @@ run again on resume).
 npm i @gnldev/processors   # peer: @gnldev/durable
 ```
 
+Where they go: the `processors` option of `runDurable`, `streamDurable` and `createGnl` (there: for every
+agent, and before the agent's own), and of one agent in `createGnl({ agents })`. The array runs in order.
+
 ```ts
 import { runDurable } from '@gnldev/durable';
 import { piiRedactor, moderationProcessor, toolFilter } from '@gnldev/processors';
@@ -27,7 +30,37 @@ await runDurable({
 ```
 
 ## API
-- `piiRedactor(opts?)` · `moderationProcessor(opts?)` · `toolFilter(opts?)` — `piiRedactor({ redactToolResults: true })`
+
+Every built-in below is a function that returns a `Processor`. An option name that is not in its table is
+refused with the name it is closest to.
+
+| Function | Hook it uses | What it does |
+|---|---|---|
+| `piiRedactor(opts?)` | input, output, tool result, tool error | Masks personal data. |
+| `moderationProcessor({ blocklist, on? })` | input, output | Stops the run on a blocked term. |
+| `promptInjectionDetector({ patterns? })` | input, tool result | Stops the run on an injection phrase in what the caller wrote; taints the run on one in a tool result. |
+| `untrustedToolContent()` | tool result | Wraps a tool's output in a marked block. |
+| `tokenLimiter({ maxInputTokens, ... })` | input | Cuts old turns to a token budget. |
+| `tokenLimit({ maxTokens })` | input | `tokenLimiter` with its defaults. |
+| `outputLimit({ maxChars })` | output | Cuts the answer to a length. |
+| `toolFilter({ allow?, deny? })` | tools | Shows the model some of the tools. |
+| `toolSearch({ embed, ... })` | tools | Shows the model the tools closest in meaning to the question. |
+
+### `piiRedactor(opts?)`
+
+| Option | Default | Meaning |
+|---|---|---|
+| `types` | all six: `email`, `phone`, `creditCard`, `ssn`, `ip`, `iban` | Which built-in types to mask. A name that is not one of them throws at construction. |
+| `mask` | `` `[REDACTED_<TYPE>]` `` | `(type) => string`, the replacement text. |
+| `on` | `'both'` | `'input'`, `'output'` or `'both'`. |
+| `redactToolResults` | `false` | `true`, or `{ skipTools: string[] }`. See below. |
+| `extraPatterns` | none | `PiiPattern[]`, see [Masking an identifier the built-ins cannot name](#masking-an-identifier-the-built-ins-cannot-name). |
+| `validate` | `true` | Run the checksums (Luhn, mod-97 and a pattern's `test`). |
+
+It masks `system`, `prompt` and the text of `messages` on input, and the answer `text` and `messages` on
+output. It also reports what it masked (`recordProcessorReport`, name `pii-redactor`).
+
+`piiRedactor({ redactToolResults: true })`
   also masks what a tool returned before it is journaled (off by default: tool output from an API,
   database or file is stored as-is unless you turn this on). A string is masked as text; an object or
   array is walked, so every string value and every key is masked while numbers stay numbers (the
@@ -40,28 +73,108 @@ await runDurable({
   tool that throws has its error masked too (the `processToolError` hook): the hook sees the text every
   consumer renders — `name: message` for an `Error`, JSON for a thrown object — and the journal, the
   thread, the model's next prompt and the stream all carry the masked text.
-- Tool-call arguments: `piiRedactor()` masks the `input` of every `tool-call` part in the messages it
+
+Tool-call arguments: `piiRedactor()` masks the `input` of every `tool-call` part in the messages it
   sees (thread memory, `response.messages`, and history passed in), walked like a tool result. The tool
   itself runs with the arguments the model wrote; the journal's model-step record keeps the raw step,
   as `result.steps` does.
-- `tokenLimit(...)` · `promptInjectionDetector(...)` · `outputLimit(...)`
+
+### `piiTextRedactor(opts?) → (text: string) => string`
+
+The same masking as `piiRedactor`, as a plain string function, for text that never passes
+  through a processor at all. A `Processor` only sees `processInput`/`processOutput`/`processToolResult`; a
+  run's failure message is written by `recordRunOutcome` in `@gnldev/durable` and no processor is consulted
+  about it, yet it can carry user data (providers echo the offending input back when refusing). Wire it
+  wherever that message is shipped onward — `@gnldev/otel`'s `redact` option is the case it was added for.
+  Takes `types`, `mask`, `extraPatterns` and `validate` (no `on`, no `redactToolResults`) and shares
+  `piiRedactor`'s defaults, on purpose: two copies of the defaults is how the redacted path and the
+  un-redacted one drift apart.
+
+### `moderationProcessor({ blocklist, on? })`
+
+`blocklist` is required: a list of terms. Matching is a case-insensitive substring search. `on` is `'input'`,
+`'output'` or `'both'` (default). On input it reads what the caller wrote (the prompt and the user messages);
+on output, the model's final text. A hit throws `ProcessorTripwire` (the run stops) and writes a
+`moderation` audit report.
+
+### `promptInjectionDetector({ patterns? })` and `untrustedToolContent()`
+
+`promptInjectionDetector` checks a list of regular expressions (default: a short English list plus one
+Turkish phrase; pass `patterns` to replace it). It stops the run when what the caller wrote (prompt, user
+messages) matches; a matching **tool result** taints the run instead (`markRunTainted`), so the side effect
+after it is stopped under `limits.taintedSideEffects` `'block'` or `'suspend'` (`'suspend'`, the default, asks a
+person; `'warn'` only records it). Mark a tool that reads the outside world `untrusted: true` for every result of it to
+taint — that, not the regex list, is the defense.
+
+`untrustedToolContent()` takes no options. It wraps every tool result in a `<untrusted-content-…>` block
+with a random id (so the content cannot close the block) and a line telling the model to ignore
+instructions inside it. A non-string result is turned into JSON first; one that cannot be serialized is left
+as it was. It marks content for the model; it does not stop anything.
+
+### `tokenLimiter(opts)`, `tokenLimit({ maxTokens })`, `outputLimit({ maxChars })`
+
+| `tokenLimiter` option | Default | Meaning |
+|---|---|---|
+| `maxInputTokens` | required | Budget for `input.system` plus all messages. |
+| `countTokens` | characters / 4, rounded up | `(text) => number`. Pass a real tokenizer for a tight budget. |
+| `strategy` | `'trim-oldest'` | `'trim-oldest'` drops old turns; `'error'` throws `ProcessorTripwire` instead of trimming. |
+| `keepSystem` | `true` | Never drop `role: 'system'` entries of `messages`. `input.system` is never trimmed either way. |
+
   - `tokenLimit({ maxTokens })` is `tokenLimiter({ maxInputTokens })`: one trim. It drops whole turns (a
     user message and everything up to the next one), oldest first, and never cuts the current turn — a
     model shown a tool result without its question, or a question without its result, answers from the
     part it has. When the current turn alone is over the limit, the run stops with a `ProcessorTripwire`.
-  - `promptInjectionDetector` stops the run when what the caller wrote (prompt, user messages) matches; a
-    matching **tool result** taints the run instead (`markRunTainted`), so the side effect after it is
-    refused under `limits.taintedSideEffects: 'block'`. Mark a tool that reads the outside world
-    `untrusted: true` for every result of it to taint — that, not the regex list, is the defense.
-- `piiTextRedactor(opts?) → (text: string) => string` — the same masking as `piiRedactor`, as a plain
-  string function, for text that never passes through a processor at all. A `Processor` only sees
-  `processInput`/`processOutput`/`processToolResult`; a run's failure message is written by
-  `recordRunOutcome` in `@gnldev/durable` and no processor is consulted about it, yet it can carry user
-  data (providers echo the offending input back when refusing). Wire it wherever that message is
-  shipped onward — `@gnldev/otel`'s `redact` option is the case it was added for. Takes `types`/`mask`
-  and shares `piiRedactor`'s defaults, on purpose: two copies of the defaults is how the redacted path
-  and the un-redacted one drift apart.
-- Lower-level: `redactString`, `redactMessages`, `PII_PATTERNS`, `PII_VALIDATORS`, `PiiPattern`, `luhn`, `ibanMod97`
+  - `outputLimit({ maxChars })` cuts the answer `text` to `maxChars` characters and adds `…`. It changes
+    `text` only, not `messages`.
+
+### `toolFilter({ allow?, deny? })` and `toolSearch(opts)`
+
+Both change the tool set the model **sees**. Neither blocks a tool that is called anyway: use `guard` for
+that. `toolFilter` with `allow` shows only those tools (and ignores `deny`); with only `deny` it hides
+those. The default design of GNL is that the model sees every tool and `guard` controls execution, so reach
+for `toolFilter` for role-based visibility.
+
+`toolSearch` is for a large tool set (dozens of tools), where showing all of them costs context and
+hurts tool choice. It embeds the last user message and each tool's `name: description`, and keeps the best
+matches.
+
+| `toolSearch` option | Default | Meaning |
+|---|---|---|
+| `embed` | required | `(text) => Promise<number[]>`, for example the AI SDK's `embed`. |
+| `topK` | `8` | How many tools to show, not counting `always`. Below 1 throws. |
+| `always` | none | Tool names that are always shown and not scored. |
+| `minScore` | none | Tools with cosine similarity below this are dropped even if they fit in `topK`. |
+
+The chosen names are journaled (`ctx.step`), so a resume does not call `embed` again. If there are no more
+than `topK` other tools, or no user text to search with, every tool is shown. It embeds one request per
+tool on each run, so use a cached or cheap embedder.
+
+### Writing your own
+
+A `Processor` is `{ name, processInput?, processTools?, processOutput?, processToolResult?, processToolError?,
+processInputStep?, processOutputStep?, resumeGate? }` (`name` must be unique and stable: it is part of a
+journal key). Throw `ProcessorTripwire(message, processor, detail?)` to stop the run on purpose. A decision that
+is not deterministic (a model-based moderation) goes through `ctx.step(name, fn)`, which journals it, so a
+resume makes the same decision. `ctx.step` and `recordProcessorReport` come from the context the processor
+is handed.
+
+`processInput` runs twice over a run's life: on the first attempt it transforms and its result is journaled;
+on a resume it is called again with `ctx.resume === true` as a gate, its return value is thrown away, and a
+throw still stops the run. So a transform is not applied twice, and a blocking processor still blocks a run
+that was suspended and then resumed. Set `resumeGate: false` only for a processor that cannot be called twice.
+
+| Export | What it is | Who needs it |
+|---|---|---|
+| `Processor`, `ProcessorToolResult` (types) | The interface and the context `processToolResult` gets (`toolName`, `toolCallId`, `input`, `output`). Re-exported from `@gnldev/durable`. | Authors of a processor. |
+| `ProcessorTripwire` (class) | Thrown to block. Has `processor` and `detail`. The doors answer it with `blocked_by_processor`. Re-exported from `@gnldev/durable`. | Authors of a processor. |
+| `redactString(text, types, mask, extra?, validate?)` | Masks one string. | Authors of a processor that masks. |
+| `redactMessages(messages, types, mask, extra?, validate?)` | Masks the text parts of a message list and returns a copy. It does not walk `tool-call` inputs or `tool-result` outputs. | The same. |
+| `PII_PATTERNS`, `PII_VALIDATORS` | The built-in regular expression per type, and the checksum some types carry. Read them; do not change them (a change affects every redactor in the process). | Authors who want the built-in shapes. |
+| `luhn(text)`, `ibanMod97(text)` | The card and IBAN checksums. | The same. |
+| `PiiType`, `PiiPattern` (types) | The built-in type names; `{ name, pattern, mask?, test? }` for `extraPatterns`. | Anyone using `extraPatterns`. |
+| `PiiRedactorOptions`, `ModerationOptions`, `ToolFilterOptions`, `TokenLimiterOptions`, `ToolSearchOptions` (types) | The option objects above. | Anyone wrapping the built-ins. |
+
+There is nothing in this package that is plumbing only: the other GNL packages use `piiTextRedactor` only.
 
 ### Checksums: why any sixteen digits is not a card
 
@@ -119,12 +232,11 @@ first occurrence.
 
 A name in `types` with no pattern behind it is **refused at construction** instead of masking nothing
 in silence; `piiTextRedactor` takes the same options.
-- Re-exported: the `Processor` type + `ProcessorTripwire` (importable from a single package)
 
 ## How it works
 The processor pipeline is passed to `runDurable`/`createGnl` config. Pure transforms (masking) are
 deterministic; non-deterministic ones are journaled via `ctx.step` → same result on replay. When a
-tripwire fires, the run stops safely.
+tripwire fires, the run stops.
 
 ### When a processor throws
 
@@ -162,8 +274,8 @@ waits for a person is not a finished output: no output processor has run on it y
 
 ## Limitations — an honest warning
 
-`moderationProcessor`, `promptInjectionDetector`, `piiRedactor`, and `untrustedToolContent` use **naive
-substring/regex matching**. This means they:
+`moderationProcessor`, `promptInjectionDetector` and `piiRedactor` use **naive substring/regex matching**,
+and `untrustedToolContent` only marks text. This means they:
 
 - **Are easily bypassed** — by adding whitespace/punctuation, typos, unicode homoglyphs, paraphrasing,
   encoding (base64, etc.), or another language.
