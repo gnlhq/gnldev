@@ -69,7 +69,7 @@ Three families matter when you decide what to do:
 | `LimitsRecordContendedError` | A network run's record kept changing while a tighter limit was written (65 refusals). Nothing ran. | `limits_record_contended` | 503, `Retry-After: 1` | Yes | Retry the same request. |
 | `DuplicateMarkerContendedError` | An approved call could not take its twin's duplicate marker over (16 re-reads). The call stopped before its body. | `duplicate_marker_contended` | 503, `Retry-After: 1` | Yes | Retry the call. |
 | `MemoryNotSplittableError` | A deployment that serves organizations was given a `memory` object that cannot be split per organization. | `memory_not_splittable` | 500 | No | Use `memoryFactory`. |
-| `UpgradeRequiredError` | Exported and carries its code, but 0.20.1 does not throw it. The wire code comes from the store's own errors when its database is not upgraded. | `upgrade_required` | 503, no `Retry-After` | After `gnl upgrade` | [upgrade_required](../errors/upgrade_required.md) |
+| `UpgradeRequiredError` | Exported and carries its code, but nothing throws it today. The wire code comes from the store's own errors when its database is not upgraded. | `upgrade_required` | 503, no `Retry-After` | After `gnl upgrade` | [upgrade_required](../errors/upgrade_required.md) |
 | `ThreadRunsInFlightError` | A thread delete found runs on it still writing. Nothing deleted. `runIds` names them. | none; Studio answers `thread_runs_in_flight` | 409 in Studio | After they stop | Cancel them, or pass `allowInFlight: true`. |
 | `AdoptionConflictError` | `adoptIntoOrg` would put a root entry on an id the organization already holds. Nothing moved. | `adoption_conflict` | 409 if a door carried it | After a decision | Resolve each id in `detail.keys`. |
 | `AdoptionBlockedError` | `adoptIntoOrg` found work in progress at the root. Nothing moved. | `adoption_blocked` | 409 if a door carried it | After the work ends | Finish or cancel what `detail.reason` names. |
@@ -421,7 +421,7 @@ stamped.
 
 | Export | What it does |
 | --- | --- |
-| `JOURNAL_FORMAT_VERSION` | `2` in 0.20.1. Version 1 is AI SDK v5 shapes; 2 is the v7 shapes (`usage` with nested input and output tokens, `finishReason: { unified, raw }`). |
+| `JOURNAL_FORMAT_VERSION` | `2`. Version 1 is AI SDK v5 shapes; 2 is the v7 shapes (`usage` with nested input and output tokens, `finishReason: { unified, raw }`). |
 | `stampFormat(value)` | A copy with `_v` added. Does not mutate the object it is given. |
 | `upgradeFormat(value, key?)` | The record brought to the current shape with `_v` removed. Primitives and arrays are returned as they are. |
 | `registerFormatUpgrade(from, up)` | Registers a pure function that turns version `from` into `from + 1`. Returns a function that undoes the registration. |
