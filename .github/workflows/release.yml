@@ -164,6 +164,11 @@ jobs:
       #
       # Check it immediately after the first release. If it is missing, the fix is a new patch
       # version — npm will not accept a re-publish of one it already has.
+      # Installs the packed tarballs into a project without the optional drivers and imports every entry,
+      # so an import that needs `mongodb` at load time cannot be published (0.20.0 did).
+      - name: Clean install check
+        run: pnpm check:clean-install
+
       - name: Publish (dry run)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: pnpm -r publish --access public --no-git-checks --dry-run
