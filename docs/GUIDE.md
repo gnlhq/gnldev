@@ -144,13 +144,19 @@ Critical details:
 
 ## 5. Database structure — what does the "journal" look like inside?
 
-### 5.1 Key schema (every record is a key-value pair)
+### 5.1 The records of a run
+
+These are the names of the records the engine writes for a run. The bundled stores (SQLite, libSQL,
+Postgres, MySQL, MariaDB, MongoDB) keep them in typed tables (§5.3), not in a key-value table, and
+nothing can read or write a record by its key any more: a run's records are read and written through the
+store's own operations. The names still show up in the logical journal the engine replays from
+(`InMemoryJournal`, the tool map of `withIdempotency`) and in the diagrams below.
 
 | Key | Content |
 |---|---|
 | `<runId>:input` | The run's input (question/messages/system instructions) — so resume is self-sufficient. |
 | `<runId>:model:<N>` | The Nth LLM response (text + tool-call requests + token counts). |
-| `<runId>:tool:<callId>` | The state of a tool call: `running` → `succeeded/failed/denied/suspended` + output. |
+| `<runId>:tool:<callId>` | The state of a tool call: `running` → `succeeded/failed/denied/skipped/suspended` + output (`skipped`: a duplicate call the policy skipped, recorded apart from a person's `denied`). |
 | `<runId>:cfg:model` | The WINNING model in the model fallback chain (fallback: switching to a backup if the primary model fails) — the run "sticks" to the same model throughout. |
 | `<runId>:proc:<name>` | The frozen result of non-deterministic intermediate decisions (LLM-based moderation, scoring...). |
 | `<runId>:wf:<stepId>` | Workflow step outputs. |
@@ -160,7 +166,7 @@ Critical details:
 | `<runId>:lock` | The run lock of the raw engine (`runDurable` / `streamDurable` with `lock`). A registry run (`gnl.run`, `gnl.stream`, every door) writes none: its execution record is what keeps it to one execution. |
 | `agent:<callId>` / `net:<runId>:<i>` | Sub-agents' OWN journals (each sub-agent is a full-fledged run). |
 
-### 5.2 Storage architecture: 6 "ports," 4 adapters
+### 5.2 Storage architecture: 6 "ports," 6 adapters
 
 GNL never connects to a database directly; it talks through an abstract interface (interface: a
 "these functions will exist" contract) called **Storage**. This interface is split into 6 ports:
@@ -179,30 +185,28 @@ graph TB
         A1["InMemory<br/>(test/dev)"]
         A2["SQLite<br/>(single machine,<br/>zero setup)"]
         A3["Postgres<br/>(multi-server<br/>production)"]
+        A4["MySQL / MariaDB"]
+        A5["MongoDB"]
+        A6["libSQL<br/>(SQLite file,<br/>libSQL driver)"]
     end
     Storage --- Adapters
 ```
 
 No adapter is REQUIRED to support every port — the **capability matrix** honestly states what it
-can offer, and with `composite()` (combinator), ports can be distributed across different engines:
-
-```ts
-// Example: everything on Postgres, thread memory on a local SQLite file — for a Postgres-compatible
-// server without pg_advisory_xact_lock, where Postgres turns its memory port off (see its boot warning):
-const storage = composite({
-  default: new PostgresStorage({ connectionString: PG_URL }),
-  overrides: { memory: new SqliteStorage('memory.db') },
-});
-```
+can offer. The six ports of one store live in one database; a second database is a second, complete
+store, and nothing crosses between them (the old `composite()` that mixed engines per port is gone).
 
 | Adapter | runs (journal) | memory | vectors | work | cache | When? |
 |---|---|---|---|---|---|---|
 | InMemory | ✅ | ✅ | ✅ | ✅ | ✅ | Testing, prototyping. |
 | SQLite | ✅ | ✅ | ✅ (scan) | ✅ | ✅ | Single machine, zero setup (built into Node). |
 | Postgres | ✅ | ✅ | ✅ (scan) | ✅ | ✅ | Multi-server production. **Recommended journal.** |
+| MySQL / MariaDB | ✅ | ✅ | ✅ (scan) | ✅ | ✅ | Multi-server production on MySQL 8.4 or MariaDB 11 (`@gnldev/durable/mysql`). |
+| MongoDB | ✅ | ✅ | ✅ (scan) | ✅ | ✅ | Multi-server production on a MongoDB replica set (`@gnldev/durable/mongo`). |
+| libSQL | ✅ | ✅ | ✅ (scan) | ✅ | ✅ | The SQLite store over a libSQL file (`@gnldev/durable/libsql`). |
 
 The cells are the adapters' own `capabilities` matrices, verbatim (`postgres-storage.ts`,
-`sqlite-storage.ts`, `in-memory-storage.ts`).
+`sqlite-storage.ts`, `mysql-storage.ts`, `mongo-storage.ts`, `in-memory-storage.ts`; libSQL inherits SQLite's).
 
 > **`scan`, not pgvector.** The `vectors` port on the SQLite *and* Postgres adapters stores the
 > embedding as a TEXT column and ranks by cosine similarity **in JavaScript, over every eligible
@@ -215,149 +219,36 @@ The cells are the adapters' own `capabilities` matrices, verbatim (`postgres-sto
 
 ### 5.3 Concrete table structures — which table is used for what, and when?
 
-The SQLite and Postgres adapters create **13 tables** with identical names on first startup
-(`init()` — idempotent: if a table exists, it's left untouched). How the ports map to tables:
+The SQLite, libSQL, Postgres, MySQL and MariaDB stores create **69 tables** in the database you give them
+(MongoDB: 69 collections with the same names), every one named `gnl_<name>` and every one starting with
+`org_id` — the organization boundary is a column, not a key prefix. A fresh database is created at
+the current store format (format 2). A database an earlier format wrote is refused at open until
+`gnl upgrade` has run ([Upgrading a store](../packages/durable/README.md#upgrading-a-store-gnl-upgrade)).
+The store creates and changes these tables itself; your code goes through the store's operations, and
+the tables are there for you to read (a report, a backup check), not to write.
 
-```mermaid
-graph LR
-    runs["runs port"] --> T1["gnl_run_journal<br/>(the journal itself)"]
-    runs --> T2["gnl_runs<br/>(run summaries/listing)"]
-    memory["memory port"] --> T3["gnl_threads"] & T4["gnl_messages"] & T5["gnl_working_memory"] & T6["gnl_observations"] & T13["gnl_message_batches<br/>(at-most-once identity)"]
-    vectors["vectors port"] --> T7["gnl_vectors"]
-    work["work port"] --> T8["gnl_work_log"] & T9["gnl_work_kv"]
-    cache["cache port"] --> T10["gnl_cache"]
-    meta["meta port"] --> T11["gnl_meta"]
-    runs --> T12["gnl_counters<br/>(usage/metric totals)"]
-```
+| Area | Tables | What they hold |
+|---|---|---|
+| A run | `gnl_runs`, `gnl_run_details`, `gnl_run_holds`, `gnl_run_events`, `gnl_run_waits`, `gnl_run_tombstones` | `gnl_runs` is the one summary row per run that every listing, count and filter reads: kind, status, outcome (`running`, `completed`, `failed` or `canceled`, empty while none is recorded), owner, thread, parent run, a cancel and its reason. `gnl_run_details` holds the run's input, its work key and its limits; `gnl_run_holds` who holds the run now; `gnl_run_events` the event log a reader follows; `gnl_run_waits` what a run sleeps or waits for; `gnl_run_tombstones` the ids of swept runs, so that a late repeat is refused (`run_swept`). |
+| Steps and tool calls | `gnl_steps`, `gnl_tool_calls`, `gnl_call_claims`, `gnl_semantic_pairs`, `gnl_step_late_reports`, `gnl_tool_call_late_reports`, `gnl_request_totals` | `gnl_steps` has one row per model response, workflow step, network step or processor result, with its claim (who runs it, until when). `gnl_tool_calls` has one row per tool call: its state, the hash of its arguments, its idempotency key, who holds its claim and which attempt it is. `gnl_call_claims` holds the duplicate and idempotency claims, which is how a repeat is recognised. The `late_reports` tables keep an answer that arrives after its call was already settled. |
+| Questions to a person | `gnl_questions`, `gnl_call_denials`, `gnl_question_twins` | Approvals and "did it happen?" questions, and the answers and refusals given to them. |
+| Conversations | `gnl_threads`, `gnl_messages`, `gnl_message_batches`, `gnl_observations`, `gnl_working_memory`, `gnl_vectors` | Thread headers and owners; one row per message, its position (`seq`) assigned by the store as it writes, so two runs appending to one thread both land; the claim that makes a batch of messages land at most once (`appendMessagesOnce`, written in the transaction that writes the messages); distilled observations; the agent's working memory; the document archive for RAG (ranked by a scan, see §5.2). |
+| Queue, schedule, batches, events | `gnl_jobs`, `gnl_job_lanes`, `gnl_job_type_slots`, `gnl_queue_workers`, `gnl_triggers`, `gnl_trigger_fires`, `gnl_batches`, `gnl_batch_items`, `gnl_events`, `gnl_event_topics`, `gnl_event_consumers`, `gnl_event_deliveries`, `gnl_work_records`, `gnl_work_ready_set`, `gnl_work_acks` | Queued jobs and their workers; scheduler triggers and each fire; batches and their items; events per topic with each consumer's position and deliveries. |
+| Usage | `gnl_org_usage`, `gnl_daily_stats`, `gnl_daily_scores`, `gnl_org_run_counts`, `gnl_counters` | Totals and daily figures that Studio and the budgets read. They are derived data. |
+| People and organizations | `gnl_organizations`, `gnl_org_settings`, `gnl_subjects`, `gnl_erasures`, `gnl_person_records`, `gnl_audit_log` | Organizations and their budget limits, end users, the receipts of erasing one, and the audit trail. |
+| Store bookkeeping | `gnl_store_facts`, `gnl_schema_migrations`, `gnl_ext_records`, `gnl_cache` | The store's format mark, the state of every upgrade step, records of extensions, and the TTL cache that runs share. |
+| The paid tier | `gnl_staff_*`, `gnl_licence` | Staff accounts of `@gnldev/auth-ee`. |
 
-**① `gnl_run_journal` — the journal itself (the most important table).**
+The tables not named here are support tables of the ones above. Each store's own schema file lists every
+table and column (`packages/durable/src/store/ddl/`), and `gnl upgrade --list` shows which upgrade steps
+are pending.
 
-| Column | Purpose |
-|---|---|
-| `key` | The key from §5.1 (e.g., `order-42:model:0`) — the primary key (primary key: the column that makes a row unique; the SAME key can't be inserted a SECOND time — CAS relies on this constraint). |
-| `run_id` | Which run this belongs to (extracted from the key and stored separately — so "all rows for this run" queries are fast via an index). |
-| `kind` | Row type: `model` (LLM response) or `tool` (tool result). |
-| `value` | The record itself — JSON text (superjson: a JSON variant that also preserves types like `Date`). |
-| `suspended` | A flag: "is this row a tool call waiting for approval?" — pre-extracted so the approval-queue screen can find it without opening the full value. |
-| `created_at` | Write timestamp (milliseconds) — row ORDER during replay is reconstructed from this. |
-
-*When?* One row is WRITTEN per LLM/tool step; at the start of resume, ALL rows for the run are
-READ in a SINGLE query (see §11.2). Atomicity lives directly in SQL: `INSERT ... ON CONFLICT DO
-NOTHING` ("insert if not exists" — if two servers write the same key, the engine allows only
-one = CAS).
-
-**② `gnl_runs` — the run listing.** Columns: `run_id, model_steps (how many LLM steps),
-tool_calls (how many tools), suspended_count (tool calls waiting for a human), outcome (how the run
-ended, when it did not complete: running / failed / canceled), status (what every listing, count and
-filter reads — derived from the two before it in the same write), created_at/updated_at,
-resource_id/thread_id (whose run, on which conversation)`. Up to 0.10 the status was four flag
-columns; `gnl upgrade` moves an older store over (its `run-status` step). *Why does it
-exist?* For Studio's "Runs" list: instead of scanning millions of journal rows to list 10,000
-runs, one summary row per run is read. Automatically updated on every journal write (it's derived
-data — even if it gets corrupted, it can be recomputed from the journal).
-
-**③ `gnl_threads` — conversation headers.** Columns: `id, resource_id (which USER's conversation
-— multi-user separation), title, parent_thread_id (a conversation branched off another),
-metadata, created/updated_at, deleted_at (deletion flag)`. *When?* If you're using memory
-(`threadId`); the user's conversation-list screen comes from here.
-
-**④ `gnl_messages` — conversation messages, one row per message.** Columns: `thread_id + seq
-(position in the conversation — the STORE assigns it as it writes, inside a per-thread serialised
-transaction, so two runs appending to one thread both land, one after the other, and neither is
-lost), role (user/assistant), text (searchable plain text), embedding (semantic search vector —
-this is what "recall" uses), ts (timestamp), message (the raw/full form of the message)`.
-`(thread_id, seq)` is the primary key — a *replay* guarantee, not a concurrency one: a caller that
-reproduces positions it already knows (`cloneThread`, a transcript import) can write the same row
-twice and leaves one copy. A position computed by the caller *before* the write is stale by
-definition, which is why the caller no longer computes it. *When?* The user's message goes in
-before the first model call and the produced ones at completion (§7.3); later runs load history
-from here, and semantic recall searches here.
-
-**⑤ `gnl_working_memory` — the agent's "scratch note."** A SINGLE row per conversation/user
-(`scope_id → data`): the running summary the agent keeps for itself ("customer's name is Ali,
-order #42..."). Unlike the journal, this IS overwritten — because it's not a record, it's a
-current-state note.
-
-**⑥ `gnl_observations` — distilled observations.** Persistent notes the agent extracts from
-conversations ("user prefers formal language"). One row per thread, containing a list of
-observations.
-
-**⑦ `gnl_vectors` — RAG document archive.** Columns: `id (chunk identifier, e.g., 'handbook#3'),
-text (the chunk's text), embedding (meaning vector, stored as TEXT), metadata (source/title trail),
-namespace (organization partition), created_at`. *When?* Populated via `indexDocuments`; every time
-the agent uses the knowledge-base tool, the "K chunks closest to the question" are searched here.
-The search is a **scan**: the eligible rows come back and cosine similarity is computed in
-JavaScript. This table is not a pgvector table and never becomes one — for engine-side ANN search,
-use `@gnldev/rag`'s `PostgresVectorStore`, which owns its own `vector(dim)` table (see §5.2).
-
-**⑧ `gnl_work_log` — queue/event log.** Columns: `ns (namespace — which queue/topic, e.g.,
-'evt:order'), id (record id; ns+id is the primary key → the same event CANNOT be inserted twice
-= idempotent publishing), payload (content), ts (the producer's clock, informational), seq (the
-position the store assigns, after every record numbered before it — on SQLite by a trigger in the
-INSERT itself, on Postgres by the first read, 0 until then; the queue worker and every consumer read
-in `seq` order), ord (Postgres only: the order
-records were appended in, which is the order unnumbered ones are numbered in)`. *When?* When `@gnldev/queue` adds a job, when
-`@gnldev/events` publishes an event. Append-only — and **nothing in the framework prunes it**.
-`sweepLog` does not: it takes a `Journal` and sweeps `appendLog`-based namespaces (the audit log,
-for instance), which is a different store from the `WorkStore` that owns this table. The `WorkStore`
-interface has no delete operation at all, so a queue or topic grows without bound. What is available
-is a ceiling rather than a broom: `emit(..., { maxDepth })` refuses to publish once a topic reaches
-the given depth. Reclaiming rows is an operator job (a direct `DELETE` against the table). Deleting
-rows does not disturb the worker or a consumer: they resume from a record's `seq`, not from a row
-count, and a `seq` is never handed out twice — each namespace's counter lives in `gnl_work_seq`, which
-nothing deletes.
-
-**⑨ `gnl_work_kv` — queue management notes.** Free-form key-value: job status, scheduler
-definitions, and most importantly **ack markers** (ack marker: "consumer Y received event X" —
-written via CAS → the same event can't be delivered to the same consumer TWICE). The key families
-`@gnldev/events` keeps here are `evtack:` (the ack marker), `evtcursor:` (each consumer's read
-position), `evtatt:` (failed attempts + when the next one is due), `evtdead:` (the dead-letter
-record behind `listDeadEvents`) and `evtrescan:` (the flag `retryDeadEvent` sets so the next poll
-re-scans from the start of the log). All are per topic **and** per consumer name.
-
-**The parts of those keys are escaped, which matters the moment you write the `DELETE` above by
-hand.** `:` is both the delimiter and an ordinary character in a topic, a consumer name and an event
-id, so each part is rewritten before it is joined: `:` → `%3A` and `%` → `%25`. A consumer named
-`billing:eu` on topic `refunds` is therefore stored under `evtack:refunds:billing%3Aeu:<id>`, and
-a `LIKE 'evtack:refunds:billing:eu:%'` finds nothing. The same escape reaches the log namespace in ⑧:
-topic `orders:eu` is stored as `gnl_work_log.ns = 'evt:orders%3Aeu'`. That one is not tidiness —
-`WorkStore.list(ns)` is a whole-value match here, but a store that derives a key from the
-namespace and reads it back with a prefix scan (GNL's own Redis adapter did, before it was removed)
-hands one topic another's events.
-
-**⑩ `gnl_cache` — TTL-based cache.** `key, value, expires_at`. For reuse ACROSS runs (e.g., the
-embedding of the same text across two runs → compute it once). Expired entries aren't read and
-get cleaned up.
-
-**⑪ `gnl_meta` — system metadata.** `k → v` (e.g., `schema_version = 3`): checked by the adapter
-on startup; if the table schema is from an older version, it decides the safe migration path
-from here.
-
-**⑫ `gnl_counters` — additive totals.** Columns: `key, field, value` (`(key, field)` is the primary
-key). Written with an atomic `INSERT ... ON CONFLICT DO UPDATE SET value = value + EXCLUDED.value`,
-which is what makes it safe to increment from several processes at once. *When?* Cost/usage ledgers
-and metrics (`incrBy` — see `metrics.ts`), including the per-organization budget totals Studio
-reads. Like `gnl_runs` it is derived data, and it is swept by the same retention path
-(`deletePrefix` covers it — `retention.ts`).
-
-**⑬ `gnl_message_batches` — the at-most-once identity for a batch of messages.** Columns:
-`thread_id, batch_key, seq_from, seq_to, ts` (`(thread_id, batch_key)` is the primary key). Unlike ②
-and ⑫ it is **not** derived data: `appendMessagesOnce` claims the key with
-`INSERT ... ON CONFLICT DO NOTHING` **inside the same transaction that writes the rows**, so a claim
-that loses means "this batch already landed" and the messages are left untouched — the two can never
-disagree. `seq_from/seq_to` record the range the batch occupied, so `deleteMessagesAfter` can drop
-the markers of batches that ended past the deletion point; otherwise a regenerated turn would look
-"already applied". *When?* On every memory append a run makes — one row per batch; a retry of the
-same batch finds the row already there and stops.
-
-> To remember it easily: **① the journal, ② the listing, ③–⑥ memory, ⑦ the library, ⑧–⑨ the
-> mailroom, ⑩ the fridge, ⑪ the ID card, ⑫ the tally sheet, ⑬ the torn ticket stub.** The critical
-> guarantee lives in ① — and, for message appends, in ⑬; the rest are comfort/speed layers and can
-> be moved to other engines with `composite()`.
+> The critical guarantee lives in `gnl_tool_calls` and `gnl_call_claims` — and, for message appends, in
+> `gnl_message_batches`. The listing and usage tables are derived and can be recomputed.
 
 ---
 
-## 6. Package map — 25 packages, 6 groups
+## 6. Package map — 31 packages, 6 groups
 
 ```mermaid
 graph LR
@@ -398,12 +289,16 @@ graph LR
     Presentation --> durable
 ```
 
-The map shows the 22 packages that fall into these six groups. Three more live in `packages/`
-without one: `@gnldev/chat-adapter`, `@gnldev/docs-mcp`, and `@gnldev/semantic-qualify` — the
-bench a judge closure has to pass before `@gnldev/durable` will run it (on identical fixtures with
-the identical prompt, one model scored 43% paraphrase recall and another 100%, so the runtime
-refuses an uncertified judge at config time). That is 25 manifests in `packages/`, all of which
-publish to npm.
+The map shows the 22 packages that fall into these six groups. Nine more live in `packages/` without
+one. `@gnldev/upgrade-tests` is `private` (it opens databases that earlier releases wrote and checks the
+upgrade; not shipped). Eight publish: `@gnldev/chat-adapter` (the `useChat` stream and history), `@gnldev/docs-mcp`
+(the docs as an MCP server for coding assistants), `@gnldev/channels` (agents on Slack and Telegram),
+`@gnldev/experiment`, `@gnldev/lab` and `@gnldev/optimizer` (replaying recorded runs to see what a
+change would do, and what the money goes to), `@gnldev/options` (one rule for every options object: a name
+it does not take is refused) and `@gnldev/semantic-qualify` — the bench a judge closure has to pass before
+`@gnldev/durable` will run it (on identical fixtures with the identical prompt, one model scored 43%
+paraphrase recall and another 100%, so the runtime refuses an uncertified judge at config time). That is
+31 manifests in `packages/`, 30 of which publish to npm.
 
 Key point: **every package is built on top of `@gnldev/durable`** — a RAG query, a queue job, a
 remote agent call are all automatically written to the journal and INHERIT the same
@@ -614,6 +509,12 @@ Every step is written to the journal → if the process crashes midway, complete
 skipped. Even `retry`'s attempt counter lives in the journal: a crash doesn't give the "3 attempts
 allowed" back. Starting a run that has *failed* again does: `attempts` count per start of the run.
 
+Two endings to know. A run that was canceled (`cancelWorkflowRun`) runs no further step, and `wf.run()`
+throws `RunCanceledError`; it is never recorded `completed`. A `loop`, `dowhile` or `dountil` that uses
+up its `maxIters` rounds (100 by default) without its condition ending it throws `LoopExhaustedError`
+instead of returning its last value: raise `maxIters` and run the same `runId` again, and the rounds
+already done are not repeated.
+
 ### 7.7 Quality measurement (evals)
 
 ```ts
@@ -648,7 +549,7 @@ await client.run('assistant', { runId: 'order-42', prompt: '...' });
 
 // Studio: web control panel — npx @gnldev/studio --db runs.db
 // (or --config gnl.config.ts, which also serves the Playground; it needs one or the other)
-// 20 views (one nav row per route — see studio-ui's NAV list in src/App.tsx): run timeline,
+// 22 views (one nav row per route — see studio-ui's NAV list in src/App.tsx): run timeline,
 // TIME-TRAVEL (jump back to a past step and FORK from there), approval queue, cost, traces,
 // organization/budget management, network tree, dead-letter, playground...
 ```
@@ -761,7 +662,7 @@ the reassurance.
 ### 7.10 Maintenance: cleanup and long-lived agents
 
 ```ts
-await sweepRuns(journal, { olderThanMs: 30 * DAY });   // delete old runs (suspended ones are preserved)
+await sweepRuns(journal, { olderThanMs: 30 * DAY });   // delete old runs (runs that wait, or have no recorded ending, are kept)
 await purgeRun(journal, 'order-42');                    // GDPR: delete ALL traces of a run
                                                         // (including sub-agent journals — recursively)
 const { newRunId } = await rolloverRun(journal, 'main-assistant');  // for an agent that's been
@@ -786,16 +687,16 @@ buys the first list and costs the second.
 | **Model fallback is persistent** | The model that actually won is written to the journal; a resume sticks with it instead of re-rolling the dice |
 | **Dynamic agent-network decisions are frozen** | A routing decision made once is recorded, so a replay follows the same path |
 | **Resumable evals** | A test suite continues where it stopped instead of starting over |
-| **Governance surface** | Studio ships 20 views: approval queue, policy, budget, audit, dead-letter, the Lab (explain a run, change it in a capsule) |
-| **Edge-native** | A thin core with optional dependencies, small enough to run inside a Workers-class bundle |
+| **Governance surface** | Studio ships 22 views: approval queue, policy, budget, audit, dead-letter, the Lab (explain a run, change it in a capsule) |
+| **Edge-native** | Optional dependencies, and a core that fits a Workers-class bundle: 503.0 KiB gzip, 586.1 KiB with the AI SDK, 19.1% of the free tier's 3 MiB (`pnpm --filter @gnldev/showcase bundle`) |
 
 **What it cost — deliberately, not by omission**
 
 | Not here | Why |
 |---|---|
-| Voice (TTS/STT), Slack/WhatsApp channels | Out of scope. These are integration surface, not durability; adding them would widen the core without making a single run safer. |
+| Voice (TTS/STT), a WhatsApp channel | Out of scope. These are integration surface, not durability; adding them would widen the core without making a single run safer. (Slack and Telegram are in `@gnldev/channels`, outside the core.) |
 | No-code agent editor | Code-first by design. An agent's behaviour lives in reviewable, testable, version-controlled code — a visual editor moves it somewhere a diff cannot follow it. |
-| A large catalogue of storage adapters | Three (InMemory, Sqlite, Postgres), plus composite mixing. Each adapter has to prove at-most-once against a real engine, and that proof is expensive; a long list of adapters that were never raced under load would be a liability, not a feature. |
+| A large catalogue of storage adapters | Six (InMemory, SQLite, libSQL, Postgres, MySQL/MariaDB, MongoDB), each a whole store in one database. Each adapter has to prove at-most-once against a real engine, and that proof is expensive; a long list of adapters that were never raced under load would be a liability, not a feature. |
 | A large catalogue of built-in scorers | Sixteen — 8 LLM-judge, 4 model-free text, 3 rule-based, plus `embeddingSimilarity` — and the judge infrastructure to write your own. (Count them in `packages/evals/src/index.ts`: `scorers.ts` contributes 8, `text-scorers.ts` 4, `scorer.ts` 4. The trajectory scorers are a separate family on top.) |
 
 If your workload is "running twice is a disaster" — payments, finance, legal, healthcare, anything
@@ -824,8 +725,8 @@ themselves live under `packages/durable/test/`:
   no exit handler, no flush — and the parent then reads the run as `running`, never `completed`,
   which is what the write-ahead design exists to make possible. (The failover test above SIGKILLs
   Postgres itself, which is a third thing again.)
-- Total: **5,004 passing tests, 65 skipped, across 548 files (5 more skipped entirely)** (measured 2026-09-14; run
-  `npx vitest run` for the figure as of the commit you have), plus real-infrastructure suites gated
+- Total: **1,976 test files** (counted on 2026-12-31 with `npx vitest list --filesOnly`; run `npx vitest run`
+  for the passing count at the commit you have), plus real-infrastructure suites gated
   behind `GNL_INTEGRATION=1` and `GNL_FAILOVER=1`.
 
 ---
@@ -967,7 +868,9 @@ stateDiagram-v2
   principle. Both are named in the result: the first in `waitingRuns`, with what each waits for, the second in
   `unfinishedRuns`: cancel or resume them, or pass `keepUnfinished: false` to delete the second kind by age.
   A run with a call or a workflow step whose effect nobody knows is among the first, canceled or failed too; one that completed is deleted
-  at its normal age.
+  at its normal age. A run and the runs it delegated go together, or not at all, once the
+  youngest of them is past the threshold: a finished sub-agent run is kept until its whole tree is due,
+  and a tree that cannot be deleted is named in `failedTrees` while the sweep goes on with the others.
   You hook this up to a cron (scheduled job); it can also be set up from within GNL itself via
   `@gnldev/scheduler`.
 - **`purgeRun(runId)`** — targeted deletion (for GDPR "right to be forgotten"): erases ALL traces
@@ -986,8 +889,8 @@ graph TB
 - Side journals are swept too — but only the ones that live in the **journal**: `sweepLog` takes a
   `Journal` and sweeps `appendLog`-based namespaces (the audit log, for instance), and
   `sweepThreads` deletes old journal-based BasicMemory conversation histories. Note what is
-  **not** on this list: the queue/event log (`gnl_work_log`) belongs to the `WorkStore`, whose
-  interface has no delete operation at all, so nothing in the framework prunes it — see §5.3 ⑧.
+  **not** on this list: the queue's jobs and the event log (`gnl_jobs`, `gnl_events`, …) belong to
+  `@gnldev/queue` and `@gnldev/events`; `sweepRuns` and `sweepLog` do not reach them (`emit(..., { maxDepth })` caps a topic) — see §5.3.
 
 - **One thing is deliberately NOT swept: cross-run dedup keys.** `idempotencyWindow: 'cross-run'`
   writes an `xrun:…` record whose entire job is to answer "did this argument already run?" *forever* —
@@ -1028,8 +931,9 @@ Important properties (all tested):
   the decision to delete it is separate and belongs to `sweepRuns`.
 - **Chainable**: `assistant` → `assistant@2` → `assistant@3`... each period starts with a small
   journal, and resume cost resets.
-- The rollover link is written to the journal (`assistant:rollover → { to: 'assistant@2' }`) — so
-  which period handed off to which can be traced later.
+- The rollover link is recorded on the old run's row (`rolled_over_to`: `assistant` → `assistant@2`) — so
+  which period handed off to which can be traced later. A run started with a `workKey` continues as
+  `<its id>#2`, not `@2`.
 
 ### 11.5 Why is there no "in-place compaction"?
 
@@ -1047,7 +951,7 @@ these three guarantees — the old period stands as full proof until it's actual
 |---|---|---|
 | A single run's journal | 1–2 records per step (linear) | Run ends → `sweepRuns`; if it doesn't → `rolloverRun` |
 | Total across runs | Linear with run count | `sweepRuns` (via cron) + `purgeRun` (GDPR) |
-| Queue/event records (`gnl_work_log`) | 1 record per event | **Nothing in the framework** — the `WorkStore` interface has no delete operation. A ceiling, not a broom: `emit(..., { maxDepth })`; reclaiming rows is a manual `DELETE` (§5.3 ⑧) |
+| Queue jobs and event records (`gnl_jobs`, `gnl_events`, …) | 1 row per job or event | Not `sweepRuns` or `sweepLog`. `emit(..., { maxDepth })` caps a topic (§5.3) |
 | Journal durable-log namespaces (audit log, …) | 1 record per append | `sweepLog(journal, ns, …)` |
 | Conversation histories, journal BasicMemory (`mem:<threadId>:*`) | Messages accumulate inside a single journal record per thread | `sweepThreads` + `purgeThread` (a thread goes with its runs; one with a run in flight is kept for the next round) |
 | Conversation histories, `@gnldev/memory` (`gnl_threads`/`gnl_messages`) | 1 row per message | A different store — `AgentMemory.deleteThread` (the thread with its runs); `sweepThreads` does NOT reach it |
@@ -1151,20 +1055,20 @@ former; it's tested with the latter.
 | Layer | Technology | What's it for in this project? |
 |---|---|---|
 | Language / runtime | TypeScript + Node.js | All code is TypeScript (type safety: wrong data shapes are caught at compile time). Thanks to Node 22's built-in `node:sqlite`, SQLite doesn't even need an extra package. |
-| Monorepo management | pnpm workspaces | Keeps 25 packages in one repo (monorepo: a single repo holding many packages); all of them publish to npm. |
+| Monorepo management | pnpm workspaces | Keeps 31 packages in one repo (monorepo: a single repo holding many packages); 30 of them publish to npm. |
 | LLM abstraction | **Vercel AI SDK** (`ai`) | The most critical dependency: a SINGLE interface to OpenAI/Anthropic/Google/Mistral. `runDurable` is essentially a durable wrapper around `generateText` — no provider lock-in. |
 | Schema validation | Zod | Tool input schemas (shape-checking the parameters the LLM will send to a tool). |
-| Web framework | **Hono** | The HTTP layer for Server/Studio/auth. Hono instead of Express: runs identically on Node and at the edge (Cloudflare Workers), and is very small — the foundation of the "small edge bundle" claim. |
-| Storage | SQLite / PostgreSQL | The adapters from §5; all OPTIONAL dependencies (a driver you don't use is never loaded — lazy import). |
+| Web framework | **Hono** | The HTTP layer for Server/Studio/auth. Hono instead of Express: runs identically on Node and at the edge (Cloudflare Workers), which is what lets the same handler run on Workers. |
+| Storage | SQLite / libSQL / PostgreSQL / MySQL and MariaDB / MongoDB | The adapters from §5; all OPTIONAL dependencies (a driver you don't use is never loaded — lazy import). |
 | Serialization | superjson | Record-to-text conversion; unlike plain JSON, it doesn't lose types like `Date`. |
-| Testing | Vitest + pg-mem + Docker | 5,004 passing tests across 548 files (2026-09-14); pg-mem = an in-memory fake Postgres (fast); Docker compose files = REAL PG integration + a live failover scenario. |
+| Testing | Vitest + pg-mem + Docker | the unit suite runs with pg-mem (an in-memory fake Postgres, fast); CI also runs the store against real Postgres, MySQL, MariaDB and MongoDB servers, and the Docker compose files give a real Postgres integration run and a live failover scenario. |
 | Bundling | — | Not needed: `createRestApi()` returns a web-standard fetch handler, so each platform bundles it the way it already bundles anything else. |
 | Studio UI | React + TanStack Query + Recharts | The panel's front end: UI + data fetching/caching + charts. |
 | Observability | OTLP/HTTP (hand-rolled, ~8KB) | Sends traces to external tools; a hand-written translator instead of the massive OTel SDK (the stay-thin philosophy). Live mode also optionally uses the OTel SDK. |
 | Protocols | MCP · A2A · AG-UI · OpenAPI | Attaching external tools · remote agent calls · CopilotKit bridge · machine-readable API schema. |
 | Identity | `node:crypto` (no jose) | JWT/JWKS signature verification with built-in crypto — zero extra dependencies. |
 
-The common pattern across the stack: **keep the core thin; heavy things are optional/lazy; if
+The common pattern across the stack: **heavy things are optional/lazy; if
 it's built in, don't import it from outside.**
 
 ### 13.1 "Why no ClickHouse?" — the OLTP/OLAP distinction and the road taken

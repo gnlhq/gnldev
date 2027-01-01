@@ -55,18 +55,14 @@ tests for it are behavioural:
 **Not breaking** — additive:
 
 - New exports, new optional fields, new routes, new adapter capabilities.
-- New *optional* database columns that migrate themselves, where the pre-migration state stays readable.
-  *(Adapters do this: a journal written before a column existed reads exactly as it did before.)*
 - Warnings, log output, error *messages* (the error `code`/`name`/class is the contract; the prose is
   not).
 
 ## Storage compatibility
 
-The journal is append-only and forward-compatible on purpose: a record written by an older version
-stays readable, and a missing field means "the old behaviour", never "throw". Adapters add columns via
-`ALTER TABLE … IF NOT EXISTS`-style migrations at startup, and `checkSchema()` / `storage.upgrade()`
-(`gnl upgrade`) exist for deployments that would rather migrate out of band than have a process do it
-on boot.
+A missing field in a stored record means "the old behaviour", never "throw". A change to the tables
+themselves is never silent: the store records its format, and `gnl upgrade` (`storage.upgrade()`) carries
+a store over. `gnl upgrade --list` shows the steps beforehand.
 
 The storage *ports* carry their own compatibility, separate from the data. A port can change while
 every table stays as it was, and then the question is not "can an old version read this row" but "does
@@ -75,6 +71,13 @@ under `Changed` in the changelog with the implementer's required edit spelled ou
 shaped so the compiler enforces it (see "What counts as breaking"). Guarantees a port provides
 cooperatively — a lock an adapter must ask for, not one the database imposes — hold only among
 processes running the same version; a rolling deploy is a window where they do not.
+
+**A change of the store's format is the exception, and it is not silent.** Since 0.20 the store records its
+format. A store written by an earlier format (0.19's) is refused at open until `gnl upgrade` (or
+`storage.upgrade()`) has run once, and after that the earlier version refuses it. Such a release says so at
+the top of its changelog entry; `gnl upgrade --list` shows the steps beforehand, and the
+[upgrade section of the durable README](packages/durable/README.md#upgrading-a-store-gnl-upgrade) says what
+each one locks and needs.
 
 **Downgrades are not supported.** Data written by a newer version may carry fields an older one does
 not know, and while it will typically ignore them, we do not test that direction and will not fix it.

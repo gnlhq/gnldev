@@ -12,7 +12,7 @@ for what that does and does not promise about the workflow body.
 > Install: `pnpm add @gnldev/scheduler` — or use it from a [repo clone](https://github.com/gnlhq/gnldev): `pnpm install && pnpm -r build`.
 
 ```bash
-npm i @gnldev/scheduler
+npm i @gnldev/scheduler   # peer: @gnldev/durable  ·  dep: @gnldev/workflow
 ```
 
 ## Schedule something
@@ -343,7 +343,6 @@ replay sees the same schedule the original run saw.
 | `nextCronTime`, `parseField` | The cron arithmetic, exported for testing and for building your own UI |
 | `createWorkflowWaker` | Wakes a suspended workflow when its sleep or wait elapses |
 | `upgradeTriggers`, `schedulerUpgrade` | Rewrites stored `misfire: 'skip'` (0.16) to "the default"; the second is the same as an upgrade step |
-| `moveTrigger` | Gives a pre-upgrade system trigger its owner, without doubling it |
 | `triggerEraser` | One person's triggers, for `eraseSubject` |
 
 ## License

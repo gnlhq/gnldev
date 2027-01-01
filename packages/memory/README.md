@@ -88,6 +88,7 @@ is removed (CHANGELOG).
   thread, so a model can take an old request ("refund order 41") for the current one and act on it. Use
   `scope: 'resource'` knowing this: give tools with side effects a `threshold` (so only close matches are
   recalled) and `confirm` or an approval, and do not rely on the model to tell old from new.
+- **Claude's signed reasoning is left out of the next prompt.** Claude can reject an earlier turn's signed or redacted reasoning when the system prompt, tools or earlier messages change. So when thread memory builds the next prompt, it omits that reasoning from the Anthropic and Bedrock SDKs' metadata. The stored messages and the tool loop of the current turn are unchanged, and other providers keep their own metadata. If you set `providerOptions.anthropic.thinking.blockBinding.prefixMismatchBehavior` to `'drop_block'` yourself, the Anthropic blocks are passed through and the provider keeps the valid ones.
 - **Recall freezes on the first run:** resume recalls based on the resource graph from the first run
   (correct for replay determinism). A new turn = new `runId` = fresh recall.
 - **WM writes only happen on the first execute** (durableTool short-circuit); resume reads state from the
@@ -111,7 +112,7 @@ is removed (CHANGELOG).
   batch that mixes the two throws. `recall` with `scope: 'resource'` and `listThreads` must cover only
   the caller's partition — the root's rows (no `org:` id) unless an organization's view passed
   `[MEMORY_PARTITION]: 'org:<id>:'` — applied before `topK`/paging, and never read off the thread id:
-  `memoryPartitionOf`/`inMemoryPartition` from `@gnldev/durable` give the rule. A store that WRAPS
+  the `MEMORY_PARTITION` option key from `@gnldev/durable` carries it. A store that WRAPS
   another (logging, metrics, an RPC hop) must forward the options object it is given — `{ ...q }`
   keeps the Symbol key; rebuilding it field by field or through JSON drops it, and the organization's
   view then sees none of its own threads (it warns once per store when no store read the partition).

@@ -27,7 +27,7 @@ A package that builds a door asks these, and does not write the rule again (`clo
 > Install: `pnpm add @gnldev/auth` — or use it from a [repo clone](https://github.com/gnlhq/gnldev): `pnpm install && pnpm -r build`.
 
 ```bash
-npm i @gnldev/auth
+npm i @gnldev/auth   # peer: hono
 ```
 
 ## Four credential classes

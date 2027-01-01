@@ -141,13 +141,19 @@ Kritik ayrıntılar:
 
 ## 5. Veritabanı yapısı — "seyir defteri" içeride nasıl görünür?
 
-### 5.1 Anahtar şeması (her kayıt bir anahtar-değer çifti)
+### 5.1 Bir koşunun kayıtları
+
+Bunlar motorun bir koşu için yazdığı kayıtların adlarıdır. Hazır depolar (SQLite, libSQL, Postgres, MySQL,
+MariaDB, MongoDB) bunları anahtar-değer tablosunda değil, türlü tablolarda tutar (§5.3); artık hiçbir kayıt
+anahtarıyla okunamaz ya da yazılamaz: bir koşunun kayıtları deponun kendi işlemleriyle okunur ve yazılır. Adlar,
+motorun replay ettiği mantıksal defterde (`InMemoryJournal`, `withIdempotency`'nin araç haritası) ve aşağıdaki
+şemalarda görünmeye devam eder.
 
 | Anahtar | İçerik |
 |---|---|
 | `<runId>:input` | Koşunun girdisi (soru/mesajlar/sistem talimatı) — resume kendi kendine yetsin diye. |
 | `<runId>:model:<N>` | N'inci LLM cevabı (metin + araç-çağrısı talepleri + token sayıları). |
-| `<runId>:tool:<çağrıId>` | Bir araç çağrısının durumu: `running` → `succeeded/failed/denied/suspended` + çıktı. |
+| `<runId>:tool:<çağrıId>` | Bir araç çağrısının durumu: `running` → `succeeded/failed/denied/skipped/suspended` + çıktı (`skipped`: politikanın atladığı tekrar çağrı; bir insanın `denied` kararından ayrı kaydedilir). |
 | `<runId>:cfg:model` | Model yedek zincirinde (fallback: birincil model çökerse yedeğe geçme) KAZANAN model — koşu boyunca aynı modele "yapışır". |
 | `<runId>:proc:<ad>` | Deterministik olmayan ara kararların (LLM'li moderasyon, skorlama...) dondurulmuş sonucu. |
 | `<runId>:wf:<adımId>` | Workflow adım çıktıları. |
@@ -157,7 +163,7 @@ Kritik ayrıntılar:
 | `<runId>:lock` | Ham motorun koşu kilidi (`lock` ile `runDurable` / `streamDurable`). Kayıt defteri koşusu (`gnl.run`, `gnl.stream`, her kapı) bunu yazmaz: onu tek yürütmede tutan yürütme kaydıdır. |
 | `agent:<çağrıId>` / `net:<runId>:<i>` | Alt-ajanların KENDİ defterleri (her alt-ajan tam teşekküllü bir koşudur). |
 
-### 5.2 Depolama mimarisi: 6 "liman" (port), 4 adaptör
+### 5.2 Depolama mimarisi: 6 "liman" (port), 6 adaptör
 
 GNL veritabanına doğrudan bağlanmaz; **Storage** adlı soyut bir arayüz (interface: "şu fonksiyonlar
 olacak" sözleşmesi) üzerinden konuşur. Bu arayüz 6 limana ayrılır:
@@ -176,30 +182,28 @@ graph TB
         A1["InMemory<br/>(test/geliştirme)"]
         A2["SQLite<br/>(tek makine,<br/>sıfır kurulum)"]
         A3["Postgres<br/>(çok sunuculu<br/>üretim)"]
+        A4["MySQL / MariaDB"]
+        A5["MongoDB"]
+        A6["libSQL<br/>(SQLite dosyası,<br/>libSQL sürücüsü)"]
     end
     Storage --- Adaptörler
 ```
 
 Her adaptör her limanı desteklemek ZORUNDA değil — **capability matrix** (yetenek matrisi) dürüstçe
-ne verebildiğini söyler ve `composite()` (birleştirici) ile limanlar farklı motorlara dağıtılır:
-
-```ts
-// Örnek: her şey Postgres'te, thread belleği yerel bir SQLite dosyasında — pg_advisory_xact_lock'u
-// olmayan Postgres uyumlu bir sunucu için; orada Postgres bellek portunu kapatır (açılış uyarısına bakın):
-const storage = composite({
-  default: new PostgresStorage({ connectionString: PG_URL }),
-  overrides: { memory: new SqliteStorage('memory.db') },
-});
-```
+ne verebildiğini söyler. Bir deponun altı limanı tek veritabanında durur; ikinci bir veritabanı ikinci ve
+tam bir depodur, ikisi arasında hiçbir şey geçmez (limanları motorlara dağıtan eski `composite()` kaldırıldı).
 
 | Adaptör | runs (defter) | memory | vectors | work | cache | Ne zaman? |
 |---|---|---|---|---|---|---|
 | InMemory | ✅ | ✅ | ✅ | ✅ | ✅ | Test, prototip. |
 | SQLite | ✅ | ✅ | ✅ (tarama) | ✅ | ✅ | Tek makine, sıfır kurulum (Node'a gömülü). |
 | Postgres | ✅ | ✅ | ✅ (tarama) | ✅ | ✅ | Çok sunuculu üretim. **Önerilen defter.** |
+| MySQL / MariaDB | ✅ | ✅ | ✅ (tarama) | ✅ | ✅ | MySQL 8.4 ya da MariaDB 11 üzerinde çok sunuculu üretim (`@gnldev/durable/mysql`). |
+| MongoDB | ✅ | ✅ | ✅ (tarama) | ✅ | ✅ | MongoDB replica set üzerinde çok sunuculu üretim (`@gnldev/durable/mongo`). |
+| libSQL | ✅ | ✅ | ✅ (tarama) | ✅ | ✅ | Bir libSQL dosyası üzerinde SQLite deposu (`@gnldev/durable/libsql`). |
 
 Hücreler adaptörlerin kendi `capabilities` matrisinin birebir aktarımı (`postgres-storage.ts`,
-`sqlite-storage.ts`, `in-memory-storage.ts`).
+`sqlite-storage.ts`, `mysql-storage.ts`, `mongo-storage.ts`, `in-memory-storage.ts`; libSQL, SQLite'ınkini devralır).
 
 > **`scan` (tarama), pgvector değil.** SQLite *ve* Postgres adaptörlerinin `vectors` limanı
 > embedding'i TEXT kolonda tutar ve kosinüs benzerliğini **JavaScript'te, uygun tüm satırlar
@@ -212,142 +216,36 @@ Hücreler adaptörlerin kendi `capabilities` matrisinin birebir aktarımı (`pos
 
 ### 5.3 Somut tablo yapıları — hangi tablo ne için, ne zaman kullanılır?
 
-SQLite ve Postgres adaptörleri ilk açılışta AYNI adlarla **13 tablo** kurar (`init()` — idempotent:
-tablo varsa dokunmaz). Limanların tablolara dağılımı:
+SQLite, libSQL, Postgres, MySQL ve MariaDB depoları verdiğin veritabanında **69 tablo** kurar (MongoDB:
+aynı adlarla 69 koleksiyon); her biri `gnl_<ad>` adını taşır ve her biri `org_id` ile başlar — organizasyon
+sınırı bir anahtar öneki değil, bir kolondur. Yeni bir veritabanı güncel depo biçiminde (format 2) kurulur.
+Önceki bir biçimin yazdığı veritabanı, `gnl upgrade` çalışana kadar açılışta reddedilir
+([Bir depoyu yükseltmek](../packages/durable/README.md#upgrading-a-store-gnl-upgrade)). Tabloları depo
+kendisi kurar ve değiştirir; kodun deponun işlemlerinden geçer, tablolar okuman için vardır (bir rapor, bir
+yedek denetimi), yazman için değil.
 
-```mermaid
-graph LR
-    runs["runs limanı"] --> T1["gnl_run_journal<br/>(defterin kendisi)"]
-    runs --> T2["gnl_runs<br/>(koşu özetleri/vitrin)"]
-    memory["memory limanı"] --> T3["gnl_threads"] & T4["gnl_messages"] & T5["gnl_working_memory"] & T6["gnl_observations"] & T13["gnl_message_batches<br/>(en-fazla-bir-kez kimliği)"]
-    vectors["vectors limanı"] --> T7["gnl_vectors"]
-    work["work limanı"] --> T8["gnl_work_log"] & T9["gnl_work_kv"]
-    cache["cache limanı"] --> T10["gnl_cache"]
-    meta["meta limanı"] --> T11["gnl_meta"]
-    runs --> T12["gnl_counters<br/>(kullanım/metrik toplamları)"]
-```
+| Alan | Tablolar | Ne tutarlar |
+|---|---|---|
+| Bir koşu | `gnl_runs`, `gnl_run_details`, `gnl_run_holds`, `gnl_run_events`, `gnl_run_waits`, `gnl_run_tombstones` | `gnl_runs`, her liste, sayım ve filtrenin okuduğu, koşu başına tek özet satırdır: tür, durum, sonuç (`running`, `completed`, `failed` ya da `canceled`; kayıtlı biri yokken boş), sahip, thread, üst koşu, bir iptal ve nedeni. `gnl_run_details` koşunun girdisini, iş anahtarını ve limitlerini; `gnl_run_holds` koşuyu şu an kimin tuttuğunu; `gnl_run_events` okuyucunun izlediği olay günlüğünü; `gnl_run_waits` koşunun neyi beklediğini ya da uyuduğunu; `gnl_run_tombstones` süpürülmüş koşuların kimliklerini tutar, böylece geç gelen bir tekrar reddedilir (`run_swept`). |
+| Adımlar ve araç çağrıları | `gnl_steps`, `gnl_tool_calls`, `gnl_call_claims`, `gnl_semantic_pairs`, `gnl_step_late_reports`, `gnl_tool_call_late_reports`, `gnl_request_totals` | `gnl_steps`, her model cevabı, workflow adımı, ağ adımı ya da işlemci sonucu için bir satır tutar, yanında sahiplenmesiyle (kim yürütüyor, ne zamana kadar). `gnl_tool_calls` her araç çağrısı için bir satırdır: durumu, argümanlarının özeti, idempotency anahtarı, sahiplenmeyi kimin tuttuğu ve kaçıncı deneme olduğu. `gnl_call_claims` tekrar ve idempotency sahiplenmelerini tutar; bir tekrar böyle tanınır. `late_reports` tabloları, çağrısı çoktan sonuçlanmış bir cevabın geç gelişini saklar. |
+| Bir insana sorular | `gnl_questions`, `gnl_call_denials`, `gnl_question_twins` | Onaylar ve "oldu mu?" soruları, onlara verilen cevaplar ve ret kararları. |
+| Konuşmalar | `gnl_threads`, `gnl_messages`, `gnl_message_batches`, `gnl_observations`, `gnl_working_memory`, `gnl_vectors` | Thread başlıkları ve sahipleri; mesaj başına bir satır, konumunu (`seq`) depo yazarken atar, böylece aynı thread'e ekleyen iki koşu da yazar; bir mesaj grubunun en fazla bir kez yazılmasını sağlayan sahiplenme (`appendMessagesOnce`, mesajları yazan transaction'da yazılır); damıtılmış gözlemler; ajanın çalışma belleği; RAG için doküman arşivi (tarama ile sıralanır, bkz. §5.2). |
+| Kuyruk, zamanlama, toplu işler, olaylar | `gnl_jobs`, `gnl_job_lanes`, `gnl_job_type_slots`, `gnl_queue_workers`, `gnl_triggers`, `gnl_trigger_fires`, `gnl_batches`, `gnl_batch_items`, `gnl_events`, `gnl_event_topics`, `gnl_event_consumers`, `gnl_event_deliveries`, `gnl_work_records`, `gnl_work_ready_set`, `gnl_work_acks` | Kuyruktaki işler ve işçileri; zamanlayıcı tetikleyicileri ve her ateşlemesi; toplu işler ve kalemleri; konu başına olaylar, her tüketicinin konumu ve teslimleri. |
+| Kullanım | `gnl_org_usage`, `gnl_daily_stats`, `gnl_daily_scores`, `gnl_org_run_counts`, `gnl_counters` | Studio'nun ve bütçelerin okuduğu toplamlar ve günlük rakamlar. Türetilmiş veridir. |
+| İnsanlar ve organizasyonlar | `gnl_organizations`, `gnl_org_settings`, `gnl_subjects`, `gnl_erasures`, `gnl_person_records`, `gnl_audit_log` | Organizasyonlar ve bütçe limitleri, son kullanıcılar, birini silmenin makbuzları ve denetim izi. |
+| Depo muhasebesi | `gnl_store_facts`, `gnl_schema_migrations`, `gnl_ext_records`, `gnl_cache` | Deponun biçim işareti, her yükseltme adımının durumu, eklentilerin kayıtları ve koşuların paylaştığı TTL'li önbellek. |
+| Paralı katman | `gnl_staff_*`, `gnl_licence` | `@gnldev/auth-ee`'nin personel hesapları. |
 
-**① `gnl_run_journal` — seyir defterinin kendisi (en önemli tablo).**
+Burada adı geçmeyen tablolar yukarıdakilerin yardımcı tablolarıdır. Her deponun kendi şema dosyası bütün
+tabloları ve kolonları sıralar (`packages/durable/src/store/ddl/`); `gnl upgrade --list` hangi yükseltme
+adımlarının beklediğini gösterir.
 
-| Kolon | Ne işe yarar? |
-|---|---|
-| `key` | §5.1'deki anahtar (örn. `siparis-42:model:0`) — birincil anahtar (primary key: satırı benzersiz kılan kolon; aynı anahtar İKİNCİ kez EKLENEMEZ — CAS bu kısıta yaslanır). |
-| `run_id` | Hangi koşuya ait (anahtardan çıkarılıp ayrıca yazılır — "bu koşunun tüm satırları" sorgusu index'le hızlı olsun diye). |
-| `kind` | Satır türü: `model` (LLM cevabı) mı `tool` (araç sonucu) mu. |
-| `value` | Kaydın kendisi — JSON metni (superjson: Date gibi tipleri de koruyan JSON türevi). |
-| `suspended` | "Bu satır onay bekleyen bir araç mı?" işareti — onay kuyruğu ekranı koca değeri açmadan bulabilsin diye önceden çıkarılmış. |
-| `created_at` | Yazılma zamanı (milisaniye) — replay'de satırların SIRASI buna göre kurulur. |
-
-*Ne zaman?* Her LLM/araç adımında 1 satır YAZILIR; resume başında koşunun tüm satırları TEK
-sorguyla OKUNUR (bkz. §11.2). Atomiklik doğrudan SQL'dedir: `INSERT ... ON CONFLICT DO NOTHING`
-("varsa ekleme" — iki sunucu aynı anahtarı yazarsa motor yalnız birine izin verir = CAS).
-
-**② `gnl_runs` — koşuların vitrini.** Kolonlar: `run_id, model_steps (kaç LLM adımı),
-tool_calls (kaç araç), suspended_count (insan onayı bekleyen araç çağrısı sayısı), outcome (koşu
-tamamlanmadıysa nasıl bitti: running / failed / canceled), status (her liste, sayım ve filtrenin
-okuduğu durum — aynı yazımda önceki ikisinden türetilir), created_at/updated_at,
-resource_id/thread_id (kimin koşusu, hangi konuşmada)`. 0.10'a kadar durum dört bayrak kolonuydu;
-eski bir depoyu `gnl upgrade` taşır (`run-status` adımı). *Neden var?* Studio'nun
-"Koşular" listesi için: 10.000 koşuyu listelemek için milyonlarca defter satırını taramak yerine
-koşu başına 1 özet satır okunur. Her defter yazımında otomatik güncellenir (türetilmiş veridir —
-bozulsa bile defterden yeniden hesaplanabilir).
-
-**③ `gnl_threads` — konuşma başlıkları.** Kolonlar: `id, resource_id (hangi KULLANICININ
-konuşması — çok kullanıcılı ayrım), title, parent_thread_id (bir konuşmadan dallanan konuşma),
-metadata, created/updated_at, deleted_at (silindi işareti)`. *Ne zaman?* Hafızayı (`threadId`)
-kullanıyorsan; kullanıcının konuşma listesi ekranı buradan gelir.
-
-**④ `gnl_messages` — konuşma mesajları, mesaj başına 1 satır.** Kolonlar: `thread_id + seq
-(konuşmadaki konum — DEPO atar, satırları yazdığı transaction'ın içinde, thread bazında
-serileştirerek: aynı thread'e aynı anda ekleyen iki koşu da yazar, biri diğerinin ardına, hiçbiri
-kaybolmaz), role (user/assistant), text (aranabilir düz metin), embedding (anlamsal arama vektörü —
-"recall" bununla yapılır), ts (zaman), message (mesajın ham/tam hali)`. `(thread_id, seq)` birincil
-anahtardır — ama bu bir *replay* güvencesidir, eşzamanlılık güvencesi değil: bilinen konumları
-yeniden üreten bir çağıran (`cloneThread`, transkript içe aktarma) aynı satırı iki kez yazsa tek
-kopya kalır. Yazımdan ÖNCE çağıranın hesapladığı bir konum tanımı gereği bayattır; konumu artık
-çağıran hesaplamıyor. *Ne zaman?* Kullanıcının mesajı ilk model çağrısından önce, üretilen mesajlar
-tamamlanınca yazılır (§7.3); sonraki koşularda geçmiş buradan yüklenir, anlamsal anımsama burada arar.
-
-**⑤ `gnl_working_memory` — ajanın "çalışma notu".** Konuşma/kullanıcı başına TEK satır
-(`scope_id → data`): ajanın kendine tuttuğu güncel özet ("müşterinin adı Ali, siparişi #42...").
-Defterin aksine ÜZERİNE YAZILIR — çünkü bu bir kayıt değil, güncel durum notudur.
-
-**⑥ `gnl_observations` — damıtılmış gözlemler.** Ajanın konuşmalardan çıkardığı kalıcı notlar
-("kullanıcı resmi dil tercih ediyor"). Thread başına tek satır, içinde gözlem listesi.
-
-**⑦ `gnl_vectors` — RAG doküman arşivi.** Kolonlar: `id (parça kimliği, örn. 'el-kitabi#3'),
-text (parçanın metni), embedding (anlam vektörü, TEXT olarak saklanır), metadata (kaynak/başlık
-izi), namespace (organizasyon bölümü), created_at`. *Ne zaman?* `indexDocuments` ile doldurulur;
-ajan bilgi-bankası aracını her kullandığında "soruya en yakın K parça" burada aranır. Arama bir
-**taramadır**: uygun satırlar geri gelir, kosinüs benzerliği JavaScript'te hesaplanır. Bu tablo bir
-pgvector tablosu değil ve olmayacak — motor içi ANN araması için `@gnldev/rag`'in
-`PostgresVectorStore`'unu kullanın; onun kendi `vector(dim)` tablosu var (bkz. §5.2).
-
-**⑧ `gnl_work_log` — kuyruk/olay defteri.** Kolonlar: `ns (namespace — hangi kuyruk/konu,
-örn. 'evt:siparis'), id (kayıt kimliği; ns+id birincil anahtar → aynı olay iki kez EKLENEMEZ =
-idempotent yayın), payload (içerik), ts (üreticinin saati, bilgi amaçlı), seq (deponun verdiği
-konum — kayıt ilk okunana kadar 0; ilk okuma onu kendinden önce numaralanan her kayıttan sonra
-numaralar; kuyruk işçisi ve her tüketici `seq` sırasıyla okur), ord (yalnız Postgres: kayıtların
-eklendiği sıra; numarasız kayıtlar bu sırayla numaralanır)`. *Ne zaman?* `@gnldev/queue` iş ekleyince, `@gnldev/events`
-olay yayınlayınca. Yalnız-ekle çalışır — ve **framework'te onu budayan hiçbir şey yok**. `sweepLog`
-budamaz: o bir `Journal` alır ve `appendLog` tabanlı namespace'leri (örneğin denetim defterini)
-süpürür; bu tabloya sahip olan `WorkStore` ise bambaşka bir depodur. `WorkStore` arayüzünde hiçbir
-silme operasyonu yoktur, yani bir kuyruk ya da konu sınırsız büyür. Elde olan bir süpürge değil, bir
-tavandır: `emit(..., { maxDepth })`, konu verilen derinliğe ulaşınca yayını reddeder. Satırları geri
-kazanmak operatörün işidir (tabloya doğrudan `DELETE`). Satır silmek işçiyi ya da bir tüketiciyi
-bozmaz: kaldıkları yeri satır sayısıyla değil bir kaydın `seq`'iyle tutarlar ve bir `seq` iki kez
-verilmez — her namespace'in sayacı `gnl_work_seq`'te durur ve onu hiçbir şey silmez.
-
-**⑨ `gnl_work_kv` — kuyruk yönetim notları.** Serbest anahtar-değer: işlerin durumu, zamanlayıcı
-tanımları ve en önemlisi **teslim işaretleri** (ack marker: "X olayını Y tüketicisi aldı" —
-CAS ile yazılır → aynı olay aynı tüketiciye İKİ KEZ teslim edilemez). `@gnldev/events`'in burada
-tuttuğu anahtar aileleri: `evtack:` (teslim işaretinin kendisi), `evtcursor:` (her tüketicinin
-okuma konumu), `evtatt:` (başarısız denemeler + bir sonrakinin ne zaman geleceği), `evtdead:`
-(`listDeadEvents`'in arkasındaki ölü-mektup kaydı) ve `evtrescan:` (`retryDeadEvent`'in yazdığı,
-bir sonraki yoklamanın defterin başından yeniden taramasını sağlayan bayrak). Hepsi konu **ve**
-tüketici adı başınadır.
-
-**Bu anahtarların parçaları kaçışlanır; yukarıdaki `DELETE`'i elle yazdığınız anda önemi ortaya
-çıkar.** `:` hem ayraç hem de konu adında, tüketici adında ve olay kimliğinde gayet olağan bir
-karakter, o yüzden her parça birleştirilmeden önce yeniden yazılır: `:` → `%3A`, `%` → `%25`.
-`refunds` konusundaki `billing:eu` adlı tüketici bu yüzden `evtack:refunds:billing%3Aeu:<id>`
-altında durur; `LIKE 'evtack:refunds:billing:eu:%'` hiçbir şey bulmaz. Aynı kaçışlama ⑧'deki defter
-ad alanına da uzanır: `orders:eu` konusu `gnl_work_log.ns = 'evt:orders%3Aeu'` olarak durur. Bu bir
-düzen kaygısı değil — `WorkStore.list(ns)` burada tam-değer eşleşmesidir, ama ad alanından bir
-anahtar türetip onu önek taramasıyla geri okuyan bir depo (GNL'in kaldırılan Redis adaptörü böyleydi)
-bir konuya başka bir konunun olaylarını teslim eder.
-
-**⑩ `gnl_cache` — süreli önbellek.** `key, value, expires_at (son kullanma zamanı)`. Koşular
-ARASI tekrar kullanım için (örn. aynı metnin embedding'i iki koşuda → bir kez hesapla).
-Süresi geçen kayıt okunmaz ve temizlenir.
-
-**⑪ `gnl_meta` — sistem künyesi.** `k → v` (örn. `schema_version = 3`): adaptör açılışta bakar,
-tablo şeması eski sürümden kalmaysa güvenli göç (migration) kararını buradan verir.
-
-**⑫ `gnl_counters` — toplanabilir sayaçlar.** Kolonlar: `key, field, value` (`(key, field)` birincil
-anahtar). Atomik `INSERT ... ON CONFLICT DO UPDATE SET value = value + EXCLUDED.value` ile yazılır;
-birden çok süreçten aynı anda artırmayı güvenli kılan da bu. *Ne zaman?* Maliyet/kullanım defterleri
-ve metrikler (`incrBy` — bkz. `metrics.ts`), Studio'nun okuduğu organizasyon başına bütçe toplamları
-dahil. `gnl_runs` gibi türetilmiş veridir ve aynı retention yolundan süpürülür (`deletePrefix` bunu
-da kapsar — `retention.ts`).
-
-**⑬ `gnl_message_batches` — bir mesaj öbeğinin en-fazla-bir-kez kimliği.** Kolonlar:
-`thread_id, batch_key, seq_from, seq_to, ts` (`(thread_id, batch_key)` birincil anahtar). ② ve
-⑫'nin aksine türetilmiş veri **değildir**: `appendMessagesOnce` anahtarı
-`INSERT ... ON CONFLICT DO NOTHING` ile, **satırları yazan transaction'ın İÇİNDE** claim eder; claim
-kaybederse "bu öbek zaten yazılmış" demektir ve mesajlara dokunulmaz — ikisi hiçbir zaman birbirini
-yalanlayamaz. `seq_from/seq_to` öbeğin kapladığı aralığı tutar; `deleteMessagesAfter` böylece silme
-sınırının ötesinde biten öbeklerin işaretlerini de temizleyebilir, yoksa yeniden üretilen bir tur
-"zaten uygulanmış" görünürdü. *Ne zaman?* Koşunun yaptığı her hafıza eklemesinde — öbek başına 1
-satır; aynı öbeğin tekrarı satırı zaten orada bulur ve durur.
-
-> Akılda kalsın diye: **① defter, ② vitrin, ③-⑥ hafıza, ⑦ kütüphane, ⑧-⑨ postane, ⑩ buzdolabı,
-> ⑪ künye, ⑫ çetele, ⑬ yırtılmış bilet koçanı.** Kritik garanti ①'de — mesaj eklemeleri için de
-> ⑬'te — yaşar; gerisi konfor/hız katmanlarıdır ve `composite()` ile başka motorlara taşınabilir.
+> Kritik garanti `gnl_tool_calls` ve `gnl_call_claims`'te — mesaj eklemelerinde ise `gnl_message_batches`'te —
+> yaşar. Liste ve kullanım tabloları türetilmiştir ve yeniden hesaplanabilir.
 
 ---
 
-## 6. Paket haritası — 25 paket, 6 grup
+## 6. Paket haritası — 31 paket, 6 grup
 
 ```mermaid
 graph LR
@@ -388,12 +286,16 @@ graph LR
     Sunum --> durable
 ```
 
-Harita bu altı gruba giren 22 paketi gösteriyor. `packages/` altında grubu olmayan üç paket daha
-var: `@gnldev/chat-adapter`, `@gnldev/docs-mcp` ve `@gnldev/semantic-qualify` — bir yargıç
-closure'ının `@gnldev/durable` onu koşturmadan önce geçmesi gereken sınav (aynı fixture'larda aynı
-prompt ile bir model %43, başka bir model %100 paraphrase recall verdi; bu yüzden runtime
-sertifikasız yargıcı config anında reddediyor). Yani `packages/` altında 25 manifest var ve hepsi
-npm'e çıkıyor.
+Harita bu altı gruba giren 22 paketi gösteriyor. `packages/` altında grubu olmayan dokuz paket daha
+var. `@gnldev/upgrade-tests` `private`'tır (önceki sürümlerin yazdığı veritabanlarını açıp yükseltmeyi
+dener; dağıtılmaz). Sekizi yayımlanır: `@gnldev/chat-adapter` (`useChat` akışı ve geçmişi), `@gnldev/docs-mcp`
+(kod asistanları için MCP sunucusu olarak dokümanlar), `@gnldev/channels` (Slack ve Telegram'da ajanlar),
+`@gnldev/experiment`, `@gnldev/lab` ve `@gnldev/optimizer` (kayıtlı koşuları yeniden oynatıp bir
+değişikliğin ne yapacağını ve paranın nereye gittiğini görmek), `@gnldev/options` (her seçenek nesnesi için
+tek kural: almadığı bir ad reddedilir) ve `@gnldev/semantic-qualify` — bir yargıç closure'ının
+`@gnldev/durable` onu koşturmadan önce geçmesi gereken sınav (aynı fixture'larda aynı prompt ile bir
+model %43, başka bir model %100 paraphrase recall verdi; bu yüzden runtime sertifikasız yargıcı config
+anında reddediyor). Yani `packages/` altında 31 manifest var, bunların 30'u npm'e çıkıyor.
 
 Kilit nokta: **her paket `@gnldev/durable`ın üstüne kurulur** — RAG sorgusu da, kuyruk işi de, uzak
 ajan çağrısı da otomatik olarak deftere yazılır ve aynı
@@ -665,6 +567,12 @@ Her adım deftere yazılır → süreç ortasında çökerse tamamlanan adımlar
 sayacı bile defterdedir: çökme sonrası "3 deneme hakkı" sıfırlanmaz.
 *Başarısız* bitmiş işi yeniden başlatmak ise hakları geri verir: `attempts` her başlatma için sayılır.
 
+Bilinmesi gereken iki bitiş. İptal edilmiş (`cancelWorkflowRun`) bir koşu başka adım çalıştırmaz ve
+`wf.run()` `RunCanceledError` fırlatır; koşu asla `completed` yazılmaz. `maxIters` turunu (varsayılan
+100) koşulu bitirmeden tüketen bir `loop`, `dowhile` ya da `dountil` son değeri döndürmez,
+`LoopExhaustedError` fırlatır: `maxIters`'i yükseltip aynı `runId`'yi yeniden çalıştırın; biten turlar
+tekrarlanmaz.
+
 ### 7.7 Kalite ölçümü (evals)
 
 ```ts
@@ -698,7 +606,7 @@ await client.run('asistan', { runId: 'talep-42', prompt: '...' });
 
 // Studio: web kontrol paneli — npx @gnldev/studio --db runs.db
 // (ya da --config gnl.config.ts; o zaman Playground da açılır. Biri mutlaka gerekir)
-// 20 görünüm (route başına bir nav satırı — studio-ui'daki NAV listesi, src/App.tsx): koşu zaman
+// 22 görünüm (route başına bir nav satırı — studio-ui'daki NAV listesi, src/App.tsx): koşu zaman
 // çizelgesi, TIME-TRAVEL (geçmiş bir adıma dönüp oradan ÇATALLAMA), onay kuyruğu, maliyet, izler,
 // organizasyon/bütçe yönetimi, ağ ağacı, ölü-mektup, playground...
 ```
@@ -811,7 +719,7 @@ bu sayılara göre yapın, teselliye göre değil.
 ### 7.10 Bakım: temizlik ve uzun ömürlü ajanlar
 
 ```ts
-await sweepRuns(journal, { olderThanMs: 30 * GUN });   // eski koşuları sil (askıdakiler korunur)
+await sweepRuns(journal, { olderThanMs: 30 * GUN });   // eski koşuları sil (bekleyen ya da bitişi kayıtlı olmayan koşular korunur)
 await purgeRun(journal, 'siparis-42');                  // GDPR: bir koşunun TÜM izini sil
                                                         // (alt-ajan defterleri dahil — özyinelemeli)
 const { newRunId } = await rolloverRun(journal, 'asistan-ana');  // haftalardır yaşayan ajanın
@@ -836,16 +744,16 @@ koşu.** Bu tercih birinci listeyi kazandırıyor, ikincisine mal oluyor.
 | **Model fallback kalıcı** | Gerçekte kazanan model journal'a yazılır; resume zarı yeniden atmaz, ona yapışır |
 | **Dinamik ajan ağı kararları donar** | Bir kez verilen yönlendirme kararı kaydedilir, replay aynı yolu izler |
 | **Resumable evals** | Test paketi baştan başlamaz, durduğu yerden devam eder |
-| **Yönetişim yüzeyi** | Studio 20 görünümle gelir: onay kuyruğu, politika, bütçe, denetim, ölü-mektup, Lab (run'ı açıkla, kapsülde değiştir) |
-| **Edge-native** | İnce çekirdek + opsiyonel bağımlılıklar; Workers sınıfı bir bundle'a sığacak kadar küçük |
+| **Yönetişim yüzeyi** | Studio 22 görünümle gelir: onay kuyruğu, politika, bütçe, denetim, ölü-mektup, Lab (run'ı açıkla, kapsülde değiştir) |
+| **Edge-native** | Opsiyonel bağımlılıklar ve Workers sınıfı bir bundle'a sığan çekirdek: 503,0 KiB gzip, AI SDK ile 586,1 KiB, ücretsiz katmanın 3 MiB'ının %19,1'i (`pnpm --filter @gnldev/showcase bundle`) |
 
 **Maliyeti — eksiklikten değil, bilinçli olarak**
 
 | Burada yok | Neden |
 |---|---|
-| Ses (TTS/STT), Slack/WhatsApp kanalları | Kapsam dışı. Bunlar entegrasyon yüzeyi, dayanıklılık değil; eklemek çekirdeği genişletir ama tek bir koşuyu bile daha güvenli yapmaz. |
+| Ses (TTS/STT), bir WhatsApp kanalı | Kapsam dışı. Bunlar entegrasyon yüzeyi, dayanıklılık değil; eklemek çekirdeği genişletir ama tek bir koşuyu bile daha güvenli yapmaz. (Slack ve Telegram çekirdeğin dışında, `@gnldev/channels`'te.) |
 | No-code ajan editörü | Tasarım gereği kod-öncelikli. Ajanın davranışı incelenebilir, test edilebilir, sürüm kontrollü kodda durur — görsel editör onu diff'in izleyemediği bir yere taşır. |
-| Geniş depolama adaptörü kataloğu | Üç tane (InMemory, Sqlite, Postgres), artı composite karışımı. Her adaptörün at-most-once garantisini gerçek bir motora karşı kanıtlaması gerekir ve bu kanıt pahalıdır; yük altında hiç yarıştırılmamış uzun bir adaptör listesi özellik değil, yükümlülüktür. |
+| Geniş depolama adaptörü kataloğu | Altı tane (InMemory, SQLite, libSQL, Postgres, MySQL/MariaDB, MongoDB), her biri tek veritabanında tam bir depo. Her adaptörün at-most-once garantisini gerçek bir motora karşı kanıtlaması gerekir ve bu kanıt pahalıdır; yük altında hiç yarıştırılmamış uzun bir adaptör listesi özellik değil, yükümlülüktür. |
 | Geniş hazır scorer kataloğu | On altı tane — 8 LLM-hakem, 4 modelsiz metin, 3 kural-tabanlı, artı `embeddingSimilarity` — ve kendinizinkini yazabileceğiniz hakem altyapısı. (`packages/evals/src/index.ts`'te sayabilirsiniz: `scorers.ts` 8, `text-scorers.ts` 4, `scorer.ts` 4 katkı veriyor. Trajectory scorer'ları bunların üstünde ayrı bir aile.) |
 
 İş yükünüz "iki kez çalışırsa felaket" cinsindense — ödeme, finans, hukuk, sağlık, uzun-koşan ve
@@ -865,7 +773,7 @@ Evet; iddiaların çoğu **gerçek motorlarda canlı testlerle** kanıtlı — t
   ettirildi → 30/30 onaylı yazı korundu, at-most-once garantisi sürdü. (Ön koşul: **senkron replikasyon** —
   `synchronous_commit = on` ve senkron bir standby; asenkron kurulumda bu garanti YOKTUR. Koşulun
   kendisi `docker-compose.failover.yml`'de kurulur ve `packages/durable/test/failover-real.test.ts`
-  ile test edilir; README'de bu notu aramayın, orada geçmiyor.)
+  ile test edilir; depolama ön koşulları `packages/durable/README.md`'deki "Production deployment notes" bölümünde.)
 - **Kilit devralma:** süresi dolmuş kilidi iki sunucu aynı anda devralmaya kalktı → yalnız biri
   kazandı (`putIfMatch` CAS'i; eski sürümde buradaki yarış bulunmuş ve kapatılmıştı).
 - **Süreç öldürme testleri:** iki ayrı tat var ve fark önemli. `process-kill.test.ts` ve
@@ -875,8 +783,8 @@ Evet; iddiaların çoğu **gerçek motorlarda canlı testlerle** kanıtlı — t
   `SIGKILL` ile öldürülüyor — exit handler yok, flush yok — ve ebeveyn koşuyu `completed` değil
   `running` okuyor; write-ahead tasarımının var oluş sebebi tam da bu. (Yukarıdaki failover testi
   ise Postgres'in kendisini SIGKILL'liyor — üçüncü bir durum.)
-- Toplam: **5.004 geçen test, 65 atlanan, 548 dosya (5 dosya bütünüyle atlanıyor)** (14 Eyl 2026 ölçümü; elinizdeki commit'in
-  rakamı için `npx vitest run`), ayrıca `GNL_INTEGRATION=1` ve `GNL_FAILOVER=1` ile gerçek-altyapı
+- Toplam: **1.976 test dosyası** (31 Ara 2026'da `npx vitest list --filesOnly` ile sayıldı; elinizdeki commit'in
+  geçen test sayısı için `npx vitest run`), ayrıca `GNL_INTEGRATION=1` ve `GNL_FAILOVER=1` ile gerçek-altyapı
   paketleri.
 
 ---
@@ -1006,7 +914,7 @@ stateDiagram-v2
 - **`sweepRuns({ olderThanMs })`** — süpürücü: eşikten eski, bitmiş koşuları kalıcı siler.
   Güvenlik varsayılanları: **askıdaki** (onay bekleyen) koşular ve **bitişi kayıtlı olmayan** koşular
   (`running`; işçisi çoktan ölmüş olabilir) SİLİNMEZ — "bekleyen işi çöpe atma" ilkesi. İkisi de sonuçta
-  adıyla yazar: birinciler neyi beklediğiyle `waitingRuns` içinde, ikinciler `unfinishedRuns` içinde. İptal et, sürdür ya da ikincileri `keepUnfinished: false` ile yaşına göre sildir. Etkisi bilinmeyen bir çağrısı ya da iş akışı adımı olan koşu, iptal edilmiş ya da başarısız olsa bile birincilerin arasındadır; tamamlanmış olan ise normal yaşında silinir. Bunu bir cron'a (zamanlanmış görev)
+  adıyla yazar: birinciler neyi beklediğiyle `waitingRuns` içinde, ikinciler `unfinishedRuns` içinde. İptal et, sürdür ya da ikincileri `keepUnfinished: false` ile yaşına göre sildir. Etkisi bilinmeyen bir çağrısı ya da iş akışı adımı olan koşu, iptal edilmiş ya da başarısız olsa bile birincilerin arasındadır; tamamlanmış olan ise normal yaşında silinir. Bir koşu ve devrettiği koşular, en gençleri eşiği geçince birlikte silinir ya da hiç silinmez: biten bir alt-ajan koşusu, ağacın tamamı vadesi gelene kadar saklanır; silinemeyen bir ağaç `failedTrees` içinde adıyla yazar ve süpürme diğerleriyle sürer. Bunu bir cron'a (zamanlanmış görev)
   bağlarsın; `@gnldev/scheduler` ile GNL'in kendi içinden de kurulabilir.
 - **`purgeRun(runId)`** — nokta atışı silme (GDPR "unutulma hakkı" için): koşunun TÜM izini siler
   (bitmemişi yalnız `allowUnfinished: true` ile) ve **özyinelemelidir** (özyinelemeli/recursive: çocukları, çocukların çocuklarını da işler) —
@@ -1024,8 +932,8 @@ graph TB
 - Yan defterler de süpürülür — ama yalnız **journal'da** yaşayanlar: `sweepLog` bir `Journal` alır
   ve `appendLog` tabanlı namespace'leri (örneğin denetim defterini) süpürür; `sweepThreads` ise
   journal tabanlı BasicMemory'deki eski konuşma geçmişlerini siler. Bu listede **olmayana** dikkat:
-  kuyruk/olay defteri (`gnl_work_log`) `WorkStore`'a aittir, onun arayüzünde hiçbir silme
-  operasyonu yoktur, yani framework'te onu budayan hiçbir şey yoktur — bkz. §5.3 ⑧.
+  kuyruk işleri ve olay defteri (`gnl_jobs`, `gnl_events`, …) `@gnldev/queue` ve `@gnldev/events`'e
+  aittir; `sweepRuns` ve `sweepLog` onlara dokunmaz (`emit(..., { maxDepth })` bir konuyu sınırlar) — bkz. §5.3.
 
 - **Bir şey bilerek süpürülmüyor: cross-run dedup anahtarları.** `idempotencyWindow: 'cross-run'`,
   tek işi *"bu argüman daha önce koştu mu?"* sorusunu **sonsuza dek** cevaplamak olan bir `xrun:…`
@@ -1065,8 +973,8 @@ graph LR
   `sweepRuns`'a aittir.
 - **Zincirlenebilir**: `asistan` → `asistan@2` → `asistan@3`... her dönem küçük bir defterle başlar,
   resume maliyeti sıfırlanır.
-- Devir bağı deftere yazılır (`asistan:rollover → { to: 'asistan@2' }`) — hangi dönemin hangisine
-  devrettiği sonradan izlenebilir.
+- Devir bağı eski koşunun satırına yazılır (`rolled_over_to`: `asistan` → `asistan@2`) — hangi dönemin hangisine
+  devrettiği sonradan izlenebilir. `workKey` ile başlamış bir koşu `@2` ile değil, `<kimliği>#2` ile sürer.
 
 ### 11.5 Neden "yerinde kırpma" (in-place compaction) YOK?
 
@@ -1083,7 +991,7 @@ bozmadan verir — eski dönem, silinene KADAR tam kanıt olarak durur.
 |---|---|---|
 | Bir koşunun defteri | Adım başına 1-2 kayıt (doğrusal) | Koşu biter → `sweepRuns`; bitmiyorsa → `rolloverRun` |
 | Koşuların toplamı | Koşu sayısıyla doğrusal | `sweepRuns` (cron'da) + `purgeRun` (GDPR) |
-| Kuyruk/olay kayıtları (`gnl_work_log`) | Olay başına 1 kayıt | **Framework'te hiçbir şey** — `WorkStore` arayüzünde silme operasyonu yok. Süpürge değil tavan: `emit(..., { maxDepth })`; satırları geri kazanmak elle `DELETE` (§5.3 ⑧) |
+| Kuyruk işleri ve olay kayıtları (`gnl_jobs`, `gnl_events`, …) | İş ya da olay başına 1 satır | `sweepRuns` ya da `sweepLog` değil. `emit(..., { maxDepth })` bir konuyu sınırlar (§5.3) |
 | Journal durable-log namespace'leri (denetim defteri, …) | Ekleme başına 1 kayıt | `sweepLog(journal, ns, …)` |
 | Konuşma geçmişleri, journal BasicMemory (`mem:<threadId>:*`) | Mesajlar thread başına tek journal kaydının içinde birikir | `sweepThreads` + `purgeThread` (thread run'larıyla gider; run'ı hâlâ çalışan thread bir sonraki tura kalır) |
 | Konuşma geçmişleri, `@gnldev/memory` (`gnl_threads`/`gnl_messages`) | Mesaj başına 1 satır | Bambaşka bir depo — `AgentMemory.deleteThread` (thread, run'larıyla); `sweepThreads` oraya ULAŞMAZ |
@@ -1185,20 +1093,20 @@ Tek cümlelik özet: **resume = geçmişe sadakat (üretim güvenliği), replay/
 | Katman | Teknoloji | Bu projede ne işe yarar? |
 |---|---|---|
 | Dil / çalışma ortamı | TypeScript + Node.js | Tüm kod TypeScript (tip güvenliği: yanlış veri şekli derlemede yakalanır). Node 22'nin gömülü `node:sqlite`'ı sayesinde SQLite için ek paket bile gerekmez. |
-| Monorepo yönetimi | pnpm workspaces | 25 paketi tek depoda tutar (monorepo: çok paketli tek depo); hepsi npm'e çıkar. |
+| Monorepo yönetimi | pnpm workspaces | 31 paketi tek depoda tutar (monorepo: çok paketli tek depo); bunların 30'u npm'e çıkar. |
 | LLM soyutlaması | **Vercel AI SDK** (`ai`) | En kritik bağımlılık: OpenAI/Anthropic/Google/Mistral'e TEK arayüz. `runDurable` aslında `generateText`'in dayanıklı sarmalayıcısıdır — sağlayıcı kilidi yok. |
 | Şema doğrulama | Zod | Araç girdi şemaları (LLM'in araca göndereceği parametrelerin biçim kontrolü). |
-| Web çatısı | **Hono** | Server/Studio/auth'un HTTP katmanı. Express yerine Hono: hem Node'da hem edge'de (Cloudflare Workers) aynen çalışır, çok küçüktür — "küçük edge bundle" iddiasının temeli. |
-| Depolama | SQLite / PostgreSQL | §5'teki adaptörler; hepsi OPSİYONEL bağımlılık (kullanmadığın sürücü yüklenmez — lazy import). |
+| Web çatısı | **Hono** | Server/Studio/auth'un HTTP katmanı. Express yerine Hono: hem Node'da hem edge'de (Cloudflare Workers) aynen çalışır, aynı handler'ın Workers'ta çalışmasını sağlayan da budur. |
+| Depolama | SQLite / libSQL / PostgreSQL / MySQL ve MariaDB / MongoDB | §5'teki adaptörler; hepsi OPSİYONEL bağımlılık (kullanmadığın sürücü yüklenmez — lazy import). |
 | Serileştirme | superjson | Kayıt→metin çevirimi; düz JSON'dan farkı `Date` gibi tipleri kaybetmemesi. |
-| Test | Vitest + pg-mem + Docker | 548 dosyada 5.004 geçen test (14 Eyl 2026); pg-mem = bellek-içi sahte Postgres (hızlı); Docker compose'ları = GERÇEK PG entegrasyonu + canlı failover senaryosu. |
+| Test | Vitest + pg-mem + Docker | birim takımı pg-mem ile koşar (bellek-içi sahte Postgres, hızlı); CI ayrıca depoyu gerçek Postgres, MySQL, MariaDB ve MongoDB sunucularına karşı da koşar, Docker compose'ları da gerçek bir Postgres entegrasyonu ve canlı failover senaryosu verir. |
 | Paketleme | — | Gerekmiyor: `createRestApi()` web standardı bir fetch handler döndürüyor, her platform onu zaten kendi yöntemiyle paketliyor. |
 | Studio arayüzü | React + TanStack Query + Recharts | Panel ön yüzü: arayüz + veri çekme/önbellek + grafikler. |
 | Gözlemlenebilirlik | OTLP/HTTP (elle, ~8KB) | İzleri dış araçlara gönderme; koca OTel SDK yerine elle yazılmış çevirici (ince-kal felsefesi). Canlı mod ayrıca OTel SDK'sını opsiyonel kullanır. |
 | Protokoller | MCP · A2A · AG-UI · OpenAPI | Dış araç takma · uzak ajan · CopilotKit köprüsü · makine-okur API şeması. |
 | Kimlik | `node:crypto` (jose YOK) | JWT/JWKS imza doğrulaması gömülü kriptoyla — sıfır ek bağımlılık. |
 
-Yığındaki ortak desen: **çekirdek ince kalsın; ağır şeyler opsiyonel/lazy; gömülüsü varsa dışarıdan alma.**
+Yığındaki ortak desen: **ağır şeyler opsiyonel/lazy; gömülüsü varsa dışarıdan alma.**
 
 ### 13.1 "Neden ClickHouse yok?" — OLTP/OLAP ayrımı ve tercih edilen yol
 

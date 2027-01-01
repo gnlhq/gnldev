@@ -47,11 +47,10 @@ qualify your own judge with `npx gnl-semantic-qualify` before trusting the judge
 
 ## Scale
 
-Measured on 2026-09-06; the figures are in
-[`packages/durable/README.md`](../../packages/durable/README.md#scale-characteristics-measured).
-Exact dedup is a point read; semantic recall is linear in the side-effect records of *one thread*,
-not in users or total volume.
-
-The semantic recall step is not exported, so the script reproduces its cost profile (list keys, read
-each record, decode a 2048-dim vector, cosine) instead of calling it. Embeddings are fake and
-deterministic, so API latency does not pollute the journal cost.
+The figures in
+[`packages/durable/README.md`](../../packages/durable/README.md#scale-characteristics-measured) are the
+reference. The script was rewritten for the 0.19 store: it puts N records in a thread with N real calls
+(`runDurable`, a scripted model) and measures the engine's own scan and marker read as the difference between
+one gated call in that thread and the same call in an empty thread. Figures from before 0.19 are not
+comparable with what it prints now. Embeddings are fake and deterministic, so API latency does not pollute
+the store cost.

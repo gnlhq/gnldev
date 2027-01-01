@@ -10,7 +10,7 @@ with React hooks on top.
 > Install: `pnpm add @gnldev/client` — or use it from a [repo clone](https://github.com/gnlhq/gnldev): `pnpm install && pnpm -r build`.
 
 ```bash
-npm i @gnldev/client
+npm i @gnldev/client   # peer: @gnldev/durable  ·  optional: react (for the hooks)
 ```
 
 ## One-shot run
@@ -112,6 +112,7 @@ last answer was cut at the model's output limit. `run()` returns it, and `stream
 |---|---|
 | `GnlClient` | The client: `run`, `stream`, `resume`, `listAgents` |
 | `GnlHttpError`, `GnlStreamIncompleteError` | What a refused request and a cut stream throw |
+| `GnlRunError`, `GnlFailure` | A run's failure with `code`, `retryable` and `runId`; what `onError` and the hooks' `error` carry |
 | `useGnlAgent` / `useChat` | React hooks (from `@gnldev/client/react`) |
 | `parseSSEStream` | The SSE parser, usable on its own (yields complete frames only: a frame still open when the body ends is dropped) |
 | `applyRunResult`, `applyStreamEvent`, `appendUserMessage` | The pure reducers the hooks are built from — testable without a renderer |

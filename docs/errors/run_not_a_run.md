@@ -11,6 +11,11 @@ The row is real. It lists in `GET /runs` like any other run, usually as `complet
 step, which is why the delete control was reachable at all. What it does not have is
 `<id>:input` — the record a run writes before its first model call, unconditionally, for every run.
 
+**Who can see this.** Since 0.19 the bundled stores (SQLite, libSQL, Postgres, MySQL, MariaDB, MongoDB) keep
+runs in tables, and a run row is written only by a run, so such a row cannot exist on them and `gnl doctor` no
+longer reports one. A store you wrote yourself that lists runs from the shape of its keys can still produce
+it; the rest of this page is about that case.
+
 ## Why the framework can't guess
 
 A run's keys are found by prefix: everything under `<runId>:` belongs to that run, and purging it is
@@ -30,8 +35,8 @@ answering "not found" about something on your screen would be its own kind of li
 
 ## What to do
 
-- Run `gnl doctor`. It lists every run row that no run wrote, and prints the keys that sit under
-  each prefix — so you can see whose data the purge would have taken.
+- Look at your store's run list for the row that no run wrote, and at the keys that sit under its
+  prefix, so you can see whose data the purge would have taken.
 - Leave the row alone. It is inert: the retention sweep already refuses it too (`skippedGhosts` in
   the sweep result), so nothing deletes those keys on a schedule.
 - Find the id that made it. The row is named after a keyspace (`mem`, `xthr`, `org`), and the id

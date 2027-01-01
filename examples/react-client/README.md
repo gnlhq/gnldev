@@ -6,7 +6,7 @@ Two terminals:
 
 ```bash
 # 1) backend (echo mock model, :3000)
-pnpm --filter @gnldev/react-client-example server
+pnpm --filter @gnldev/react-client-example run server
 
 # 2) frontend (Vite, :5173 → /agents,/runs proxy → :3000)
 pnpm --filter @gnldev/react-client-example dev

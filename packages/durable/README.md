@@ -20,6 +20,8 @@ blocks and asks, rather than silently re-running or silently continuing.
 npm i @gnldev/durable ai @ai-sdk/anthropic
 ```
 
+The database drivers are optional peers: `pg` for Postgres, `mysql2` for MySQL and MariaDB, `mongodb` for MongoDB and `libsql` for `LibsqlStorage`. Install only the one your store uses; importing `@gnldev/durable` needs none of them. (0.19.0 and 0.20.0 asked for `mongodb` at import; 0.20.1 does not.)
+
 ## Durability in 2 lines
 
 ```ts
@@ -753,6 +755,10 @@ A subpath of this package that exports only the shared vocabulary: the storage a
 
 - **What it is for.** One definition of each contract name. The subpath is a subset of the root entry: every name it exports is a root name and the same binding there (`===`, identical types), so a type or an error class from one is the other's. Importing it loads no third-party package and none of the engine's modules.
 - **What it is not.** It does not make a door installable without this package's dependencies: it ships inside `@gnldev/durable`, so installing it installs the package and its peers (measured: a queue-only install saved nothing). It exports no engine (no `runDurable`, no stores, no `executionGrant`) and not `ENGINE_MINT`; the conformance kit stays at `@gnldev/durable/testing`.
+
+### What a stored state means (`@gnldev/durable/states`)
+
+Run, workflow, job, trigger and tool-call states each map to one of eight kinds: `pending`, `running`, `waiting`, `completed`, `failed`, `canceled`, `replaced` and `uncertain`. Read the kind (`RUN_STATE_KINDS`, `WORKFLOW_STATE_KINDS`, `JOB_STATE_KINDS`, `TRIGGER_STATE_KINDS`, `stateKindOf`) when you must say "did it finish?", instead of comparing with one state and treating every other as its opposite. `uncertain` means it is not known whether the work was done: never count it as done and never start it again unasked. The module has no runtime import, so a browser bundle can carry it.
 
 ### A libSQL file (`@gnldev/durable/libsql`)
 
@@ -1599,7 +1605,7 @@ or the answer is refused with the same sentence.
 A version that changes what the store holds or accepts refuses an older store at open and names the command: `gnl upgrade`
 (or `await storage.upgrade()`). It is run once, by one process, on the production database. Back the database up first.
 
-**From 0.19: the step `format-2`.** It changes the lists of values twelve tables accept, and what a run's status says when it
+**From 0.20: the step `format-2`.** It changes the lists of values twelve tables accept, and what a run's status says when it
 ended while a run it delegated still waits: it reads its ending (`failed`, `completed`), where 0.19 read `suspended`. What was
 counted by that word is corrected with it: the status of those runs, how many runs a parent waits for, which approvals the
 inbox lists, and the counts by status. A workflow that failed, was started again and now waits keeps reading `suspended`. No run,
@@ -1709,21 +1715,6 @@ const gnl = createGnl({ storage, agents });
 - **No triggers.** Every write of this store places or unplaces a run's person/thread columns in its
   own transaction. Rows written behind the store's back (plain SQL) are outside its contract.
 
-### A transaction a killed process left open
-
-A process killed between a transaction's writes and its commit leaves it open on the server, with no
-connection under it, for `transactionLifetimeLimitSeconds` (60 s by default), and every write on those
-documents conflicts with it. A write that keeps conflicting for a second ends such transactions: it
-looks for idle sessions in a transaction whose connection is gone (`$currentOp`, the `inprog` action above)
-and ends them (`killSessions`). That reaches this user's sessions; processes that run as different users
-need `killAnySession` for each other's, and without it, or without `inprog`, the server's limit stands: a
-write on those documents can fail with a write conflict after the store's 60 s budget.
-
-The look is not limited to this store's database: another application that shares the MongoDB user can
-have a transaction ended the same way once its connection is gone. Its commit is refused, nothing it
-wrote in the transaction lands, and it must run the transaction again. Give each application its own user
-to keep them apart.
-
 ### Required: short TCP keepalives on the server
 
 The server frees a process's lock — and lets another process take its runs over — when it ends that
@@ -1788,7 +1779,7 @@ const gnl = createGnl({ storage, agents });
   append and the thread's deletion conflict too (without it, each could keep what the other removed —
   measured). Keys are string `_id`s in byte order, no collation.
 - **One clock:** `now()` is the server's (`hello.localTime`).
-- **Open files: size the limit.** One database of this schema is 65 collections and 236 indexes, about 301 files (the
+- **Open files: size the limit.** One database of this schema is 69 collections and 248 indexes (the schema file creates 179; each collection also has its `_id` index), about 317 files (the
   storage engine keeps one file per collection and per index). A server that holds several databases — one per
   environment, one per tenant — needs the open-file limit to cover all of them: a container with the default soft
   limit of 1,024 that held three of them refused connections ("Too many open files") while loading, because a
@@ -1826,6 +1817,21 @@ handed out it looks for its own connection from a second connection, and refuses
 and it records each user that opens a liveness in `gnl_liveness_users`, refusing a user beside another
 when either of the two sees only its own. `liveness.visibility` and `durabilityReport()` say which it
 is (`'every user'` or `'this user'`).
+
+### A transaction a killed process left open
+
+A process killed between a transaction's writes and its commit leaves it open on the server, with no
+connection under it, for `transactionLifetimeLimitSeconds` (60 s by default), and every write on those
+documents conflicts with it. A write that keeps conflicting for a second ends such transactions: it
+looks for idle sessions in a transaction whose connection is gone (`$currentOp`, the `inprog` action above)
+and ends them (`killSessions`). That reaches this user's sessions; processes that run as different users
+need `killAnySession` for each other's, and without it, or without `inprog`, the server's limit stands: a
+write on those documents can fail with a write conflict after the store's 60 s budget.
+
+The look is not limited to this store's database: another application that shares the MongoDB user can
+have a transaction ended the same way once its connection is gone. Its commit is refused, nothing it
+wrote in the transaction lands, and it must run the transaction again. Give each application its own user
+to keep them apart.
 
 ### Required: short TCP keepalives on the server
 

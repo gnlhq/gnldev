@@ -10,7 +10,7 @@ Compatibility with the Vercel AI SDK's UI layer: run a durable agent on the serv
 > Install: `pnpm add @gnldev/chat-adapter` — or use it from a [repo clone](https://github.com/gnlhq/gnldev): `pnpm install && pnpm -r build`.
 
 ```bash
-npm i @gnldev/chat-adapter
+npm i @gnldev/chat-adapter   # peer: ai, hono  ·  dep: @gnldev/durable, @gnldev/auth
 ```
 
 ## On the REST API (recommended)

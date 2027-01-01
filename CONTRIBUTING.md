@@ -65,6 +65,10 @@ pnpm -r typecheck
 pnpm test
 pnpm check:docs      # every code sample in the docs is compiled against the built packages
 pnpm check:versions  # the published packages must stay in lockstep (see VERSIONING.md)
+pnpm check:errors    # every error code on the wire has a page in docs/errors, and the status on the page matches
+pnpm check:option-docs  # every option a deployment can set is named in the docs
+pnpm check:hygiene   # repository rules (no control bytes, no door package needs another, no import-time effects)
+pnpm check:clean-install  # packs every package, installs it without the optional drivers, imports every entry
 ```
 
 All of these must pass before a PR is reviewed. See [docs/GUIDE.md](./docs/GUIDE.md) for the

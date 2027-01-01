@@ -24,7 +24,7 @@ const { traceId, spans } = await exportRun(journal, 'order-123', {
 
 ## API
 - `exportRun(journal, runId, opts?) → { traceId, spans, exporter }`
-  - `opts`: `exporter?` (ready-made SpanExporter) · `endpoint?` (OTLP-HTTP, set up lazily) · `serviceName?` · `pricing?` · `modelId?` · `redact?`
+  - `opts`: `exporter?` (ready-made SpanExporter) · `endpoint?` (OTLP-HTTP, set up lazily) · `serviceName?` · `resourceAttributes?` · `pricing?` · `modelId?` · `redact?`
 
 The root span says how the **run** ended, by the status every run list reads (`gnl.status`): `completed` is OK, `failed` is ERROR, and `running`, `suspended`, `canceled` and `pending` are UNSET. A tool call that failed keeps ERROR on its own span and does not change the root's: the model may have answered around it. A run that waits for a person to say whether a call's effect happened reads `running`, with `gnl.waiting_for: 'outcome'`.
 
@@ -73,7 +73,7 @@ const payload = toOtlpJson(spans2, { runId: 'order-123', serviceName: 'support-d
 
 ### API
 - `toOtlpJson(spans: TraceSpan[], opts) → OtlpPayload` — PURE, no network. `opts`: `runId` (required) · `serviceName?` · `resourceAttributes?` · `now?` (fallback timestamp for entries without a `ts`, for test determinism).
-- `exportRunToOtlp(journal, runId, opts) → { traceId, spans, ok, status }` — `toTraceSpans` + `toOtlpJson` + `fetch(POST)`. `opts`: `endpoint` (required) · `headers?` · `serviceName?` · `resourceAttributes?` · `now?`.
+- `exportRunToOtlp(journal, runId, opts) → { traceId, spans, ok, status }` — `toTraceSpans` + `toOtlpJson` + `fetch(POST)`. `opts`: `endpoint` (required) · `headers?` · `serviceName?` · `resourceAttributes?` · `now?` · `retry?` (`{ attempts?, backoffMs? }`: off unless given; by default 3 attempts, and only a network error, 408, 429 or 5xx is tried again) · `timeoutMs?` (per attempt, default 30 000).
 - `otlpTraceId(runId)` / `otlpSpanId(runId, seq | 'root')` — deterministic id generators (idempotent export).
 
 ### Connecting to your own endpoint (Langfuse / Datadog / Jaeger / Honeycomb …)

@@ -88,6 +88,7 @@ A failing run prints the pairs it got wrong, so the result is diagnosable rather
 | `--fixtures a.json,b.json` | your own pairs instead of the published sets |
 | `--out <path>` | certificate path (default `gnl-judge-cert.json`) |
 | `--concurrency <n>` | pairs in flight (default 4) |
+| `--limit <n>` | judge only n pairs, taken evenly across the labels (for a quick trial). The certificate is stamped with the set actually judged, and under 20 pairs (five per label) the run reports but cannot pass |
 
 ## The bars, and where they come from
 

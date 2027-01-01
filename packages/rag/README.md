@@ -58,8 +58,7 @@ await runDurable({ runId: 'r1', journal, model, tools: { searchPolicy }, prompt:
   for a chunked document), `documentId` the document it belongs to — what the model cites.
 - `llmReranker({ model })` → `Reranker`
 - `SemanticMemory` — vector-based recall (memory integration). Concurrent turns on one thread keep
-  every message: appends go through `appendToJournalLog` (@gnldev/durable), which is safe across
-  processes on any journal with `putIfMatch`/`putIfAbsent` (every first-party one).
+  every message: each append is one store transaction, so it is safe across processes.
 
 ## General documents and each user's own
 

@@ -26,12 +26,13 @@ const server = createMcpServer({ tools: { lookupOrder } });
 ```
 
 ## API
-- `mcpTools(opts: { transport, prefix?, info? }) → McpToolsHandle` — connects to the REAL SDK (stdio/http/custom transport), lazy connect
+- `mcpTools(opts: { transport, prefix?, info?, idempotencyKey? }) → McpToolsHandle` — connects to the REAL SDK (stdio/http/custom transport), lazy connect
   - `handle.tools() → Promise<Record<string, AISDKTool>>` — discovered tools, in AI SDK `tool()` shape
   - `handle.describeTools() → Promise<McpToolSummary[]>` — a firewall-ready summary: `{ name, description, inputSchema, descriptionHash }` (consumed by W2)
+  - (`idempotencyKey` is a fixed key for use outside `runDurable`; inside it, each call carries its own `${runId}:${toolCallId}`.)
   - `handle.close() → Promise<void>` — closes the connection, idempotent (no-op if never connected)
 - `createMcpTools(client, { prefix? })` / `connectMcp(transport, info?)` — older, lower-level APIs (kept for compatibility); `mcpTools` is a higher-level, lazy handle wrapping them
-- `createMcpServer(opts: { tools, journal?, identify?, allowTool?, rateLimit?, workKey?, workScope? })` / `serveMcp(server, transport, info?)` — server side, `callTool` is idempotent (journal + the derived run id)
+- `createMcpServer(opts: { tools, journal?, identify?, allowTool?, rateLimit?, workKey?, workScope?, allowedHosts?, allowCrossSite?, allowOpenAccess?, protectionsBanner? })` / `serveMcp(server, transport, info?)` — server side, `callTool` is idempotent (journal + the derived run id)
   - `identify(req) → Principal | undefined` — WHO is calling (`Identify` from `@gnldev/auth`, the same function every GNL door takes). Handed the HTTP request the call came in, or one carrying the token the transport validated
   - `allowTool({ name, caller, principal, runsAs }) → boolean` — WHAT they may call. Applied to `tools/list` AND `tools/call`
   - `rateLimit: { maxCalls, windowMs } | fn` — HOW OFTEN. The object form counts per caller, in this process
@@ -174,7 +175,7 @@ createMcpServer({
 });
 ```
 
-### Four questions, four different answers
+### Five questions, five different answers
 
 Authorizing a tool call is not one check. Each of these is a different question, and answering one does not answer the next:
 
@@ -257,7 +258,7 @@ function sharedRateLimit(journal: Journal, o: { maxCalls: number; windowMs: numb
 createMcpServer({ tools, journal, rateLimit: sharedRateLimit(journal, { maxCalls: 100, windowMs: 60_000 }) });
 ```
 
-`incrBy` is atomic on every shipped storage (Postgres/SQLite UPSERT arithmetic) — it is what `@gnldev/durable`'s own budget accounting uses. It is a required member of `Journal` (a store states it among its guarantees, ADR-0009), so every storage has it. `incrBy` then `getCounters` is two operations, so a concurrent caller can push the read above this call's own increment and refuse a call a perfectly serialised counter would have allowed: it errs toward refusing, which is the direction a limiter has to err in.
+`incrBy` is atomic on every shipped storage (SQLite, libSQL, Postgres, MySQL/MariaDB, MongoDB) — it is what `@gnldev/durable`'s own budget accounting uses. It is a required member of `Journal` (a store states it among its guarantees, ADR-0009), so every storage has it. `incrBy` then `getCounters` is two operations, so a concurrent caller can push the read above this call's own increment and refuse a call a perfectly serialised counter would have allowed: it errs toward refusing, which is the direction a limiter has to err in.
 
 Measured on two servers sharing one journal: the built-in counter let **each** allow its own `maxCalls` (6 calls for a limit of 3); the recipe above allowed 3 in total, and they were the first 3. Buckets from earlier windows are left in the journal — inert, but not free, which is the trade against the in-process version's sweep.
 

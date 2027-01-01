@@ -84,7 +84,7 @@ export { handle as GET, handle as POST, handle as PUT, handle as PATCH, handle a
 ```
 
 Measured on Next.js 16.4 with `next build` and `next start`, no `next.config` entry: the agent list, a
-run, and a `/stream` read as server-sent events, on memory and on Postgres (raporlar/2026-10-21-frameworks).
+run, and a `/stream` read as server-sent events, on memory and on Postgres.
 That is the Node runtime, a route handler's default; the Edge runtime was not tried, and the stores need
 Node (a process liveness, a driver). As everywhere, `createRestApi` refuses to start
 without `auth` (or a deliberate `allowOpenAccess: true`), in every environment.

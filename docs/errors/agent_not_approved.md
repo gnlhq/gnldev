@@ -35,13 +35,13 @@ deployment is what has to change.
 **Find out which of the three it is** — the remedy differs for each:
 
 ```bash
-gnl agents                 # the registry, with each agent's approval state
+GET /agents/registry       # Studio's registry: each agent's approval state, platform admin only
 ```
 
 **Pending**: a platform admin approves it.
 
 ```bash
-POST /agent-registry/:name/approve
+POST /agents/registry/:name/approve    # Studio's route (the Agents page has the same button)
 ```
 
 **Changed**: read what moved before re-approving. The fingerprint covers the model, the system prompt

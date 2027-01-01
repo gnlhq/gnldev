@@ -20,12 +20,14 @@ curl -XPOST localhost:3200/alerts -H 'content-type: application/json' \
 curl localhost:3200/incidents        # → status: awaiting-approval, with the toolCallId that is waiting
 ```
 
-Open Studio, find the suspended run, approve the restart. Or from the shell:
+Open Studio, find the suspended run, approve the restart. Or from the shell, with the `toolCallId` that
+`GET /incidents` shows under `awaiting` (the one below is an example: another id is answered with the
+same question, and nothing restarts):
 
 ```bash
 curl -XPOST localhost:3200/incidents/triage:INC-1/approve \
   -H 'content-type: application/json' \
-  -d '{"toolCallId":"rs-checkout-35","approved":true}'
+  -d '{"toolCallId":"<the toolCallId under awaiting>","approved":true}'
 ```
 
 ## Why this scenario
@@ -128,7 +130,8 @@ dedup nothing. `withIdempotency` is what puts the call back on that layer (`src/
 | `ONCALL_ADMIN` | *unset* | Bearer token required to approve a restart. Unset = open, and the console says so |
 | `ONCALL_VIEWER` | *unset* | Bearer token for read-only access |
 | `WATCH_MS` | `1800000` | The post-restart watch window |
-| `NVIDIA_API_KEY` + `NVIDIA_MODEL` | *unset* | Use a real model instead of the deterministic one |
+| `NVIDIA_API_KEY` + `NVIDIA_MODEL` | *unset* | Use a real model instead of the deterministic one (`NVIDIA_BASE_URL` changes the endpoint) |
+| `OPENAI_API_KEY` (+ `OPENAI_MODEL`) | *unset* | The same, with OpenAI; the model is `OPENAI_MODEL`, or `gpt-4o-mini` when that is unset |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | *unset* | Where `traceIncident` sends spans |
 
 With `ONCALL_ADMIN` set, an unauthenticated approval is refused with 403 and **no restart happens** —
@@ -142,8 +145,9 @@ purpose, because a tutorial whose output changes between runs cannot teach what 
 guarantees.
 
 Set `NVIDIA_API_KEY` and `NVIDIA_MODEL` (or `OPENAI_API_KEY`) to swap in a real one — nothing else in
-the app changes. No model id is hard-coded as a default: provider catalogues change, and a constant
-naming a retired model turns a working example into an error for everyone who clones it.
+the app changes. The NVIDIA path has no default model id: provider catalogues change, and a constant
+naming a retired model turns a working example into an error for everyone who clones it, so it
+refuses to start without `NVIDIA_MODEL`. The OpenAI path falls back to `gpt-4o-mini`.
 
 ## Tests
 
