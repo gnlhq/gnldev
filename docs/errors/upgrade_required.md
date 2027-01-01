@@ -43,5 +43,5 @@ Two messages ask for something else. A 0.18 backup restored **over** a current s
 can tell which rows are current: restore it into an empty database and upgrade there. Rows a 0.18 process wrote **after**
 an upgrade are set aside under `gnl_kept018_` names by `gnl upgrade`, every row kept.
 
-`UpgradeRequiredError` itself is exported by `@gnldev/durable` and carries this code, but 0.20.1 does not throw it; the
+`UpgradeRequiredError` itself is exported by `@gnldev/durable` and carries this code, but nothing throws it today; the
 code reaches a door from the two store errors above (`requestRefusal`).

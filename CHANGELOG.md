@@ -9,6 +9,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.20.2] — 2027-01-01
+
 **MCP firewall: a changed tool description is noticed again when the tools have a prefix.** `mcpFirewall` pins each tool's description and
 asks a person when the server changes it later. With `mcpTools({ prefix })`, the summaries from `describeTools()` had the server's names
 and the guard was handed the prefixed ones, so nothing was pinned and a changed description ran without a question. The summaries now
